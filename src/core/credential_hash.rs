@@ -62,6 +62,13 @@ pub struct IdentityFields {
 }
 
 impl IdentityFields {
+    fn fill_missing(&mut self, other: Self) {
+        self.email = self.email.take().or(other.email);
+        self.user_id = self.user_id.take().or(other.user_id);
+        self.organization = self.organization.take().or(other.organization);
+        self.account_name = self.account_name.take().or(other.account_name);
+    }
+
     /// Returns true if any identity field is present.
     #[must_use]
     pub const fn has_identity(&self) -> bool {
@@ -256,7 +263,15 @@ impl CredentialHasher {
         }
 
         // User ID fields
-        for key in ["user_id", "userId", "sub", "id", "account_id", "accountId"] {
+        for key in [
+            "account_id",
+            "accountId",
+            "chatgpt_account_id",
+            "user_id",
+            "userId",
+            "sub",
+            "id",
+        ] {
             if let Some(v) = json.get(key).and_then(|v| v.as_str()) {
                 fields.user_id = Some(v.to_string());
                 break;
@@ -270,6 +285,8 @@ impl CredentialHasher {
             "team",
             "org_id",
             "orgId",
+            "organization_id",
+            "organizationId",
             "workspace",
         ] {
             if let Some(v) = json.get(key).and_then(|v| v.as_str()) {
@@ -292,19 +309,37 @@ impl CredentialHasher {
             }
         }
 
-        // Try to extract from nested structures (e.g., id_token claims)
-        if !fields.has_identity()
-            && let Some(token) = json.get("id_token").and_then(|v| v.as_str())
-            && let Some(claims) = self.decode_jwt_claims(token)
-        {
-            if fields.email.is_none() {
-                fields.email = claims
-                    .get("email")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
+        // Provider credential files wrap identity and tokens differently.
+        // Codex uses `tokens`, Claude uses `claudeAiOauth`, and Google puts
+        // identity claims in an ID token. Read only known credential objects.
+        for key in [
+            "tokens",
+            "claudeAiOauth",
+            "oauthAccount",
+            "account",
+            "user",
+            "https://api.openai.com/auth",
+            "https://api.openai.com/profile",
+        ] {
+            if let Some(nested) = json.get(key).filter(|value| value.is_object()) {
+                // One login subject can belong to several ChatGPT accounts.
+                // Its quota-bearing account ID must win over a generic `sub`.
+                if key == "https://api.openai.com/auth"
+                    && let Some(account) = nested
+                        .get("chatgpt_account_id")
+                        .and_then(serde_json::Value::as_str)
+                {
+                    fields.user_id = Some(account.to_string());
+                }
+                fields.fill_missing(self.extract_identity(nested));
             }
-            if fields.user_id.is_none() {
-                fields.user_id = claims.get("sub").and_then(|v| v.as_str()).map(String::from);
+        }
+
+        for key in ["id_token", "idToken", "access_token", "accessToken"] {
+            if let Some(token) = json.get(key).and_then(serde_json::Value::as_str)
+                && let Some(claims) = self.decode_jwt_claims(token)
+            {
+                fields.fill_missing(self.extract_identity(&claims));
             }
         }
 
@@ -342,7 +377,7 @@ impl CredentialHasher {
         hex::encode(&result[..16]) // Use first 16 bytes (32 hex chars)
     }
 
-    /// Compute a hash of the full content, excluding volatile fields.
+    /// Compute a hash of the full content, excluding timestamps.
     fn compute_content_hash(&self, json: &serde_json::Value) -> String {
         // Normalize JSON by sorting keys and excluding volatile fields
         let normalized = self.normalize_json(json);
@@ -361,7 +396,8 @@ impl CredentialHasher {
                 // Use BTreeMap for sorted keys
                 let mut sorted: BTreeMap<&String, serde_json::Value> = BTreeMap::new();
                 for (k, v) in map {
-                    // Skip volatile fields that change on refresh
+                    // Timestamps alone do not indicate a new credential, but
+                    // token changes must remain observable as TokenRefresh.
                     if self.is_volatile_field(k) {
                         continue;
                     }
@@ -381,12 +417,10 @@ impl CredentialHasher {
     fn is_volatile_field(&self, key: &str) -> bool {
         matches!(
             key.to_lowercase().as_str(),
-            "access_token"
-                | "refresh_token"
-                | "id_token"
-                | "token"
-                | "expires_at"
+            "expires_at"
+                | "expiresat"
                 | "expires_in"
+                | "expiresin"
                 | "expiry"
                 | "issued_at"
                 | "iat"
@@ -485,11 +519,10 @@ mod tests {
         // Identity hash should be the same (same email)
         assert_eq!(hashes1.identity_hash, hashes2.identity_hash);
 
-        // Content hash should differ (different tokens are excluded, but other fields might differ)
-        // Actually since we exclude volatile fields, the content hash might be the same too
-        // Let's verify the change detection works
+        // Token rotation is observable without changing the stable identity.
+        assert_ne!(hashes1.content_hash, hashes2.content_hash);
         let change = hasher.detect_change(Some(&hashes1), Some(&hashes2));
-        assert_eq!(change, ChangeType::NoChange); // Identity same, non-volatile content same
+        assert_eq!(change, ChangeType::TokenRefresh);
     }
 
     #[test]
@@ -632,7 +665,7 @@ mod tests {
         let content2 = r#"{
             "email": "user@example.com",
             "user_id": "123",
-            "access_token": "new_token",
+            "access_token": "old_token",
             "expires_at": "2026-02-01T00:00:00Z",
             "issued_at": "2026-01-15T00:00:00Z"
         }"#;
@@ -664,8 +697,101 @@ mod tests {
 
         let hashes = hasher.hash_content(content).expect("hash");
 
-        // Direct email field not found, but content hash should work
-        assert_ne!(hashes.content_hash, "");
+        assert_eq!(
+            hashes.identity_fields.email.as_deref(),
+            Some("nested@example.com")
+        );
+    }
+
+    #[test]
+    fn codex_nested_account_id_distinguishes_switches_from_refreshes() {
+        let hasher = CredentialHasher::new();
+        let credentials = |account, token| {
+            serde_json::json!({
+                "tokens": { "account_id": account, "access_token": token },
+                "last_refresh": "2026-01-01T00:00:00Z"
+            })
+            .to_string()
+        };
+        let first = hasher
+            .hash_content(&credentials("account-a", "token-a"))
+            .unwrap();
+        let refreshed = hasher
+            .hash_content(&credentials("account-a", "token-b"))
+            .unwrap();
+        let switched = hasher
+            .hash_content(&credentials("account-b", "token-c"))
+            .unwrap();
+        assert_eq!(first.identity_fields.user_id.as_deref(), Some("account-a"));
+        assert_eq!(
+            hasher.detect_change(Some(&first), Some(&refreshed)),
+            ChangeType::TokenRefresh
+        );
+        assert_eq!(
+            hasher.detect_change(Some(&refreshed), Some(&switched)),
+            ChangeType::AccountSwitch
+        );
+    }
+
+    #[test]
+    fn nested_id_token_enriches_existing_account_identity() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let claims = URL_SAFE_NO_PAD.encode(br#"{"email":"person@example.com","sub":"subject"}"#);
+        let credentials = serde_json::json!({
+            "tokens": { "account_id": "workspace", "id_token": format!("header.{claims}.signature") }
+        });
+        let hashes = CredentialHasher::new()
+            .hash_content(&credentials.to_string())
+            .unwrap();
+        assert_eq!(
+            hashes.identity_fields.email.as_deref(),
+            Some("person@example.com")
+        );
+        assert_eq!(hashes.identity_fields.user_id.as_deref(), Some("workspace"));
+    }
+
+    #[test]
+    fn jwt_workspace_switch_is_not_mistaken_for_token_refresh() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let credentials = |account| {
+            let claims = serde_json::json!({
+                "sub": "same-person", "email": "same@example.com",
+                "https://api.openai.com/auth": { "chatgpt_account_id": account }
+            });
+            let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+            serde_json::json!({"tokens":{"id_token":format!("header.{claims}.signature")}})
+                .to_string()
+        };
+        let hasher = CredentialHasher::new();
+        let first = hasher.hash_content(&credentials("workspace-a")).unwrap();
+        let second = hasher.hash_content(&credentials("workspace-b")).unwrap();
+        assert_eq!(
+            hasher.detect_change(Some(&first), Some(&second)),
+            ChangeType::AccountSwitch
+        );
+    }
+
+    #[test]
+    fn claude_opaque_token_rotation_remains_observable_without_inventing_identity() {
+        let hasher = CredentialHasher::new();
+        let first = hasher
+            .hash_content(r#"{"claudeAiOauth":{"accessToken":"opaque-a","expiresAt":1}}"#)
+            .unwrap();
+        let timestamp_only = hasher
+            .hash_content(r#"{"claudeAiOauth":{"accessToken":"opaque-a","expiresAt":2}}"#)
+            .unwrap();
+        let rotated = hasher
+            .hash_content(r#"{"claudeAiOauth":{"accessToken":"opaque-b","expiresAt":2}}"#)
+            .unwrap();
+        assert!(!first.identity_fields.has_identity());
+        assert_eq!(
+            hasher.detect_change(Some(&first), Some(&timestamp_only)),
+            ChangeType::NoChange
+        );
+        assert_eq!(
+            hasher.detect_change(Some(&first), Some(&rotated)),
+            ChangeType::TokenRefresh
+        );
     }
 
     #[test]

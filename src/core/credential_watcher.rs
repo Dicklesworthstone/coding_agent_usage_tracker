@@ -96,6 +96,8 @@ struct WatchedFile {
     provider: Provider,
     /// Last known hash of the file.
     last_hash: Option<CredentialHashes>,
+    /// Directory registered with notify (shared by sibling credential files).
+    watch_root: PathBuf,
 }
 
 /// Shared state between the main thread and the event processing thread.
@@ -179,10 +181,16 @@ impl CredentialWatcher {
         let Some(cred_path) = provider.credentials_path() else {
             return Ok(None);
         };
-        let Some(home) = dirs::home_dir() else {
+        let override_path = match provider {
+            Provider::Claude => credential_override("CLAUDE_CONFIG_DIR", ".credentials.json"),
+            Provider::Codex => credential_override("CODEX_HOME", "auth.json"),
+            _ => None,
+        };
+        let Some(full_path) =
+            override_path.or_else(|| dirs::home_dir().map(|home| home.join(cred_path)))
+        else {
             return Ok(None);
         };
-        let full_path = home.join(cred_path);
         self.watch_path(&full_path, provider)?;
         Ok(Some(full_path))
     }
@@ -198,45 +206,49 @@ impl CredentialWatcher {
     /// Returns an error if the shared state mutex is poisoned or the
     /// underlying `notify` watcher fails to register the path.
     pub fn watch_path(&mut self, path: &Path, provider: Provider) -> Result<()> {
-        let last_hash = if path.exists() {
-            self.hasher.hash_file(path).ok()
-        } else {
+        let path = std::path::absolute(path)?;
+        let last_hash = read_hash(&self.hasher, &path).unwrap_or_else(|error| {
+            // Keep watching a partially written file so its next valid write
+            // can recover without restarting caut.
+            tracing::warn!(path = %path.display(), "Cannot read initial credentials: {error}");
             None
-        };
-
-        // Store watch state in the shared map
-        {
-            let mut shared = self
-                .watched
-                .lock()
-                .map_err(|e| CautError::Other(anyhow::anyhow!("lock watched state: {e}")))?;
-            shared.insert(
-                path.to_path_buf(),
-                WatchedFile {
-                    provider,
-                    last_hash,
-                },
-            );
-        }
-
-        // Register with the notify watcher.
-        // Watch the parent directory so we catch creates and atomic renames.
-        // If the file itself exists, also watch it directly for modifications.
-        let watch_target = if path.exists() {
-            path
-        } else {
-            path.parent().unwrap_or(path)
-        };
-
+        });
+        // Watching the file inode loses the watch on the first atomic rename.
+        // Use the nearest existing parent and reconcile missing descendants
+        // periodically, without recursively watching the user's home directory.
+        let watch_root = path
+            .ancestors()
+            .skip(1)
+            .find(|parent| parent.is_dir())
+            .ok_or_else(|| CautError::Config("Credential path has no existing parent".into()))?
+            .to_path_buf();
         let mut notify_watcher = self
             .watcher
             .lock()
             .map_err(|e| CautError::Other(anyhow::anyhow!("lock watcher: {e}")))?;
-        notify_watcher
-            .watch(watch_target, RecursiveMode::NonRecursive)
-            .map_err(|e| {
-                CautError::Other(anyhow::anyhow!("watch '{}': {e}", watch_target.display()))
-            })?;
+        let mut shared = self
+            .watched
+            .lock()
+            .map_err(|e| CautError::Other(anyhow::anyhow!("lock watched state: {e}")))?;
+        if shared.contains_key(&path) {
+            return Ok(());
+        }
+        if !shared.values().any(|file| file.watch_root == watch_root) {
+            notify_watcher
+                .watch(&watch_root, RecursiveMode::NonRecursive)
+                .map_err(|e| {
+                    CautError::Other(anyhow::anyhow!("watch '{}': {e}", watch_root.display()))
+                })?;
+        }
+        shared.insert(
+            path.clone(),
+            WatchedFile {
+                provider,
+                last_hash,
+                watch_root,
+            },
+        );
+        drop(shared);
         drop(notify_watcher);
 
         tracing::info!(
@@ -254,25 +266,23 @@ impl CredentialWatcher {
     ///
     /// Returns an error if the shared state mutex is poisoned.
     pub fn unwatch_path(&mut self, path: &Path) -> Result<()> {
-        // Remove from shared state
-        {
-            let mut shared = self
-                .watched
-                .lock()
-                .map_err(|e| CautError::Other(anyhow::anyhow!("lock watched state: {e}")))?;
-            shared.remove(path);
-        }
-
-        // Unregister from the notify watcher
+        let path = std::path::absolute(path)?;
         let mut notify_watcher = self
             .watcher
             .lock()
             .map_err(|e| CautError::Other(anyhow::anyhow!("lock watcher: {e}")))?;
-        // Best-effort unwatch; the path may not exist or may not be watched directly
-        let _ = notify_watcher.unwatch(path);
-        if let Some(parent) = path.parent() {
-            let _ = notify_watcher.unwatch(parent);
+        let mut shared = self
+            .watched
+            .lock()
+            .map_err(|e| CautError::Other(anyhow::anyhow!("lock watched state: {e}")))?;
+        if let Some(removed) = shared.remove(&path)
+            && !shared
+                .values()
+                .any(|file| file.watch_root == removed.watch_root)
+        {
+            let _ = notify_watcher.unwatch(&removed.watch_root);
         }
+        drop(shared);
         drop(notify_watcher);
 
         tracing::info!(path = %path.display(), "Unwatched credential file");
@@ -338,23 +348,22 @@ impl CredentialWatcher {
     ///
     /// Returns an error if the shared state mutex is poisoned.
     pub fn process_change(&mut self, path: &Path) -> Result<Option<WatchEvent>> {
+        let path = std::path::absolute(path)?;
         let mut shared = self
             .watched
             .lock()
             .map_err(|e| CautError::Other(anyhow::anyhow!("lock watched state: {e}")))?;
 
-        let Some(watched_file) = shared.get_mut(path) else {
+        let Some(watched_file) = shared.get_mut(&path) else {
             return Ok(None);
         };
 
         let provider = watched_file.provider;
         let old_hash = watched_file.last_hash.as_ref();
 
-        let new_hash = if path.exists() {
-            self.hasher.hash_file(path).ok()
-        } else {
-            None
-        };
+        // An unreadable or partially written file is not a credential deletion.
+        // Keep the baseline so the next valid write can be compared correctly.
+        let new_hash = read_hash(&self.hasher, &path)?;
 
         let change = self.hasher.detect_change(old_hash, new_hash.as_ref());
 
@@ -363,8 +372,23 @@ impl CredentialWatcher {
         // Release the lock before building the event
         drop(shared);
 
-        let event = change_to_event(change, provider, path, new_hash);
+        let event = change_to_event(change, provider, &path, new_hash);
         Ok(event)
+    }
+}
+
+fn credential_override(variable: &str, filename: &str) -> Option<PathBuf> {
+    std::env::var(variable)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| PathBuf::from(value.trim()).join(filename))
+}
+
+fn read_hash(hasher: &CredentialHasher, path: &Path) -> Result<Option<CredentialHashes>> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => hasher.hash_content(&content).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -405,18 +429,19 @@ fn event_processing_loop(
     stop_rx: mpsc::Receiver<()>,
 ) {
     let hasher = CredentialHasher::new();
+    let mut reconcile_at = std::time::Instant::now();
 
     loop {
         // Check for stop signal (non-blocking)
-        if stop_rx.try_recv().is_ok() {
+        if !matches!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             tracing::debug!("Credential watcher thread stopping (stop signal)");
             return;
         }
 
         // Wait for the next filesystem event (with timeout so we can check stop)
         let first_event = match fs_rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(event) => event,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(event) => Some(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 tracing::debug!("Credential watcher thread stopping (channel closed)");
                 return;
@@ -425,11 +450,14 @@ fn event_processing_loop(
 
         // Collect the affected paths from this event
         let mut affected_paths = HashSet::new();
-        collect_paths_from_event(first_event, &event_tx, &mut affected_paths);
+        let has_event = first_event.is_some();
+        if let Some(event) = first_event {
+            collect_paths_from_event(event, &event_tx, &mut affected_paths);
+        }
 
         // Debounce: drain any additional events that arrive within the window
         let deadline = std::time::Instant::now() + DEBOUNCE_DURATION;
-        loop {
+        while has_event {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 break;
@@ -452,6 +480,11 @@ fn event_processing_loop(
             }
         };
 
+        if std::time::Instant::now() >= reconcile_at {
+            affected_paths.extend(state.keys().cloned());
+            reconcile_at = std::time::Instant::now() + Duration::from_secs(2);
+        }
+
         for path in &affected_paths {
             let Some(watched_file) = state.get_mut(path) else {
                 // Not a path we're tracking — might be a sibling in the
@@ -462,10 +495,15 @@ fn event_processing_loop(
             let provider = watched_file.provider;
             let old_hash = watched_file.last_hash.as_ref();
 
-            let new_hash = if path.exists() {
-                hasher.hash_file(path).ok()
-            } else {
-                None
+            let new_hash = match read_hash(&hasher, path) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    let _ = event_tx.send(WatchEvent::Error {
+                        message: format!("Cannot read credentials: {error}"),
+                        path: Some(path.clone()),
+                    });
+                    continue;
+                }
             };
 
             let change = hasher.detect_change(old_hash, new_hash.as_ref());
@@ -609,8 +647,7 @@ mod tests {
         .expect("update file");
         let event = watcher.process_change(&path).expect("process");
 
-        // Should detect no change since we exclude volatile fields
-        assert!(event.is_none());
+        assert!(matches!(event, Some(WatchEvent::TokenRefresh { .. })));
     }
 
     #[test]
@@ -663,6 +700,95 @@ mod tests {
 
         let event = watcher.process_change(&path).expect("process");
         assert!(event.is_none());
+    }
+
+    #[test]
+    fn malformed_write_preserves_previous_identity() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("credentials.json");
+        fs::write(
+            &path,
+            r#"{"email":"person@example.com","access_token":"first"}"#,
+        )
+        .unwrap();
+        let mut watcher = CredentialWatcher::new().unwrap();
+        watcher.watch_path(&path, Provider::Claude).unwrap();
+        fs::write(&path, "{unfinished").unwrap();
+        assert!(watcher.process_change(&path).is_err());
+        fs::write(
+            &path,
+            r#"{"email":"person@example.com","access_token":"second"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            watcher.process_change(&path).unwrap(),
+            Some(WatchEvent::TokenRefresh { .. })
+        ));
+    }
+
+    #[test]
+    fn repeated_atomic_replacements_keep_emitting_account_switches() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("credentials.json");
+        fs::write(&path, r#"{"email":"initial@example.com"}"#).unwrap();
+        let mut watcher = CredentialWatcher::new().unwrap();
+        watcher.watch_path(&path, Provider::Codex).unwrap();
+        for index in 0..3 {
+            let email = format!("account-{index}@example.com");
+            let replacement = temp.path().join(format!("replacement-{index}.json"));
+            fs::write(&replacement, serde_json::json!({"email":email}).to_string()).unwrap();
+            fs::rename(&replacement, &path).unwrap();
+            match watcher
+                .recv_timeout(Duration::from_secs(8))
+                .expect("account switch notification")
+            {
+                WatchEvent::AccountSwitch {
+                    provider, identity, ..
+                } => {
+                    assert_eq!(provider, Provider::Codex);
+                    assert_eq!(identity.email.as_deref(), Some(email.as_str()));
+                }
+                event => panic!("unexpected credential event: {event:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unwatching_one_file_keeps_its_sibling_registered() {
+        let temp = TempDir::new().unwrap();
+        let first = temp.path().join("first.json");
+        let second = temp.path().join("second.json");
+        fs::write(&first, "{}").unwrap();
+        fs::write(&second, r#"{"email":"before@example.com"}"#).unwrap();
+        let mut watcher = CredentialWatcher::new().unwrap();
+        watcher.watch_path(&first, Provider::Codex).unwrap();
+        watcher.watch_path(&second, Provider::Claude).unwrap();
+        watcher.unwatch_path(&first).unwrap();
+        assert_eq!(watcher.watch_count(), 1);
+        fs::write(&second, r#"{"email":"after@example.com"}"#).unwrap();
+        assert!(matches!(
+            watcher.recv_timeout(Duration::from_secs(8)).unwrap(),
+            WatchEvent::AccountSwitch {
+                provider: Provider::Claude,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn detects_credentials_created_under_a_previously_missing_directory() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("new-login").join("credentials.json");
+        let mut watcher = CredentialWatcher::new().unwrap();
+        watcher.watch_path(&path, Provider::Codex).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"tokens":{"account_id":"new-account"}}"#).unwrap();
+        match watcher.recv_timeout(Duration::from_secs(8)).unwrap() {
+            WatchEvent::AccountSwitch { identity, .. } => {
+                assert_eq!(identity.user_id.as_deref(), Some("new-account"))
+            }
+            event => panic!("unexpected credential event: {event:?}"),
+        }
     }
 
     #[test]
