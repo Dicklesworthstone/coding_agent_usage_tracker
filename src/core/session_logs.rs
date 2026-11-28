@@ -489,7 +489,7 @@ fn claude_response(value: &Value) -> Option<SessionResponse> {
 }
 
 /// Codex's raw counters include cached input and reasoning output.
-/// Source: https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs
+/// Source: <https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs>
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CodexTokenTotals {
     input: i64,

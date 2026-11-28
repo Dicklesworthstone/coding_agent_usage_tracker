@@ -143,6 +143,7 @@ pub struct HistoryStore {
 }
 
 /// A registered account's latest observation with its user-facing label.
+///
 /// The serialized form adds `label` to the snapshot fields without exposing
 /// internal identity keys, credential hashes, or other registry metadata.
 #[derive(Debug, Clone, Serialize)]
@@ -387,7 +388,7 @@ impl HistoryStore {
             ));
         }
         let account_id = account
-            .map(|account| self.resolve_history_account(provider, account))
+            .map(|account| self.resolve_history_account(*provider, account))
             .transpose()?
             .flatten();
         let mut statement = self
@@ -425,11 +426,7 @@ impl HistoryStore {
         .collect()
     }
 
-    fn resolve_history_account(
-        &self,
-        provider: &Provider,
-        account: &str,
-    ) -> Result<Option<String>> {
+    fn resolve_history_account(&self, provider: Provider, account: &str) -> Result<Option<String>> {
         let mut statement = self
             .conn
             .prepare_cached(
@@ -452,7 +449,7 @@ impl HistoryStore {
             )));
         }
         if ids.is_empty() {
-            let organizations: usize = self
+            let organizations: i64 = self
                 .conn
                 .query_row(
                     "SELECT COUNT(*) FROM (
@@ -1152,10 +1149,8 @@ fn observed_account(
         // JSON encoding avoids delimiter collisions and distinguishes the
         // same email used for two organizations with independent quotas.
         format!("identity:{}", serde_json::json!([email, organization]))
-    } else if let Some(label) = label {
-        format!("label:{label}")
     } else {
-        return None;
+        format!("label:{}", label?)
     };
     let mut account = Account::new(provider.cli_name(), &key);
     account.label = label.or(email).map(String::from);

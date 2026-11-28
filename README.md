@@ -259,7 +259,9 @@ OPTIONS:
 
 ### `caut cost`
 
-Show local cost usage from JSONL logs.
+Scan local Claude Code and Codex session logs for daily token counts and estimated
+USD costs, including today and the last 30 days. Alternate log locations honor
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME`.
 
 ```
 USAGE:
@@ -270,15 +272,92 @@ OPTIONS:
     --refresh                   Ignore cache, rescan files
 ```
 
+```bash
+caut cost --provider both --json
+caut session --provider codex --list --limit 10 --json
+```
+
+These are API-price estimates from local records. Actual invoices and subscription
+charges can differ. `caut cost` includes unknown models in token counts but omits
+their dollar cost: a mixed-model total covers only priced responses, and dollars
+are unavailable when usage exists but none can be priced. Claude's stats-cache fallback reports tokens
+without estimating dollars. `caut session` can use fallback prices for unknown
+models and marks those estimates with low confidence.
+
 ### `caut token-accounts`
 
-Manage multi-account configurations.
+Save named credentials for providers that support token accounts.
 
+```bash
+# Reads the credential from stdin when --token is omitted
+caut token-accounts add --provider zai --label team --activate
+caut token-accounts list --provider zai
+caut token-accounts use --provider zai --label team
+
+# Select one account or query all saved accounts of a single provider
+caut usage --provider zai --account team
+caut usage --provider zai --all-accounts --json
 ```
-USAGE:
-    caut token-accounts list [--provider <NAME>]
-    caut token-accounts convert --from <FORMAT> --to <FORMAT>
+
+Ordinary usage and MCP queries use the provider's saved active account by default,
+falling back to local credential discovery when none is configured. Explicit
+`--account` or `--all-accounts` selection requires a single provider. `--source cli`
+and `--source local` use the installed login unless an account is explicitly
+selected. Activating an account changes caut's default; the provider's own CLI
+login remains independent.
+
+### `caut serve` and `caut query`
+
+Run a local HTTP server that refreshes usage on a timer and when watched credential
+files change. It runs in the foreground and listens on `127.0.0.1:19485` by default.
+
+```bash
+# Refresh Codex and Claude every 30 seconds; interval must be greater than zero
+caut serve --provider both --interval 30
+
+# Run these in another terminal; query prints JSON
+caut query usage
+caut query accounts
+caut query health
 ```
+
+The server follows installed provider logins, even when caut has saved active
+token accounts. `/usage` returns the latest refresh; `/accounts` returns the most
+recent stored observation of each identified account, including accounts used
+earlier. Check each observation's timestamp: inactive accounts are not continuously
+polled, and unidentified observations are omitted from `/accounts`. `/health`
+reports startup/degraded status, refresh times, error counts, and credential watch counts.
+`/cost` and `/session` expose local cost scans. Use `--port` on both commands for a
+different port.
+
+### `caut mcp`
+
+Connect an MCP client to caut as a subprocess:
+
+```bash
+caut mcp
+
+# Example registration in Claude Code
+claude mcp add caut -- caut mcp
+```
+
+The transport is newline-delimited JSON-RPC over stdin/stdout, with logs on stderr.
+It runs independently of the HTTP server. The client can discover these tools:
+
+| Tool | Example arguments | Purpose |
+|------|-------------------|---------|
+| `caut_usage_status` | `{"provider":"zai","account":"team"}` | Fetch quota windows for one account |
+| `caut_forecast` | `{"provider":"zai","all_accounts":true}` | Forecast each saved account separately |
+| `caut_recommend_account` | `{"provider":"zai","min_remaining_percent":20}` | Find the saved account with the most headroom in its tightest window |
+| `caut_switch_account` | `{"provider":"zai","account":"team"}` | Set caut's active token account |
+| `caut_cost` | `{"provider":"both"}` | Scan local Claude and Codex costs |
+
+Usage and forecast tools accept either `account` or `all_accounts` for a single
+provider. Forecasts use that account's recent history within the current quota
+window, excluding resets and usage discontinuities. Without usable history they
+can report window pace or insufficient data. Recommendations exclude exhausted
+accounts and accounts without known quota; switching requires a separate tool
+call. The `caut://providers` resource describes provider metadata.
 
 ### Global Options
 
