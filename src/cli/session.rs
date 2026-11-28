@@ -8,6 +8,7 @@ use crate::core::pricing::SessionCostCalculator;
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
     ClaudeSessionParser, CodexSessionParser, SessionLogFinder, SessionLogPath, SessionUsage,
+    merge_session_usages,
 };
 use crate::error::{CautError, Result};
 use chrono::{DateTime, Duration, Local, Utc};
@@ -133,21 +134,20 @@ pub fn build_session_output(args: &SessionArgs) -> Result<SessionOutput> {
     for provider in providers {
         let logs = finder.find_sessions(provider, since, until);
 
+        let mut usages = Vec::new();
         for log in logs {
             match parse_log(&log) {
-                Ok(usage) => {
-                    // Filter by session ID if specified
-                    if let Some(ref id) = args.id
-                        && !usage.session_id.contains(id)
-                    {
-                        continue;
-                    }
-                    sessions.push(SessionSummary::from_usage(&usage, provider));
-                }
-                Err(e) => {
-                    errors.push(format!("{}: {}", log.path.display(), e));
-                }
+                Ok(log_sessions) => usages.extend(log_sessions),
+                Err(e) => errors.push(format!("{}: {}", log.path.display(), e)),
             }
+        }
+        for usage in merge_session_usages(usages) {
+            if let Some(ref id) = args.id
+                && !usage.session_id.contains(id)
+            {
+                continue;
+            }
+            sessions.push(SessionSummary::from_usage(&usage, provider));
         }
     }
 
@@ -211,10 +211,10 @@ pub async fn execute(
 }
 
 /// Parse a session log file.
-fn parse_log(log: &SessionLogPath) -> Result<SessionUsage> {
+fn parse_log(log: &SessionLogPath) -> Result<Vec<SessionUsage>> {
     match log.provider {
-        Provider::Claude => ClaudeSessionParser.parse(&log.path),
-        Provider::Codex => CodexSessionParser.parse(&log.path),
+        Provider::Claude => ClaudeSessionParser.parse_sessions(&log.path),
+        Provider::Codex => CodexSessionParser.parse_sessions(&log.path),
         _ => Err(CautError::Config(format!(
             "Session logs not supported for provider: {}",
             log.provider.cli_name()
@@ -532,6 +532,7 @@ mod tests {
                 set
             },
             message_count: 10,
+            responses: Vec::new(),
         }
     }
 

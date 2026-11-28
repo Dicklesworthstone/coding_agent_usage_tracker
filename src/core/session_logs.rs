@@ -3,11 +3,12 @@
 //! Provides discovery of provider session logs and parsers for extracting
 //! per-session usage totals from JSONL files.
 
+use crate::core::pricing::ResponseTokens;
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -39,7 +40,7 @@ impl SessionLogPath {
 
 /// Session log discovery for supported providers.
 pub struct SessionLogFinder {
-    claude_base: PathBuf,
+    claude_bases: Vec<PathBuf>,
     codex_base: PathBuf,
 }
 
@@ -49,19 +50,17 @@ impl SessionLogFinder {
     /// # Errors
     /// Returns an error if the home directory cannot be determined.
     pub fn new() -> Result<Self> {
-        let home = dirs::home_dir()
-            .ok_or_else(|| CautError::Config("Cannot determine home directory".to_string()))?;
         Ok(Self {
-            claude_base: home.join(".claude"),
-            codex_base: home.join(".codex"),
+            claude_bases: claude_config_dirs()?,
+            codex_base: codex_config_dir()?,
         })
     }
 
     /// Create a finder with explicit base paths (useful for tests).
     #[must_use]
-    pub const fn with_paths(claude_base: PathBuf, codex_base: PathBuf) -> Self {
+    pub fn with_paths(claude_base: PathBuf, codex_base: PathBuf) -> Self {
         Self {
-            claude_base,
+            claude_bases: vec![claude_base],
             codex_base,
         }
     }
@@ -87,40 +86,15 @@ impl SessionLogFinder {
         until: Option<DateTime<Utc>>,
     ) -> Vec<SessionLogPath> {
         let mut results = Vec::new();
-        let projects_dir = self.claude_base.join("projects");
-        if !projects_dir.exists() {
-            return results;
-        }
-
-        if let Ok(projects) = fs::read_dir(&projects_dir) {
-            for project_entry in projects.flatten() {
-                let project_path = project_entry.path();
-                if !project_path.is_dir() {
-                    continue;
-                }
-
-                let conversations_dir = project_path.join("conversations");
-                if !conversations_dir.exists() {
-                    continue;
-                }
-
-                if let Ok(files) = fs::read_dir(&conversations_dir) {
-                    for file_entry in files.flatten() {
-                        let path = file_entry.path();
-                        if !is_jsonl_file(&path) {
-                            continue;
-                        }
-
-                        let log =
-                            SessionLogPath::new(Provider::Claude, path, Some(project_path.clone()));
-                        if within_range(log.modified_at, since, until) {
-                            results.push(log);
-                        }
-                    }
+        for base in &self.claude_bases {
+            for path in collect_jsonl_files(&base.join("projects")) {
+                let project = extract_claude_project_path(&path);
+                let log = SessionLogPath::new(Provider::Claude, path, project);
+                if within_range(log.modified_at, since, until) {
+                    results.push(log);
                 }
             }
         }
-
         sort_logs_by_mtime(&mut results);
         results
     }
@@ -131,25 +105,20 @@ impl SessionLogFinder {
         until: Option<DateTime<Utc>>,
     ) -> Vec<SessionLogPath> {
         let mut results = Vec::new();
-        let sessions_dir = self.codex_base.join("sessions");
-        if !sessions_dir.exists() {
-            return results;
-        }
-
-        let files = collect_jsonl_files(&sessions_dir);
-        for path in files {
-            let log = SessionLogPath::new(Provider::Codex, path, None);
-            if within_range(log.modified_at, since, until) {
-                results.push(log);
+        for directory in ["sessions", "archived_sessions"] {
+            for path in collect_jsonl_files(&self.codex_base.join(directory)) {
+                let log = SessionLogPath::new(Provider::Codex, path, None);
+                if within_range(log.modified_at, since, until) {
+                    results.push(log);
+                }
             }
         }
-
         sort_logs_by_mtime(&mut results);
         results
     }
 }
 
-/// Usage totals parsed from a single session log.
+/// Usage totals parsed from one logical session.
 #[derive(Debug, Default)]
 pub struct SessionUsage {
     pub session_id: String,
@@ -162,6 +131,73 @@ pub struct SessionUsage {
     pub cache_creation_tokens: i64,
     pub models_used: HashSet<String>,
     pub message_count: i64,
+    /// Deduplicated responses shared by session and daily cost accounting.
+    pub responses: Vec<SessionResponse>,
+}
+
+/// One billable response. Input excludes cached tokens; output includes reasoning.
+#[derive(Debug, Clone)]
+pub struct SessionResponse {
+    pub timestamp: Option<DateTime<Utc>>,
+    pub model: String,
+    pub tokens: ResponseTokens,
+    /// Provider response identity, also used to deduplicate replayed files.
+    pub dedup_key: Option<String>,
+}
+
+impl SessionResponse {
+    /// Choose complete usage deterministically, independent of discovery order.
+    fn preferred_to(&self, previous: &Self) -> bool {
+        let rank = |response: &Self| {
+            let tokens = response.tokens;
+            (
+                tokens.total_tokens(),
+                response.model != "unknown",
+                response.timestamp.is_some(),
+                tokens.output,
+                tokens.input,
+                tokens.cache_read,
+                tokens.cache_write_1h,
+                tokens.cache_write_5m,
+                tokens.fast,
+                tokens.us_only_inference,
+            )
+        };
+        rank(self)
+            .cmp(&rank(previous))
+            .then_with(|| self.model.cmp(&previous.model))
+            // Identical replays retain the original billing date.
+            .then_with(|| previous.timestamp.cmp(&self.timestamp))
+            .is_gt()
+    }
+}
+
+/// Shared deduplication for streaming responses and replayed session files.
+#[derive(Default)]
+pub(crate) struct SessionResponses {
+    records: Vec<SessionResponse>,
+    indices: HashMap<String, usize>,
+}
+
+impl SessionResponses {
+    pub(crate) fn extend(&mut self, responses: impl IntoIterator<Item = SessionResponse>) {
+        for response in responses {
+            if let Some(key) = &response.dedup_key {
+                if let Some(&index) = self.indices.get(key) {
+                    if response.preferred_to(&self.records[index]) {
+                        self.records[index] = response;
+                    }
+                    continue;
+                }
+                self.indices.insert(key.clone(), self.records.len());
+            }
+            self.records.push(response);
+        }
+    }
+
+    pub(crate) fn into_records(self) -> Vec<SessionResponse> {
+        self.records
+    }
 }
 
 impl SessionUsage {
@@ -169,22 +205,117 @@ impl SessionUsage {
         self.started_at = Some(self.started_at.map_or(ts, |cur| cur.min(ts)));
         self.ended_at = Some(self.ended_at.map_or(ts, |cur| cur.max(ts)));
     }
+
+    fn refresh_totals(&mut self) {
+        self.input_tokens = 0;
+        self.output_tokens = 0;
+        self.cache_read_tokens = 0;
+        self.cache_creation_tokens = 0;
+        self.models_used.clear();
+        for response in &self.responses {
+            let tokens = response.tokens;
+            self.input_tokens = self.input_tokens.saturating_add(tokens.input);
+            self.output_tokens = self.output_tokens.saturating_add(tokens.output);
+            self.cache_read_tokens = self.cache_read_tokens.saturating_add(tokens.cache_read);
+            self.cache_creation_tokens = self
+                .cache_creation_tokens
+                .saturating_add(tokens.cache_write_5m)
+                .saturating_add(tokens.cache_write_1h);
+            self.models_used.insert(response.model.clone());
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if let Some(start) = other.started_at {
+            self.record_timestamp(start);
+        }
+        if let Some(end) = other.ended_at {
+            self.record_timestamp(end);
+        }
+        if self.project_path.is_none() {
+            self.project_path = other.project_path;
+        }
+        self.message_count = self.message_count.max(other.message_count);
+        let mut responses = SessionResponses::default();
+        responses.extend(std::mem::take(&mut self.responses));
+        responses.extend(other.responses);
+        self.responses = responses.into_records();
+        self.refresh_totals();
+    }
+}
+
+/// Merge fragments and archive copies by metadata identity. A response replayed in
+/// another logical session is still billed once across the displayed sessions.
+pub(crate) fn merge_session_usages(usages: Vec<SessionUsage>) -> Vec<SessionUsage> {
+    let mut sessions = BTreeMap::<String, SessionUsage>::new();
+    for usage in usages {
+        if let Some(existing) = sessions.get_mut(&usage.session_id) {
+            existing.merge(usage);
+        } else {
+            sessions.insert(usage.session_id.clone(), usage);
+        }
+    }
+    let sessions: Vec<_> = sessions.into_values().collect();
+    let mut owners = HashMap::<String, (usize, usize)>::new();
+    for (session_index, session) in sessions.iter().enumerate() {
+        for (response_index, response) in session.responses.iter().enumerate() {
+            if let Some(key) = &response.dedup_key {
+                if let Some(&(owner, index)) = owners.get(key)
+                    && !response.preferred_to(&sessions[owner].responses[index])
+                {
+                    continue;
+                }
+                owners.insert(key.clone(), (session_index, response_index));
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for (session_index, mut session) in sessions.into_iter().enumerate() {
+        let had_responses = !session.responses.is_empty();
+        session.responses = session
+            .responses
+            .into_iter()
+            .enumerate()
+            .filter_map(|(response_index, response)| {
+                let keep = response
+                    .dedup_key
+                    .as_ref()
+                    .is_none_or(|key| owners.get(key) == Some(&(session_index, response_index)));
+                keep.then_some(response)
+            })
+            .collect();
+        session.refresh_totals();
+        if !had_responses || !session.responses.is_empty() {
+            result.push(session);
+        }
+    }
+    result
 }
 
 /// Parser for Claude Code session logs.
 pub struct ClaudeSessionParser;
 
 impl ClaudeSessionParser {
-    /// Parse a Claude session log JSONL file.
+    /// Parse aggregate usage from a Claude session log.
     ///
     /// # Errors
     /// Returns an error if the file cannot be opened or read.
     pub fn parse(&self, path: &Path) -> Result<SessionUsage> {
-        let mut usage = parse_session_log(path)?;
-        if usage.project_path.is_none() {
-            usage.project_path = extract_claude_project_path(path);
+        Ok(combine_log_sessions(self.parse_sessions(path)?, path))
+    }
+
+    /// Parse logical sessions, preserving Claude's session ids.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be opened or read.
+    pub fn parse_sessions(&self, path: &Path) -> Result<Vec<SessionUsage>> {
+        let mut sessions = parse_session_logs(path, Provider::Claude)?;
+        for usage in &mut sessions {
+            if usage.project_path.is_none() {
+                usage.project_path = extract_claude_project_path(path);
+            }
         }
-        Ok(usage)
+        Ok(sessions)
     }
 }
 
@@ -192,98 +323,311 @@ impl ClaudeSessionParser {
 pub struct CodexSessionParser;
 
 impl CodexSessionParser {
-    /// Parse a Codex session log JSONL file.
+    /// Parse aggregate usage from a Codex session log.
     ///
     /// # Errors
     /// Returns an error if the file cannot be opened or read.
     pub fn parse(&self, path: &Path) -> Result<SessionUsage> {
-        parse_session_log(path)
+        Ok(combine_log_sessions(self.parse_sessions(path)?, path))
+    }
+
+    /// Parse logical sessions, preserving ids from session metadata.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be opened or read.
+    pub fn parse_sessions(&self, path: &Path) -> Result<Vec<SessionUsage>> {
+        parse_session_logs(path, Provider::Codex)
     }
 }
 
-fn parse_session_log(path: &Path) -> Result<SessionUsage> {
+fn combine_log_sessions(sessions: Vec<SessionUsage>, path: &Path) -> SessionUsage {
+    let mut sessions = sessions.into_iter();
+    let mut usage = sessions.next().unwrap_or_else(|| SessionUsage {
+        session_id: session_id_from_path(path),
+        ..SessionUsage::default()
+    });
+    for other in sessions {
+        let message_count = usage.message_count.saturating_add(other.message_count);
+        usage.merge(other);
+        usage.message_count = message_count;
+    }
+    usage
+}
+
+fn parse_session_logs(path: &Path, provider: Provider) -> Result<Vec<SessionUsage>> {
     let file = File::open(path)
         .map_err(|e| CautError::Config(format!("Failed to open session log: {e}")))?;
     let reader = BufReader::new(file);
-
-    let mut usage = SessionUsage {
-        session_id: session_id_from_path(path),
-        project_path: None,
-        started_at: None,
-        ended_at: None,
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        models_used: HashSet::new(),
-        message_count: 0,
-    };
+    let mut session_id = session_id_from_path(path);
+    let mut codex = CodexUsageParser::new(session_id.clone());
+    let mut sessions = BTreeMap::<String, (SessionUsage, SessionResponses)>::new();
 
     for line in reader.lines() {
-        let Ok(line) = line else { continue };
+        let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-
         let value: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
+            Ok(value) => value,
             Err(_) => continue,
         };
-
-        usage.message_count += 1;
-
+        let metadata_id = if provider == Provider::Codex {
+            if value.get("type").and_then(Value::as_str) == Some("session_meta") {
+                value
+                    .get("payload")
+                    .and_then(|p| p.get("id"))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+        } else {
+            value
+                .get("sessionId")
+                .or_else(|| value.get("session_id"))
+                .and_then(Value::as_str)
+        };
+        if let Some(id) = metadata_id {
+            session_id = id.to_string();
+        }
+        let (usage, responses) = sessions.entry(session_id.clone()).or_insert_with(|| {
+            (
+                SessionUsage {
+                    session_id: session_id.clone(),
+                    ..SessionUsage::default()
+                },
+                SessionResponses::default(),
+            )
+        });
+        usage.message_count = usage.message_count.saturating_add(1);
         if let Some(ts) = extract_timestamp(&value) {
             usage.record_timestamp(ts);
         }
-
-        if let Some(model) = extract_model(&value)
-            && !model.is_empty()
+        if let Some(cwd) = value
+            .get("cwd")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("payload")?.get("cwd")?.as_str())
         {
-            usage.models_used.insert(model.to_string());
+            usage.project_path = Some(PathBuf::from(cwd));
         }
-
-        for usage_value in extract_usage_candidates(&value) {
-            if let Some(counts) = extract_token_counts(usage_value) {
-                usage.input_tokens += counts.input;
-                usage.output_tokens += counts.output;
-                usage.cache_read_tokens += counts.cache_read;
-                usage.cache_creation_tokens += counts.cache_creation;
-            }
-        }
+        let response = if provider == Provider::Codex {
+            codex.parse(&value)
+        } else {
+            claude_response(&value)
+        };
+        responses.extend(response);
     }
-
-    Ok(usage)
+    Ok(sessions
+        .into_values()
+        .map(|(mut usage, responses)| {
+            usage.responses = responses.into_records();
+            usage.refresh_totals();
+            usage
+        })
+        .collect())
 }
 
-#[derive(Default)]
-struct TokenCounts {
-    input: i64,
-    output: i64,
-    cache_read: i64,
-    cache_creation: i64,
+fn response_tokens(value: &Value) -> ResponseTokens {
+    let count = |keys: &[&str]| first_i64(value, keys).unwrap_or(0).max(0);
+    let creation = count(&["cache_creation_input_tokens", "cache_creation_tokens"]);
+    let split = value.get("cache_creation");
+    let short = split
+        .and_then(|v| first_i64(v, &["ephemeral_5m_input_tokens"]))
+        .unwrap_or(0)
+        .max(0);
+    let long = split
+        .and_then(|v| first_i64(v, &["ephemeral_1h_input_tokens"]))
+        .unwrap_or(0)
+        .max(0);
+    ResponseTokens {
+        input: count(&["input_tokens", "prompt_tokens"]),
+        output: count(&["output_tokens", "completion_tokens"]),
+        cache_read: count(&["cache_read_input_tokens", "cache_read_tokens"]),
+        cache_write_5m: short
+            .saturating_add(creation.saturating_sub(short).saturating_sub(long).max(0)),
+        cache_write_1h: long,
+        fast: value.get("speed").and_then(Value::as_str) == Some("fast"),
+        us_only_inference: value.get("inference_geo").and_then(Value::as_str) == Some("us"),
+    }
 }
 
-fn extract_token_counts(value: &Value) -> Option<TokenCounts> {
-    if !value.is_object() {
+fn claude_response(value: &Value) -> Option<SessionResponse> {
+    if value
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind != "assistant")
+    {
         return None;
     }
-
-    let input = first_i64(value, &["input_tokens", "prompt_tokens"]).unwrap_or(0);
-    let output = first_i64(value, &["output_tokens", "completion_tokens"]).unwrap_or(0);
-    let cache_read =
-        first_i64(value, &["cache_read_input_tokens", "cache_read_tokens"]).unwrap_or(0);
-    let cache_creation = first_i64(
-        value,
-        &["cache_creation_input_tokens", "cache_creation_tokens"],
-    )
-    .unwrap_or(0);
-
-    Some(TokenCounts {
-        input,
-        output,
-        cache_read,
-        cache_creation,
+    let model = extract_model(value).unwrap_or("unknown");
+    if model.starts_with('<') {
+        return None;
+    }
+    let tokens = response_tokens(
+        extract_usage_candidates(value)
+            .into_iter()
+            .find(|v| v.is_object())?,
+    );
+    let dedup_key = value
+        .get("message")
+        .and_then(|message| message.get("id"))
+        .and_then(Value::as_str)
+        .map(|id| {
+            format!(
+                "claude:{:?}",
+                (
+                    id,
+                    value.get("requestId").and_then(Value::as_str).unwrap_or("")
+                )
+            )
+        });
+    Some(SessionResponse {
+        timestamp: extract_timestamp(value),
+        model: model.to_string(),
+        tokens,
+        dedup_key,
     })
+}
+
+/// Codex's raw counters include cached input and reasoning output.
+/// Source: https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CodexTokenTotals {
+    input: i64,
+    cached: i64,
+    cache_write: i64,
+    output: i64,
+}
+
+impl CodexTokenTotals {
+    fn parse(value: &Value) -> Option<Self> {
+        if !value.is_object()
+            || !["input_tokens", "output_tokens", "cached_input_tokens"]
+                .iter()
+                .any(|key| value.get(key).is_some())
+        {
+            return None;
+        }
+        let count = |key| value.get(key).and_then(Value::as_i64).unwrap_or(0).max(0);
+        Some(Self {
+            input: count("input_tokens"),
+            cached: count("cached_input_tokens"),
+            cache_write: count("cache_write_input_tokens"),
+            output: count("output_tokens"),
+        })
+    }
+
+    fn delta(self, previous: Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(previous.input).max(0),
+            cached: self.cached.saturating_sub(previous.cached).max(0),
+            cache_write: self.cache_write.saturating_sub(previous.cache_write).max(0),
+            output: self.output.saturating_sub(previous.output).max(0),
+        }
+    }
+
+    fn tokens(self) -> ResponseTokens {
+        let cached = self.cached.min(self.input);
+        let cache_write = self.cache_write.min(self.input - cached);
+        ResponseTokens {
+            input: self.input - cached - cache_write,
+            output: self.output,
+            cache_read: cached,
+            cache_write_5m: cache_write,
+            ..ResponseTokens::default()
+        }
+    }
+}
+
+struct CodexUsageParser {
+    session: String,
+    models: HashMap<String, String>,
+    cumulative: HashMap<String, CodexTokenTotals>,
+    seen: HashSet<String>,
+}
+
+impl CodexUsageParser {
+    fn new(session: String) -> Self {
+        Self {
+            session,
+            models: HashMap::new(),
+            cumulative: HashMap::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn parse(&mut self, value: &Value) -> Option<SessionResponse> {
+        let payload = value.get("payload").unwrap_or(value);
+        if value.get("type").and_then(Value::as_str) == Some("session_meta") {
+            if let Some(id) = payload.get("id").and_then(Value::as_str) {
+                self.session = id.to_string();
+            }
+            if let Some(model) = extract_model(value) {
+                self.models.insert(self.session.clone(), model.to_string());
+            }
+            return None;
+        }
+        if let Some(model) = extract_model(value) {
+            self.models.insert(self.session.clone(), model.to_string());
+        }
+        let model = self
+            .models
+            .get(&self.session)
+            .map_or("unknown", String::as_str)
+            .to_string();
+        if payload.get("type").and_then(Value::as_str) == Some("token_count") {
+            let info = payload.get("info")?;
+            let total = info
+                .get("total_token_usage")
+                .and_then(CodexTokenTotals::parse);
+            let last = info
+                .get("last_token_usage")
+                .and_then(CodexTokenTotals::parse);
+            let key = format!(
+                "codex:{:?}",
+                (&self.session, extract_timestamp(value), total, last)
+            );
+            if !self.seen.insert(key.clone()) {
+                return None;
+            }
+            let delta = if let Some(total) = total {
+                let previous = self.cumulative.insert(self.session.clone(), total);
+                match previous {
+                    Some(previous) if previous == total => return None,
+                    Some(previous)
+                        if total.input >= previous.input && total.output >= previous.output =>
+                    {
+                        total.delta(previous)
+                    }
+                    // A resumed/truncated log or a reset may include historical
+                    // cumulative usage. Only the latest response belongs to this time.
+                    _ => last.unwrap_or(total),
+                }
+            } else {
+                last?
+            };
+            return Some(SessionResponse {
+                timestamp: extract_timestamp(value),
+                model,
+                tokens: delta.tokens(),
+                dedup_key: Some(key),
+            });
+        }
+        // Older direct response records use the regular usage object.
+        let usage = extract_usage_candidates(value)
+            .into_iter()
+            .find(|v| v.is_object())?;
+        let tokens = if usage.get("cached_input_tokens").is_some() {
+            CodexTokenTotals::parse(usage)?.tokens()
+        } else {
+            response_tokens(usage)
+        };
+        Some(SessionResponse {
+            timestamp: extract_timestamp(value),
+            model,
+            tokens,
+            dedup_key: None,
+        })
+    }
 }
 
 fn extract_usage_candidates(value: &Value) -> Vec<&Value> {
@@ -388,7 +732,7 @@ fn is_jsonl_file(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "jsonl")
 }
 
-fn collect_jsonl_files(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn collect_jsonl_files(root: &Path) -> Vec<PathBuf> {
     let mut results = Vec::new();
     let mut stack = vec![root.to_path_buf()];
 
@@ -399,14 +743,18 @@ fn collect_jsonl_files(root: &Path) -> Vec<PathBuf> {
 
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
                 stack.push(path);
-            } else if is_jsonl_file(&path) {
+            } else if kind.is_file() && is_jsonl_file(&path) {
                 results.push(path);
             }
         }
     }
 
+    results.sort();
     results
 }
 
@@ -417,11 +765,34 @@ fn session_id_from_path(path: &Path) -> String {
 }
 
 fn extract_claude_project_path(path: &Path) -> Option<PathBuf> {
-    let conversations_dir = path.parent()?;
-    if conversations_dir.file_name()?.to_str()? != "conversations" {
-        return None;
+    for parent in path.ancestors().skip(1) {
+        if parent.parent()?.file_name()? == "projects" {
+            return Some(parent.to_path_buf());
+        }
     }
-    conversations_dir.parent().map(std::path::Path::to_path_buf)
+    None
+}
+
+/// Shared discovery roots for the cost and session commands.
+pub(crate) fn claude_config_dirs() -> Result<Vec<PathBuf>> {
+    if let Some(path) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|p| !p.is_empty()) {
+        return Ok(vec![PathBuf::from(path)]);
+    }
+    let home = dirs::home_dir()
+        .ok_or_else(|| CautError::Config("Cannot determine home directory".to_string()))?;
+    Ok(vec![
+        home.join(".config").join("claude"),
+        home.join(".claude"),
+    ])
+}
+
+pub(crate) fn codex_config_dir() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    dirs::home_dir()
+        .map(|home| home.join(".codex"))
+        .ok_or_else(|| CautError::Config("Cannot determine home directory".to_string()))
 }
 
 fn file_modified_at(path: &Path) -> Option<DateTime<Utc>> {
@@ -574,5 +945,129 @@ malformed-line
 
         assert_eq!(usage.message_count, 0);
         assert_eq!(usage.input_tokens, 0);
+    }
+
+    #[test]
+    fn codex_cumulative_resets_and_replayed_lines_do_not_inflate_usage() {
+        let mut parser = CodexUsageParser::new("session".to_string());
+        let event = |timestamp, input, output, last_input, last_output| {
+            serde_json::json!({
+                "timestamp": timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {"input_tokens": input, "output_tokens": output},
+                        "last_token_usage": {"input_tokens": last_input, "output_tokens": last_output}
+                    }
+                }
+            })
+        };
+        let initial = event("2026-11-20T10:00:00Z", 10_000, 2_000, 100, 20);
+        assert_eq!(parser.parse(&initial).unwrap().tokens.total_tokens(), 120);
+        assert!(parser.parse(&initial).is_none());
+        assert!(
+            parser
+                .parse(&event("2026-11-20T10:00:01Z", 10_000, 2_000, 100, 20))
+                .is_none()
+        );
+        let delta = parser
+            .parse(&event("2026-11-20T10:01:00Z", 10_500, 2_050, 500, 50))
+            .unwrap();
+        assert_eq!(delta.tokens.total_tokens(), 550);
+        let reset = parser
+            .parse(&event("2026-11-20T10:02:00Z", 400, 50, 200, 25))
+            .unwrap();
+        assert_eq!(reset.tokens.total_tokens(), 225);
+        let next = parser
+            .parse(&event("2026-11-20T10:03:00Z", 500, 75, 100, 25))
+            .unwrap();
+        assert_eq!(next.tokens.total_tokens(), 125);
+    }
+
+    #[test]
+    fn codex_normalizes_cache_and_reasoning_and_merges_copied_sessions() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("rollout.jsonl");
+        let copy = temp.path().join("renamed-copy.jsonl");
+        let fixture = include_str!("../../tests/fixtures/cost/codex/token_usage.jsonl");
+        std::fs::write(&path, fixture).unwrap();
+        std::fs::write(&copy, fixture).unwrap();
+        let usage = CodexSessionParser.parse(&path).unwrap();
+        assert_eq!(usage.responses.len(), 3);
+        assert_eq!(usage.input_tokens, 2_100);
+        assert_eq!(usage.cache_read_tokens, 700);
+        assert_eq!(usage.output_tokens, 550);
+        assert_eq!(usage.responses[1].model, "gpt-4o-mini");
+        assert_eq!(usage.responses[1].tokens.total_tokens(), 1_300);
+
+        let mut sessions = CodexSessionParser.parse_sessions(&path).unwrap();
+        sessions.extend(CodexSessionParser.parse_sessions(&copy).unwrap());
+        let sessions = merge_session_usages(sessions);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].session_id, "session-a");
+        assert_eq!(sessions[1].session_id, "session-b");
+        assert_eq!(sessions.iter().map(|s| s.input_tokens).sum::<i64>(), 2_100);
+        assert_eq!(sessions.iter().map(|s| s.output_tokens).sum::<i64>(), 550);
+    }
+
+    #[test]
+    fn modern_claude_sessions_choose_complete_responses_across_files() {
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("claude");
+        let project = base.join("projects/-work-app");
+        let subagent = project.join("session/subagents/agent.jsonl");
+        std::fs::create_dir_all(subagent.parent().unwrap()).unwrap();
+        let line = |id, model, output, cache_write| {
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "shared-session",
+                "cwd": "/work/app",
+                "timestamp": "2026-11-20T10:00:00Z",
+                "requestId": id,
+                "message": {
+                    "id": id, "model": model,
+                    "usage": {
+                        "input_tokens": 1000, "output_tokens": output,
+                        "cache_creation_input_tokens": cache_write,
+                        "cache_creation": {"ephemeral_1h_input_tokens": cache_write}
+                    }
+                }
+            })
+            .to_string()
+        };
+        std::fs::write(
+            project.join("a-partial.jsonl"),
+            line("m1", "claude-sonnet-4-6", 0, 0),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("z-full.jsonl"),
+            line("m1", "claude-sonnet-4-6", 200, 0),
+        )
+        .unwrap();
+        std::fs::write(&subagent, line("m2", "claude-opus-5-5", 100, 500)).unwrap();
+        let finder = SessionLogFinder::with_paths(base, temp.path().join("codex"));
+        let mut logs = finder.find_sessions(Provider::Claude, None, None);
+        assert_eq!(logs.len(), 3);
+        for _ in 0..2 {
+            let usages = logs
+                .iter()
+                .flat_map(|log| ClaudeSessionParser.parse_sessions(&log.path).unwrap())
+                .collect();
+            let sessions = merge_session_usages(usages);
+            assert_eq!(sessions.len(), 1);
+            let usage = &sessions[0];
+            assert_eq!(usage.session_id, "shared-session");
+            assert_eq!(usage.responses.len(), 2);
+            assert_eq!(usage.input_tokens, 2_000);
+            assert_eq!(usage.output_tokens, 300);
+            assert_eq!(usage.cache_creation_tokens, 500);
+            assert_eq!(usage.project_path, Some(PathBuf::from("/work/app")));
+            let cost = crate::core::pricing::SessionCostCalculator::new().calculate(usage);
+            assert!((cost.total_usd - 0.016).abs() < 1e-12);
+            assert_eq!(cost.confidence, crate::core::pricing::CostConfidence::High);
+            logs.reverse();
+        }
     }
 }

@@ -4,24 +4,23 @@
 //! usage statistics for the cost command.
 
 use crate::core::models::{CostDailyEntry, CostPayload, CostTotals};
-use crate::core::pricing::{PricingTable, ResponseTokens, canonical_model_id};
+use crate::core::pricing::{PricingTable, canonical_model_id};
 use crate::core::provider::Provider;
+use crate::core::session_logs::{
+    ClaudeSessionParser, CodexSessionParser, SessionResponse, SessionResponses, claude_config_dirs,
+    codex_config_dir, collect_jsonl_files,
+};
 use crate::error::{CautError, Result};
 use crate::storage::paths::AppPaths;
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Days of history the cost command reports.
 const COST_WINDOW_DAYS: i64 = 30;
-
-/// How deep under `projects/` session logs are searched: `<project>/<session>.jsonl` and
-/// subagent transcripts at `<project>/<session>/subagents/<agent>.jsonl`.
-const CLAUDE_LOG_MAX_DEPTH: usize = 4;
 
 /// Claude stats cache format (from ~/.claude/stats-cache.json).
 #[derive(Debug, Deserialize)]
@@ -46,70 +45,9 @@ struct ClaudeDailyModelTokens {
     tokens_by_model: HashMap<String, i64>,
 }
 
-/// One line of a Claude Code session log. Only assistant entries carry `message.usage`.
-#[derive(Debug, Deserialize)]
-struct ClaudeLogEntry {
-    #[serde(rename = "type")]
-    entry_type: Option<String>,
-    timestamp: Option<String>,
-    #[serde(rename = "requestId")]
-    request_id: Option<String>,
-    message: Option<ClaudeLogMessage>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ClaudeLogMessage {
-    id: Option<String>,
-    model: Option<String>,
-    usage: Option<ClaudeLogUsage>,
-}
-
-/// The API `usage` object Claude Code records for each response.
-#[derive(Debug, Deserialize)]
-struct ClaudeLogUsage {
-    input_tokens: Option<i64>,
-    output_tokens: Option<i64>,
-    cache_read_input_tokens: Option<i64>,
-    cache_creation_input_tokens: Option<i64>,
-    cache_creation: Option<ClaudeLogCacheCreation>,
-    speed: Option<String>,
-    inference_geo: Option<String>,
-}
-
-/// Cache writes split by TTL.
-#[derive(Debug, Deserialize)]
-struct ClaudeLogCacheCreation {
-    ephemeral_5m_input_tokens: Option<i64>,
-    ephemeral_1h_input_tokens: Option<i64>,
-}
-
-impl ClaudeLogUsage {
-    /// Token counts as priced. Cache writes the log does not split by TTL are 5-minute
-    /// writes, the API default.
-    fn response_tokens(&self) -> ResponseTokens {
-        let cache_creation = self.cache_creation_input_tokens.unwrap_or(0).max(0);
-        let (mut short_ttl, long_ttl) = self.cache_creation.as_ref().map_or((0, 0), |split| {
-            (
-                split.ephemeral_5m_input_tokens.unwrap_or(0).max(0),
-                split.ephemeral_1h_input_tokens.unwrap_or(0).max(0),
-            )
-        });
-        short_ttl += (cache_creation - short_ttl - long_ttl).max(0);
-        ResponseTokens {
-            input: self.input_tokens.unwrap_or(0).max(0),
-            output: self.output_tokens.unwrap_or(0).max(0),
-            cache_read: self.cache_read_input_tokens.unwrap_or(0).max(0),
-            cache_write_5m: short_ttl,
-            cache_write_1h: long_ttl,
-            fast: self.speed.as_deref() == Some("fast"),
-            us_only_inference: self.inference_geo.as_deref() == Some("us"),
-        }
-    }
-}
-
-/// One day of Claude usage read from session logs.
+/// One day of provider usage read from session logs.
 #[derive(Debug, Default)]
-struct ClaudeDayUsage {
+struct DailyUsage {
     input: i64,
     output: i64,
     cache_read: i64,
@@ -119,9 +57,12 @@ struct ClaudeDayUsage {
     models: BTreeSet<String>,
 }
 
-impl ClaudeDayUsage {
+impl DailyUsage {
     const fn total_tokens(&self) -> i64 {
-        self.input + self.output + self.cache_read + self.cache_creation
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_creation)
     }
 
     /// Cost of the priced responses, or `None` when no response that day had a known price.
@@ -130,13 +71,13 @@ impl ClaudeDayUsage {
     }
 }
 
-/// What a scan of Claude Code session logs found.
+/// What a scan of provider session logs found.
 #[derive(Debug, Default)]
-struct ClaudeLogScan {
+struct SessionLogScan {
     /// Session log files found, inside the window or not.
     log_files: usize,
     /// Usage per UTC date (`YYYY-MM-DD`).
-    days: BTreeMap<String, ClaudeDayUsage>,
+    days: BTreeMap<String, DailyUsage>,
     /// Models whose tokens are counted but have no price in the table.
     unpriced_models: BTreeSet<String>,
 }
@@ -153,18 +94,6 @@ struct ClaudeDailyActivity {
     session_count: i64,
     #[allow(dead_code)]
     tool_call_count: i64,
-}
-
-/// Codex session event from JSONL files.
-#[derive(Debug, Deserialize)]
-struct CodexEvent {
-    timestamp: String,
-    #[serde(rename = "type")]
-    #[allow(dead_code)]
-    event_type: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    payload: Option<serde_json::Value>,
 }
 
 /// Cost scanner for local usage data.
@@ -225,7 +154,7 @@ impl CostScanner {
             .collect();
 
         if !projects_dirs.is_empty() {
-            let scan = scan_claude_session_logs(&projects_dirs, &cutoff_date, &self.pricing);
+            let scan = scan_claude_session_logs(&projects_dirs, &cutoff_date, &self.pricing)?;
             if scan.log_files > 0 {
                 if !scan.unpriced_models.is_empty() {
                     tracing::warn!(
@@ -233,7 +162,7 @@ impl CostScanner {
                         "No price for these Claude models: their tokens are counted, not costed"
                     );
                 }
-                return Ok(claude_payload_from_logs(&scan, now));
+                return Ok(payload_from_logs("claude", &scan, now));
             }
             tracing::debug!(?projects_dirs, "No Claude session logs found");
         }
@@ -338,224 +267,38 @@ impl CostScanner {
         })
     }
 
-    /// Scan Codex's local session files.
+    /// Scan Codex's local session files, including archived sessions.
     async fn scan_codex(&self) -> Result<CostPayload> {
-        let codex_dir = dirs::home_dir()
-            .ok_or_else(|| CautError::Config("Cannot determine home directory".to_string()))?
-            .join(".codex");
-
-        let sessions_dir = codex_dir.join("sessions");
-
-        if !sessions_dir.exists() {
-            tracing::debug!(?sessions_dir, "Codex sessions directory not found");
-            return Ok(self.empty_cost_payload("codex"));
-        }
-
-        tracing::debug!(?sessions_dir, "Scanning Codex sessions directory");
-
-        // Collect all JSONL files from the sessions directory
-        let cutoff = Utc::now() - Duration::days(30);
-        let cutoff_date = cutoff.format("%Y-%m-%d").to_string();
-
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-        let today = Utc::now().format("%Y-%m-%d").to_string();
-
-        // Walk through year/month/day directories
-        if let Ok(years) = std::fs::read_dir(&sessions_dir) {
-            for year_entry in years.flatten() {
-                if !year_entry.path().is_dir() {
-                    continue;
-                }
-                if let Ok(months) = std::fs::read_dir(year_entry.path()) {
-                    for month_entry in months.flatten() {
-                        if !month_entry.path().is_dir() {
-                            continue;
-                        }
-                        if let Ok(days) = std::fs::read_dir(month_entry.path()) {
-                            for day_entry in days.flatten() {
-                                let day_path = day_entry.path();
-                                if !day_path.is_dir() {
-                                    continue;
-                                }
-
-                                // Read JSONL files in this day's directory
-                                if let Ok(files) = std::fs::read_dir(&day_path) {
-                                    for file_entry in files.flatten() {
-                                        let file_path = file_entry.path();
-                                        if file_path.extension().is_some_and(|ext| ext == "jsonl") {
-                                            self.scan_codex_jsonl(
-                                                &file_path,
-                                                &cutoff_date,
-                                                &mut daily_counts,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Also check history.jsonl in codex root
-        let history_path = codex_dir.join("history.jsonl");
-        if history_path.exists() {
-            self.scan_codex_history(&history_path, &cutoff_date, &mut daily_counts);
-        }
-
-        // Convert to daily entries
-        let mut daily_entries: Vec<CostDailyEntry> = daily_counts
-            .into_iter()
-            .map(|(date, count)| CostDailyEntry {
-                date,
-                input_tokens: None,
-                output_tokens: None,
-                cache_read_tokens: None,
-                cache_creation_tokens: None,
-                total_tokens: Some(count.events),
-                total_cost: None,
-                models_used: None,
-            })
-            .collect();
-
-        daily_entries.sort_by(|a, b| b.date.cmp(&a.date));
-
-        let total_events: i64 = daily_entries.iter().filter_map(|e| e.total_tokens).sum();
-
-        let today_events = daily_entries
-            .iter()
-            .find(|e| e.date == today)
-            .and_then(|e| e.total_tokens)
-            .unwrap_or(0);
-
-        Ok(CostPayload {
-            provider: "codex".to_string(),
-            source: "local".to_string(),
-            updated_at: Utc::now(),
-            session_tokens: Some(today_events),
-            session_cost_usd: None,
-            last_30_days_tokens: Some(total_events),
-            last_30_days_cost_usd: None,
-            daily: daily_entries,
-            totals: Some(CostTotals {
-                input_tokens: None,
-                output_tokens: None,
-                cache_read_tokens: None,
-                cache_creation_tokens: None,
-                total_tokens: Some(total_events),
-                total_cost: None,
-            }),
-        })
+        self.scan_codex_dir(&codex_config_dir()?, Utc::now())
     }
 
-    /// Scan a Codex JSONL session file.
-    #[allow(clippy::unused_self)]
-    fn scan_codex_jsonl(
-        &self,
-        path: &PathBuf,
-        cutoff_date: &str,
-        daily_counts: &mut HashMap<String, DailyCount>,
-    ) {
-        let file = match File::open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::debug!(?path, error = %e, "Failed to open Codex session file");
-                return;
-            }
-        };
-
-        let reader = BufReader::new(file);
-        let mut recent_lines: VecDeque<String> = VecDeque::with_capacity(100);
-
-        for line in reader.lines() {
-            let Ok(line) = line else { continue };
-
-            if line.is_empty() {
-                continue;
-            }
-
-            if recent_lines.len() == 100 {
-                recent_lines.pop_front();
-            }
-            recent_lines.push_back(line);
-        }
-
-        for line in recent_lines {
-            let event: CodexEvent = match serde_json::from_str(&line) {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-
-            // Extract date from timestamp
-            if let Some(date) = event.timestamp.get(..10)
-                && date >= cutoff_date
-            {
-                daily_counts.entry(date.to_string()).or_default().events += 1;
+    fn scan_codex_dir(&self, codex_dir: &Path, now: DateTime<Utc>) -> Result<CostPayload> {
+        let cutoff = (now - Duration::days(COST_WINDOW_DAYS))
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut scan = SessionLogScan::default();
+        let mut responses = SessionResponses::default();
+        for directory in ["sessions", "archived_sessions"] {
+            for path in collect_jsonl_files(&codex_dir.join(directory)) {
+                let usage = CodexSessionParser.parse(&path)?;
+                scan.log_files += 1;
+                responses.extend(usage.responses);
             }
         }
-    }
-
-    /// Scan Codex history.jsonl for session counts.
-    #[allow(clippy::unused_self)]
-    fn scan_codex_history(
-        &self,
-        path: &PathBuf,
-        cutoff_date: &str,
-        daily_counts: &mut HashMap<String, DailyCount>,
-    ) {
-        #[derive(Deserialize)]
-        struct HistoryEntry {
-            ts: i64,
+        if scan.log_files == 0 {
+            return Err(CautError::Config(format!(
+                "no Codex usage data found: no session logs under {} (sessions or archived_sessions)",
+                codex_dir.display()
+            )));
         }
-
-        let file = match File::open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::debug!(?path, error = %e, "Failed to open Codex history file");
-                return;
-            }
-        };
-
-        let reader = BufReader::new(file);
-
-        for line in reader.lines() {
-            let Ok(line) = line else { continue };
-
-            if line.is_empty() {
-                continue;
-            }
-
-            // History format: {"session_id": "...", "ts": 1234567890, "text": "..."}
-            let entry: HistoryEntry = match serde_json::from_str(&line) {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-
-            // Convert timestamp to date
-            if let Some(dt) = DateTime::from_timestamp(entry.ts, 0) {
-                let date = dt.format("%Y-%m-%d").to_string();
-                if date.as_str() >= cutoff_date {
-                    daily_counts.entry(date).or_default().events += 1;
-                }
-            }
+        add_responses(responses.into_records(), &cutoff, &self.pricing, &mut scan);
+        if !scan.unpriced_models.is_empty() {
+            tracing::warn!(
+                models = ?scan.unpriced_models,
+                "No price for these Codex models: their tokens are counted, not costed"
+            );
         }
-    }
-
-    /// Create an empty cost payload for a provider.
-    #[allow(clippy::unused_self)]
-    fn empty_cost_payload(&self, provider: &str) -> CostPayload {
-        CostPayload {
-            provider: provider.to_string(),
-            source: "local".to_string(),
-            updated_at: Utc::now(),
-            session_tokens: None,
-            session_cost_usd: None,
-            last_30_days_tokens: None,
-            last_30_days_cost_usd: None,
-            daily: Vec::new(),
-            totals: None,
-        }
+        Ok(payload_from_logs("codex", &scan, now))
     }
 }
 
@@ -565,62 +308,15 @@ impl Default for CostScanner {
     }
 }
 
-/// Helper for counting daily events.
-#[derive(Default)]
-struct DailyCount {
-    events: i64,
-}
-
-/// Claude Code config directories to read: `$CLAUDE_CONFIG_DIR` when set, otherwise
-/// `~/.config/claude` and `~/.claude` (session logs from both are merged and deduplicated).
-fn claude_config_dirs() -> Result<Vec<PathBuf>> {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
-        return Ok(vec![PathBuf::from(dir)]);
-    }
-    let home = dirs::home_dir()
-        .ok_or_else(|| CautError::Config("Cannot determine home directory".to_string()))?;
-    Ok(vec![
-        home.join(".config").join("claude"),
-        home.join(".claude"),
-    ])
-}
-
-/// Every `*.jsonl` file under `root`, at most [`CLAUDE_LOG_MAX_DEPTH`] levels down.
-/// Symlinks are not followed.
-fn collect_jsonl_files(root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut pending = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if file_type.is_dir() {
-                if depth < CLAUDE_LOG_MAX_DEPTH {
-                    pending.push((path, depth + 1));
-                }
-            } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
-/// Read Claude usage per UTC day, on or after `cutoff_date`, from session logs.
+/// Read Claude usage per UTC day from the same parser used by session reporting.
 fn scan_claude_session_logs(
     projects_dirs: &[PathBuf],
     cutoff_date: &str,
     pricing: &PricingTable,
-) -> ClaudeLogScan {
-    let mut scan = ClaudeLogScan::default();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    // Logs are append-only, so a file last written before the window holds nothing in it.
+) -> Result<SessionLogScan> {
+    let mut scan = SessionLogScan::default();
+    let mut responses = SessionResponses::default();
+    // Append-only logs last written before the window have no new usage.
     let window_start = chrono::NaiveDate::parse_from_str(cutoff_date, "%Y-%m-%d")
         .ok()
         .and_then(|date| date.and_hms_opt(0, 0, 0))
@@ -635,95 +331,60 @@ fn scan_claude_session_logs(
             {
                 continue;
             }
-            scan_claude_log_file(&path, cutoff_date, pricing, &mut seen, &mut scan);
+            responses.extend(ClaudeSessionParser.parse(&path)?.responses);
         }
     }
-    scan
+    // Deduplicate across all files before aggregation: a later copy can contain
+    // the completed response while the first file still has its streaming usage.
+    add_responses(responses.into_records(), cutoff_date, pricing, &mut scan);
+    Ok(scan)
 }
 
-/// Add the assistant responses in one session log to `scan`.
-fn scan_claude_log_file(
-    path: &Path,
+fn add_responses(
+    responses: Vec<SessionResponse>,
     cutoff_date: &str,
     pricing: &PricingTable,
-    seen: &mut HashSet<(String, String)>,
-    scan: &mut ClaudeLogScan,
+    scan: &mut SessionLogScan,
 ) {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) => {
-            tracing::debug!(?path, error = %e, "Failed to open Claude session log");
-            return;
-        }
-    };
-
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { continue };
-        // Cheap filter: only assistant entries carry usage.
-        if !line.contains("\"usage\"") || !line.contains("\"assistant\"") {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_str::<ClaudeLogEntry>(&line) else {
+    for response in responses {
+        let Some(timestamp) = response.timestamp else {
             continue;
         };
-        if entry.entry_type.as_deref() != Some("assistant") {
-            continue;
-        }
-        let Some(message) = entry.message else {
-            continue;
-        };
-        let (Some(usage), Some(model)) = (message.usage, message.model) else {
-            continue;
-        };
-        // Claude Code's locally generated messages (errors, interrupts) are not API calls.
-        if model.starts_with('<') {
-            continue;
-        }
-        let Some(timestamp) = entry
-            .timestamp
-            .as_deref()
-            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-        else {
-            continue;
-        };
-        let date = timestamp.with_timezone(&Utc).format("%Y-%m-%d").to_string();
+        let date = timestamp.format("%Y-%m-%d").to_string();
         if date.as_str() < cutoff_date {
             continue;
         }
-        if let Some(message_id) = message.id
-            && !seen.insert((message_id, entry.request_id.unwrap_or_default()))
-        {
-            continue;
-        }
-
-        let tokens = usage.response_tokens();
+        let tokens = response.tokens;
         let day = scan.days.entry(date).or_default();
-        day.input += tokens.input;
-        day.output += tokens.output;
-        day.cache_read += tokens.cache_read;
-        day.cache_creation += tokens.cache_write_5m + tokens.cache_write_1h;
-        match pricing.response_cost(&model, &tokens) {
+        day.input = day.input.saturating_add(tokens.input);
+        day.output = day.output.saturating_add(tokens.output);
+        day.cache_read = day.cache_read.saturating_add(tokens.cache_read);
+        day.cache_creation = day
+            .cache_creation
+            .saturating_add(tokens.cache_write_5m)
+            .saturating_add(tokens.cache_write_1h);
+        match pricing.response_cost(&response.model, &tokens) {
             Some(cost) => {
                 day.cost_usd += cost;
                 day.priced_responses += 1;
             }
             None => {
-                scan.unpriced_models.insert(model.clone());
+                scan.unpriced_models.insert(response.model.clone());
             }
         }
-        day.models.insert(canonical_model_id(&model));
+        day.models.insert(canonical_model_id(&response.model));
     }
 }
 
 /// Build the cost payload from session-log usage.
-fn claude_payload_from_logs(scan: &ClaudeLogScan, now: DateTime<Utc>) -> CostPayload {
+fn payload_from_logs(provider: &str, scan: &SessionLogScan, now: DateTime<Utc>) -> CostPayload {
     let today = now.format("%Y-%m-%d").to_string();
-    let mut totals = ClaudeDayUsage::default();
+    let mut totals = DailyUsage::default();
     for day in scan.days.values() {
-        totals.input += day.input;
-        totals.output += day.output;
-        totals.cache_read += day.cache_read;
-        totals.cache_creation += day.cache_creation;
+        totals.input = totals.input.saturating_add(day.input);
+        totals.output = totals.output.saturating_add(day.output);
+        totals.cache_read = totals.cache_read.saturating_add(day.cache_read);
+        totals.cache_creation = totals.cache_creation.saturating_add(day.cache_creation);
         totals.cost_usd += day.cost_usd;
         totals.priced_responses += day.priced_responses;
     }
@@ -745,7 +406,7 @@ fn claude_payload_from_logs(scan: &ClaudeLogScan, now: DateTime<Utc>) -> CostPay
         .collect();
 
     // No usage at all is a real zero; usage with no known price has no cost.
-    let cost_or_zero = |day: &ClaudeDayUsage| {
+    let cost_or_zero = |day: &DailyUsage| {
         if day.total_tokens() == 0 {
             Some(0.0)
         } else {
@@ -755,10 +416,10 @@ fn claude_payload_from_logs(scan: &ClaudeLogScan, now: DateTime<Utc>) -> CostPay
     let today_usage = scan.days.get(&today);
 
     CostPayload {
-        provider: "claude".to_string(),
+        provider: provider.to_string(),
         source: "local".to_string(),
         updated_at: now,
-        session_tokens: Some(today_usage.map_or(0, ClaudeDayUsage::total_tokens)),
+        session_tokens: Some(today_usage.map_or(0, DailyUsage::total_tokens)),
         session_cost_usd: today_usage.map_or(Some(0.0), cost_or_zero),
         last_30_days_tokens: Some(totals.total_tokens()),
         last_30_days_cost_usd: cost_or_zero(&totals),
@@ -771,15 +432,6 @@ fn claude_payload_from_logs(scan: &ClaudeLogScan, now: DateTime<Utc>) -> CostPay
             total_tokens: Some(totals.total_tokens()),
             total_cost: cost_or_zero(&totals),
         }),
-    }
-}
-
-/// Module-level access to dirs crate.
-mod dirs {
-    use std::path::PathBuf;
-
-    pub fn home_dir() -> Option<PathBuf> {
-        directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
     }
 }
 
@@ -811,37 +463,6 @@ mod tests {
     // =========================================================================
     // Empty Cost Payload Tests
     // =========================================================================
-
-    #[test]
-    fn test_empty_cost_payload() {
-        let scanner = CostScanner::new();
-        let payload = scanner.empty_cost_payload("test");
-        assert_eq!(payload.provider, "test");
-        assert_eq!(payload.source, "local");
-        assert!(payload.daily.is_empty());
-    }
-
-    #[test]
-    fn test_empty_cost_payload_claude() {
-        let scanner = CostScanner::new();
-        let payload = scanner.empty_cost_payload("claude");
-        assert_eq!(payload.provider, "claude");
-        assert_eq!(payload.source, "local");
-        assert!(payload.session_tokens.is_none());
-        assert!(payload.session_cost_usd.is_none());
-        assert!(payload.last_30_days_tokens.is_none());
-        assert!(payload.last_30_days_cost_usd.is_none());
-        assert!(payload.daily.is_empty());
-        assert!(payload.totals.is_none());
-    }
-
-    #[test]
-    fn test_empty_cost_payload_codex() {
-        let scanner = CostScanner::new();
-        let payload = scanner.empty_cost_payload("codex");
-        assert_eq!(payload.provider, "codex");
-        assert_eq!(payload.source, "local");
-    }
 
     // =========================================================================
     // ClaudeStatsCache Parsing Tests
@@ -887,278 +508,6 @@ mod tests {
         let json = r#"{ "version": 1, "lastComputedDate": "2026-01-18" "dailyActivity": [] }"#;
         let result: std::result::Result<ClaudeStatsCache, _> = serde_json::from_str(json);
         assert!(result.is_err());
-    }
-
-    // =========================================================================
-    // CodexEvent Parsing Tests
-    // =========================================================================
-
-    #[test]
-    fn test_codex_event_parse_full() {
-        let json = r#"{"timestamp": "2026-01-18T10:30:00Z", "type": "message", "payload": {"text": "Hello"}}"#;
-
-        let event: CodexEvent = serde_json::from_str(json).unwrap();
-        assert_eq!(event.timestamp, "2026-01-18T10:30:00Z");
-        assert_eq!(event.event_type, "message");
-        assert!(event.payload.is_some());
-    }
-
-    #[test]
-    fn test_codex_event_parse_minimal() {
-        let json = r#"{"timestamp": "2026-01-18T10:30:00Z", "type": "response"}"#;
-
-        let event: CodexEvent = serde_json::from_str(json).unwrap();
-        assert_eq!(event.timestamp, "2026-01-18T10:30:00Z");
-        assert_eq!(event.event_type, "response");
-        assert!(event.payload.is_none());
-    }
-
-    #[test]
-    fn test_codex_event_date_extraction() {
-        let json = r#"{"timestamp": "2026-01-18T10:30:00Z", "type": "message"}"#;
-        let event: CodexEvent = serde_json::from_str(json).unwrap();
-
-        // Extract date from first 10 chars
-        let date = event.timestamp.get(..10);
-        assert_eq!(date, Some("2026-01-18"));
-    }
-
-    // =========================================================================
-    // scan_codex_jsonl Tests
-    // =========================================================================
-
-    #[test]
-    fn test_scan_codex_jsonl_valid_file() {
-        let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("session.jsonl");
-
-        let content = r#"{"timestamp": "2026-01-18T10:30:00Z", "type": "message", "payload": {}}
-{"timestamp": "2026-01-18T10:31:00Z", "type": "response", "payload": {}}
-{"timestamp": "2026-01-17T14:00:00Z", "type": "message", "payload": {}}"#;
-
-        std::fs::write(&file_path, content).unwrap();
-
-        let scanner = CostScanner::new();
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-        let cutoff_date = "2026-01-01";
-
-        scanner.scan_codex_jsonl(&file_path, cutoff_date, &mut daily_counts);
-
-        // Should have 2 dates
-        assert_eq!(daily_counts.len(), 2);
-        assert_eq!(daily_counts.get("2026-01-18").unwrap().events, 2);
-        assert_eq!(daily_counts.get("2026-01-17").unwrap().events, 1);
-    }
-
-    #[test]
-    fn test_scan_codex_jsonl_empty_lines() {
-        let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("session.jsonl");
-
-        let content = r#"{"timestamp": "2026-01-18T10:30:00Z", "type": "message"}
-
-{"timestamp": "2026-01-18T10:31:00Z", "type": "response"}
-
-"#;
-
-        std::fs::write(&file_path, content).unwrap();
-
-        let scanner = CostScanner::new();
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-
-        scanner.scan_codex_jsonl(&file_path, "2026-01-01", &mut daily_counts);
-
-        // Should skip empty lines
-        assert_eq!(daily_counts.get("2026-01-18").unwrap().events, 2);
-    }
-
-    #[test]
-    fn test_scan_codex_jsonl_malformed_lines() {
-        let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("session.jsonl");
-
-        let content = r#"{"timestamp": "2026-01-18T10:30:00Z", "type": "message"}
-not valid json at all
-{"timestamp": "2026-01-18T10:31:00Z", "type": "response"}
-{incomplete json"#;
-
-        std::fs::write(&file_path, content).unwrap();
-
-        let scanner = CostScanner::new();
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-
-        scanner.scan_codex_jsonl(&file_path, "2026-01-01", &mut daily_counts);
-
-        // Should skip malformed lines, count only valid ones
-        assert_eq!(daily_counts.get("2026-01-18").unwrap().events, 2);
-    }
-
-    #[test]
-    fn test_scan_codex_jsonl_100_line_limit() {
-        let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("session.jsonl");
-
-        // Create 150 lines
-        let mut content = String::new();
-        for i in 0..150 {
-            let _ = write!(
-                content,
-                r#"{{"timestamp": "2026-01-18T10:{:02}:00Z", "type": "message"}}"#,
-                i % 60
-            );
-            content.push('\n');
-        }
-
-        std::fs::write(&file_path, content).unwrap();
-
-        let scanner = CostScanner::new();
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-
-        scanner.scan_codex_jsonl(&file_path, "2026-01-01", &mut daily_counts);
-
-        // Should only read first 100 lines
-        assert_eq!(daily_counts.get("2026-01-18").unwrap().events, 100);
-    }
-
-    #[test]
-    fn test_scan_codex_jsonl_date_cutoff() {
-        let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("session.jsonl");
-
-        let content = r#"{"timestamp": "2026-01-18T10:30:00Z", "type": "message"}
-{"timestamp": "2025-12-20T10:30:00Z", "type": "message"}
-{"timestamp": "2025-06-01T10:30:00Z", "type": "message"}"#;
-
-        std::fs::write(&file_path, content).unwrap();
-
-        let scanner = CostScanner::new();
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-
-        // Cutoff is 2025-12-15, so 2026-01-18 and 2025-12-20 should pass, 2025-06-01 filtered out
-        scanner.scan_codex_jsonl(&file_path, "2025-12-15", &mut daily_counts);
-
-        assert_eq!(daily_counts.len(), 2); // 2026-01-18 and 2025-12-20
-        assert!(daily_counts.contains_key("2026-01-18"));
-        assert!(daily_counts.contains_key("2025-12-20"));
-        assert!(!daily_counts.contains_key("2025-06-01")); // Before cutoff
-    }
-
-    #[test]
-    fn test_scan_codex_jsonl_nonexistent_file() {
-        let scanner = CostScanner::new();
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-
-        // Should not panic on nonexistent file
-        scanner.scan_codex_jsonl(
-            &PathBuf::from("/nonexistent/path/file.jsonl"),
-            "2026-01-01",
-            &mut daily_counts,
-        );
-
-        assert!(daily_counts.is_empty());
-    }
-
-    // =========================================================================
-    // scan_codex_history Tests
-    // =========================================================================
-
-    #[test]
-    fn test_scan_codex_history_valid() {
-        let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("history.jsonl");
-
-        // Unix timestamps for 2026-01-18 (~1768780800) and 2026-01-17 (~1768694400)
-        // Using timestamps that are definitely in 2026
-        let content = r#"{"session_id": "sess_001", "ts": 1768780800, "text": "First message"}
-{"session_id": "sess_001", "ts": 1768780860, "text": "Second message"}
-{"session_id": "sess_002", "ts": 1768694400, "text": "Yesterday message"}"#;
-
-        std::fs::write(&file_path, content).unwrap();
-
-        let scanner = CostScanner::new();
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-
-        scanner.scan_codex_history(&file_path, "2026-01-01", &mut daily_counts);
-
-        // Should have entries (exact dates depend on timezone, but should have some)
-        assert!(!daily_counts.is_empty());
-    }
-
-    #[test]
-    fn test_scan_codex_history_malformed() {
-        let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("history.jsonl");
-
-        // Using 2026 timestamps (~1768780800)
-        let content = r#"{"session_id": "sess_001", "ts": 1768780800, "text": "Valid"}
-not valid json
-{"session_id": "sess_002", "ts": 1768780900, "text": "Also valid"}"#;
-
-        std::fs::write(&file_path, content).unwrap();
-
-        let scanner = CostScanner::new();
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-
-        // Should not panic, should skip malformed lines
-        scanner.scan_codex_history(&file_path, "2026-01-01", &mut daily_counts);
-
-        // Should have parsed the valid lines
-        assert!(!daily_counts.is_empty());
-    }
-
-    #[test]
-    fn test_scan_codex_history_empty_lines() {
-        let dir = TempDir::new().unwrap();
-        let file_path = dir.path().join("history.jsonl");
-
-        // Using 2026 timestamps (~1768780800)
-        let content = r#"{"session_id": "sess_001", "ts": 1768780800, "text": "Valid"}
-
-{"session_id": "sess_002", "ts": 1768780900, "text": "Also valid"}
-"#;
-
-        std::fs::write(&file_path, content).unwrap();
-
-        let scanner = CostScanner::new();
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-
-        scanner.scan_codex_history(&file_path, "2026-01-01", &mut daily_counts);
-
-        // Should skip empty lines
-        assert!(!daily_counts.is_empty());
-    }
-
-    #[test]
-    fn test_scan_codex_history_nonexistent() {
-        let scanner = CostScanner::new();
-        let mut daily_counts: HashMap<String, DailyCount> = HashMap::new();
-
-        // Should not panic on nonexistent file
-        scanner.scan_codex_history(
-            &PathBuf::from("/nonexistent/history.jsonl"),
-            "2026-01-01",
-            &mut daily_counts,
-        );
-
-        assert!(daily_counts.is_empty());
-    }
-
-    // =========================================================================
-    // DailyCount Tests
-    // =========================================================================
-
-    #[test]
-    fn test_daily_count_default() {
-        let count = DailyCount::default();
-        assert_eq!(count.events, 0);
-    }
-
-    #[test]
-    fn test_daily_count_increment() {
-        let mut count = DailyCount::default();
-        count.events += 1;
-        count.events += 1;
-        assert_eq!(count.events, 2);
     }
 
     // =========================================================================
@@ -1527,5 +876,149 @@ not valid json
         assert_eq!(payload.session_tokens, Some(1_549_500));
         assert_eq!(payload.last_30_days_tokens, Some(1_549_500));
         assert_eq!(payload.last_30_days_cost_usd, None);
+    }
+
+    const CODEX_ROLLOUT: &str = include_str!("../../tests/fixtures/cost/codex/token_usage.jsonl");
+
+    #[test]
+    fn codex_cost_uses_shared_response_accounting_and_deduplicates_archives() {
+        let dir = TempDir::new().unwrap();
+        let session = dir.path().join("sessions/2026/11/20/rollout.jsonl");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(&session, CODEX_ROLLOUT).unwrap();
+        std::fs::create_dir_all(dir.path().join("archived_sessions")).unwrap();
+        std::fs::write(
+            dir.path().join("archived_sessions/copy.jsonl"),
+            CODEX_ROLLOUT,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("history.jsonl"),
+            "{\"session_id\":\"s1\",\"ts\":1795161600,\"text\":\"hello\"}\n",
+        )
+        .unwrap();
+
+        let payload = CostScanner::new()
+            .scan_codex_dir(dir.path(), claude_scan_now())
+            .unwrap();
+        assert_eq!(payload.provider, "codex");
+        assert_eq!(payload.daily.len(), 2);
+        assert_eq!(payload.daily[0].date, "2026-11-20");
+        assert_eq!(payload.daily[0].input_tokens, Some(1_300));
+        assert_eq!(payload.daily[0].output_tokens, Some(350));
+        assert_eq!(payload.daily[0].cache_read_tokens, Some(500));
+        assert_eq!(payload.daily[0].total_tokens, Some(2_150));
+        assert_cost(payload.daily[0].total_cost, 0.002675);
+        assert_eq!(payload.last_30_days_tokens, Some(3_350));
+        assert_cost(payload.last_30_days_cost_usd, 0.006925);
+        let usage = CodexSessionParser.parse(&session).unwrap();
+        let cost = crate::core::pricing::SessionCostCalculator::new().calculate(&usage);
+        assert_cost(payload.last_30_days_cost_usd, cost.total_usd);
+    }
+
+    #[test]
+    fn codex_usage_before_last_hundred_lines_is_not_lost() {
+        let dir = TempDir::new().unwrap();
+        let session = dir.path().join("sessions/flat.jsonl");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        let mut content = CODEX_ROLLOUT.to_string();
+        for _ in 0..150 {
+            writeln!(
+                content,
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\"}}}}"
+            )
+            .unwrap();
+        }
+        content.push_str("\n{malformed trailing record\n");
+        std::fs::write(session, content).unwrap();
+        let payload = CostScanner::new()
+            .scan_codex_dir(dir.path(), claude_scan_now())
+            .unwrap();
+        assert_eq!(payload.last_30_days_tokens, Some(3_350));
+        assert_cost(payload.last_30_days_cost_usd, 0.006925);
+    }
+
+    #[test]
+    fn codex_old_counter_baseline_is_applied_before_date_filtering() {
+        let dir = TempDir::new().unwrap();
+        let session = dir.path().join("sessions/rollout.jsonl");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(session, CODEX_ROLLOUT.replace("2026-11-19", "2026-09-19")).unwrap();
+        let payload = CostScanner::new()
+            .scan_codex_dir(dir.path(), claude_scan_now())
+            .unwrap();
+        assert_eq!(payload.daily.len(), 1);
+        assert_eq!(payload.last_30_days_tokens, Some(2_150));
+        assert_cost(payload.last_30_days_cost_usd, 0.002675);
+    }
+
+    #[test]
+    fn codex_missing_source_is_an_error_even_with_prompt_history() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("history.jsonl"),
+            "{\"session_id\":\"s1\",\"ts\":1795161600,\"text\":\"hello\"}\n",
+        )
+        .unwrap();
+        let error = CostScanner::new()
+            .scan_codex_dir(dir.path(), claude_scan_now())
+            .unwrap_err();
+        assert!(error.to_string().contains("no Codex usage data found"));
+    }
+
+    #[test]
+    fn codex_unknown_model_counts_tokens_without_inventing_cost() {
+        let dir = TempDir::new().unwrap();
+        let session = dir.path().join("archived_sessions/rollout.jsonl");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(session, CODEX_ROLLOUT.replace("gpt-4o", "unpriced-model")).unwrap();
+        let payload = CostScanner::new()
+            .scan_codex_dir(dir.path(), claude_scan_now())
+            .unwrap();
+        assert_eq!(payload.last_30_days_tokens, Some(3_350));
+        assert_eq!(payload.last_30_days_cost_usd, None);
+    }
+
+    #[test]
+    fn claude_replayed_files_choose_complete_usage_independent_of_root_order() {
+        let dir = TempDir::new().unwrap();
+        let partial = dir.path().join("first");
+        let complete = dir.path().join("second");
+        write_lines(
+            &partial.join("projects/app/a-partial.jsonl"),
+            &[assistant_line(
+                "msg1",
+                "req1",
+                "2026-11-20T10:00:00Z",
+                "claude-sonnet-4-6",
+                100,
+                0,
+                0,
+                (0, 0),
+            )],
+        );
+        write_lines(
+            &complete.join("projects/app/z-complete.jsonl"),
+            &[assistant_line(
+                "msg1",
+                "req1",
+                "2026-11-20T10:00:01Z",
+                "claude-sonnet-4-6",
+                100,
+                1_000,
+                0,
+                (0, 0),
+            )],
+        );
+        for roots in [
+            vec![partial.clone(), complete.clone()],
+            vec![complete.clone(), partial.clone()],
+        ] {
+            let payload = CostScanner::new()
+                .scan_claude_dirs(&roots, claude_scan_now())
+                .unwrap();
+            assert_eq!(payload.last_30_days_tokens, Some(1_100));
+            assert_cost(payload.last_30_days_cost_usd, 0.0153);
+        }
     }
 }

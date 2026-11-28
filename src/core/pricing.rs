@@ -112,7 +112,7 @@ pub struct PricingTable {
     pub effective_date: DateTime<Utc>,
 }
 
-/// Token counts of one Claude API response, as its `usage` object reports them.
+/// Disjoint token counts of one billable response; output includes reasoning.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResponseTokens {
     pub input: i64,
@@ -132,7 +132,16 @@ impl ResponseTokens {
     /// Every input-side token the request sent: what long-prompt pricing tiers count.
     #[must_use]
     pub const fn prompt_tokens(&self) -> i64 {
-        self.input + self.cache_read + self.cache_write_5m + self.cache_write_1h
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h)
+    }
+
+    /// All billable tokens, counting cached input and reasoning output once.
+    #[must_use]
+    pub const fn total_tokens(&self) -> i64 {
+        self.prompt_tokens().saturating_add(self.output)
     }
 }
 
@@ -165,6 +174,14 @@ pub fn canonical_model_id(model: &str) -> String {
         && tail.bytes().all(|b| b.is_ascii_digit())
     {
         id = head;
+    }
+    if id.len() > 11
+        && id.as_bytes()[id.len() - 11] == b'-'
+        && id
+            .get(id.len() - 10..)
+            .is_some_and(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok())
+    {
+        id = &id[..id.len() - 11];
     }
     id.to_string()
 }
@@ -300,7 +317,7 @@ impl PricingTable {
         );
         Self::add_model(&mut models, "claude-3-haiku", 0.25, 1.25, 0.03, 0.30);
 
-        // OpenAI GPT models (as of Jan 2026)
+        // OpenAI standard API rates; verified against the linked model pages.
         // GPT-4o: $2.50/$10 per million
         Self::add_model(&mut models, "gpt-4o", 2.5, 10.0, 1.25, 2.5);
         Self::add_model(&mut models, "gpt-4o-2024-11-20", 2.5, 10.0, 1.25, 2.5);
@@ -316,14 +333,17 @@ impl PricingTable {
             0.15,
         );
 
-        // GPT-4.1: estimated similar to GPT-4o
-        Self::add_model(&mut models, "gpt-4.1", 2.5, 10.0, 1.25, 2.5);
+        // https://developers.openai.com/api/docs/models/gpt-4.1
+        Self::add_model(&mut models, "gpt-4.1", 2.0, 8.0, 0.5, 2.0);
 
-        // GPT-5 / GPT-5.2 (estimated - premium tier)
-        Self::add_model(&mut models, "gpt-5", 5.0, 20.0, 2.5, 5.0);
-        Self::add_model(&mut models, "gpt-5.2", 5.0, 20.0, 2.5, 5.0);
-        Self::add_model(&mut models, "gpt-5-codex", 5.0, 20.0, 2.5, 5.0);
-        Self::add_model(&mut models, "gpt-5.2-codex", 5.0, 20.0, 2.5, 5.0);
+        // https://developers.openai.com/api/docs/models/gpt-5
+        // https://developers.openai.com/api/docs/models/gpt-5.2
+        // https://developers.openai.com/api/docs/models/gpt-5-codex
+        // https://developers.openai.com/api/docs/models/gpt-5.2-codex
+        Self::add_model(&mut models, "gpt-5", 1.25, 10.0, 0.125, 1.25);
+        Self::add_model(&mut models, "gpt-5.2", 1.75, 14.0, 0.175, 1.75);
+        Self::add_model(&mut models, "gpt-5-codex", 1.25, 10.0, 0.125, 1.25);
+        Self::add_model(&mut models, "gpt-5.2-codex", 1.75, 14.0, 0.175, 1.75);
 
         // o1 reasoning models
         Self::add_model(&mut models, "o1", 15.0, 60.0, 7.5, 15.0);
@@ -387,24 +407,22 @@ impl PricingTable {
         self.get(model)
     }
 
-    /// API-rate cost in USD of one response, or `None` when the model is not priced.
+    /// API-rate cost in USD of one response, or None when the model is not priced.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)] // token counts fit within f64 precision
     pub fn response_cost(&self, model: &str, tokens: &ResponseTokens) -> Option<f64> {
+        self.response_breakdown(model, tokens)
+            .map(|breakdown| breakdown.total_cost_usd)
+    }
+
+    /// Per-token cost of a response, respecting its own model, prompt size and cache TTL.
+    #[must_use]
+    pub fn response_breakdown(
+        &self,
+        model: &str,
+        tokens: &ResponseTokens,
+    ) -> Option<TokenCostBreakdown> {
         let pricing = self.get_for_prompt(model, tokens.prompt_tokens())?;
-        let rate = |count: i64, per_million: f64| count as f64 / 1_000_000.0 * per_million;
-        let mut cost = rate(tokens.input, pricing.input_per_million)
-            + rate(tokens.output, pricing.output_per_million)
-            + rate(tokens.cache_read, pricing.cache_read_per_million)
-            + rate(tokens.cache_write_5m, pricing.cache_creation_per_million)
-            + rate(tokens.cache_write_1h, pricing.cache_write_1h_per_million());
-        if tokens.fast {
-            cost *= 2.0;
-        }
-        if tokens.us_only_inference {
-            cost *= 1.1;
-        }
-        Some(cost)
+        Some(response_breakdown(pricing, tokens))
     }
 
     /// Get pricing for a model, falling back to a conservative estimate.
@@ -431,6 +449,28 @@ impl PricingTable {
     #[must_use]
     pub fn known_models(&self) -> Vec<&str> {
         self.models.keys().map(String::as_str).collect()
+    }
+}
+
+#[allow(clippy::cast_precision_loss)] // token counts fit within f64 precision
+fn response_breakdown(pricing: &ModelPricing, tokens: &ResponseTokens) -> TokenCostBreakdown {
+    let multiplier =
+        if tokens.fast { 2.0 } else { 1.0 } * if tokens.us_only_inference { 1.1 } else { 1.0 };
+    let rate = |count: i64, per_million: f64| count as f64 / 1_000_000.0 * per_million * multiplier;
+    let input_cost_usd = rate(tokens.input, pricing.input_per_million);
+    let output_cost_usd = rate(tokens.output, pricing.output_per_million);
+    let cache_read_cost_usd = rate(tokens.cache_read, pricing.cache_read_per_million);
+    let cache_creation_cost_usd = rate(tokens.cache_write_5m, pricing.cache_creation_per_million)
+        + rate(tokens.cache_write_1h, pricing.cache_write_1h_per_million());
+    TokenCostBreakdown {
+        input_cost_usd,
+        output_cost_usd,
+        cache_read_cost_usd,
+        cache_creation_cost_usd,
+        total_cost_usd: input_cost_usd
+            + output_cost_usd
+            + cache_read_cost_usd
+            + cache_creation_cost_usd,
     }
 }
 
@@ -504,6 +544,10 @@ impl SessionCostCalculator {
     /// Calculate cost for a session.
     #[must_use]
     pub fn calculate(&self, usage: &SessionUsage) -> SessionCost {
+        if !usage.responses.is_empty() {
+            return self.calculate_responses(usage);
+        }
+
         // Determine the primary model (most expensive or first found)
         let primary_model = self.select_primary_model(usage);
 
@@ -525,6 +569,42 @@ impl SessionCostCalculator {
             total_usd: breakdown.total_cost_usd,
             breakdown,
             model: primary_model,
+            confidence,
+            model_known,
+        }
+    }
+
+    fn calculate_responses(&self, usage: &SessionUsage) -> SessionCost {
+        let mut breakdown = TokenCostBreakdown::default();
+        let mut model_known = true;
+        for response in &usage.responses {
+            let cost = self
+                .pricing
+                .response_breakdown(&response.model, &response.tokens)
+                .unwrap_or_else(|| {
+                    model_known = false;
+                    let (estimate, _) = self.pricing.get_or_estimate(&response.model);
+                    response_breakdown(&estimate, &response.tokens)
+                });
+            breakdown.input_cost_usd += cost.input_cost_usd;
+            breakdown.output_cost_usd += cost.output_cost_usd;
+            breakdown.cache_read_cost_usd += cost.cache_read_cost_usd;
+            breakdown.cache_creation_cost_usd += cost.cache_creation_cost_usd;
+            breakdown.total_cost_usd += cost.total_cost_usd;
+        }
+        let confidence = if usage.responses.iter().all(|r| r.tokens.total_tokens() == 0) {
+            CostConfidence::Unknown
+        } else if !model_known {
+            CostConfidence::Low
+        } else if usage.responses.iter().all(|r| r.timestamp.is_some()) {
+            CostConfidence::High
+        } else {
+            CostConfidence::Medium
+        };
+        SessionCost {
+            total_usd: breakdown.total_cost_usd,
+            breakdown,
+            model: self.select_primary_model(usage),
             confidence,
             model_known,
         }
@@ -615,6 +695,7 @@ mod tests {
             cache_creation_tokens: 0,
             models_used: models.iter().map(|s| (*s).to_string()).collect(),
             message_count: 1,
+            responses: Vec::new(),
         }
     }
 
@@ -738,6 +819,7 @@ mod tests {
             cache_creation_tokens: 0,
             models_used: HashSet::new(),
             message_count: 1,
+            responses: Vec::new(),
         };
         let cost = calc.calculate(&usage);
 
@@ -856,5 +938,23 @@ mod tests {
         // 50K cache creation @ $12.5/M = $0.625
         // Total = $45.725
         assert!((breakdown.total_cost_usd - 45.725).abs() < 0.001);
+    }
+
+    #[test]
+    fn openai_snapshots_use_verified_standard_rates() {
+        let table = PricingTable::current();
+        for (model, input, output, cached) in [
+            ("gpt-4.1-2025-04-14", 2.0, 8.0, 0.5),
+            ("gpt-5", 1.25, 10.0, 0.125),
+            ("gpt-5-codex", 1.25, 10.0, 0.125),
+            ("gpt-5.2", 1.75, 14.0, 0.175),
+            ("gpt-5.2-codex", 1.75, 14.0, 0.175),
+        ] {
+            let price = table.get(model).unwrap();
+            assert!((price.input_per_million - input).abs() < 1e-12);
+            assert!((price.output_per_million - output).abs() < 1e-12);
+            assert!((price.cache_read_per_million - cached).abs() < 1e-12);
+        }
+        assert_eq!(canonical_model_id("unknown-model-ééé"), "unknown-model-ééé");
     }
 }

@@ -12,7 +12,7 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod common;
 
@@ -694,4 +694,147 @@ fn cost_json_daily_entries_valid() {
     }
 
     log.finish_ok();
+}
+
+// Local fixture regressions exercise the real cost/session command boundary.
+fn isolated_local_json(command: &str, provider: &str, root: &Path) -> serde_json::Value {
+    let output = caut_cmd()
+        .args([command, "--provider", provider, "--json"])
+        .env("CODEX_HOME", root)
+        .env("CLAUDE_CONFIG_DIR", root)
+        .env("XDG_CONFIG_HOME", root.join("caut-config"))
+        .env("XDG_CACHE_HOME", root.join("caut-cache"))
+        .env("XDG_DATA_HOME", root.join("caut-data"))
+        .output()
+        .expect("execute isolated local command");
+    assert!(
+        output.status.success(),
+        "{command} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("valid command JSON")
+}
+
+fn assert_json_cost(value: &serde_json::Value, expected: f64) {
+    let actual = value.as_f64().expect("numeric cost");
+    assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+}
+
+#[test]
+fn codex_local_cost_and_session_agree_with_archived_replays() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let sessions = temp.path().join("sessions");
+    let archives = temp.path().join("archived_sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&archives).unwrap();
+    let now = chrono::Utc::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let yesterday = (now - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let fixture = include_str!("fixtures/cost/codex/token_usage.jsonl")
+        .replace("2026-11-19", "YESTERDAY")
+        .replace("2026-11-20", &today)
+        .replace("YESTERDAY", &yesterday);
+    fs::write(sessions.join("rollout.jsonl"), &fixture).unwrap();
+    fs::write(archives.join("renamed-copy.jsonl"), &fixture).unwrap();
+    fs::write(
+        temp.path().join("history.jsonl"),
+        "{\"text\":\"not billing\"}\n",
+    )
+    .unwrap();
+
+    let cost = isolated_local_json("cost", "codex", temp.path());
+    assert!(cost["errors"].as_array().unwrap().is_empty());
+    assert_eq!(cost["data"].as_array().unwrap().len(), 1);
+    let data = &cost["data"][0];
+    assert_eq!(data["last30DaysTokens"], 3_350);
+    assert_eq!(data["sessionTokens"], 2_150);
+    assert_json_cost(&data["last30DaysCostUsd"], 0.006925);
+    assert_json_cost(&data["sessionCostUsd"], 0.002675);
+
+    let session = isolated_local_json("session", "codex", temp.path());
+    let rows = session["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "one row per metadata id, not per file");
+    assert_eq!(session["totals"]["sessionCount"], 2);
+    assert_eq!(session["totals"]["totalInputTokens"], 2_100);
+    assert_eq!(session["totals"]["totalOutputTokens"], 550);
+    assert_json_cost(&session["totals"]["totalCostUsd"], 0.006925);
+    let first = rows
+        .iter()
+        .find(|s| s["session_id"] == "session-a")
+        .unwrap();
+    assert_eq!(first["input_tokens"], 1_400);
+    assert_eq!(first["output_tokens"], 500);
+    assert_eq!(first["cache_read_tokens"], 600);
+    assert_json_cost(&first["total_cost_usd"], 0.00455);
+}
+
+#[test]
+fn modern_claude_local_cost_and_session_merge_complete_usage() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let project = temp.path().join("projects/-work-project");
+    let subagents = project.join("session/subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let line = |id, model, output, cache_write| {
+        serde_json::json!({
+            "type": "assistant", "sessionId": "shared-session",
+            "cwd": "/work/project", "timestamp": timestamp, "requestId": id,
+            "message": {
+                "id": id, "model": model,
+                "usage": {
+                    "input_tokens": 1000, "output_tokens": output,
+                    "cache_creation_input_tokens": cache_write,
+                    "cache_creation": {"ephemeral_1h_input_tokens": cache_write}
+                }
+            }
+        })
+        .to_string()
+    };
+    fs::write(
+        project.join("a-partial.jsonl"),
+        line("m1", "claude-sonnet-4-6", 0, 0),
+    )
+    .unwrap();
+    fs::write(
+        project.join("z-complete.jsonl"),
+        line("m1", "claude-sonnet-4-6", 200, 0),
+    )
+    .unwrap();
+    fs::write(
+        subagents.join("agent.jsonl"),
+        line("m2", "claude-opus-5-5", 100, 500),
+    )
+    .unwrap();
+
+    let cost = isolated_local_json("cost", "claude", temp.path());
+    assert!(cost["errors"].as_array().unwrap().is_empty());
+    assert_eq!(cost["data"][0]["last30DaysTokens"], 2_800);
+    assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], 0.016);
+    let session = isolated_local_json("session", "claude", temp.path());
+    let rows = session["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["session_id"], "shared-session");
+    assert_eq!(rows[0]["input_tokens"], 2_000);
+    assert_eq!(rows[0]["output_tokens"], 300);
+    assert_eq!(rows[0]["cache_creation_tokens"], 500);
+    assert_json_cost(&rows[0]["total_cost_usd"], 0.016);
+}
+
+#[test]
+fn codex_missing_local_usage_is_reported_without_fake_zero_tokens() {
+    let temp = tempfile::TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("history.jsonl"),
+        "{\"text\":\"only prompt history\"}\n",
+    )
+    .unwrap();
+    let json = isolated_local_json("cost", "codex", temp.path());
+    assert!(json["data"].as_array().unwrap().is_empty());
+    assert!(json["errors"].as_array().unwrap().iter().any(|error| {
+        error
+            .as_str()
+            .is_some_and(|message| message.contains("no Codex usage data found"))
+    }));
 }

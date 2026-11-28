@@ -1,0 +1,10 @@
+{"timestamp":"2026-11-19T10:00:00Z","type":"session_meta","payload":{"id":"session-a","cwd":"/work/project"}}
+{"timestamp":"2026-11-19T10:00:01Z","type":"turn_context","payload":{"model":"gpt-4o"}}
+{"timestamp":"2026-11-19T10:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":200,"reasoning_output_tokens":100,"total_tokens":1200},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":200,"reasoning_output_tokens":100,"total_tokens":1200}}}}
+{"timestamp":"2026-11-19T10:01:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":200,"reasoning_output_tokens":100,"total_tokens":1200},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":200,"output_tokens":200,"reasoning_output_tokens":100,"total_tokens":1200}}}}
+{"timestamp":"2026-11-20T10:00:00Z","type":"turn_context","payload":{"model":"gpt-4o-mini"}}
+{"timestamp":"2026-11-20T10:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2000,"cached_input_tokens":600,"output_tokens":500,"reasoning_output_tokens":200,"total_tokens":2500},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":300,"reasoning_output_tokens":100,"total_tokens":1300}}}}
+{"timestamp":"2026-11-20T10:02:00Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{}}}
+{"timestamp":"2026-11-20T11:00:00Z","type":"session_meta","payload":{"id":"session-b","cwd":"/work/other"}}
+{"timestamp":"2026-11-20T11:00:01Z","type":"turn_context","payload":{"model":"gpt-4o"}}
+{"timestamp":"2026-11-20T11:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":800,"cached_input_tokens":100,"output_tokens":50,"reasoning_output_tokens":20,"total_tokens":850},"last_token_usage":{"input_tokens":800,"cached_input_tokens":100,"output_tokens":50,"reasoning_output_tokens":20,"total_tokens":850}}}}
