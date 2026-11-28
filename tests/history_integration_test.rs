@@ -16,9 +16,12 @@ use std::time::Instant;
 use chrono::{Duration, Utc};
 use tempfile::TempDir;
 
-use caut::core::models::{ProviderIdentity, RateWindow, UsageSnapshot};
+use caut::core::models::{
+    CreditsSnapshot, ProviderIdentity, ProviderPayload, RateWindow, UsageSnapshot,
+};
 use caut::core::provider::Provider;
 use caut::storage::history::{HistoryStore, RetentionPolicy, StatsPeriod};
+use caut::storage::{MultiAccountDb, SnapshotTrigger};
 
 mod common;
 
@@ -91,6 +94,370 @@ fn open_temp_store() -> (HistoryStore, TempDir) {
     let db_path = temp.path().join("test-history.sqlite");
     let store = HistoryStore::open(&db_path).expect("open store");
     (store, temp)
+}
+
+fn make_payload(account: Option<&str>, at: chrono::DateTime<Utc>, used: f64) -> ProviderPayload {
+    ProviderPayload {
+        provider: "codex".to_string(),
+        account: account.map(String::from),
+        version: None,
+        source: "oauth".to_string(),
+        status: None,
+        usage: make_full_snapshot(at, used, 25.0, 30.0),
+        credits: Some(CreditsSnapshot {
+            remaining: 12.5,
+            events: Vec::new(),
+            updated_at: at,
+        }),
+        antigravity_plan_info: None,
+        openai_dashboard: None,
+        auth_warning: None,
+    }
+}
+
+#[test]
+fn payload_history_preserves_account_and_fetch_metadata() {
+    let (store, temp) = open_temp_store();
+    let now = Utc::now();
+    let payload = make_payload(Some("work"), now, 42.0);
+    let id = store
+        .record_fetch(
+            &payload,
+            SnapshotTrigger::Switch,
+            Some("token-id-work"),
+            Some(125),
+        )
+        .expect("record payload");
+
+    let conn = rusqlite::Connection::open(temp.path().join("test-history.sqlite")).unwrap();
+    let db = MultiAccountDb::new(&conn);
+    let accounts = db.list_accounts(Some("codex")).unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].label.as_deref(), Some("work"));
+    assert_eq!(accounts[0].last_seen_at, Some(now));
+    let snapshot = db.get_latest_snapshot(&accounts[0].id).unwrap().unwrap();
+    assert_eq!(snapshot.id, id);
+    assert_eq!(snapshot.trigger_type, SnapshotTrigger::Switch);
+    assert_eq!(snapshot.source, "oauth");
+    assert_eq!(snapshot.fetched_at, now);
+    assert_eq!(snapshot.primary_used_pct, Some(42.0));
+    assert_eq!(snapshot.secondary_used_pct, Some(25.0));
+    assert_eq!(snapshot.tertiary_used_pct, Some(30.0));
+    assert_eq!(snapshot.credits_remaining, Some(12.5));
+    assert_eq!(snapshot.fetch_duration_ms, Some(125));
+    assert_eq!(
+        snapshot.account_email.as_deref(),
+        Some("claude@example.com")
+    );
+    assert_eq!(snapshot.account_org.as_deref(), Some("Anthropic"));
+    assert_eq!(
+        snapshot.primary_resets_at,
+        payload.usage.primary.unwrap().resets_at
+    );
+}
+
+#[test]
+fn token_account_history_survives_renames_and_does_not_merge_same_email() {
+    let (store, _temp) = open_temp_store();
+    let now = Utc::now();
+    let first = make_payload(Some("work"), now - Duration::minutes(10), 20.0);
+    let second = make_payload(Some("personal"), now - Duration::minutes(5), 80.0);
+    store
+        .record_fetch(&first, SnapshotTrigger::Manual, Some("work-id"), None)
+        .unwrap();
+    store
+        .record_fetch(&second, SnapshotTrigger::Manual, Some("personal-id"), None)
+        .unwrap();
+    let renamed = make_payload(Some("renamed-work"), now, 30.0);
+    store
+        .record_fetch(&renamed, SnapshotTrigger::Periodic, Some("work-id"), None)
+        .unwrap();
+
+    let work = store
+        .get_snapshots_for_account(
+            &Provider::Codex,
+            Some("renamed-work"),
+            now - Duration::hours(1),
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        work.iter().map(|s| s.primary_used_pct).collect::<Vec<_>>(),
+        [Some(30.0), Some(20.0)]
+    );
+    let personal = store
+        .get_snapshots_for_account(
+            &Provider::Codex,
+            Some("personal"),
+            now - Duration::hours(1),
+            now,
+        )
+        .unwrap();
+    assert_eq!(personal.len(), 1);
+    assert_eq!(personal[0].primary_used_pct, Some(80.0));
+    assert!(
+        store
+            .get_snapshots_for_account(
+                &Provider::Codex,
+                Some("missing"),
+                now - Duration::hours(1),
+                now,
+            )
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn token_accounts_without_provider_identity_remain_separate() {
+    let (store, _temp) = open_temp_store();
+    let now = Utc::now();
+    for (label, id, used) in [("first", "id-1", 10.0), ("second", "id-2", 90.0)] {
+        let mut payload = make_payload(Some(label), now, used);
+        payload.usage.identity = None;
+        store
+            .record_fetch(&payload, SnapshotTrigger::Manual, Some(id), None)
+            .unwrap();
+    }
+    let first = store
+        .get_snapshots_for_account(
+            &Provider::Codex,
+            Some("first"),
+            now - Duration::hours(1),
+            now,
+        )
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].primary_used_pct, Some(10.0));
+    assert!(first[0].account_email.is_none());
+    let summaries = store.get_account_summaries().unwrap();
+    assert_eq!(summaries.len(), 2);
+    assert!(
+        summaries
+            .iter()
+            .any(|summary| summary.label.as_deref() == Some("first"))
+    );
+    assert!(
+        summaries
+            .iter()
+            .any(|summary| summary.label.as_deref() == Some("second"))
+    );
+    let json = serde_json::to_value(&summaries).unwrap();
+    assert!(json[0].get("account_id").is_some());
+    assert!(json[0].get("provider").is_some());
+    assert!(json[0].get("credential_hash").is_none());
+    assert!(json[0].get("email").is_none());
+    assert!(
+        json[0].get("latest").is_none(),
+        "snapshot fields are flattened"
+    );
+}
+
+#[test]
+fn anonymous_and_legacy_history_queries_never_expand_to_other_accounts() {
+    let (store, _temp) = open_temp_store();
+    let now = Utc::now();
+    let mut anonymous = make_payload(None, now, 1.0);
+    anonymous.usage.identity = None;
+    store
+        .record_payload(&anonymous, SnapshotTrigger::Manual)
+        .unwrap();
+    let known = make_payload(Some("known"), now, 90.0);
+    store
+        .record_payload(&known, SnapshotTrigger::Manual)
+        .unwrap();
+    store
+        .record_snapshot(&make_snapshot(now, 35.0), &Provider::Codex)
+        .unwrap();
+
+    let results = store
+        .get_snapshots_for_account(&Provider::Codex, None, now - Duration::hours(1), now)
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].primary_used_pct, Some(1.0));
+    let legacy = store
+        .get_snapshots_for_account(
+            &Provider::Codex,
+            Some("test@example.com"),
+            now - Duration::hours(1),
+            now,
+        )
+        .unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].primary_used_pct, Some(35.0));
+    assert!(
+        store
+            .get_snapshots_for_account(
+                &Provider::Codex,
+                Some("other@example.com"),
+                now - Duration::hours(1),
+                now,
+            )
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn duplicate_account_labels_fail_closed_and_organizations_stay_separate() {
+    let (store, temp) = open_temp_store();
+    let now = Utc::now();
+    let first = make_payload(Some("shared@example.com"), now, 15.0);
+    let mut second = first.clone();
+    second.usage.identity.as_mut().unwrap().account_organization = Some("Other Org".into());
+    store
+        .record_payload(&first, SnapshotTrigger::Manual)
+        .unwrap();
+    store
+        .record_payload(&second, SnapshotTrigger::Manual)
+        .unwrap();
+    let conn = rusqlite::Connection::open(temp.path().join("test-history.sqlite")).unwrap();
+    let db = MultiAccountDb::new(&conn);
+    let accounts = db.list_accounts(Some("codex")).unwrap();
+    assert_eq!(accounts.len(), 2);
+    assert!(
+        store
+            .get_snapshots_for_account(
+                &Provider::Codex,
+                Some("shared@example.com"),
+                now - Duration::hours(1),
+                now,
+            )
+            .is_err()
+    );
+    for account in accounts {
+        assert_eq!(
+            store
+                .get_snapshots_for_account(
+                    &Provider::Codex,
+                    Some(&account.id),
+                    now - Duration::hours(1),
+                    now,
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn legacy_history_does_not_combine_organizations_with_the_same_email() {
+    let (store, _temp) = open_temp_store();
+    let now = Utc::now();
+    let first = make_snapshot(now, 10.0);
+    let mut second = first.clone();
+    second.identity.as_mut().unwrap().account_organization = Some("Other Org".into());
+    store.record_snapshot(&first, &Provider::Codex).unwrap();
+    store.record_snapshot(&second, &Provider::Codex).unwrap();
+    assert!(
+        store
+            .get_snapshots_for_account(
+                &Provider::Codex,
+                Some("test@example.com"),
+                now - Duration::hours(1),
+                now,
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn payload_provider_names_are_canonicalized_for_history() {
+    let (store, _temp) = open_temp_store();
+    let now = Utc::now();
+    let mut payload = make_payload(Some("work"), now, 45.0);
+    payload.provider = "CODEX".into();
+    store
+        .record_payload(&payload, SnapshotTrigger::Manual)
+        .unwrap();
+    let history = store
+        .get_snapshots_for_account(
+            &Provider::Codex,
+            Some("work"),
+            now - Duration::hours(1),
+            now,
+        )
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].provider, Provider::Codex);
+}
+
+#[test]
+fn failed_snapshot_rolls_back_account_creation_and_label_updates() {
+    let (store, temp) = open_temp_store();
+    let now = Utc::now();
+    let first = make_payload(Some("original"), now, 10.0);
+    store
+        .record_fetch(&first, SnapshotTrigger::Manual, Some("existing"), None)
+        .unwrap();
+    let conn = rusqlite::Connection::open(temp.path().join("test-history.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_snapshot BEFORE INSERT ON usage_snapshots
+         BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;",
+    )
+    .unwrap();
+    let changed = make_payload(Some("renamed"), now, 20.0);
+    assert!(
+        store
+            .record_fetch(&changed, SnapshotTrigger::Switch, Some("existing"), None)
+            .is_err()
+    );
+    assert!(
+        store
+            .record_fetch(&changed, SnapshotTrigger::Switch, Some("new"), None)
+            .is_err()
+    );
+    let accounts = MultiAccountDb::new(&conn)
+        .list_accounts(Some("codex"))
+        .unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].label.as_deref(), Some("original"));
+    assert_eq!(store.count_rows("usage_snapshots").unwrap(), 1);
+}
+
+#[test]
+fn account_summaries_keep_inactive_logins_and_exclude_anonymous_rows() {
+    let (store, _temp) = open_temp_store();
+    let now = Utc::now();
+    let old = make_payload(Some("old-login"), now - Duration::hours(1), 60.0);
+    store
+        .record_fetch(&old, SnapshotTrigger::Switch, Some("old"), None)
+        .unwrap();
+    let current = make_payload(Some("current-login"), now, 20.0);
+    store
+        .record_fetch(&current, SnapshotTrigger::Switch, Some("current"), None)
+        .unwrap();
+    let mut anonymous = make_payload(None, now, 99.0);
+    anonymous.usage.identity = None;
+    store
+        .record_payload(&anonymous, SnapshotTrigger::Periodic)
+        .unwrap();
+    let mut updated = old;
+    updated.usage.updated_at = now;
+    updated.usage.primary.as_mut().unwrap().used_percent = 65.0;
+    store
+        .record_fetch(&updated, SnapshotTrigger::Periodic, Some("old"), None)
+        .unwrap();
+    // Providers can reuse their timestamp across multiple observations;
+    // the latest insertion must win even when fetched_at is identical.
+    updated.usage.primary.as_mut().unwrap().used_percent = 70.0;
+    store
+        .record_fetch(&updated, SnapshotTrigger::Periodic, Some("old"), None)
+        .unwrap();
+    let summaries = store.get_account_summaries().unwrap();
+    assert_eq!(summaries.len(), 2);
+    assert!(summaries.iter().all(|s| s.latest.account_id.is_some()));
+    assert!(
+        summaries
+            .iter()
+            .any(|s| s.latest.primary_used_pct == Some(70.0))
+    );
+    assert!(
+        summaries
+            .iter()
+            .any(|s| s.latest.primary_used_pct == Some(20.0))
+    );
 }
 
 // =============================================================================

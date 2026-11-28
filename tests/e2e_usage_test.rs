@@ -950,3 +950,62 @@ api_base = "https://codex.example.test"
         Some("https://codex.example.test")
     );
 }
+
+#[test]
+fn mcp_stdio_handles_a_complete_session_without_polluting_stdout() {
+    let (mut command, _dir) = setup_env();
+    let input = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"caut_forecast","arguments":{"provider":42}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"caut_recommend_account","arguments":{"provider":"zai","min_remaining_percent":101}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"caut://providers"}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#,
+        "{not json",
+    ]
+    .join("\n")
+        + "\n";
+
+    // No request needs provider credentials or remote access.
+    let output = command
+        .args(["mcp", "--log-level", "info"])
+        .timeout(std::time::Duration::from_secs(10))
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let messages: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("stdout must contain only JSON-RPC"))
+        .collect();
+    assert_eq!(messages.len(), 7, "notifications must not receive replies");
+    for (index, message) in messages.iter().take(6).enumerate() {
+        assert_eq!(message["jsonrpc"], "2.0");
+        assert_eq!(message["id"].as_u64(), Some(index as u64 + 1));
+    }
+    assert_eq!(messages[0]["result"]["protocolVersion"], "2024-11-05");
+    let tools = messages[1]["result"]["tools"].as_array().unwrap();
+    let forecast = tools
+        .iter()
+        .find(|tool| tool["name"] == "caut_forecast")
+        .unwrap();
+    assert_eq!(
+        forecast["inputSchema"]["properties"]["account"]["type"],
+        "string"
+    );
+    assert_eq!(messages[2]["result"]["isError"], true);
+    assert_eq!(messages[3]["result"]["isError"], true);
+    let providers: serde_json::Value = serde_json::from_str(
+        messages[4]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(providers.as_array().unwrap().len(), Provider::ALL.len());
+    assert_eq!(messages[5]["result"], serde_json::json!({}));
+    assert_eq!(messages[6]["error"]["code"], -32700);
+    assert!(messages[6]["id"].is_null());
+}

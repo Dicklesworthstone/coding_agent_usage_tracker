@@ -15,8 +15,6 @@ use crate::core::http::{DEFAULT_TIMEOUT, build_client};
 use crate::core::models::RateWindow;
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
-use crate::storage::paths::AppPaths;
-use crate::storage::token_accounts::TokenAccountStore;
 
 /// Longest response-body excerpt kept in an error message.
 const ERROR_BODY_EXCERPT: usize = 200;
@@ -81,23 +79,15 @@ pub fn keyring_secret(provider: Provider) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// The active token account's credential for a provider, if any are stored.
-#[must_use]
-pub fn active_token_account(provider: Provider) -> Option<String> {
-    let store = TokenAccountStore::load(&AppPaths::new().token_accounts_file()).ok()?;
-    store
-        .get_active(provider)
-        .map(|a| a.token.trim().to_string())
-        .filter(|t| !t.is_empty())
-}
-
 /// Resolve a provider credential (API key, cookie header or token).
 ///
 /// Order, first match wins:
-/// 1. The token account selected for this fetch (`--account`, `--all-accounts`).
+/// 1. The token account selected by the calling pipeline for this fetch.
 /// 2. The given environment variables, in order.
 /// 3. The caut keyring entry (`caut` / `<provider>-api-key`).
-/// 4. The provider's active entry in `token-accounts.json`.
+///
+/// Token-store selection belongs to the pipeline. A context without an
+/// account must not silently use saved credentials from a different login.
 #[must_use]
 pub fn resolve_secret(
     ctx: &FetchContext,
@@ -107,9 +97,7 @@ pub fn resolve_secret(
     if let Some(token) = ctx.account_token() {
         return Some(token.to_string());
     }
-    env_secret(env_names)
-        .or_else(|| keyring_secret(provider))
-        .or_else(|| active_token_account(provider))
+    env_secret(env_names).or_else(|| keyring_secret(provider))
 }
 
 /// Strip a leading `Bearer ` from a pasted token.

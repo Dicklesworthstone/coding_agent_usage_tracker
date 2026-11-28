@@ -18,12 +18,16 @@ use std::time::Instant;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use rusqlite::{Connection, Row, params};
+use serde::Serialize;
 
-use crate::core::models::UsageSnapshot;
+use crate::core::models::{ProviderPayload, UsageSnapshot};
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::storage::history_schema::{
     DEFAULT_RETENTION_DAYS, cleanup_old_snapshots, run_migrations,
+};
+use crate::storage::multi_account::{
+    Account, MultiAccountDb, NewUsageSnapshot, SnapshotTrigger, UsageSnapshotRecord,
 };
 
 /// Default retention for detailed snapshots (days).
@@ -138,6 +142,16 @@ pub struct HistoryStore {
     conn: Connection,
 }
 
+/// A registered account's latest observation with its user-facing label.
+/// The serialized form adds `label` to the snapshot fields without exposing
+/// internal identity keys, credential hashes, or other registry metadata.
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountUsageSummary {
+    pub label: Option<String>,
+    #[serde(flatten)]
+    pub latest: UsageSnapshotRecord,
+}
+
 impl HistoryStore {
     /// Create or open a history database at the given path.
     ///
@@ -232,6 +246,77 @@ impl HistoryStore {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Record a provider payload and its account in one transaction.
+    ///
+    /// Unlike a bare snapshot, the payload supplies the actual fetch source,
+    /// credit balance and display account. Local accounts are identified by
+    /// email and organization; unidentified results remain unassociated.
+    ///
+    /// # Errors
+    /// Returns an error if account registration, insertion, or commit fails.
+    pub fn record_payload(
+        &self,
+        payload: &ProviderPayload,
+        trigger: SnapshotTrigger,
+    ) -> Result<i64> {
+        self.record_fetch(payload, trigger, None, None)
+    }
+
+    /// Record a fetched payload using a stable token-store ID when selected.
+    ///
+    /// Token IDs keep accounts separate even if the provider omits identity,
+    /// two tokens share an email, or the user renames a label. No token or
+    /// other credential content is stored. Account changes roll back if the
+    /// snapshot fails, so the registry cannot get ahead of recorded history.
+    ///
+    /// # Errors
+    /// Returns an error if the provider is invalid or any database write fails.
+    pub fn record_fetch(
+        &self,
+        payload: &ProviderPayload,
+        trigger: SnapshotTrigger,
+        token_account_id: Option<&str>,
+        duration_ms: Option<i64>,
+    ) -> Result<i64> {
+        let provider = Provider::from_cli_name(&payload.provider)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| CautError::Other(anyhow::anyhow!("begin snapshot: {e}")))?;
+        let db = MultiAccountDb::new(&transaction);
+        let mut snapshot = NewUsageSnapshot::from_payload(payload, trigger);
+        snapshot.provider = provider.cli_name().to_string();
+        if let Some(account) = observed_account(provider, payload, token_account_id) {
+            snapshot.account_id = Some(db.upsert_account(&account)?);
+        }
+        snapshot.fetch_duration_ms = duration_ms;
+        let id = db.insert_snapshot(&snapshot)?;
+        transaction
+            .commit()
+            .map_err(|e| CautError::Other(anyhow::anyhow!("commit snapshot: {e}")))?;
+        Ok(id)
+    }
+
+    /// Latest observation for each registered account, ordered by provider
+    /// and account. Anonymous observations and credential metadata are not
+    /// exposed; an account's old observation remains visible after a switch.
+    ///
+    /// # Errors
+    /// Returns an error if the account or snapshot query fails.
+    pub fn get_account_summaries(&self) -> Result<Vec<AccountUsageSummary>> {
+        let db = MultiAccountDb::new(&self.conn);
+        let mut summaries = Vec::new();
+        for account in db.list_all_accounts(None)? {
+            if let Some(snapshot) = db.get_latest_snapshot(&account.id)? {
+                summaries.push(AccountUsageSummary {
+                    label: account.label,
+                    latest: snapshot,
+                });
+            }
+        }
+        Ok(summaries)
+    }
+
     /// Get snapshots for a provider within a time range.
     ///
     /// # Errors
@@ -277,6 +362,115 @@ impl HistoryStore {
         }
 
         Ok(snapshots)
+    }
+
+    /// Get history for exactly one account, with no provider-wide fallback.
+    ///
+    /// `account` may be the registry ID, its stable key, or the payload's
+    /// display label. A missing match returns no rows. `None` selects only
+    /// genuinely anonymous rows, never identified accounts. Legacy rows can
+    /// be selected by their exact email when no registry account matches.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid range, ambiguous account label, or a
+    /// database query failure. Ambiguous labels never combine account usage.
+    pub fn get_snapshots_for_account(
+        &self,
+        provider: &Provider,
+        account: Option<&str>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<StoredSnapshot>> {
+        if from > to {
+            return Err(CautError::Config(
+                "Time range start must be before end".to_string(),
+            ));
+        }
+        let account_id = account
+            .map(|account| self.resolve_history_account(provider, account))
+            .transpose()?
+            .flatten();
+        let mut statement = self
+            .conn
+            .prepare_cached(
+                "SELECT id, provider, fetched_at, source,
+                primary_used_pct, primary_window_minutes, primary_resets_at,
+                secondary_used_pct, secondary_window_minutes, secondary_resets_at,
+                tertiary_used_pct, tertiary_window_minutes, tertiary_resets_at,
+                cost_today_usd, cost_mtd_usd, credits_remaining,
+                account_email, account_org, fetch_duration_ms, created_at
+             FROM usage_snapshots
+             WHERE provider = ?1 AND fetched_at BETWEEN ?2 AND ?3
+               AND ((?4 IS NOT NULL AND account_id = ?4)
+                 OR (?4 IS NULL AND ?5 IS NOT NULL AND account_id IS NULL AND account_email = ?5)
+                 OR (?4 IS NULL AND ?5 IS NULL AND account_id IS NULL AND account_email IS NULL))
+             ORDER BY fetched_at DESC, id DESC",
+            )
+            .map_err(|e| CautError::Other(anyhow::anyhow!("prepare account history: {e}")))?;
+        let rows = statement
+            .query_map(
+                params![
+                    provider.cli_name(),
+                    from.to_rfc3339(),
+                    to.to_rfc3339(),
+                    account_id,
+                    account,
+                ],
+                map_row,
+            )
+            .map_err(|e| CautError::Other(anyhow::anyhow!("query account history: {e}")))?;
+        rows.map(|row| {
+            row.map_err(|e| CautError::Other(anyhow::anyhow!("read account history: {e}")))
+        })
+        .collect()
+    }
+
+    fn resolve_history_account(
+        &self,
+        provider: &Provider,
+        account: &str,
+    ) -> Result<Option<String>> {
+        let mut statement = self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM accounts
+             WHERE provider = ?1 AND (id = ?2 OR email = ?2 OR label = ?2)
+             LIMIT 2",
+            )
+            .map_err(|e| CautError::Other(anyhow::anyhow!("prepare history account: {e}")))?;
+        let ids = statement
+            .query_map(params![provider.cli_name(), account], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|e| CautError::Other(anyhow::anyhow!("query history account: {e}")))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| CautError::Other(anyhow::anyhow!("read history account: {e}")))?;
+        if ids.len() > 1 {
+            return Err(CautError::Config(format!(
+                "History account '{account}' is ambiguous for {}; select its account ID",
+                provider.cli_name()
+            )));
+        }
+        if ids.is_empty() {
+            let organizations: usize = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM (
+                        SELECT account_org FROM usage_snapshots
+                        WHERE provider = ?1 AND account_email = ?2 AND account_id IS NULL
+                        GROUP BY account_org LIMIT 2
+                     )",
+                    params![provider.cli_name(), account],
+                    |row| row.get(0),
+                )
+                .map_err(|e| CautError::Other(anyhow::anyhow!("check legacy account: {e}")))?;
+            if organizations > 1 {
+                return Err(CautError::Config(format!(
+                    "Legacy history account '{account}' has multiple organizations; account-specific data is required"
+                )));
+            }
+        }
+        Ok(ids.into_iter().next())
     }
 
     /// Get the latest snapshot for each provider.
@@ -929,6 +1123,52 @@ impl StatsPeriod {
             Self::Custom { from, to } => (*from, *to),
         }
     }
+}
+
+/// Resolve an observation into a stable, non-secret registry identity.
+fn observed_account(
+    provider: Provider,
+    payload: &ProviderPayload,
+    token_account_id: Option<&str>,
+) -> Option<Account> {
+    let identity = payload.usage.identity.as_ref();
+    let email = identity
+        .and_then(|i| i.account_email.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let organization = identity
+        .and_then(|i| i.account_organization.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let label = payload
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let token_account_id = token_account_id.filter(|value| !value.trim().is_empty());
+    let key = if let Some(id) = token_account_id {
+        format!("token:{id}")
+    } else if let Some(email) = email {
+        // JSON encoding avoids delimiter collisions and distinguishes the
+        // same email used for two organizations with independent quotas.
+        format!("identity:{}", serde_json::json!([email, organization]))
+    } else if let Some(label) = label {
+        format!("label:{label}")
+    } else {
+        return None;
+    };
+    let mut account = Account::new(provider.cli_name(), &key);
+    account.label = label.or(email).map(String::from);
+    account.last_seen_at = Some(payload.usage.updated_at);
+    account.metadata = Some(
+        serde_json::json!({
+            "email": email,
+            "organization": organization,
+            "tokenAccountId": token_account_id,
+        })
+        .to_string(),
+    );
+    Some(account)
 }
 
 fn map_row(row: &Row<'_>) -> rusqlite::Result<StoredSnapshot> {

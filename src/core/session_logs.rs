@@ -596,7 +596,10 @@ impl CodexUsageParser {
                     Some(previous)
                         if total.input >= previous.input && total.output >= previous.output =>
                     {
-                        total.delta(previous)
+                        // A partial copy can skip intermediate events. The latest
+                        // response is authoritative; the cumulative gap may include
+                        // responses already present in another file or another model.
+                        last.unwrap_or_else(|| total.delta(previous))
                     }
                     // A resumed/truncated log or a reset may include historical
                     // cumulative usage. Only the latest response belongs to this time.
@@ -1069,5 +1072,43 @@ malformed-line
             assert_eq!(cost.confidence, crate::core::pricing::CostConfidence::High);
             logs.reverse();
         }
+    }
+
+    #[test]
+    fn codex_gapped_copies_do_not_inflate_the_latest_response() {
+        let event = |timestamp, total| {
+            serde_json::json!({
+                "timestamp": timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {"input_tokens": total, "output_tokens": 0},
+                        "last_token_usage": {"input_tokens": 100, "output_tokens": 0}
+                    }
+                }
+            })
+        };
+        let first = event("2026-11-20T10:00:00Z", 100);
+        let middle = event("2026-11-20T10:01:00Z", 200);
+        let last = event("2026-11-20T10:02:00Z", 300);
+        let mut full = CodexUsageParser::new("session".to_string());
+        let mut gapped = CodexUsageParser::new("session".to_string());
+        let mut responses = SessionResponses::default();
+        for value in [&first, &middle, &last] {
+            responses.extend(full.parse(value));
+        }
+        for value in [&first, &last] {
+            responses.extend(gapped.parse(value));
+        }
+        let responses = responses.into_records();
+        assert_eq!(responses.len(), 3);
+        assert_eq!(
+            responses
+                .iter()
+                .map(|r| r.tokens.total_tokens())
+                .sum::<i64>(),
+            300
+        );
     }
 }

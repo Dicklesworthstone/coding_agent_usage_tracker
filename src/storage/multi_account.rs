@@ -8,6 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::core::models::ProviderPayload;
 use crate::error::{CautError, Result};
 
 /// A registered account in the multi-account system.
@@ -272,6 +273,36 @@ pub struct NewUsageSnapshot {
 }
 
 impl NewUsageSnapshot {
+    /// Preserve the provider result's windows, identity, source and credit
+    /// balance in the normalized history representation.
+    #[must_use]
+    pub fn from_payload(payload: &ProviderPayload, trigger: SnapshotTrigger) -> Self {
+        let usage = &payload.usage;
+        let primary = usage.primary.as_ref();
+        let secondary = usage.secondary.as_ref();
+        let tertiary = usage.tertiary.as_ref();
+        let identity = usage.identity.as_ref();
+        Self {
+            provider: payload.provider.clone(),
+            fetched_at: usage.updated_at,
+            trigger_type: trigger,
+            source: payload.source.clone(),
+            primary_used_pct: primary.map(|w| w.used_percent),
+            primary_window_minutes: primary.and_then(|w| w.window_minutes),
+            primary_resets_at: primary.and_then(|w| w.resets_at),
+            secondary_used_pct: secondary.map(|w| w.used_percent),
+            secondary_window_minutes: secondary.and_then(|w| w.window_minutes),
+            secondary_resets_at: secondary.and_then(|w| w.resets_at),
+            tertiary_used_pct: tertiary.map(|w| w.used_percent),
+            tertiary_window_minutes: tertiary.and_then(|w| w.window_minutes),
+            tertiary_resets_at: tertiary.and_then(|w| w.resets_at),
+            credits_remaining: payload.credits.as_ref().map(|c| c.remaining),
+            account_email: identity.and_then(|i| i.account_email.clone()),
+            account_org: identity.and_then(|i| i.account_organization.clone()),
+            ..Self::default()
+        }
+    }
+
     /// Create a new snapshot builder for a provider.
     #[must_use]
     pub fn new(provider: &str) -> Self {
@@ -588,34 +619,33 @@ impl<'a> MultiAccountDb<'a> {
     /// # Errors
     /// Returns an error if the find, insert, or update query fails.
     pub fn upsert_account(&self, account: &Account) -> Result<String> {
-        // Try to find existing account first
-        if let Some(existing) = self.find_account(&account.provider, &account.email)? {
-            // Update existing account
-            self.conn
-                .execute(
-                    r"UPDATE accounts SET
-                        label = COALESCE(?1, label),
-                        credential_hash = COALESCE(?2, credential_hash),
-                        last_seen_at = ?3,
-                        is_active = 1,
-                        metadata = COALESCE(?4, metadata)
-                      WHERE id = ?5",
-                    params![
-                        account.label,
-                        account.credential_hash,
-                        Utc::now().to_rfc3339(),
-                        account.metadata,
-                        existing.id,
-                    ],
-                )
-                .map_err(|e| CautError::Other(anyhow::anyhow!("upsert update: {e}")))?;
-
-            Ok(existing.id)
-        } else {
-            // Insert new account
-            self.insert_account(account)?;
-            Ok(account.id.clone())
-        }
+        // One statement avoids the find-then-insert race when a daemon and
+        // an interactive command discover the same account concurrently.
+        self.conn
+            .query_row(
+                r"INSERT INTO accounts
+                    (id, provider, email, label, credential_hash, added_at, last_seen_at, is_active, metadata)
+                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
+                  ON CONFLICT(provider, email) DO UPDATE SET
+                    label = COALESCE(excluded.label, accounts.label),
+                    credential_hash = COALESCE(excluded.credential_hash, accounts.credential_hash),
+                    last_seen_at = excluded.last_seen_at,
+                    is_active = 1,
+                    metadata = COALESCE(excluded.metadata, accounts.metadata)
+                  RETURNING id",
+                params![
+                    account.id,
+                    account.provider,
+                    account.email,
+                    account.label,
+                    account.credential_hash,
+                    account.added_at.to_rfc3339(),
+                    account.last_seen_at.unwrap_or_else(Utc::now).to_rfc3339(),
+                    account.metadata,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|e| CautError::Other(anyhow::anyhow!("upsert account: {e}")))
     }
 
     /// Count accounts, optionally filtered by provider.
@@ -959,7 +989,7 @@ impl<'a> MultiAccountDb<'a> {
                     account_email, account_org, fetch_duration_ms, created_at
                 FROM usage_snapshots
                 WHERE account_id = ?1
-                ORDER BY fetched_at DESC
+                ORDER BY fetched_at DESC, id DESC
                 LIMIT 1",
                 [account_id],
                 map_snapshot_row,

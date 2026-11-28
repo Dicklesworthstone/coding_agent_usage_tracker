@@ -69,6 +69,9 @@ pub struct FetchContext {
     pub account_token: Option<String>,
     /// Label of the selected token account, echoed into the payload.
     pub account_label: Option<String>,
+    /// Stable token-store identifier, used to attribute history even when
+    /// a provider omits identity or the user renames the account's label.
+    pub account_id: Option<String>,
     /// API base URL override from the config file (`providers.<name>.api_base`).
     pub api_base: Option<String>,
 }
@@ -80,8 +83,16 @@ impl FetchContext {
         Self {
             account_token: Some(token.into()),
             account_label: Some(label.into()),
+            account_id: None,
             api_base: None,
         }
+    }
+
+    /// Attach the stable identifier of a selected token account.
+    #[must_use]
+    pub fn with_account_id(mut self, id: impl Into<String>) -> Self {
+        self.account_id = Some(id.into());
+        self
     }
 
     /// The token-account credential, trimmed, if one was selected and is non-empty.

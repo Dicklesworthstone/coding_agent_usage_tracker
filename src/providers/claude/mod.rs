@@ -124,15 +124,13 @@ fn is_oauth_access_token(token: &str) -> bool {
 ///
 /// A selected token account wins when it holds an OAuth token; a selected
 /// session-cookie account disables OAuth so the fetch reports that account
-/// rather than the locally logged-in one. Without a selection, local sources
-/// come first, then the active token account.
+/// rather than the locally logged-in one. Without a selection, only local
+/// credential discovery is used. The pipeline owns active-account selection.
 fn oauth_token_for(ctx: &FetchContext) -> Option<String> {
     if let Some(token) = ctx.account_token() {
         return is_oauth_access_token(token).then(|| common::strip_bearer(token).to_string());
     }
-    get_oauth_token().or_else(|| {
-        common::active_token_account(Provider::Claude).filter(|t| is_oauth_access_token(t))
-    })
+    get_oauth_token()
 }
 
 /// The claude.ai `sessionKey` cookie to use for this fetch.
@@ -144,11 +142,6 @@ fn session_key_for(ctx: &FetchContext) -> Option<String> {
     }
     common::env_secret(&["CLAUDE_SESSION_KEY", "CLAUDE_COOKIE"])
         .and_then(|raw| session_key_from_credential(&raw))
-        .or_else(|| {
-            common::active_token_account(Provider::Claude)
-                .filter(|t| !is_oauth_access_token(t))
-                .and_then(|t| session_key_from_credential(&t))
-        })
 }
 
 /// Extract a `sessionKey` from either a full cookie header or a bare value.

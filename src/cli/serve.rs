@@ -1,9 +1,7 @@
 //! Background HTTP server for programmatic queries.
 //!
-//! Implements `caut serve` which starts a lightweight HTTP daemon that
-//! caches usage data and responds to queries from other processes.
-//! This enables plugins and scripts to query caut data without launching
-//! the full TUI or paying cold-start penalties on each invocation.
+//! The server monitors installed provider logins, captures account-aware
+//! history on both a timer and credential changes, and exposes cached data.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,21 +18,26 @@ use tokio::sync::RwLock;
 use tokio::time::{Duration, interval};
 
 use crate::cli::args::ServeArgs;
-use crate::cli::usage::fetch_usage;
+use crate::cli::usage::{fetch_local_usage_with_trigger, resolve_usage_providers};
+use crate::core::credential_watcher::{CredentialWatcher, WatchEvent};
 use crate::core::models::ProviderPayload;
 use crate::error::{CautError, Result};
-use crate::storage::AppPaths;
+use crate::storage::history::AccountUsageSummary;
+use crate::storage::multi_account::SnapshotTrigger;
+use crate::storage::{AppPaths, HistoryStore};
 
-/// Cached state shared between the refresh loop and HTTP handlers.
+/// Cached observations shared between refreshes and HTTP handlers.
 #[derive(Debug, Clone, Default)]
 struct ServerState {
     payloads: Vec<ProviderPayload>,
     errors: Vec<String>,
     last_refresh: Option<chrono::DateTime<chrono::Utc>>,
     refresh_count: u64,
+    accounts: Vec<AccountUsageSummary>,
+    credential_watches: usize,
+    last_credential_change: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// Health check response.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HealthResponse {
@@ -45,9 +48,10 @@ struct HealthResponse {
     refresh_count: u64,
     cached_providers: usize,
     cached_errors: usize,
+    credential_watches: usize,
+    last_credential_change: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// Server info written to the PID/info file so clients can discover the server.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ServerInfo {
@@ -57,41 +61,33 @@ struct ServerInfo {
     started_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Write the server info file so `caut query` can auto-discover the server.
-fn write_server_info(args: &ServeArgs, paths: &AppPaths) -> Result<()> {
+/// Record the actual listener address, including an OS-assigned port.
+fn write_server_info(args: &ServeArgs, paths: &AppPaths, addr: SocketAddr) -> Result<()> {
     let info = ServerInfo {
         pid: std::process::id(),
-        bind: args.bind.clone(),
-        port: args.port,
+        bind: addr.ip().to_string(),
+        port: addr.port(),
         started_at: chrono::Utc::now(),
     };
-
     let info_path = args
         .pid_file
         .clone()
         .unwrap_or_else(|| paths.data.join("caut-server.json"));
-
     if let Some(parent) = info_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-
-    let json = serde_json::to_string_pretty(&info)
-        .map_err(|e| CautError::Config(format!("Failed to serialize server info: {e}")))?;
-    std::fs::write(&info_path, json)?;
-
-    tracing::info!("Server info written to {}", info_path.display());
+    crate::storage::cache::write(&info_path, &info)?;
+    tracing::info!(path = %info_path.display(), "Server info written");
     Ok(())
 }
 
-/// Handle an incoming HTTP request.
-async fn handle_request(
-    req: Request<hyper::body::Incoming>,
+async fn handle_request<B: Send>(
+    req: Request<B>,
     state: Arc<RwLock<ServerState>>,
     started_at: std::time::Instant,
 ) -> std::result::Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
-
     tracing::debug!(%method, %path, "Handling request");
 
     let response = match (method, path.as_str()) {
@@ -104,194 +100,232 @@ async fn handle_request(
             drop(state);
             json_response(StatusCode::OK, &output)
         }
-
-        (Method::GET, "/cost") => {
-            // Cost requires a fresh scan, not cached usage data.
-            // Run it on demand.
-            let cost_result = fetch_cost_data().await;
-            match cost_result {
-                Ok(output_json) => ok_raw_json(output_json),
-                Err(e) => json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &serde_json::json!({ "error": e.to_string() }),
-                ),
-            }
+        (Method::GET, "/accounts") => {
+            let state = state.read().await;
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "schemaVersion": "caut.v1",
+                    "generatedAt": chrono::Utc::now(),
+                    "accounts": state.accounts,
+                    "lastRefresh": state.last_refresh,
+                    "errors": state.errors,
+                }),
+            )
         }
-
-        (Method::GET, "/session") => {
-            let session_result = fetch_session_data().await;
-            match session_result {
-                Ok(output_json) => ok_raw_json(output_json),
-                Err(e) => json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &serde_json::json!({ "error": e.to_string() }),
-                ),
-            }
-        }
-
+        (Method::GET, "/cost") => match fetch_cost_data().await {
+            Ok(json) => ok_raw_json(json),
+            Err(error) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &serde_json::json!({ "error": error.to_string() }),
+            ),
+        },
+        (Method::GET, "/session") => match fetch_session_data().await {
+            Ok(json) => ok_raw_json(json),
+            Err(error) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &serde_json::json!({ "error": error.to_string() }),
+            ),
+        },
         (Method::GET, "/health") => {
             let state = state.read().await;
-            let health = HealthResponse {
-                status: "ok",
-                version: env!("CARGO_PKG_VERSION"),
-                uptime_seconds: started_at.elapsed().as_secs(),
-                last_refresh: state.last_refresh,
-                refresh_count: state.refresh_count,
-                cached_providers: state.payloads.len(),
-                cached_errors: state.errors.len(),
-            };
-            drop(state);
-            json_response(StatusCode::OK, &health)
+            json_response(StatusCode::OK, &health_response(&state, started_at))
         }
-
-        (Method::GET, "/") => {
-            let endpoints = serde_json::json!({
+        (Method::GET, "/") => json_response(
+            StatusCode::OK,
+            &serde_json::json!({
                 "endpoints": [
-                    { "path": "/usage", "method": "GET", "description": "Cached provider usage data (JSON)" },
-                    { "path": "/cost", "method": "GET", "description": "On-demand local cost scan (JSON)" },
-                    { "path": "/session", "method": "GET", "description": "Recent session cost data (JSON)" },
-                    { "path": "/health", "method": "GET", "description": "Server health and uptime" },
+                    { "path": "/usage", "method": "GET", "description": "Cached provider usage" },
+                    { "path": "/accounts", "method": "GET", "description": "Last observation of each monitored account" },
+                    { "path": "/cost", "method": "GET", "description": "Local cost scan" },
+                    { "path": "/session", "method": "GET", "description": "Recent session costs" },
+                    { "path": "/health", "method": "GET", "description": "Server and monitoring health" }
                 ],
                 "version": env!("CARGO_PKG_VERSION"),
-            });
-            json_response(StatusCode::OK, &endpoints)
-        }
-
+            }),
+        ),
         _ => json_response(
             StatusCode::NOT_FOUND,
             &serde_json::json!({ "error": "not found", "path": path }),
         ),
     };
-
     Ok(response)
 }
 
-/// Build a JSON HTTP response.
+fn health_response(state: &ServerState, started_at: std::time::Instant) -> HealthResponse {
+    HealthResponse {
+        status: if !state.errors.is_empty() {
+            "degraded"
+        } else if state.last_refresh.is_none() {
+            "starting"
+        } else {
+            "ok"
+        },
+        version: env!("CARGO_PKG_VERSION"),
+        uptime_seconds: started_at.elapsed().as_secs(),
+        last_refresh: state.last_refresh,
+        refresh_count: state.refresh_count,
+        cached_providers: state.payloads.len(),
+        cached_errors: state.errors.len(),
+        credential_watches: state.credential_watches,
+        last_credential_change: state.last_credential_change,
+    }
+}
+
 fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
     let json = serde_json::to_string(body)
         .unwrap_or_else(|_| r#"{"error":"serialization failed"}"#.to_string());
     Response::builder()
         .status(status)
         .header("Content-Type", "application/json")
-        .header("Access-Control-Allow-Origin", "*")
         .body(Full::new(Bytes::from(json)))
         .expect("response builder should not fail")
 }
 
-/// Build a response from pre-serialized JSON.
 fn ok_raw_json(json: String) -> Response<Full<Bytes>> {
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/json")
-        .header("Access-Control-Allow-Origin", "*")
         .body(Full::new(Bytes::from(json)))
         .expect("response builder should not fail")
 }
 
-/// Fetch cost data on demand.
 async fn fetch_cost_data() -> Result<String> {
     use crate::core::cost_scanner::CostScanner;
     use crate::core::models::RobotOutput;
     use crate::core::provider::ProviderSelection;
 
-    let selection = ProviderSelection::default();
-    let providers: Vec<_> = selection
+    let providers: Vec<_> = ProviderSelection::default()
         .providers()
         .into_iter()
-        .filter(|p| p.supports_cost_scan())
+        .filter(|provider| provider.supports_cost_scan())
         .collect();
-
     let scanner = CostScanner::new();
     let mut results = Vec::new();
     let mut errors = Vec::new();
-
     for provider in &providers {
         match scanner.scan(*provider, false).await {
             Ok(payload) => results.push(payload),
-            Err(e) => errors.push(format!("{}: {}", provider.cli_name(), e)),
+            Err(error) => errors.push(format!("{}: {error}", provider.cli_name())),
         }
     }
-
-    let output = RobotOutput::cost(results, errors);
-    serde_json::to_string(&output)
-        .map_err(|e| CautError::Config(format!("Failed to serialize cost data: {e}")))
+    serde_json::to_string(&RobotOutput::cost(results, errors))
+        .map_err(|error| CautError::Config(format!("Failed to serialize cost data: {error}")))
 }
 
-/// Fetch session data on demand.
 async fn fetch_session_data() -> Result<String> {
     use crate::cli::args::SessionArgs;
-
-    // Use default session args (shows most recent session)
-    let args = SessionArgs::default();
-    let output = crate::cli::session::build_session_output(&args)?;
+    let output = crate::cli::session::build_session_output(&SessionArgs::default())?;
     serde_json::to_string(&output)
-        .map_err(|e| CautError::Config(format!("Failed to serialize session data: {e}")))
+        .map_err(|error| CautError::Config(format!("Failed to serialize session data: {error}")))
 }
 
-/// Perform the initial usage fetch and populate the shared state.
-async fn initial_fetch(usage_args: &crate::cli::args::UsageArgs, state: &Arc<RwLock<ServerState>>) {
-    tracing::info!("Performing initial usage fetch...");
-    match fetch_usage(usage_args).await {
+/// CLI, daemon and MCP observations share the same persistence implementation.
+async fn refresh_state(
+    usage_args: &crate::cli::args::UsageArgs,
+    state: &Arc<RwLock<ServerState>>,
+    trigger: SnapshotTrigger,
+) {
+    match fetch_local_usage_with_trigger(usage_args, trigger).await {
         Ok(results) => {
-            let provider_count = results.payloads.len();
-            let mut s = state.write().await;
-            s.payloads = results.payloads;
-            s.errors = results.errors;
-            s.last_refresh = Some(chrono::Utc::now());
-            s.refresh_count = 1;
-            drop(s);
-            eprintln!("Initial fetch complete: {provider_count} provider(s)");
+            let accounts = HistoryStore::open(&AppPaths::new().history_db_file())
+                .and_then(|store| store.get_account_summaries());
+            let mut state = state.write().await;
+            state.payloads = results.payloads;
+            state.errors = results.errors;
+            state.last_refresh = Some(chrono::Utc::now());
+            state.refresh_count += 1;
+            match accounts {
+                Ok(accounts) => state.accounts = accounts,
+                Err(error) => tracing::warn!("Account history unavailable: {error}"),
+            }
         }
-        Err(e) => {
-            eprintln!("Warning: initial fetch failed: {e}");
-            tracing::warn!("Initial fetch failed: {}", e);
+        Err(error) => {
+            tracing::warn!("Usage refresh failed: {error}");
+            state.write().await.errors = vec![error.to_string()];
         }
     }
 }
 
-/// Spawn the background refresh task that periodically re-fetches usage data.
+/// Token rotations also need a fetch because opaque credentials omit identity.
+fn credential_refresh(watcher: &CredentialWatcher) -> Option<SnapshotTrigger> {
+    let mut trigger = None;
+    while let Ok(event) = watcher.try_recv() {
+        match event {
+            WatchEvent::AccountSwitch { provider, .. } => {
+                tracing::info!(
+                    provider = provider.cli_name(),
+                    "Refreshing switched account"
+                );
+                trigger = Some(SnapshotTrigger::Switch);
+            }
+            WatchEvent::TokenRefresh { .. } | WatchEvent::CredentialsRemoved { .. } => {
+                trigger.get_or_insert(SnapshotTrigger::Periodic);
+            }
+            WatchEvent::Error { message, .. } => tracing::warn!("Credential watcher: {message}"),
+        }
+    }
+    trigger
+}
+
+/// Serialize timer and credential refreshes to avoid out-of-order cache writes.
+/// The first timer tick fetches immediately while HTTP health remains available.
 fn spawn_refresh_task(
     state: Arc<RwLock<ServerState>>,
     refresh_interval: Duration,
     usage_args: crate::cli::args::UsageArgs,
-) {
+    watcher: Option<CredentialWatcher>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = interval(refresh_interval);
-        // Skip the first tick (we already did the initial fetch)
-        ticker.tick().await;
-
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut changes = interval(Duration::from_millis(200));
+        changes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
-            tracing::debug!("Background refresh tick");
-            match fetch_usage(&usage_args).await {
-                Ok(results) => {
-                    let mut s = state.write().await;
-                    s.payloads = results.payloads;
-                    s.errors = results.errors;
-                    s.last_refresh = Some(chrono::Utc::now());
-                    s.refresh_count += 1;
-                    drop(s);
-                    tracing::debug!("Refresh complete");
+            let trigger = tokio::select! {
+                _ = ticker.tick() => SnapshotTrigger::Periodic,
+                _ = changes.tick() => {
+                    let Some(trigger) = watcher.as_ref().and_then(credential_refresh) else {
+                        continue;
+                    };
+                    state.write().await.last_credential_change = Some(chrono::Utc::now());
+                    trigger
                 }
-                Err(e) => {
-                    tracing::warn!("Background refresh failed: {}", e);
-                }
-            }
+            };
+            refresh_state(&usage_args, &state, trigger).await;
         }
-    });
+    })
 }
 
-/// Spawn the shutdown handler that cleans up the server info file on Ctrl+C.
+async fn wait_for_shutdown() {
+    #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 fn spawn_shutdown_handler(
     pid_file: Option<std::path::PathBuf>,
     paths: AppPaths,
 ) -> tokio::sync::oneshot::Receiver<()> {
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        eprintln!("\nShutting down...");
+        wait_for_shutdown().await;
         let info_path = pid_file.unwrap_or_else(|| paths.data.join("caut-server.json"));
-        if info_path.exists() {
+        // An older instance must not remove a newer server's discovery file.
+        let owned = std::fs::read_to_string(&info_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|info| info.get("pid").and_then(serde_json::Value::as_u64))
+            == Some(u64::from(std::process::id()));
+        if owned {
             let _ = std::fs::remove_file(&info_path);
         }
         let _ = shutdown_tx.send(());
@@ -299,7 +333,6 @@ fn spawn_shutdown_handler(
     shutdown_rx
 }
 
-/// Run the accept loop, dispatching connections to the request handler.
 async fn accept_loop(
     listener: TcpListener,
     state: Arc<RwLock<ServerState>>,
@@ -308,109 +341,155 @@ async fn accept_loop(
 ) {
     loop {
         tokio::select! {
-            accept_result = listener.accept() => {
-                match accept_result {
+            result = listener.accept() => {
+                match result {
                     Ok((stream, peer_addr)) => {
-                        tracing::debug!(%peer_addr, "Accepted connection");
                         let state = Arc::clone(&state);
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req| {
-                                let state = Arc::clone(&state);
-                                handle_request(req, state, started_at)
+                            let service = service_fn(move |req| {
+                                handle_request(req, Arc::clone(&state), started_at)
                             });
-                            if let Err(e) = http1::Builder::new()
-                                .serve_connection(io, svc)
+                            if let Err(error) = http1::Builder::new()
+                                .serve_connection(io, service)
                                 .await
                             {
-                                tracing::warn!(%peer_addr, error = %e, "Connection error");
+                                tracing::warn!(%peer_addr, %error, "Connection error");
                             }
                         });
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Accept error");
-                    }
+                    Err(error) => tracing::warn!(%error, "Accept error"),
                 }
             }
-            _ = &mut shutdown_rx => {
-                tracing::info!("Server shutdown complete");
-                break;
-            }
+            _ = &mut shutdown_rx => break,
         }
     }
 }
 
-/// Execute the `serve` command: start the background HTTP server.
+/// Start the HTTP server with local-login monitoring.
 ///
 /// # Errors
-/// Returns an error if the server cannot bind to the specified address,
-/// or if the initial usage fetch fails.
+/// Returns an error for invalid configuration or if the listener or discovery
+/// file cannot be created. Provider failures remain visible through the API.
 pub async fn execute(args: &ServeArgs) -> Result<()> {
+    if args.interval == 0 {
+        return Err(CautError::Config(
+            "Refresh interval must be greater than 0 seconds".into(),
+        ));
+    }
+    let usage_args = args.to_usage_args();
+    usage_args.validate()?;
+    let providers = resolve_usage_providers(&usage_args)?;
     let paths = AppPaths::new();
     paths.ensure_dirs()?;
-
-    let addr: SocketAddr = format!("{}:{}", args.bind, args.port)
+    let ip = args
+        .bind
         .parse()
-        .map_err(|e| CautError::Config(format!("Invalid bind address: {e}")))?;
-
+        .map_err(|error| CautError::Config(format!("Invalid bind address: {error}")))?;
+    let addr = SocketAddr::new(ip, args.port);
     let listener = TcpListener::bind(addr)
         .await
-        .map_err(|e| CautError::Config(format!("Failed to bind to {addr}: {e}")))?;
+        .map_err(|error| CautError::Config(format!("Failed to bind to {addr}: {error}")))?;
+    let addr = listener.local_addr()?;
+    write_server_info(args, &paths, addr)?;
 
-    eprintln!("caut server listening on http://{addr}");
-    eprintln!("Endpoints: /usage /cost /session /health");
-    eprintln!("Refresh interval: {}s", args.interval);
-    eprintln!("Press Ctrl+C to stop.");
-
-    write_server_info(args, &paths)?;
-
-    let state = Arc::new(RwLock::new(ServerState::default()));
+    let watcher = match CredentialWatcher::new() {
+        Ok(mut watcher) => {
+            for provider in providers {
+                if let Err(error) = watcher.watch_provider(provider) {
+                    tracing::warn!(
+                        provider = provider.cli_name(),
+                        "Cannot watch credentials: {error}"
+                    );
+                }
+            }
+            Some(watcher)
+        }
+        Err(error) => {
+            tracing::warn!("Credential watching unavailable; using periodic refreshes: {error}");
+            None
+        }
+    };
+    let state = Arc::new(RwLock::new(ServerState {
+        credential_watches: watcher.as_ref().map_or(0, CredentialWatcher::watch_count),
+        accounts: HistoryStore::open(&paths.history_db_file())
+            .and_then(|store| store.get_account_summaries())
+            .unwrap_or_default(),
+        ..Default::default()
+    }));
     let started_at = std::time::Instant::now();
-    let usage_args = args.to_usage_args();
-
-    initial_fetch(&usage_args, &state).await;
-    spawn_refresh_task(
+    eprintln!("caut server listening on http://{addr}");
+    eprintln!("Endpoints: /usage /accounts /cost /session /health");
+    let refresh_task = spawn_refresh_task(
         Arc::clone(&state),
         Duration::from_secs(args.interval),
         usage_args,
+        watcher,
     );
     let shutdown_rx = spawn_shutdown_handler(args.pid_file.clone(), paths);
-
     accept_loop(listener, state, started_at, shutdown_rx).await;
-
+    refresh_task.abort();
+    let _ = refresh_task.await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+    use http_body_util::BodyExt;
 
     #[test]
-    fn health_response_serializes() {
-        let health = HealthResponse {
-            status: "ok",
-            version: "0.1.0",
-            uptime_seconds: 42,
-            last_refresh: None,
-            refresh_count: 0,
-            cached_providers: 0,
-            cached_errors: 0,
-        };
-        let json = serde_json::to_string(&health).unwrap();
-        assert!(json.contains("\"status\":\"ok\""));
-        assert!(json.contains("\"uptimeSeconds\":42"));
+    fn health_distinguishes_startup_success_and_failure() {
+        let start = std::time::Instant::now();
+        let mut state = ServerState::default();
+        assert_eq!(health_response(&state, start).status, "starting");
+        state.last_refresh = Some(chrono::Utc::now());
+        assert_eq!(health_response(&state, start).status, "ok");
+        state.errors.push("provider unavailable".into());
+        assert_eq!(health_response(&state, start).status, "degraded");
     }
 
-    #[test]
-    fn server_info_serializes() {
-        let info = ServerInfo {
-            pid: 12345,
-            bind: "127.0.0.1".to_string(),
-            port: 19485,
-            started_at: chrono::Utc::now(),
-        };
-        let json = serde_json::to_string(&info).unwrap();
-        assert!(json.contains("\"pid\":12345"));
-        assert!(json.contains("\"port\":19485"));
+    #[tokio::test]
+    async fn zero_interval_is_a_configuration_error() {
+        let args = ServeArgs::parse_from(["serve", "--interval", "0"]);
+        assert!(matches!(execute(&args).await, Err(CautError::Config(_))));
+    }
+
+    #[tokio::test]
+    async fn server_discovery_records_the_assigned_port() {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut args = ServeArgs::parse_from(["serve", "--port", "0"]);
+        args.pid_file = Some(temp.path().join("server.json"));
+        write_server_info(&args, &AppPaths::new(), addr).unwrap();
+        let info: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(args.pid_file.unwrap()).unwrap())
+                .unwrap();
+        assert_ne!(addr.port(), 0);
+        assert_eq!(info["port"].as_u64(), Some(u64::from(addr.port())));
+    }
+
+    #[tokio::test]
+    async fn health_responds_before_provider_fetch_completes() {
+        let response = handle_request(
+            Request::builder().uri("/health").body(()).unwrap(),
+            Arc::new(RwLock::new(ServerState::default())),
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "starting");
+        assert_eq!(body["credentialWatches"], 0);
     }
 }

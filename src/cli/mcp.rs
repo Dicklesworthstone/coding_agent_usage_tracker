@@ -24,7 +24,7 @@ use crate::cli::args::UsageArgs;
 use crate::cli::usage::{UsageResults, fetch_usage};
 use crate::core::cost_scanner::CostScanner;
 use crate::core::models::{ProviderPayload, RateWindow};
-use crate::core::prediction::UsagePace;
+use crate::core::prediction::{UsagePace, forecast_primary};
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::error::{CautError, Result};
 use crate::storage::paths::AppPaths;
@@ -152,6 +152,12 @@ impl McpServer {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        if !args.is_object() {
+            return Err((
+                code::INVALID_PARAMS,
+                "Tool arguments must be an object".to_string(),
+            ));
+        }
         let outcome = match name {
             "caut_usage_status" => self.usage_status(&args).await,
             "caut_recommend_account" => self.recommend_account(&args).await,
@@ -171,34 +177,30 @@ impl McpServer {
     // -------------------------------------------------------------------------
 
     async fn usage_status(&self, args: &Value) -> Result<Value> {
-        let usage_args = UsageArgs {
-            provider: str_arg(args, "provider"),
-            account: str_arg(args, "account"),
-            all_accounts: args
-                .get("all_accounts")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            source: str_arg(args, "source"),
-            status: args.get("status").and_then(Value::as_bool).unwrap_or(false),
-            ..base_usage_args()
-        };
-        usage_args.validate()?;
+        let usage_args = usage_args_from_tool(args)?;
         let results = fetch_usage(&usage_args).await?;
         Ok(usage_summary(&results, Utc::now()))
     }
 
     async fn recommend_account(&self, args: &Value) -> Result<Value> {
         let provider = required_provider(args)?;
-        let min_remaining = args
-            .get("min_remaining_percent")
-            .and_then(Value::as_f64)
-            .unwrap_or(DEFAULT_MIN_REMAINING);
+        let min_remaining = minimum_remaining(args)?;
+        if !provider.supports_token_accounts() {
+            return Err(CautError::Config(format!(
+                "{} does not support token accounts",
+                provider.cli_name()
+            )));
+        }
         let store = TokenAccountStore::load(&self.token_accounts_path)?;
-        let has_accounts =
-            provider.supports_token_accounts() && !store.get_all(provider).is_empty();
+        if store.get_all(provider).is_empty() {
+            return Err(CautError::Config(format!(
+                "No token accounts are configured for {}",
+                provider.cli_name()
+            )));
+        }
         let usage_args = UsageArgs {
             provider: Some(provider.cli_name().to_string()),
-            all_accounts: has_accounts,
+            all_accounts: true,
             ..base_usage_args()
         };
         let results = fetch_usage(&usage_args).await?;
@@ -213,43 +215,38 @@ impl McpServer {
 
     fn switch_account(&self, args: &Value) -> Result<Value> {
         let provider = required_provider(args)?;
-        let label = str_arg(args, "account").ok_or_else(|| {
+        if !provider.supports_token_accounts() {
+            return Err(CautError::Config(format!(
+                "{} does not support token accounts",
+                provider.cli_name()
+            )));
+        }
+        let label = str_arg(args, "account")?.ok_or_else(|| {
             CautError::Config("`account` (a token account label) is required".into())
         })?;
         let mut store = TokenAccountStore::load(&self.token_accounts_path)?;
+        let previous = store.get_active(provider).map(|a| a.label.clone());
         store.set_active(provider, &label)?;
+        let active = store.get_active(provider).map(|a| a.label.clone());
         store.save()?;
         Ok(json!({
             "provider": provider.cli_name(),
-            "activeAccount": label.trim(),
+            "previousAccount": previous,
+            "activeAccount": active,
             "note": "caut now uses this token account by default for this provider. \
                      It does not change which account the provider's own CLI is logged into."
         }))
     }
 
     async fn forecast(&self, args: &Value) -> Result<Value> {
-        let usage_args = UsageArgs {
-            provider: str_arg(args, "provider"),
-            ..base_usage_args()
-        };
+        let usage_args = usage_args_from_tool(args)?;
         let results = fetch_usage(&usage_args).await?;
         let now = Utc::now();
         let history = HistoryStore::open(&AppPaths::new().history_db_file()).ok();
         let forecasts: Vec<Value> = results
             .payloads
             .iter()
-            .map(|payload| {
-                let snapshots = history.as_ref().and_then(|store| {
-                    Provider::from_cli_name(&payload.provider)
-                        .ok()
-                        .and_then(|p| {
-                            store
-                                .get_snapshots(&p, now - chrono::Duration::hours(6), now)
-                                .ok()
-                        })
-                });
-                forecast_payload(payload, snapshots.as_deref(), now)
-            })
+            .map(|payload| forecast_from_store(payload, history.as_ref(), now))
             .collect();
         Ok(json!({ "forecasts": forecasts, "errors": results.errors }))
     }
@@ -257,7 +254,7 @@ impl McpServer {
 
 /// `caut_cost`: local cost scan (Claude + Codex logs).
 async fn cost(args: &Value) -> Result<Value> {
-    let selection = str_arg(args, "provider")
+    let selection = str_arg(args, "provider")?
         .as_deref()
         .map(ProviderSelection::from_arg)
         .transpose()?
@@ -306,6 +303,31 @@ const fn base_usage_args() -> UsageArgs {
         interval: 30,
         tui: false,
     }
+}
+
+fn usage_args_from_tool(args: &Value) -> Result<UsageArgs> {
+    let usage_args = UsageArgs {
+        provider: str_arg(args, "provider")?,
+        account: str_arg(args, "account")?,
+        all_accounts: bool_arg(args, "all_accounts")?.unwrap_or(false),
+        source: str_arg(args, "source")?,
+        status: bool_arg(args, "status")?.unwrap_or(false),
+        ..base_usage_args()
+    };
+    usage_args.validate()?;
+    Ok(usage_args)
+}
+
+fn minimum_remaining(args: &Value) -> Result<f64> {
+    let Some(value) = args.get("min_remaining_percent") else {
+        return Ok(DEFAULT_MIN_REMAINING);
+    };
+    value
+        .as_f64()
+        .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
+        .ok_or_else(|| {
+            CautError::Config("min_remaining_percent must be a number from 0 to 100".into())
+        })
 }
 
 /// One named window in a summary.
@@ -366,6 +388,7 @@ fn worst_used_percent(payload: &ProviderPayload) -> Option<f64> {
                 .as_ref()
                 .and_then(crate::core::models::ProviderCostSnapshot::used_percent),
         )
+        .filter(|value| value.is_finite() && *value >= 0.0)
         .fold(None, |acc: Option<f64>, v| {
             Some(acc.map_or(v, |a| a.max(v)))
         })
@@ -434,16 +457,27 @@ fn recommendation(
             worst_used_percent(p).map(|worst| (p.account.clone(), (100.0 - worst).max(0.0), p))
         })
         .collect();
-    candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| {
+                let a_active = a.0.as_deref().is_some_and(|label| Some(label) == active);
+                let b_active = b.0.as_deref().is_some_and(|label| Some(label) == active);
+                b_active.cmp(&a_active)
+            })
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let best = candidates
         .first()
-        .filter(|(_, headroom, _)| *headroom >= min_remaining);
+        .filter(|(_, headroom, _)| *headroom > 0.0 && *headroom >= min_remaining);
     let reason = match (best, candidates.first()) {
         (Some((account, headroom, _)), _) => format!(
             "{} has the most headroom: {:.0}% left in its tightest window",
             account.as_deref().unwrap_or("The current login"),
             headroom
         ),
+        (None, Some((_, headroom, _))) if *headroom <= 0.0 => {
+            "Every account with known quota is exhausted".to_string()
+        }
         (None, Some((_, headroom, _))) => {
             format!("No account has at least {min_remaining:.0}% left; the best has {headroom:.0}%")
         }
@@ -468,8 +502,39 @@ fn recommendation(
             }))
             .collect::<Vec<_>>(),
         "errors": results.errors,
-        "howToSwitch": "Call caut_switch_account (or `caut token-accounts use`) to make it the default.",
+        "howToSwitch": best.map(|_| {
+            "Call caut_switch_account (or `caut token-accounts use`) to make it the default."
+        }),
     })
+}
+
+fn forecast_from_store(
+    payload: &ProviderPayload,
+    store: Option<&HistoryStore>,
+    now: DateTime<Utc>,
+) -> Value {
+    // Never borrow provider-wide history when the current identity is unknown.
+    let snapshots = payload
+        .account
+        .as_deref()
+        .filter(|account| !account.trim().is_empty())
+        .and_then(|account| {
+            let store = store?;
+            let provider = Provider::from_cli_name(&payload.provider).ok()?;
+            match store.get_snapshots_for_account(
+                &provider,
+                Some(account),
+                now - chrono::Duration::hours(6),
+                now,
+            ) {
+                Ok(snapshots) => Some(snapshots),
+                Err(error) => {
+                    tracing::warn!(%error, "Could not load account history for forecast");
+                    None
+                }
+            }
+        });
+    forecast_payload(payload, snapshots.as_deref(), now)
 }
 
 /// Forecast for one provider: per-window pace plus, with enough history,
@@ -492,20 +557,25 @@ fn forecast_payload(
             })
         })
         .collect();
-    let velocity = history
-        .and_then(|h| crate::core::prediction::calculate_velocity(h, chrono::Duration::hours(6)));
-    let hours_to_limit = match (velocity, payload.usage.primary.as_ref()) {
-        (Some(v), Some(primary)) if v > 0.0 => {
-            Some(round1((100.0 - primary.used_percent).max(0.0) / v))
-        }
-        _ => None,
-    };
+    let primary_forecast = payload.usage.primary.as_ref().map(|primary| {
+        forecast_primary(
+            primary,
+            history.unwrap_or_default(),
+            chrono::Duration::hours(6),
+            now,
+        )
+    });
+    let velocity = primary_forecast.and_then(|forecast| forecast.velocity_percent_per_hour);
+    let hours_to_limit = primary_forecast
+        .and_then(|forecast| forecast.time_to_limit_seconds)
+        .map(|seconds| round1(seconds / 3600.0));
     json!({
         "provider": payload.provider,
         "account": payload.account,
         "windows": windows,
         "primaryVelocityPercentPerHour": velocity.map(round1),
         "primaryHoursToLimit": hours_to_limit,
+        "primaryForecast": primary_forecast,
     })
 }
 
@@ -549,16 +619,30 @@ fn tool_result(value: &Value, is_error: bool) -> Value {
     })
 }
 
-fn str_arg(args: &Value, key: &str) -> Option<String> {
-    args.get(key)
-        .and_then(Value::as_str)
+fn str_arg(args: &Value, key: &str) -> Result<Option<String>> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    let value = value
+        .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| CautError::Config(format!("{key} must be a nonempty string")))?;
+    Ok(Some(value.to_string()))
+}
+
+fn bool_arg(args: &Value, key: &str) -> Result<Option<bool>> {
+    args.get(key)
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| CautError::Config(format!("{key} must be a boolean")))
+        })
+        .transpose()
 }
 
 fn required_provider(args: &Value) -> Result<Provider> {
-    let name = str_arg(args, "provider")
+    let name = str_arg(args, "provider")?
         .ok_or_else(|| CautError::Config("`provider` is required".to_string()))?;
     Provider::from_cli_name(&name)
 }
@@ -624,7 +708,9 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "provider": { "type": "string", "enum": selection }
+                    "provider": { "type": "string", "enum": selection },
+                    "account": { "type": "string", "description": "Token account label (needs a single provider)." },
+                    "all_accounts": { "type": "boolean", "description": "Forecast every token account separately." }
                 }
             }
         },
@@ -849,6 +935,10 @@ mod tests {
             .unwrap();
         assert_eq!(response["result"]["isError"], false);
         assert_eq!(
+            response["result"]["structuredContent"]["previousAccount"],
+            "personal"
+        );
+        assert_eq!(
             response["result"]["structuredContent"]["activeAccount"],
             "team"
         );
@@ -962,5 +1052,164 @@ mod tests {
             "20% in deficit · Runs out in 1d 12h"
         );
         assert!(value["primaryVelocityPercentPerHour"].is_null());
+    }
+
+    #[tokio::test]
+    async fn malformed_arguments_fail_before_fetching_usage() {
+        let (server, _dir) = server();
+        for (name, arguments) in [
+            ("caut_usage_status", json!({"provider": 42})),
+            (
+                "caut_forecast",
+                json!({"provider": "codex", "account": false}),
+            ),
+            ("caut_forecast", json!({"all_accounts": "yes"})),
+            ("caut_usage_status", json!({"source": ""})),
+            ("caut_cost", json!({"provider": false})),
+        ] {
+            let response = server
+                .handle_message(json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }))
+                .await
+                .unwrap();
+            assert_eq!(response["result"]["isError"], true);
+        }
+        let response = server
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "caut_forecast", "arguments": []},
+            }))
+            .await
+            .unwrap();
+        assert_eq!(response["error"]["code"], code::INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn recommendations_require_valid_thresholds_and_switchable_accounts() {
+        let (server, _dir) = server();
+        for value in [json!(-1), json!(101), json!("20"), Value::Null] {
+            let response = server
+                .recommend_account(&json!({"provider": "zai", "min_remaining_percent": value}))
+                .await;
+            assert!(response.is_err());
+        }
+        crate::assert_float_eq!(minimum_remaining(&json!({})).unwrap(), 20.0, f64::EPSILON);
+        crate::assert_float_eq!(
+            minimum_remaining(&json!({"min_remaining_percent": 0})).unwrap(),
+            0.0,
+            f64::EPSILON
+        );
+        assert!(
+            server
+                .recommend_account(&json!({"provider": "zai"}))
+                .await
+                .is_err()
+        );
+
+        let unsupported = Provider::ALL
+            .iter()
+            .find(|provider| !provider.supports_token_accounts())
+            .unwrap();
+        let args = json!({"provider": unsupported.cli_name(), "account": "team"});
+        assert!(server.switch_account(&args).is_err());
+        assert!(server.recommend_account(&args).await.is_err());
+    }
+
+    #[test]
+    fn forecast_forwards_account_and_validates_selectors() {
+        let args = usage_args_from_tool(&json!({
+            "provider": "zai", "account": "team", "source": "api",
+        }))
+        .unwrap();
+        assert_eq!(args.provider.as_deref(), Some("zai"));
+        assert_eq!(args.account.as_deref(), Some("team"));
+        assert_eq!(args.source.as_deref(), Some("api"));
+        assert!(!args.all_accounts);
+        assert!(
+            usage_args_from_tool(&json!({
+                "provider": "zai", "account": "team", "all_accounts": true,
+            }))
+            .is_err()
+        );
+        let args = usage_args_from_tool(&json!({
+            "provider": "zai", "all_accounts": true,
+        }))
+        .unwrap();
+        assert!(args.all_accounts);
+    }
+
+    #[test]
+    fn recommendations_never_choose_exhausted_or_unknown_quota() {
+        let mut unknown = payload("zai", Some("unknown"), f64::NAN, -1.0);
+        unknown.usage.secondary = None;
+        let results = UsageResults {
+            payloads: vec![payload("zai", Some("spent"), 100.0, 10.0), unknown],
+            errors: vec![],
+        };
+        let recommendation = recommendation(Provider::Zai, &results, 0.0, Some("spent"));
+        assert!(recommendation["recommended"].is_null());
+        assert!(recommendation["howToSwitch"].is_null());
+        assert_eq!(recommendation["candidates"].as_array().unwrap().len(), 1);
+        assert!(
+            recommendation["reason"]
+                .as_str()
+                .unwrap()
+                .contains("exhausted")
+        );
+    }
+
+    #[test]
+    fn recommendations_prefer_active_account_when_headroom_ties() {
+        let results = UsageResults {
+            payloads: vec![
+                payload("zai", Some("personal"), 30.0, 40.0),
+                payload("zai", Some("team"), 30.0, 40.0),
+            ],
+            errors: vec![],
+        };
+        let value = recommendation(Provider::Zai, &results, 20.0, Some("team"));
+        assert_eq!(value["recommended"]["account"], "team");
+        assert_eq!(value["recommended"]["isActive"], true);
+    }
+
+    #[test]
+    fn forecasts_only_use_the_selected_accounts_history() {
+        use crate::storage::multi_account::SnapshotTrigger;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("history.db")).unwrap();
+        let now = Utc::now();
+        for (account, token_id, samples) in [
+            ("personal", "personal-token-id", [20.0, 30.0, 40.0]),
+            ("team", "team-token-id", [10.0, 40.0, 70.0]),
+        ] {
+            for (index, used) in samples.into_iter().enumerate() {
+                let mut sample = payload("codex", Some(account), used, 0.0);
+                let hours_ago = 3 - i64::try_from(index).unwrap();
+                sample.usage.updated_at = now - chrono::Duration::hours(hours_ago);
+                store
+                    .record_fetch(&sample, SnapshotTrigger::Manual, Some(token_id), None)
+                    .unwrap();
+            }
+        }
+
+        let personal = payload("codex", Some("personal"), 50.0, 0.0);
+        let team = payload("codex", Some("team"), 80.0, 0.0);
+        let value = forecast_from_store(&personal, Some(&store), now);
+        assert_eq!(value["primaryVelocityPercentPerHour"], 10.0);
+        assert_eq!(value["primaryHoursToLimit"], 5.0);
+        let value = forecast_from_store(&team, Some(&store), now);
+        assert_eq!(value["primaryVelocityPercentPerHour"], 24.0);
+        assert_eq!(value["primaryHoursToLimit"], 0.8);
+
+        for account in [Some("unknown"), None] {
+            let current = payload("codex", account, 50.0, 0.0);
+            let value = forecast_from_store(&current, Some(&store), now);
+            assert!(value["primaryVelocityPercentPerHour"].is_null());
+            assert!(value["primaryHoursToLimit"].is_null());
+            assert_eq!(value["primaryForecast"]["status"], "insufficientData");
+        }
     }
 }

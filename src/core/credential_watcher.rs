@@ -457,17 +457,19 @@ fn event_processing_loop(
 
         // Debounce: drain any additional events that arrive within the window
         let deadline = std::time::Instant::now() + DEBOUNCE_DURATION;
-        while has_event {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match fs_rx.recv_timeout(remaining) {
-                Ok(event) => {
-                    collect_paths_from_event(event, &event_tx, &mut affected_paths);
+        if has_event {
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                match fs_rx.recv_timeout(remaining) {
+                    Ok(event) => {
+                        collect_paths_from_event(event, &event_tx, &mut affected_paths);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
             }
         }
 

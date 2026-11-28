@@ -12,26 +12,16 @@ use crate::storage::StoredSnapshot;
 
 /// Calculate usage velocity over a time window.
 ///
-/// Returns percent-per-hour (can be negative). Returns None when there is
-/// insufficient data or the window is invalid.
+/// Returns nonnegative percent-per-hour for the latest continuous account
+/// and quota window. Returns None when there is insufficient valid data.
 #[must_use]
 pub fn calculate_velocity(history: &[StoredSnapshot], window: Duration) -> Option<f64> {
     if history.len() < 2 || window <= Duration::zero() {
         return None;
     }
 
-    let recent = recent_points(history, window);
-    if recent.len() < 2 {
-        return None;
-    }
-
-    let segment = strip_resets(&recent);
-    if segment.len() < 2 {
-        return None;
-    }
-
-    let slope_per_second = linear_regression_slope(&segment)?;
-    Some(slope_per_second * 3600.0)
+    let recent = recent_points(history, window, Utc::now());
+    segment_velocity(&recent)
 }
 
 /// Compute a smoothed velocity using an exponential moving average.
@@ -43,7 +33,7 @@ pub fn smoothed_velocity(history: &[StoredSnapshot], window: Duration, alpha: f6
         return None;
     }
 
-    let recent = recent_points(history, window);
+    let recent = recent_points(history, window, Utc::now());
     if recent.len() < 2 {
         return None;
     }
@@ -64,6 +54,167 @@ pub fn smoothed_velocity(history: &[StoredSnapshot], window: Duration, alpha: f6
     }
 
     Some(ema)
+}
+
+// =============================================================================
+// Primary-window forecast
+// =============================================================================
+
+/// What a quota forecast can establish from the available evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForecastStatus {
+    InsufficientData,
+    ResetPassed,
+    LimitReached,
+    Exhausting,
+    Sustainable,
+}
+
+/// Evidence used to estimate a quota's future usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForecastMethod {
+    RecentHistory,
+    WindowPace,
+    CurrentUsage,
+}
+
+/// Reset-aware forecast for the primary quota window.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageForecast {
+    pub status: ForecastStatus,
+    pub method: Option<ForecastMethod>,
+    pub velocity_percent_per_hour: Option<f64>,
+    pub time_to_limit_seconds: Option<f64>,
+    pub will_last_to_reset: Option<bool>,
+}
+
+/// Forecast one account's primary window.
+///
+/// The caller must supply history belonging to this account only. Unknown
+/// identities should pass an empty history rather than provider-wide samples.
+#[must_use]
+pub fn forecast_primary(
+    primary: &RateWindow,
+    history: &[StoredSnapshot],
+    lookback: Duration,
+    now: DateTime<Utc>,
+) -> UsageForecast {
+    let mut forecast = UsageForecast {
+        status: ForecastStatus::InsufficientData,
+        method: None,
+        velocity_percent_per_hour: None,
+        time_to_limit_seconds: None,
+        will_last_to_reset: None,
+    };
+    if !primary.used_percent.is_finite() || primary.used_percent < 0.0 {
+        return forecast;
+    }
+    let until_reset = primary.resets_at.map(|reset| {
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = (reset - now).num_milliseconds() as f64 / 1000.0;
+        seconds
+    });
+    if until_reset.is_some_and(|seconds| seconds <= 0.0) {
+        forecast.status = ForecastStatus::ResetPassed;
+        forecast.method = Some(ForecastMethod::CurrentUsage);
+        return forecast;
+    }
+    if primary.used_percent >= 100.0 {
+        forecast.status = ForecastStatus::LimitReached;
+        forecast.method = Some(ForecastMethod::CurrentUsage);
+        forecast.time_to_limit_seconds = Some(0.0);
+        forecast.will_last_to_reset = until_reset.map(|_| false);
+        return forecast;
+    }
+
+    let mut recent: Vec<_> = recent_points(history, lookback, now)
+        .into_iter()
+        .filter(|point| same_primary_window(point, primary))
+        .collect();
+    // A drop since the latest historical sample is also a discontinuity.
+    let current_continues_history = recent
+        .last()
+        .and_then(|point| point.primary_used_pct)
+        .is_none_or(|used| used <= primary.used_percent);
+    // Include current usage when persistence failed or history has not caught up.
+    // Regression uses whole seconds, so a sample already recorded now is sufficient.
+    let endpoint = recent.last().copied().cloned().map(|mut point| {
+        point.fetched_at = now;
+        point.primary_used_pct = Some(primary.used_percent);
+        point.primary_window_minutes = primary.window_minutes;
+        point.primary_resets_at = primary.resets_at;
+        point
+    });
+    if current_continues_history
+        && let Some(endpoint) = endpoint.as_ref()
+        && recent
+            .last()
+            .is_some_and(|point| point.fetched_at.timestamp() < now.timestamp())
+    {
+        recent.push(endpoint);
+    }
+    let velocity = current_continues_history
+        .then(|| segment_velocity(&recent))
+        .flatten();
+    if let Some(velocity) = velocity {
+        forecast.method = Some(ForecastMethod::RecentHistory);
+        forecast.velocity_percent_per_hour = Some(velocity);
+        if velocity > 0.0 {
+            let eta = (100.0 - primary.used_percent) / velocity * 3600.0;
+            if until_reset.is_some_and(|seconds| eta >= seconds) {
+                forecast.status = ForecastStatus::Sustainable;
+                forecast.will_last_to_reset = Some(true);
+            } else {
+                forecast.status = ForecastStatus::Exhausting;
+                forecast.time_to_limit_seconds = Some(eta);
+                forecast.will_last_to_reset = until_reset.map(|_| false);
+            }
+        } else if until_reset.is_some() {
+            forecast.status = ForecastStatus::Sustainable;
+            forecast.will_last_to_reset = Some(true);
+        }
+        return forecast;
+    }
+    if let Some(pace) = UsagePace::of(primary, now) {
+        forecast.method = Some(ForecastMethod::WindowPace);
+        forecast.time_to_limit_seconds = pace.eta_seconds;
+        forecast.will_last_to_reset = Some(pace.will_last_to_reset);
+        if pace.will_last_to_reset {
+            forecast.status = ForecastStatus::Sustainable;
+        } else if pace.eta_seconds.is_some() {
+            forecast.status = ForecastStatus::Exhausting;
+        }
+    }
+    forecast
+}
+
+fn same_primary_window(point: &StoredSnapshot, primary: &RateWindow) -> bool {
+    if let (Some(old), Some(current)) = (point.primary_window_minutes, primary.window_minutes)
+        && old != current
+    {
+        return false;
+    }
+    if let (Some(old), Some(current)) = (point.primary_resets_at, primary.resets_at)
+        && (old - current).num_seconds().abs() > 60
+    {
+        return false;
+    }
+    if let (Some(reset), Some(minutes)) = (primary.resets_at, primary.window_minutes)
+        && minutes > 0
+        && point.fetched_at < reset - Duration::minutes(i64::from(minutes))
+    {
+        return false;
+    }
+    true
+}
+
+fn segment_velocity(points: &[&StoredSnapshot]) -> Option<f64> {
+    let segment = strip_resets(points);
+    let velocity = linear_regression_slope(&segment)? * 3600.0;
+    (velocity.is_finite() && velocity >= 0.0).then_some(velocity)
 }
 
 // =============================================================================
@@ -138,6 +289,9 @@ impl UsagePace {
     /// started).
     #[must_use]
     pub fn of(window: &RateWindow, now: DateTime<Utc>) -> Option<Self> {
+        if !window.used_percent.is_finite() || window.used_percent < 0.0 {
+            return None;
+        }
         let resets_at = window.resets_at?;
         let minutes = window.window_minutes.filter(|m| *m > 0)?;
         let duration = f64::from(minutes) * 60.0;
@@ -228,17 +382,51 @@ pub fn format_duration_secs(seconds: f64) -> String {
 /// Detect a likely usage reset between two snapshots.
 #[must_use]
 pub fn detect_reset(prev: &StoredSnapshot, curr: &StoredSnapshot) -> bool {
-    let prev_pct = prev.primary_used_pct.unwrap_or(0.0);
-    let curr_pct = curr.primary_used_pct.unwrap_or(0.0);
-
-    prev_pct > 50.0 && curr_pct < 10.0 && (prev_pct - curr_pct) > 40.0
+    if prev.provider != curr.provider
+        || prev.account_email != curr.account_email
+        || prev.account_org != curr.account_org
+    {
+        return true;
+    }
+    if let (Some(old), Some(current)) = (prev.primary_window_minutes, curr.primary_window_minutes)
+        && old != current
+    {
+        return true;
+    }
+    if prev
+        .primary_resets_at
+        .is_some_and(|reset| prev.fetched_at < reset && curr.fetched_at >= reset)
+    {
+        return true;
+    }
+    if let (Some(old), Some(current)) = (prev.primary_resets_at, curr.primary_resets_at)
+        && (old - current).num_seconds().abs() > 60
+    {
+        return true;
+    }
+    matches!(
+        (prev.primary_used_pct, curr.primary_used_pct),
+        (Some(old), Some(current)) if current < old
+    )
 }
 
-fn recent_points(history: &[StoredSnapshot], window: Duration) -> Vec<&StoredSnapshot> {
-    let cutoff = Utc::now() - window;
+fn recent_points(
+    history: &[StoredSnapshot],
+    window: Duration,
+    now: DateTime<Utc>,
+) -> Vec<&StoredSnapshot> {
+    if window <= Duration::zero() {
+        return Vec::new();
+    }
+    let cutoff = now - window;
     let mut points: Vec<&StoredSnapshot> = history
         .iter()
-        .filter(|s| s.fetched_at >= cutoff && s.primary_used_pct.is_some())
+        .filter(|s| {
+            s.fetched_at >= cutoff
+                && s.fetched_at <= now
+                && s.primary_used_pct
+                    .is_some_and(|used| used.is_finite() && used >= 0.0)
+        })
         .collect();
     points.sort_by_key(|a| a.fetched_at);
     points
@@ -433,6 +621,130 @@ mod tests {
         assert_float_eq!(velocity, 15.0, 0.01);
     }
 
+    #[test]
+    fn small_resets_and_account_changes_start_new_segments() {
+        let now = Utc::now();
+        let mut before = make_snapshot_at(now - Duration::hours(2), 30.0);
+        let mut reset = make_snapshot_at(now - Duration::hours(1), 20.0);
+        assert!(detect_reset(&before, &reset));
+        let after = make_snapshot_at(now, 25.0);
+        let velocity =
+            calculate_velocity(&[before.clone(), reset.clone(), after], Duration::hours(4));
+        assert_float_eq!(velocity.unwrap(), 5.0, 0.01);
+
+        before.account_email = Some("personal@example.com".into());
+        reset.account_email = Some("team@example.com".into());
+        reset.primary_used_pct = Some(40.0);
+        assert!(detect_reset(&before, &reset));
+        reset.account_email.clone_from(&before.account_email);
+        before.account_org = Some("org-a".into());
+        reset.account_org = Some("org-b".into());
+        assert!(detect_reset(&before, &reset));
+    }
+
+    #[test]
+    fn forecast_does_not_predict_exhaustion_after_reset() {
+        let now = Utc::now();
+        let history = vec![
+            make_snapshot_at(now - Duration::minutes(90), 35.0),
+            make_snapshot_at(now - Duration::minutes(30), 45.0),
+        ];
+        let mut primary = RateWindow {
+            used_percent: 50.0,
+            window_minutes: Some(600),
+            resets_at: Some(now + Duration::hours(8)),
+            reset_description: None,
+        };
+        let forecast = forecast_primary(&primary, &history, Duration::hours(6), now);
+        assert_eq!(forecast.status, ForecastStatus::Exhausting);
+        assert_eq!(forecast.method, Some(ForecastMethod::RecentHistory));
+        assert_float_eq!(forecast.velocity_percent_per_hour.unwrap(), 10.0, 0.01);
+        assert_float_eq!(forecast.time_to_limit_seconds.unwrap(), 18_000.0, 0.01);
+        assert_eq!(forecast.will_last_to_reset, Some(false));
+
+        primary.resets_at = Some(now + Duration::hours(2));
+        let forecast = forecast_primary(&primary, &history, Duration::hours(6), now);
+        assert_eq!(forecast.status, ForecastStatus::Sustainable);
+        assert!(forecast.time_to_limit_seconds.is_none());
+        assert_eq!(forecast.will_last_to_reset, Some(true));
+    }
+
+    #[test]
+    fn current_usage_jump_overrides_an_old_flat_trend() {
+        let now = Utc::now();
+        let primary = RateWindow {
+            used_percent: 90.0,
+            window_minutes: Some(300),
+            resets_at: Some(now + Duration::hours(1)),
+            reset_description: None,
+        };
+        let history = [
+            make_snapshot_at(now - Duration::hours(2), 10.0),
+            make_snapshot_at(now - Duration::hours(1), 10.0),
+        ];
+        let forecast = forecast_primary(&primary, &history, Duration::hours(6), now);
+        assert_eq!(forecast.status, ForecastStatus::Exhausting);
+        assert_float_eq!(forecast.velocity_percent_per_hour.unwrap(), 40.0, 0.01);
+        assert_float_eq!(forecast.time_to_limit_seconds.unwrap(), 900.0, 0.01);
+        assert_eq!(forecast.will_last_to_reset, Some(false));
+    }
+
+    #[test]
+    fn forecast_excludes_previous_quota_windows() {
+        let now = Utc::now();
+        let mut first = make_snapshot_at(now - Duration::hours(2), 70.0);
+        let mut second = make_snapshot_at(now - Duration::hours(1), 90.0);
+        first.primary_resets_at = Some(now - Duration::minutes(30));
+        second.primary_resets_at = first.primary_resets_at;
+        let primary = RateWindow {
+            used_percent: 10.0,
+            window_minutes: Some(300),
+            resets_at: Some(now + Duration::hours(4)),
+            reset_description: None,
+        };
+        let forecast = forecast_primary(&primary, &[first, second], Duration::hours(6), now);
+        assert_eq!(forecast.method, Some(ForecastMethod::WindowPace));
+        assert_eq!(forecast.status, ForecastStatus::Sustainable);
+        assert!(forecast.velocity_percent_per_hour.is_none());
+        assert!(forecast.time_to_limit_seconds.is_none());
+    }
+
+    #[test]
+    fn forecast_ignores_future_and_invalid_history() {
+        let now = Utc::now();
+        let primary = RateWindow::new(40.0);
+        let history = vec![
+            make_snapshot_at(now - Duration::hours(2), 20.0),
+            make_snapshot_at(now - Duration::hours(1), 30.0),
+            make_snapshot_at(now + Duration::hours(1), 95.0),
+            make_snapshot_at(now - Duration::minutes(10), f64::NAN),
+            make_snapshot_at(now - Duration::minutes(5), -10.0),
+        ];
+        let forecast = forecast_primary(&primary, &history, Duration::hours(6), now);
+        assert_float_eq!(forecast.velocity_percent_per_hour.unwrap(), 10.0, 0.01);
+        assert_float_eq!(forecast.time_to_limit_seconds.unwrap(), 21_600.0, 0.01);
+        assert_eq!(forecast.will_last_to_reset, None);
+    }
+
+    #[test]
+    fn forecast_handles_invalid_exhausted_and_stale_current_usage() {
+        let now = Utc::now();
+        for used in [f64::NAN, f64::INFINITY, -1.0] {
+            let forecast = forecast_primary(&RateWindow::new(used), &[], Duration::hours(6), now);
+            assert_eq!(forecast.status, ForecastStatus::InsufficientData);
+            assert!(forecast.time_to_limit_seconds.is_none());
+        }
+        let mut primary = RateWindow::new(105.0);
+        let forecast = forecast_primary(&primary, &[], Duration::hours(6), now);
+        assert_eq!(forecast.status, ForecastStatus::LimitReached);
+        assert_eq!(forecast.time_to_limit_seconds, Some(0.0));
+
+        primary.resets_at = Some(now - Duration::seconds(1));
+        let forecast = forecast_primary(&primary, &[], Duration::hours(6), now);
+        assert_eq!(forecast.status, ForecastStatus::ResetPassed);
+        assert!(forecast.time_to_limit_seconds.is_none());
+    }
+
     fn weekly_window(used: f64, hours_until_reset: i64, now: DateTime<Utc>) -> RateWindow {
         RateWindow {
             used_percent: used,
@@ -482,6 +794,9 @@ mod tests {
         assert!(UsagePace::of(&window, now).is_none());
         assert!(UsagePace::of(&weekly_window(10.0, -1, now), now).is_none());
         assert!(UsagePace::of(&weekly_window(10.0, 500, now), now).is_none());
+        assert!(UsagePace::of(&weekly_window(f64::NAN, 10, now), now).is_none());
+        assert!(UsagePace::of(&weekly_window(f64::INFINITY, 10, now), now).is_none());
+        assert!(UsagePace::of(&weekly_window(-1.0, 10, now), now).is_none());
     }
 
     #[test]

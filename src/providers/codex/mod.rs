@@ -217,16 +217,12 @@ fn is_cookie_credential(token: &str) -> bool {
 }
 
 /// OAuth credentials for this fetch: a selected bearer-token account, else
-/// the local `auth.json`, else an active bearer-token account.
+/// the local `auth.json`. Active token accounts are selected by the caller.
 fn oauth_credentials_for(ctx: &FetchContext) -> Option<CodexCredentials> {
     if let Some(token) = ctx.account_token() {
         return (!is_cookie_credential(token)).then(|| CodexCredentials::from_access_token(token));
     }
-    read_local_credentials().or_else(|| {
-        common::active_token_account(Provider::Codex)
-            .filter(|t| !is_cookie_credential(t))
-            .map(|t| CodexCredentials::from_access_token(&t))
-    })
+    read_local_credentials()
 }
 
 /// A `chatgpt.com` cookie header for the web strategy.
@@ -234,11 +230,7 @@ fn cookie_header_for(ctx: &FetchContext) -> Option<String> {
     if let Some(token) = ctx.account_token() {
         return is_cookie_credential(token).then(|| common::normalize_cookie_header(token));
     }
-    common::env_secret(COOKIE_ENV_VARS)
-        .or_else(|| {
-            common::active_token_account(Provider::Codex).filter(|t| is_cookie_credential(t))
-        })
-        .map(|raw| common::normalize_cookie_header(&raw))
+    common::env_secret(COOKIE_ENV_VARS).map(|raw| common::normalize_cookie_header(&raw))
 }
 
 // =============================================================================

@@ -4,8 +4,8 @@ use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::prompt::{ProviderPromptData, update_cache as update_prompt_cache};
 use crate::cli::watch;
 use crate::core::credential_health::{AuthHealthAggregator, OverallHealth};
-use crate::core::fetch_plan::FetchContext;
-use crate::core::models::{ProviderPayload, RobotOutput};
+use crate::core::fetch_plan::{FetchContext, SourceMode};
+use crate::core::models::{CreditsSnapshot, ProviderPayload, RobotOutput, UsageSnapshot};
 use crate::core::pipeline::{FetchRequest, fetch_requests};
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::core::status::StatusFetcher;
@@ -13,7 +13,7 @@ use crate::error::{CautError, Result};
 use crate::render::{human, robot};
 use crate::storage::config::{Config, ENV_CONFIG, ENV_PROVIDERS, ENV_TIMEOUT};
 use crate::storage::token_accounts::{AccountSelection, TokenAccountStore};
-use crate::storage::{AppPaths, HistoryStore, RetentionPolicy};
+use crate::storage::{AppPaths, HistoryStore, RetentionPolicy, SnapshotTrigger};
 use std::path::Path;
 use tokio::time::Duration;
 
@@ -83,6 +83,17 @@ fn resolve_providers(
     Ok(providers)
 }
 
+/// Resolve daemon/watch subscriptions using the same provider selection as
+/// an ordinary usage fetch, including environment and configuration values.
+pub(crate) fn resolve_usage_providers(args: &UsageArgs) -> Result<Vec<Provider>> {
+    let config = load_config()?;
+    resolve_providers(
+        args.provider.as_deref(),
+        std::env::var(ENV_PROVIDERS).ok().as_deref(),
+        &config,
+    )
+}
+
 /// Timeout for one provider from configuration: its own
 /// `timeout_seconds`, else `CAUT_TIMEOUT`, else a non-default
 /// `general.timeout_seconds`; `None` keeps the provider's built-in default.
@@ -106,8 +117,9 @@ fn configured_timeout(
 
 /// Turn providers plus an account selection into fetch requests.
 ///
-/// Without a selection every provider is fetched once with its locally
-/// discovered credentials. A selection (`--account`, `--account-index`,
+/// Without a selection every provider is fetched once using its configured
+/// active token account, or local credentials when none exists. A selection
+/// (`--account`, `--account-index`,
 /// `--all-accounts`) needs exactly one provider that supports token accounts
 /// and yields one request per chosen account, as in `CodexBar`.
 ///
@@ -120,7 +132,24 @@ fn build_requests(
     load_store: impl FnOnce() -> Result<TokenAccountStore>,
 ) -> Result<Vec<FetchRequest>> {
     if !selection.is_explicit() {
-        return Ok(providers.iter().map(|&p| FetchRequest::new(p)).collect());
+        let store = if providers.iter().any(|p| p.supports_token_accounts()) {
+            Some(load_store()?)
+        } else {
+            None
+        };
+        return Ok(providers
+            .iter()
+            .map(|&provider| {
+                let mut request = FetchRequest::new(provider);
+                if provider.supports_token_accounts()
+                    && let Some(account) = store.as_ref().and_then(|s| s.get_active(provider))
+                {
+                    request.ctx = FetchContext::with_account(&account.label, &account.token)
+                        .with_account_id(&account.id);
+                }
+                request
+            })
+            .collect());
     }
     let [provider] = providers else {
         return Err(CautError::Config(
@@ -139,7 +168,8 @@ fn build_requests(
         .into_iter()
         .map(|account| FetchRequest {
             provider: *provider,
-            ctx: FetchContext::with_account(account.label.clone(), account.token.clone()),
+            ctx: FetchContext::with_account(&account.label, &account.token)
+                .with_account_id(&account.id),
             timeout: None,
         })
         .collect())
@@ -207,6 +237,33 @@ pub async fn execute(
 }
 
 pub(crate) async fn fetch_usage(args: &UsageArgs) -> Result<UsageResults> {
+    fetch_usage_with_trigger(args, SnapshotTrigger::Manual).await
+}
+
+/// Fetch through the shared pipeline and attribute persisted snapshots to
+/// the action that triggered them (manual, periodic, or credential switch).
+pub(crate) async fn fetch_usage_with_trigger(
+    args: &UsageArgs,
+    trigger: SnapshotTrigger,
+) -> Result<UsageResults> {
+    fetch_usage_context(args, trigger, true).await
+}
+
+/// Observe the currently installed provider login. The credential daemon
+/// uses this path so saved token accounts cannot mask a local login switch.
+/// Explicit account selectors, if supplied, keep their ordinary meaning.
+pub(crate) async fn fetch_local_usage_with_trigger(
+    args: &UsageArgs,
+    trigger: SnapshotTrigger,
+) -> Result<UsageResults> {
+    fetch_usage_context(args, trigger, false).await
+}
+
+async fn fetch_usage_context(
+    args: &UsageArgs,
+    trigger: SnapshotTrigger,
+    use_active_account: bool,
+) -> Result<UsageResults> {
     let config = load_config()?;
     let providers = resolve_providers(
         args.provider.as_deref(),
@@ -222,9 +279,21 @@ pub(crate) async fn fetch_usage(args: &UsageArgs) -> Result<UsageResults> {
         index: args.account_index.map(|i| i.saturating_sub(1)),
         all: args.all_accounts,
     };
-    let mut requests = build_requests(&providers, &account_selection, || {
-        TokenAccountStore::load(&AppPaths::new().token_accounts_file())
-    })?;
+    // A CLI/local source observes the installed login, not a saved token.
+    // An explicit account selector still takes precedence and receives the
+    // provider's normal unsupported-strategy error when it cannot be used.
+    let select_active =
+        use_active_account && !matches!(source_mode, SourceMode::Cli | SourceMode::Local);
+    let mut requests = if select_active || account_selection.is_explicit() {
+        build_requests(&providers, &account_selection, || {
+            TokenAccountStore::load(&AppPaths::new().token_accounts_file())
+        })?
+    } else {
+        providers
+            .iter()
+            .map(|&provider| FetchRequest::new(provider))
+            .collect()
+    };
     let env_timeout = std::env::var(ENV_TIMEOUT)
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -254,59 +323,38 @@ pub(crate) async fn fetch_usage(args: &UsageArgs) -> Result<UsageResults> {
     let auth_checker = AuthHealthAggregator::new();
 
     for (request, outcome) in requests.iter().zip(outcomes) {
-        let account_label = request.ctx.account_label.clone();
+        let duration_ms = outcome
+            .attempts
+            .iter()
+            .try_fold(0_u64, |total, attempt| {
+                total.checked_add(attempt.duration_ms)
+            })
+            .and_then(|total| i64::try_from(total).ok());
         match outcome.result {
             Ok(snapshot) => {
-                // Record to history
+                let payload = build_payload(
+                    request,
+                    snapshot,
+                    outcome.source_label,
+                    outcome.credits,
+                    status_fetcher.as_ref(),
+                    &auth_checker,
+                )
+                .await;
                 if let Some(store) = &history
-                    && let Err(e) = store.record_snapshot(&snapshot, &outcome.provider)
+                    && let Err(e) = store.record_fetch(
+                        &payload,
+                        trigger,
+                        request.ctx.account_id.as_deref(),
+                        duration_ms,
+                    )
                 {
                     tracing::warn!("Failed to record snapshot: {}", e);
                 }
-
-                // Get status if requested
-                let status = if let Some(ref fetcher) = status_fetcher {
-                    if let Some(status_url) = outcome.provider.status_page_url() {
-                        fetcher.fetch(status_url).await.ok()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                // The fetch just succeeded, so the credentials it used work:
-                // only a warning about them expiring soon is actionable. A
-                // "missing"/"expired" verdict comes from a credential file
-                // this fetch did not need (token account, API key, cookie).
-                let auth_health = auth_checker.check_provider(outcome.provider);
-                let auth_warning = (auth_health.overall == OverallHealth::ExpiringSoon)
-                    .then(|| auth_health.warning_message())
-                    .flatten();
-
-                let payload = ProviderPayload {
-                    provider: outcome.provider.cli_name().to_string(),
-                    // A selected token account is named by its label, so
-                    // `--all-accounts` rows stay distinguishable.
-                    account: account_label.or_else(|| {
-                        snapshot
-                            .identity
-                            .as_ref()
-                            .and_then(|i| i.account_email.clone())
-                    }),
-                    version: None, // TODO: Get from CLI version
-                    source: outcome.source_label,
-                    status,
-                    usage: snapshot,
-                    credits: outcome.credits,
-                    antigravity_plan_info: None,
-                    openai_dashboard: None,
-                    auth_warning,
-                };
                 payloads.push(payload);
             }
             Err(e) => {
-                let name = account_label.map_or_else(
+                let name = request.ctx.account_label.as_ref().map_or_else(
                     || outcome.provider.cli_name().to_string(),
                     |label| format!("{} [{label}]", outcome.provider.cli_name()),
                 );
@@ -317,6 +365,49 @@ pub(crate) async fn fetch_usage(args: &UsageArgs) -> Result<UsageResults> {
 
     refresh_prompt_cache(&payloads);
     Ok(UsageResults { payloads, errors })
+}
+
+/// Construct the result once for rendering, history, the daemon and MCP.
+async fn build_payload(
+    request: &FetchRequest,
+    snapshot: UsageSnapshot,
+    source: String,
+    credits: Option<CreditsSnapshot>,
+    status_fetcher: Option<&StatusFetcher>,
+    auth_checker: &AuthHealthAggregator,
+) -> ProviderPayload {
+    let status = if let Some(fetcher) = status_fetcher
+        && let Some(url) = request.provider.status_page_url()
+    {
+        fetcher.fetch(url).await.ok()
+    } else {
+        None
+    };
+
+    // A successful fetch demonstrates that the credential actually used
+    // works; a missing local credential file is not an actionable warning.
+    let auth_health = auth_checker.check_provider(request.provider);
+    let auth_warning = (auth_health.overall == OverallHealth::ExpiringSoon)
+        .then(|| auth_health.warning_message())
+        .flatten();
+
+    ProviderPayload {
+        provider: request.provider.cli_name().to_string(),
+        account: request.ctx.account_label.clone().or_else(|| {
+            snapshot
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.account_email.clone())
+        }),
+        version: None,
+        source,
+        status,
+        usage: snapshot,
+        credits,
+        antigravity_plan_info: None,
+        openai_dashboard: None,
+        auth_warning,
+    }
 }
 
 /// Update the shell-prompt cache with successful results.
@@ -392,11 +483,45 @@ mod tests {
     }
 
     #[test]
-    fn no_selection_fetches_each_provider_once_without_loading_accounts() {
+    fn no_saved_accounts_keep_local_credential_discovery() {
         let requests = build_requests(
             &[Provider::Codex, Provider::Claude],
             &AccountSelection::default(),
-            || panic!("the store must not be loaded without a selection"),
+            || Ok(TokenAccountStore::empty()),
+        )
+        .unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| r.ctx.account_token().is_none()));
+    }
+
+    #[test]
+    fn active_account_is_used_without_an_explicit_selection() {
+        let mut store = store_with_zai_accounts().unwrap();
+        store.set_active(Provider::Zai, "team").unwrap();
+        let active_id = store.get_active(Provider::Zai).unwrap().id.clone();
+        let requests = build_requests(
+            &[Provider::Zai, Provider::Claude, Provider::JetBrainsAI],
+            &AccountSelection::default(),
+            || Ok(store),
+        )
+        .unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].ctx.account_label.as_deref(), Some("team"));
+        assert_eq!(requests[0].ctx.account_token(), Some("tok-2"));
+        assert_eq!(
+            requests[0].ctx.account_id.as_deref(),
+            Some(active_id.as_str())
+        );
+        assert!(requests[1].ctx.account_token().is_none());
+        assert!(requests[2].ctx.account_token().is_none());
+    }
+
+    #[test]
+    fn providers_without_token_accounts_do_not_load_the_store() {
+        let requests = build_requests(
+            &[Provider::JetBrainsAI, Provider::Gemini],
+            &AccountSelection::default(),
+            || panic!("local providers do not need the token store"),
         )
         .unwrap();
         assert_eq!(requests.len(), 2);
@@ -417,6 +542,8 @@ mod tests {
             .collect();
         assert_eq!(labels, ["personal", "team"]);
         assert_eq!(requests[1].ctx.account_token(), Some("tok-2"));
+        assert!(requests.iter().all(|r| r.ctx.account_id.is_some()));
+        assert_ne!(requests[0].ctx.account_id, requests[1].ctx.account_id);
     }
 
     #[test]
