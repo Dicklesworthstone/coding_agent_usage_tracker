@@ -11,9 +11,9 @@ use crate::core::session_logs::{
     codex_config_dir, collect_jsonl_files,
 };
 use crate::error::{CautError, Result};
-use crate::storage::paths::AppPaths;
-use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
+use crate::storage::{cache, paths::AppPaths};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,91 @@ use std::time::SystemTime;
 
 /// Days of history the cost command reports.
 const COST_WINDOW_DAYS: i64 = 30;
+
+/// Version of the on-disk envelope. The build revision also invalidates cached
+/// prices and parser results when a new binary is installed.
+const COST_CACHE_VERSION: u32 = 1;
+const COST_CACHE_BUILD: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    ":",
+    env!("VERGEN_GIT_SHA"),
+    ":",
+    env!("VERGEN_BUILD_TIMESTAMP")
+);
+
+/// A metadata-only manifest avoids re-reading every transcript on repeated
+/// queries. File identity and change time detect replacements that preserve
+/// length and modification time on Unix.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CostInputFile {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl CostInputFile {
+    fn read(path: PathBuf) -> std::io::Result<Self> {
+        let metadata = path.metadata()?;
+        Ok(Self {
+            path,
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                )
+            },
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedCostScan {
+    version: u32,
+    build: String,
+    day: NaiveDate,
+    roots: Vec<PathBuf>,
+    inputs: Vec<CostInputFile>,
+    payload: CostPayload,
+}
+
+/// Track all files that can affect the selected provider, including new logs,
+/// archive moves, and Claude's stats-cache fallback. Source roots are recorded
+/// separately so environment overrides cannot reuse another account's costs.
+fn cost_inputs(provider: Provider, roots: &[PathBuf]) -> std::io::Result<Vec<CostInputFile>> {
+    let mut files = Vec::new();
+    for root in roots {
+        let directories: &[&str] = match provider {
+            Provider::Claude => &["projects"],
+            Provider::Codex => &["sessions", "archived_sessions"],
+            _ => &[],
+        };
+        for directory in directories {
+            files.extend(collect_jsonl_files(&root.join(directory)));
+        }
+        if provider == Provider::Claude {
+            let stats = root.join("stats-cache.json");
+            match stats.metadata() {
+                Ok(metadata) if metadata.is_file() => files.push(stats),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    files.into_iter().map(CostInputFile::read).collect()
+}
 
 /// Claude stats cache format (from ~/.claude/stats-cache.json).
 #[derive(Debug, Deserialize)]
@@ -98,7 +183,6 @@ struct ClaudeDailyActivity {
 
 /// Cost scanner for local usage data.
 pub struct CostScanner {
-    #[allow(dead_code)] // reserved for future path-based scanning
     paths: AppPaths,
     pricing: PricingTable,
 }
@@ -113,26 +197,98 @@ impl CostScanner {
         }
     }
 
-    /// Scan cost data for a provider.
+    /// Scan cost data for a provider. Unchanged inputs reuse a persistent cache;
+    /// `refresh` forces a new scan. The cache is invalidated at UTC midnight so
+    /// today's usage and the rolling window remain accurate without new logs.
     ///
     /// # Errors
     /// Returns an error if the provider does not support local cost scanning
     /// or if the stats cache or session files cannot be read.
-    pub async fn scan(&self, provider: Provider, _refresh: bool) -> Result<CostPayload> {
-        match provider {
-            Provider::Claude => self.scan_claude().await,
-            Provider::Codex => self.scan_codex().await,
-            _ => Err(CautError::Config(format!(
-                "Provider {} does not support local cost scanning",
-                provider.cli_name()
-            ))),
-        }
+    pub async fn scan(&self, provider: Provider, refresh: bool) -> Result<CostPayload> {
+        let roots = match provider {
+            Provider::Claude => claude_config_dirs()?,
+            Provider::Codex => vec![codex_config_dir()?],
+            _ => {
+                return Err(CautError::Config(format!(
+                    "Provider {} does not support local cost scanning",
+                    provider.cli_name()
+                )));
+            }
+        };
+        self.scan_cached(provider, &roots, refresh, Utc::now())
     }
 
-    /// Scan Claude Code's local usage data.
-    async fn scan_claude(&self) -> Result<CostPayload> {
-        let config_dirs = claude_config_dirs()?;
-        self.scan_claude_dirs(&config_dirs, Utc::now())
+    fn scan_cached(
+        &self,
+        provider: Provider,
+        roots: &[PathBuf],
+        refresh: bool,
+        now: DateTime<Utc>,
+    ) -> Result<CostPayload> {
+        let cwd = std::env::current_dir()?;
+        let roots: Vec<PathBuf> = roots
+            .iter()
+            .map(|root| {
+                if root.is_absolute() {
+                    root.clone()
+                } else {
+                    cwd.join(root)
+                }
+            })
+            .collect();
+        let inputs = cost_inputs(provider, &roots).ok();
+        let cache_path = self.paths.cost_usage_cache(provider.cli_name());
+        if !refresh
+            && let Some(inputs) = &inputs
+            && let Ok(file) = File::open(&cache_path)
+            && let Ok(cached) = serde_json::from_reader::<_, CachedCostScan>(file)
+            && cached.version == COST_CACHE_VERSION
+            && cached.build == COST_CACHE_BUILD
+            && cached.day == now.date_naive()
+            && cached.roots == roots
+            && cached.inputs == *inputs
+            && cached.payload.provider == provider.cli_name()
+            && cached.payload.updated_at <= now
+        {
+            tracing::debug!(provider = provider.cli_name(), "Reusing local cost scan");
+            return Ok(cached.payload);
+        }
+
+        let payload = match provider {
+            Provider::Claude => self.scan_claude_dirs(&roots, now)?,
+            Provider::Codex => {
+                let root = roots.first().ok_or_else(|| {
+                    CautError::Config("Codex scan requires a source directory".to_string())
+                })?;
+                self.scan_codex_dir(root, now)?
+            }
+            _ => {
+                return Err(CautError::Config(format!(
+                    "Provider {} does not support local cost scanning",
+                    provider.cli_name()
+                )));
+            }
+        };
+
+        // A provider may append, replace, or archive a transcript while it is
+        // being parsed. Return that observation, but never cache it against a
+        // manifest captured after a change it may not have read.
+        if let Some(inputs) = inputs
+            && cost_inputs(provider, &roots).is_ok_and(|after| after == inputs)
+        {
+            let cached = CachedCostScan {
+                version: COST_CACHE_VERSION,
+                build: COST_CACHE_BUILD.to_string(),
+                day: now.date_naive(),
+                roots,
+                inputs,
+                payload: payload.clone(),
+            };
+            if let Err(error) = cache::write(&cache_path, &cached) {
+                tracing::warn!(provider = provider.cli_name(), %error, "Cannot cache local cost scan");
+            }
+        }
+        Ok(payload)
     }
 
     /// Scan Claude usage under the given Claude Code config directories.
@@ -268,10 +424,6 @@ impl CostScanner {
     }
 
     /// Scan Codex's local session files, including archived sessions.
-    async fn scan_codex(&self) -> Result<CostPayload> {
-        self.scan_codex_dir(&codex_config_dir()?, Utc::now())
-    }
-
     fn scan_codex_dir(&self, codex_dir: &Path, now: DateTime<Utc>) -> Result<CostPayload> {
         let cutoff = (now - Duration::days(COST_WINDOW_DAYS))
             .format("%Y-%m-%d")
@@ -1020,5 +1172,283 @@ mod tests {
             assert_eq!(payload.last_30_days_tokens, Some(1_100));
             assert_cost(payload.last_30_days_cost_usd, 0.0153);
         }
+    }
+
+    fn isolated_scanner(root: &Path) -> CostScanner {
+        CostScanner {
+            paths: AppPaths {
+                config: root.join("caut-config"),
+                cache: root.join("caut-cache"),
+                data: root.join("caut-data"),
+            },
+            pricing: PricingTable::current(),
+        }
+    }
+
+    fn cached_claude_line(id: &str, input: i64, timestamp: DateTime<Utc>) -> String {
+        assistant_line(
+            id,
+            id,
+            &timestamp.to_rfc3339(),
+            "claude-sonnet-4-6",
+            input,
+            0,
+            0,
+            (0, 0),
+        )
+    }
+
+    #[test]
+    fn cost_cache_reuses_unchanged_inputs_and_refresh_recomputes() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        write_lines(
+            &dir.path().join("projects/p/session.jsonl"),
+            &[cached_claude_line("m1", 1_000, now)],
+        );
+        let scanner = isolated_scanner(dir.path());
+        let first = scanner
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        assert_cost(first.last_30_days_cost_usd, 0.003);
+        // A new scanner models a new CLI invocation reusing the on-disk result.
+        let cached = isolated_scanner(dir.path())
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::minutes(5))
+            .unwrap();
+        assert_eq!(cached.updated_at, now);
+        assert_eq!(cached.last_30_days_tokens, Some(1_000));
+        let refreshed = scanner
+            .scan_cached(Provider::Claude, &roots, true, now + Duration::minutes(10))
+            .unwrap();
+        assert_eq!(refreshed.updated_at, now + Duration::minutes(10));
+        assert_eq!(refreshed.last_30_days_tokens, cached.last_30_days_tokens);
+    }
+
+    #[test]
+    fn cost_cache_tracks_append_truncation_and_new_logs() {
+        use std::io::Write as _;
+
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        let path = dir.path().join("projects/p/session.jsonl");
+        let line = cached_claude_line("m1", 1_000, now);
+        write_lines(&path, std::slice::from_ref(&line));
+        let scanner = isolated_scanner(dir.path());
+        let scan = || {
+            scanner
+                .scan_cached(Provider::Claude, &roots, false, now)
+                .unwrap()
+        };
+        assert_eq!(scan().last_30_days_tokens, Some(1_000));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "{}", cached_claude_line("m2", 2_000, now)).unwrap();
+        assert_eq!(scan().last_30_days_tokens, Some(3_000));
+        write_lines(&path, &[line]);
+        assert_eq!(scan().last_30_days_tokens, Some(1_000));
+        let additional = dir.path().join("projects/p/subagents/other.jsonl");
+        write_lines(&additional, &[cached_claude_line("m3", 500, now)]);
+        assert_eq!(scan().last_30_days_tokens, Some(1_500));
+        // Moving a file out of the discovery tree must remove its contribution.
+        std::fs::rename(&additional, dir.path().join("outside.jsonl")).unwrap();
+        assert_eq!(scan().last_30_days_tokens, Some(1_000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cost_cache_detects_replacement_with_preserved_size_and_mtime() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        let path = dir.path().join("projects/p/session.jsonl");
+        write_lines(&path, &[cached_claude_line("m1", 1_000, now)]);
+        let scanner = isolated_scanner(dir.path());
+        assert_eq!(
+            scanner
+                .scan_cached(Provider::Claude, &roots, false, now)
+                .unwrap()
+                .last_30_days_tokens,
+            Some(1_000)
+        );
+        let original = path.metadata().unwrap();
+        let replacement = dir.path().join("replacement.jsonl");
+        write_lines(&replacement, &[cached_claude_line("m1", 2_000, now)]);
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original.modified().unwrap()))
+            .unwrap();
+        assert_eq!(replacement.metadata().unwrap().len(), original.len());
+        std::fs::rename(&path, dir.path().join("previous.jsonl")).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(
+            scanner
+                .scan_cached(Provider::Claude, &roots, false, now)
+                .unwrap()
+                .last_30_days_tokens,
+            Some(2_000)
+        );
+    }
+
+    #[test]
+    fn cost_cache_rolls_today_and_expired_usage_without_log_changes() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        write_lines(
+            &dir.path().join("projects/p/session.jsonl"),
+            &[
+                cached_claude_line("old", 2_000, now - Duration::days(COST_WINDOW_DAYS)),
+                cached_claude_line("today", 1_000, now),
+            ],
+        );
+        let scanner = isolated_scanner(dir.path());
+        let today = scanner
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        assert_eq!(today.last_30_days_tokens, Some(3_000));
+        assert_eq!(today.session_tokens, Some(1_000));
+        let tomorrow = scanner
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::days(1))
+            .unwrap();
+        assert_eq!(tomorrow.last_30_days_tokens, Some(1_000));
+        assert_eq!(tomorrow.session_tokens, Some(0));
+        assert_eq!(tomorrow.daily.len(), 1);
+    }
+
+    #[test]
+    fn cost_cache_does_not_mask_missing_sources_or_changed_roots() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let first_root = dir.path().join("account-a");
+        let second_root = dir.path().join("account-b");
+        let first_path = first_root.join("projects/p/session.jsonl");
+        write_lines(&first_path, &[cached_claude_line("m1", 1_000, now)]);
+        write_lines(
+            &second_root.join("projects/p/session.jsonl"),
+            &[cached_claude_line("m2", 2_000, now)],
+        );
+        let scanner = isolated_scanner(dir.path());
+        for (root, expected) in [(&first_root, 1_000), (&second_root, 2_000)] {
+            let result = scanner
+                .scan_cached(Provider::Claude, std::slice::from_ref(root), false, now)
+                .unwrap();
+            assert_eq!(result.last_30_days_tokens, Some(expected));
+        }
+        scanner
+            .scan_cached(
+                Provider::Claude,
+                std::slice::from_ref(&first_root),
+                false,
+                now,
+            )
+            .unwrap();
+        std::fs::rename(first_path, dir.path().join("removed-source.jsonl")).unwrap();
+        assert!(
+            scanner
+                .scan_cached(Provider::Claude, &[first_root], false, now)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cost_cache_recovers_from_corruption_and_write_failure() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        write_lines(
+            &dir.path().join("projects/p/session.jsonl"),
+            &[cached_claude_line("m1", 1_000, now)],
+        );
+        let mut scanner = isolated_scanner(dir.path());
+        let cache_file = scanner.paths.cost_usage_cache("claude");
+        std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        std::fs::write(&cache_file, "{broken").unwrap();
+        let result = scanner
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        assert_eq!(result.last_30_days_tokens, Some(1_000));
+        let cached: CachedCostScan =
+            serde_json::from_reader(File::open(&cache_file).unwrap()).unwrap();
+        assert_eq!(cached.payload.last_30_days_tokens, Some(1_000));
+        // Point the cache directory at a regular file to force a write error.
+        scanner.paths.cache = cache_file;
+        let result = scanner
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        assert_eq!(result.last_30_days_tokens, Some(1_000));
+    }
+
+    #[test]
+    fn codex_cost_cache_tracks_archives_and_recomputes_rolling_window() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        let session = dir.path().join("sessions/rollout.jsonl");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(&session, CODEX_ROLLOUT).unwrap();
+        let scanner = isolated_scanner(dir.path());
+        let first = scanner
+            .scan_cached(Provider::Codex, &roots, false, now)
+            .unwrap();
+        assert_eq!(first.last_30_days_tokens, Some(3_350));
+        let archive = dir.path().join("archived_sessions/copy.jsonl");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, CODEX_ROLLOUT).unwrap();
+        std::fs::rename(&session, dir.path().join("outside.jsonl")).unwrap();
+        let archived = scanner
+            .scan_cached(Provider::Codex, &roots, false, now + Duration::minutes(5))
+            .unwrap();
+        assert_eq!(archived.last_30_days_tokens, Some(3_350));
+        assert_eq!(archived.updated_at, now + Duration::minutes(5));
+        let expired = scanner
+            .scan_cached(Provider::Codex, &roots, false, now + Duration::days(31))
+            .unwrap();
+        assert_eq!(expired.last_30_days_tokens, Some(0));
+        assert_eq!(expired.session_tokens, Some(0));
+    }
+
+    #[test]
+    fn cost_cache_tracks_claude_stats_fallback_and_transition_to_logs() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        let stats = dir.path().join("stats-cache.json");
+        let stats_content = |tokens| {
+            serde_json::json!({
+                "version": 1,
+                "lastComputedDate": "2026-11-20",
+                "dailyActivity": [],
+                "dailyModelTokens": [{
+                    "date": "2026-11-20",
+                    "tokensByModel": {"claude-sonnet-4-6": tokens}
+                }]
+            })
+            .to_string()
+        };
+        std::fs::write(&stats, stats_content(1_000)).unwrap();
+        let scanner = isolated_scanner(dir.path());
+        let scan = || {
+            scanner
+                .scan_cached(Provider::Claude, &roots, false, now)
+                .unwrap()
+        };
+        let first = scan();
+        assert_eq!(first.last_30_days_tokens, Some(1_000));
+        assert_eq!(first.last_30_days_cost_usd, None);
+        std::fs::write(&stats, stats_content(12_000)).unwrap();
+        assert_eq!(scan().last_30_days_tokens, Some(12_000));
+        write_lines(
+            &dir.path().join("projects/p/session.jsonl"),
+            &[cached_claude_line("m1", 2_000, now)],
+        );
+        let from_logs = scan();
+        assert_eq!(from_logs.last_30_days_tokens, Some(2_000));
+        assert_cost(from_logs.last_30_days_cost_usd, 0.006);
     }
 }

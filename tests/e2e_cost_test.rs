@@ -838,3 +838,44 @@ fn codex_missing_local_usage_is_reported_without_fake_zero_tokens() {
             .is_some_and(|message| message.contains("no Codex usage data found"))
     }));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cost_reuses_cache_and_honors_refresh_across_cli_invocations() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let project = temp.path().join("projects/p");
+    fs::create_dir_all(&project).unwrap();
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let transcript = serde_json::json!({
+        "type": "assistant", "sessionId": "s1", "requestId": "r1",
+        "timestamp": timestamp,
+        "message": {"id": "m1", "model": "claude-sonnet-4-6", "usage": {
+            "input_tokens": 1_000, "output_tokens": 200
+        }}
+    });
+    fs::write(project.join("session.jsonl"), transcript.to_string()).unwrap();
+    let scan = |refresh| {
+        let mut command = caut_cmd();
+        command
+            .args(["cost", "--provider", "claude", "--json"])
+            .env("CLAUDE_CONFIG_DIR", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("caut-config"))
+            .env("XDG_CACHE_HOME", temp.path().join("caut-cache"))
+            .env("XDG_DATA_HOME", temp.path().join("caut-data"));
+        if refresh {
+            command.arg("--refresh");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(json["errors"].as_array().unwrap().is_empty());
+        json["data"][0].clone()
+    };
+    let first = scan(false);
+    let cached = scan(false);
+    assert_eq!(cached, first, "unchanged inputs should reuse the scan");
+    let refreshed = scan(true);
+    assert_ne!(refreshed["updatedAt"], first["updatedAt"]);
+    assert_eq!(refreshed["last30DaysTokens"], 1_200);
+    assert_json_cost(&refreshed["last30DaysCostUsd"], 0.006);
+}
