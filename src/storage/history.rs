@@ -635,13 +635,16 @@ impl HistoryStore {
         if current_size > policy.max_size_bytes {
             result.size_limit_triggered = true;
             if !dry_run {
-                self.enforce_size_limit(policy.max_size_bytes)?;
+                let (detailed_deleted, aggregates_deleted) =
+                    self.enforce_size_limit(policy.max_size_bytes)?;
+                result.detailed_deleted += detailed_deleted;
+                result.aggregates_deleted += aggregates_deleted;
             }
         }
 
         // Phase 4: Vacuum if significant data removed
         let significant_change = result.detailed_deleted > 100 || result.aggregates_deleted > 10;
-        if !dry_run && significant_change {
+        if !dry_run && (significant_change || result.size_limit_triggered) {
             self.conn
                 .execute_batch("VACUUM")
                 .map_err(|e| CautError::Other(anyhow::anyhow!("vacuum failed: {e}")))?;
@@ -741,6 +744,25 @@ impl HistoryStore {
 
         #[allow(clippy::cast_sign_loss)] // page count and page size are non-negative
         Ok((page_count * page_size) as u64)
+    }
+
+    /// Bytes occupied by live pages, excluding pages reusable after deletion.
+    ///
+    /// SQLite normally retains freed pages in the file until VACUUM. Using
+    /// allocated size to decide whether to delete another batch would therefore
+    /// discard all history even after enough space had already been reclaimed.
+    fn get_live_db_size(&self) -> Result<u64> {
+        let bytes: i64 = self
+            .conn
+            .query_row(
+                "SELECT (page_count - freelist_count) * page_size
+                 FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| CautError::Other(anyhow::anyhow!("live database size: {e}")))?;
+        #[allow(clippy::cast_sign_loss)] // SQLite page counts and sizes are non-negative
+        Ok(bytes as u64)
     }
 
     /// Get the last prune timestamp.
@@ -961,10 +983,12 @@ impl HistoryStore {
     }
 
     /// Enforce size limit by deleting oldest data.
-    fn enforce_size_limit(&self, max_bytes: u64) -> Result<()> {
+    fn enforce_size_limit(&self, max_bytes: u64) -> Result<(usize, usize)> {
+        let mut detailed_deleted = 0;
+        let mut aggregates_deleted = 0;
         // Delete oldest snapshots in batches until under limit
         loop {
-            let current_size = self.get_db_size()?;
+            let current_size = self.get_live_db_size()?;
             if current_size <= max_bytes {
                 break;
             }
@@ -974,11 +998,12 @@ impl HistoryStore {
                 .conn
                 .execute(
                     "DELETE FROM usage_snapshots WHERE id IN (\
-                    SELECT id FROM usage_snapshots ORDER BY fetched_at ASC LIMIT 100\
+                    SELECT id FROM usage_snapshots ORDER BY fetched_at ASC, id ASC LIMIT 100\
                 )",
                     [],
                 )
                 .map_err(|e| CautError::Other(anyhow::anyhow!("delete batch: {e}")))?;
+            detailed_deleted += deleted;
 
             if deleted == 0 {
                 // No more snapshots, try aggregates
@@ -986,11 +1011,12 @@ impl HistoryStore {
                     .conn
                     .execute(
                         "DELETE FROM daily_aggregates WHERE id IN (\
-                        SELECT id FROM daily_aggregates ORDER BY date ASC LIMIT 100\
+                        SELECT id FROM daily_aggregates ORDER BY date ASC, id ASC LIMIT 100\
                     )",
                         [],
                     )
                     .map_err(|e| CautError::Other(anyhow::anyhow!("delete agg batch: {e}")))?;
+                aggregates_deleted += agg_deleted;
 
                 if agg_deleted == 0 {
                     break; // Nothing left to delete
@@ -998,11 +1024,7 @@ impl HistoryStore {
             }
         }
 
-        self.conn
-            .execute_batch("VACUUM")
-            .map_err(|e| CautError::Other(anyhow::anyhow!("vacuum after size limit: {e}")))?;
-
-        Ok(())
+        Ok((detailed_deleted, aggregates_deleted))
     }
 }
 
@@ -1424,6 +1446,110 @@ mod tests {
             .expect("query aggregate");
 
         assert!((agg_row - 50.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn size_limit_stops_after_reclaiming_enough_pages() {
+        let store = open_temp_store();
+        let now = Utc::now();
+        for minute in 0..300 {
+            store
+                .record_snapshot(
+                    &make_snapshot(now - Duration::minutes(minute), 50.0),
+                    &Provider::Codex,
+                )
+                .expect("insert snapshot");
+        }
+        // Large rows ensure one batch frees enough whole pages to meet the
+        // cap. SQLite still keeps those pages allocated until VACUUM.
+        store
+            .conn
+            .execute(
+                "UPDATE usage_snapshots SET source = ?1",
+                ["x".repeat(16_384)],
+            )
+            .expect("expand snapshots");
+        let initial_size = store.get_db_size().expect("initial size");
+        let max_size = initial_size * 3 / 4;
+        let policy = RetentionPolicy::default().with_max_size(max_size);
+
+        let result = store.prune(&policy, false).expect("prune by size");
+
+        assert!(result.size_limit_triggered);
+        assert_eq!(result.detailed_deleted, 100);
+        assert_eq!(result.aggregates_deleted, 0);
+        assert_eq!(store.count_rows("usage_snapshots").expect("rows"), 200);
+        let remaining = store
+            .get_snapshots(&Provider::Codex, now - Duration::days(1), now)
+            .expect("remaining snapshots");
+        assert_eq!(remaining.len(), 200);
+        assert_eq!(remaining[0].fetched_at, now);
+        assert_eq!(remaining[199].fetched_at, now - Duration::minutes(199));
+        assert!(store.get_db_size().expect("compacted size") <= max_size);
+        assert!(result.bytes_freed > 0);
+        let recorded_deleted: i64 = store
+            .conn
+            .query_row("SELECT detailed_deleted FROM prune_history", [], |row| {
+                row.get(0)
+            })
+            .expect("prune audit count");
+        assert_eq!(recorded_deleted, 100);
+    }
+
+    #[test]
+    fn size_limit_reuses_existing_free_pages_without_deleting_history() {
+        let store = open_temp_store();
+        store
+            .record_snapshot(&make_snapshot(Utc::now(), 50.0), &Provider::Codex)
+            .expect("insert snapshot");
+        store
+            .conn
+            .execute(
+                "UPDATE usage_snapshots SET source = ?1",
+                ["x".repeat(65_536)],
+            )
+            .expect("expand snapshot");
+        store
+            .conn
+            .execute("UPDATE usage_snapshots SET source = 'test'", [])
+            .expect("release overflow pages");
+        let max_size = store.get_live_db_size().expect("live pages") + 4096;
+        assert!(store.get_db_size().expect("allocated size") > max_size);
+
+        let result = store
+            .prune(&RetentionPolicy::default().with_max_size(max_size), false)
+            .expect("prune free pages");
+
+        assert!(result.size_limit_triggered);
+        assert_eq!(result.detailed_deleted, 0);
+        assert_eq!(store.count_rows("usage_snapshots").expect("rows"), 1);
+        assert!(store.get_db_size().expect("compacted size") <= max_size);
+    }
+
+    #[test]
+    fn size_limit_reports_aggregate_deletions() {
+        let store = open_temp_store();
+        let now = Utc::now().date_naive();
+        for day in 0..300 {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO daily_aggregates (provider, date, sample_count, account_email)
+                     VALUES ('codex', ?1, 1, ?2)",
+                    params![(now - Duration::days(day)).to_string(), "x".repeat(16_384)],
+                )
+                .expect("insert aggregate");
+        }
+        let max_size = store.get_db_size().expect("initial size") * 3 / 4;
+
+        let result = store
+            .prune(&RetentionPolicy::default().with_max_size(max_size), false)
+            .expect("prune aggregates by size");
+
+        assert_eq!(result.detailed_deleted, 0);
+        assert_eq!(result.aggregates_deleted, 100);
+        assert_eq!(store.count_rows("daily_aggregates").expect("rows"), 200);
+        assert!(store.get_db_size().expect("compacted size") <= max_size);
     }
 
     #[test]
