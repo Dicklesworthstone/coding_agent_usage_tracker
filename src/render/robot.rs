@@ -55,6 +55,11 @@ pub fn render_usage_md(results: &[ProviderPayload]) -> Result<String> {
     for payload in results {
         let _ = writeln!(output, "## {} ({})", payload.provider, payload.source);
 
+        if let Some(cache) = &payload.cache {
+            let _ = writeln!(output, "- cache: {} ({})", cache.label(), cache.reason);
+            let _ = writeln!(output, "- observed_at: {}", payload.usage.updated_at);
+        }
+
         if let Some(primary) = &payload.usage.primary {
             let _ = writeln!(
                 output,

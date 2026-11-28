@@ -277,42 +277,14 @@ async fn check_codex_auth() -> CheckStatus {
 
 /// Check Gemini authentication.
 async fn check_gemini_auth() -> CheckStatus {
-    let Some(home) = dirs::home_dir() else {
-        return CheckStatus::Fail {
-            reason: "Cannot determine home directory".to_string(),
-            suggestion: None,
-        };
-    };
-
-    // Check for Gemini-specific credentials
-    let gemini_creds = home.join(".config").join("gemini").join("credentials.json");
-
-    // Also check for gcloud application default credentials
-    let gcloud_creds = home
-        .join(".config")
-        .join("gcloud")
-        .join("application_default_credentials.json");
-
-    if gemini_creds.exists() {
-        CheckStatus::Pass {
-            details: Some("Gemini credentials found".to_string()),
-        }
-    } else if gcloud_creds.exists() {
-        CheckStatus::Pass {
-            details: Some("Using gcloud application default credentials".to_string()),
-        }
-    } else {
-        // Check for GOOGLE_APPLICATION_CREDENTIALS env var
-        if std::env::var("GOOGLE_APPLICATION_CREDENTIALS").is_ok() {
-            CheckStatus::Pass {
-                details: Some("Using GOOGLE_APPLICATION_CREDENTIALS".to_string()),
-            }
-        } else {
-            CheckStatus::Fail {
-                reason: "No credentials found".to_string(),
-                suggestion: Some(Provider::Gemini.auth_suggestion().to_string()),
-            }
-        }
+    match crate::providers::gemini::auth_summary() {
+        Ok(summary) => CheckStatus::Pass {
+            details: Some(summary.to_string()),
+        },
+        Err(error) => CheckStatus::Fail {
+            reason: error.to_string(),
+            suggestion: Some(Provider::Gemini.auth_suggestion().to_string()),
+        },
     }
 }
 

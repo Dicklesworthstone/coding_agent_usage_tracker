@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::core::models::ProviderPayload;
+use crate::core::models::{ProviderPayload, UsageCacheInfo};
 use crate::error::Result;
 use crate::storage::paths::AppPaths;
 
@@ -145,6 +145,9 @@ impl CacheMetrics {
 /// Global cache metrics for monitoring.
 pub static CACHE_METRICS: CacheMetrics = CacheMetrics::new();
 
+/// Distinguishes simultaneous cache writers in one process.
+static WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 /// Check if a cache file is fresh (exists and not expired).
 #[must_use]
 pub fn is_fresh(path: &Path, max_age: Duration) -> bool {
@@ -253,18 +256,30 @@ pub fn write<T: Serialize>(path: &Path, data: &T) -> Result<()> {
 fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     // Create temp file in same directory (required for atomic rename)
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let temp_path = parent.join(format!(
-        ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
-        std::process::id()
-    ));
+    let (temp_path, mut file) = loop {
+        let sequence = WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{}.tmp.{}.{sequence}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
 
     // Write to temp file
     {
-        let mut file = std::fs::File::create(&temp_path)?;
         file.write_all(content)?;
         file.sync_all()?; // Ensure data is flushed to disk
     }
+    drop(file);
 
     // Atomic rename to final path
     std::fs::rename(&temp_path, path)?;
@@ -499,6 +514,60 @@ impl OfflineCache {
         let entry = self.get(provider)?;
         let staleness = entry.staleness(&self.config);
         Some((entry, staleness))
+    }
+
+    /// Restore only the observation belonging to this credential/source scope.
+    /// Legacy provider-only files are deliberately not used: they may belong to
+    /// a different account. `scope` is a SHA-256 fingerprint, never a raw secret.
+    #[must_use]
+    pub fn get_scoped(
+        &self,
+        provider: &str,
+        scope: &str,
+        reason: &str,
+        fetch_error: Option<String>,
+    ) -> Option<ProviderPayload> {
+        let entry = self.get(&format!("{provider}-{scope}"))?;
+        if entry.payload.provider != provider || entry.payload.cache.is_some() {
+            return None;
+        }
+        // A future timestamp indicates a bad cache or a clock change. Do not
+        // label an observation from the future as fresh.
+        if entry.cached_at > Utc::now() {
+            return None;
+        }
+        let age_seconds = entry.age().as_secs();
+        let mut payload = entry.payload;
+        payload.cache = Some(UsageCacheInfo {
+            cached_at: entry.cached_at,
+            age_seconds,
+            stale: age_seconds > entry.ttl_seconds,
+            reason: reason.to_string(),
+            fetch_error,
+        });
+        Some(payload)
+    }
+
+    /// Save a live observation with an account- and source-specific key.
+    /// Cached observations never refresh their own age.
+    ///
+    /// # Errors
+    /// Returns an error if writing the cache fails.
+    pub fn set_scoped(&self, scope: &str, payload: &ProviderPayload) -> Result<()> {
+        if payload.cache.is_some() {
+            return Ok(());
+        }
+        let source = match payload.source.as_str() {
+            "cli" | "local" => CacheSource::CliOutput,
+            _ => CacheSource::NetworkFetch,
+        };
+        let entry = OfflineCacheEntry {
+            payload: payload.clone(),
+            cached_at: Utc::now(),
+            ttl_seconds: self.config.ttl_for(&payload.provider).as_secs(),
+            source,
+        };
+        self.write_entry(&format!("{}-{scope}", payload.provider), &entry)
     }
 
     /// Write a provider payload to cache with default TTL and source.
@@ -890,5 +959,113 @@ mod tests {
 
         cache.clear_all().unwrap();
         assert_eq!(cache.list_cached(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn scoped_observations_preserve_age_and_isolate_accounts() {
+        let tmp = TempDir::new().unwrap();
+        let cache = OfflineCache::with_dir(tmp.path().to_path_buf(), OfflineCacheConfig::default());
+        let payload = make_test_provider_payload("codex", "oauth");
+        let observed_at = payload.usage.updated_at;
+        let entry = OfflineCacheEntry {
+            payload,
+            cached_at: Utc::now() - ChronoDuration::hours(2),
+            ttl_seconds: 60,
+            source: CacheSource::NetworkFetch,
+        };
+        cache.write_entry("codex-account-a", &entry).unwrap();
+        assert!(
+            cache
+                .get_scoped("codex", "account-b", "offline", None)
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_scoped("claude", "account-a", "offline", None)
+                .is_none()
+        );
+        let saved = cache
+            .get_scoped(
+                "codex",
+                "account-a",
+                "fallback",
+                Some("connection refused".into()),
+            )
+            .unwrap();
+        assert_eq!(saved.usage.updated_at, observed_at);
+        assert_eq!(saved.source, "oauth");
+        let metadata = saved.cache.as_ref().unwrap();
+        assert!(metadata.stale);
+        assert!(metadata.age_seconds >= 7200);
+        assert_eq!(metadata.fetch_error.as_deref(), Some("connection refused"));
+        // Feeding a fallback through a writer cannot renew the observation.
+        cache.set_scoped("account-a", &saved).unwrap();
+        assert_eq!(
+            cache.get("codex-account-a").unwrap().cached_at,
+            entry.cached_at
+        );
+    }
+
+    #[test]
+    fn scoped_cache_ignores_legacy_corruption_and_future_entries() {
+        let tmp = TempDir::new().unwrap();
+        let cache = OfflineCache::with_dir(tmp.path().to_path_buf(), OfflineCacheConfig::default());
+        let payload = make_test_provider_payload("codex", "cli");
+        cache.set("codex", &payload).unwrap();
+        assert!(
+            cache
+                .get_scoped("codex", "new-scope", "offline", None)
+                .is_none()
+        );
+        std::fs::write(cache.cache_path("codex-corrupt"), "{partial").unwrap();
+        assert!(
+            cache
+                .get_scoped("codex", "corrupt", "offline", None)
+                .is_none()
+        );
+        let future = OfflineCacheEntry {
+            payload,
+            cached_at: Utc::now() + ChronoDuration::hours(1),
+            ttl_seconds: 60,
+            source: CacheSource::CliOutput,
+        };
+        cache.write_entry("codex-future", &future).unwrap();
+        assert!(
+            cache
+                .get_scoped("codex", "future", "offline", None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn concurrent_atomic_writers_do_not_share_temporary_files() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("shared.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    for iteration in 0..20 {
+                        write(
+                            &path,
+                            &TestData {
+                                value: format!("writer-{writer}"),
+                                count: iteration,
+                            },
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let stored: TestData = read_fast(&path).unwrap();
+        assert_eq!(stored.count, 19);
+        assert!(stored.value.starts_with("writer-"));
     }
 }

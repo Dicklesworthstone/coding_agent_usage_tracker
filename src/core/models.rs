@@ -433,6 +433,35 @@ pub struct StatusPayload {
 // Provider Payload (JSON output)
 // =============================================================================
 
+/// Provenance for a saved observation returned without a successful live fetch.
+/// The original usage timestamp and source remain unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageCacheInfo {
+    pub cached_at: DateTime<Utc>,
+    pub age_seconds: u64,
+    pub stale: bool,
+    /// `offline` for an explicit offline query, `fallback` after a fetch failure.
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_error: Option<String>,
+}
+
+impl UsageCacheInfo {
+    /// A concise freshness label shared by human, Markdown and TUI output.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let age = match self.age_seconds {
+            0..=59 => format!("{}s ago", self.age_seconds),
+            60..=3599 => format!("{}m ago", self.age_seconds / 60),
+            3600..=86399 => format!("{}h ago", self.age_seconds / 3600),
+            _ => format!("{}d ago", self.age_seconds / 86400),
+        };
+        let state = if self.stale { "stale" } else { "cached" };
+        format!("{state}: {age}")
+    }
+}
+
 /// Complete provider payload for JSON output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -446,6 +475,10 @@ pub struct ProviderPayload {
     pub version: Option<String>,
 
     pub source: String,
+
+    /// Present only when this is a cached observation, never a fresh sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<UsageCacheInfo>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusPayload>,

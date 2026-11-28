@@ -11,10 +11,11 @@ use crate::core::provider::{Provider, ProviderSelection};
 use crate::core::status::StatusFetcher;
 use crate::error::{CautError, Result};
 use crate::render::{human, robot};
-use crate::storage::config::{Config, ENV_CONFIG, ENV_PROVIDERS, ENV_TIMEOUT};
+use crate::storage::cache::OfflineCache;
+use crate::storage::config::{Config, ENV_PROVIDERS, ENV_TIMEOUT};
 use crate::storage::token_accounts::{AccountSelection, TokenAccountStore};
-use crate::storage::{AppPaths, HistoryStore, RetentionPolicy, SnapshotTrigger};
-use std::path::Path;
+use crate::storage::{AppPaths, HistoryStore, SnapshotTrigger};
+use sha2::{Digest, Sha256};
 use tokio::time::Duration;
 
 /// The general timeout `Config::default()` writes; a config file that keeps
@@ -26,12 +27,7 @@ const DEFAULT_CONFIG_TIMEOUT_SECS: u64 = 30;
 /// # Errors
 /// Returns an error if the file exists but is invalid.
 fn load_config() -> Result<Config> {
-    let config = match std::env::var(ENV_CONFIG) {
-        Ok(path) if !path.trim().is_empty() => Config::load_from(Path::new(path.trim()))?,
-        _ => Config::load()?,
-    };
-    config.validate()?;
-    Ok(config)
+    Config::load_for_invocation()
 }
 
 /// Which providers to fetch.
@@ -195,14 +191,6 @@ pub async fn execute(
     // Validate arguments
     args.validate()?;
 
-    // Prune history on startup
-    let paths = AppPaths::new();
-    if let Ok(store) = HistoryStore::open(&paths.history_db_file())
-        && let Err(e) = store.maybe_prune(&RetentionPolicy::default())
-    {
-        tracing::warn!("Failed to prune history: {}", e);
-    }
-
     // TUI mode implies watch mode
     if args.tui {
         let interval = args.interval;
@@ -265,15 +253,103 @@ async fn fetch_usage_context(
     use_active_account: bool,
 ) -> Result<UsageResults> {
     let config = load_config()?;
+    let source_mode = args.effective_source();
+    let requests = prepare_usage_requests(args, &config, source_mode, use_active_account)?;
+    let cache = OfflineCache::new();
+    let cache_scopes: Vec<_> = requests
+        .iter()
+        .map(|request| cache_scope(request, source_mode))
+        .collect();
+    if args.offline {
+        // Offline reads must not create history samples or renew prompt TTLs.
+        return Ok(cached_usage_results(&cache, &requests, &cache_scopes));
+    }
+
+    // Fetch usage data from providers (CLI --timeout beats configured ones)
+    let timeout_override = args.effective_timeout_override().map(Duration::from_secs);
+    let outcomes = fetch_requests(&requests, source_mode, timeout_override).await;
+    let status_fetcher = (args.status || config.general.include_status).then(StatusFetcher::new);
+    let history = maintained_usage_history(&config)?;
+    let auth_checker = AuthHealthAggregator::new();
+    let mut payloads = Vec::new();
+    let mut errors = Vec::new();
+
+    for ((request, outcome), scope) in requests.iter().zip(outcomes).zip(&cache_scopes) {
+        let duration_ms = outcome
+            .attempts
+            .iter()
+            .try_fold(0_u64, |total, attempt| {
+                total.checked_add(attempt.duration_ms)
+            })
+            .and_then(|total| i64::try_from(total).ok());
+        match outcome.result {
+            Ok(snapshot) => {
+                let payload = build_payload(
+                    request,
+                    snapshot,
+                    outcome.source_label,
+                    outcome.credits,
+                    status_fetcher.as_ref(),
+                    &auth_checker,
+                )
+                .await;
+                // A login changed while fetching: keep the result but do not
+                // associate it with a possibly different set of credentials.
+                if let Some(scope) = scope.as_deref()
+                    && cache_scope(request, source_mode).as_deref() == Some(scope)
+                    && let Err(error) = cache.set_scoped(scope, &payload)
+                {
+                    tracing::warn!("Failed to save offline observation: {error}");
+                }
+                if let Some(store) = &history
+                    && let Err(e) = store.record_fetch(
+                        &payload,
+                        trigger,
+                        request.ctx.account_id.as_deref(),
+                        duration_ms,
+                    )
+                {
+                    tracing::warn!("Failed to record snapshot: {}", e);
+                }
+                payloads.push(payload);
+            }
+            Err(e) => {
+                // Preserve the original failure even when a saved observation
+                // is available, so automation can distinguish degraded data.
+                if permits_cache_fallback(&e)
+                    && let Some(scope) = scope.as_deref()
+                    && cache_scope(request, source_mode).as_deref() == Some(scope)
+                    && let Some(payload) = cache.get_scoped(
+                        request.provider.cli_name(),
+                        scope,
+                        "fallback",
+                        Some(e.to_string()),
+                    )
+                {
+                    payloads.push(payload);
+                }
+                let name = request_name(request);
+                errors.push(format!("{name}: {e}"));
+            }
+        }
+    }
+
+    refresh_prompt_cache(&payloads);
+    Ok(UsageResults { payloads, errors })
+}
+
+fn prepare_usage_requests(
+    args: &UsageArgs,
+    config: &Config,
+    source_mode: SourceMode,
+    use_active_account: bool,
+) -> Result<Vec<FetchRequest>> {
     let providers = resolve_providers(
         args.provider.as_deref(),
         std::env::var(ENV_PROVIDERS).ok().as_deref(),
-        &config,
+        config,
     )?;
-    let source_mode = args.effective_source();
-
     tracing::debug!(?providers, ?source_mode, "Starting usage fetch");
-
     let account_selection = AccountSelection {
         label: args.account.clone(),
         index: args.account_index.map(|i| i.saturating_sub(1)),
@@ -299,72 +375,155 @@ async fn fetch_usage_context(
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|secs| *secs > 0);
     for request in &mut requests {
-        request.timeout = configured_timeout(request.provider, &config, env_timeout);
+        request.timeout = configured_timeout(request.provider, config, env_timeout);
+        request.ctx.api_base = config
+            .providers
+            .settings
+            .get(request.provider.cli_name())
+            .and_then(|settings| settings.api_base.clone());
     }
+    Ok(requests)
+}
 
-    // Fetch usage data from providers (CLI --timeout beats configured ones)
-    let timeout_override = args.effective_timeout_override().map(Duration::from_secs);
-    let outcomes = fetch_requests(&requests, source_mode, timeout_override).await;
-
-    // Optionally fetch status
-    let status_fetcher = if args.status || config.general.include_status {
-        Some(StatusFetcher::new())
-    } else {
-        None
-    };
-
-    // Build payloads
+fn cached_usage_results(
+    cache: &OfflineCache,
+    requests: &[FetchRequest],
+    scopes: &[Option<String>],
+) -> UsageResults {
     let mut payloads = Vec::new();
     let mut errors = Vec::new();
+    for (request, scope) in requests.iter().zip(scopes) {
+        let payload = scope.as_deref().and_then(|scope| {
+            cache.get_scoped(request.provider.cli_name(), scope, "offline", None)
+        });
+        if let Some(payload) = payload {
+            payloads.push(payload);
+        } else {
+            errors.push(format!(
+                "{}: no cached observation for these credentials and source",
+                request_name(request)
+            ));
+        }
+    }
+    UsageResults { payloads, errors }
+}
 
+fn maintained_usage_history(config: &Config) -> Result<Option<HistoryStore>> {
     let history = HistoryStore::open(&AppPaths::new().history_db_file())
         .map_err(|e| tracing::warn!("History unavailable: {}", e))
         .ok();
-    let auth_checker = AuthHealthAggregator::new();
+    // The same configured policy governs CLI, watch/TUI, MCP and the daemon.
+    // Offline reads do not mutate history. Maintenance is limited to once/day
+    // by the store, and the default policy preserves all observations.
+    let retention = config.storage.retention_policy()?;
+    if let Some(store) = &history
+        && let Err(error) = store.maybe_prune(&retention)
+    {
+        tracing::warn!("Failed to maintain history: {error}");
+    }
+    Ok(history)
+}
 
-    for (request, outcome) in requests.iter().zip(outcomes) {
-        let duration_ms = outcome
-            .attempts
-            .iter()
-            .try_fold(0_u64, |total, attempt| {
-                total.checked_add(attempt.duration_ms)
-            })
-            .and_then(|total| i64::try_from(total).ok());
-        match outcome.result {
-            Ok(snapshot) => {
-                let payload = build_payload(
-                    request,
-                    snapshot,
-                    outcome.source_label,
-                    outcome.credits,
-                    status_fetcher.as_ref(),
-                    &auth_checker,
-                )
-                .await;
-                if let Some(store) = &history
-                    && let Err(e) = store.record_fetch(
-                        &payload,
-                        trigger,
-                        request.ctx.account_id.as_deref(),
-                        duration_ms,
-                    )
-                {
-                    tracing::warn!("Failed to record snapshot: {}", e);
-                }
-                payloads.push(payload);
+fn request_name(request: &FetchRequest) -> String {
+    request.ctx.account_label.as_ref().map_or_else(
+        || request.provider.cli_name().to_string(),
+        |label| format!("{} [{label}]", request.provider.cli_name()),
+    )
+}
+
+/// Only transient transport/service failures can use stale fallback. Invalid
+/// credentials, unsupported sources and malformed provider data remain errors.
+fn permits_cache_fallback(error: &CautError) -> bool {
+    error.is_retryable()
+        || matches!(
+            error,
+            CautError::ProviderApiError {
+                status_code: Some(500..=599),
+                ..
             }
-            Err(e) => {
-                let name = request.ctx.account_label.as_ref().map_or_else(
-                    || outcome.provider.cli_name().to_string(),
-                    |label| format!("{} [{label}]", outcome.provider.cli_name()),
-                );
-                errors.push(format!("{name}: {e}"));
+        )
+}
+
+/// Fingerprint the exact account credentials and fetch scope, without writing
+/// secrets to disk. Unknown local credential mechanisms bypass the cache rather
+/// than reusing another login's provider-wide observation.
+fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
+    let mut material = Vec::new();
+    if let Some(token) = request.ctx.account_token() {
+        material.push(("selected-token".to_string(), token.to_string()));
+    } else {
+        match request.provider {
+            Provider::Claude => {
+                if let Some((_, content)) = crate::providers::claude::read_credentials_payload() {
+                    material.push(("credentials".to_string(), content));
+                }
+                if let Ok(entry) = keyring::Entry::new("caut", "claude-oauth-token")
+                    && let Ok(token) = entry.get_password()
+                    && !token.is_empty()
+                {
+                    material.push(("keyring".to_string(), token));
+                }
+                for name in ["CLAUDE_SESSION_KEY", "CLAUDE_COOKIE"] {
+                    if let Some(value) = crate::providers::common::env_secret(&[name]) {
+                        material.push((name.to_string(), value));
+                    }
+                }
+            }
+            Provider::Codex => {
+                if let Some(path) = request.provider.resolved_credentials_path()
+                    && let Ok(content) = std::fs::read_to_string(&path)
+                {
+                    material.push((path.to_string_lossy().into_owned(), content));
+                }
+                for name in ["CODEX_COOKIE", "CHATGPT_COOKIE"] {
+                    if let Some(value) = crate::providers::common::env_secret(&[name]) {
+                        material.push((name.to_string(), value));
+                    }
+                }
+            }
+            Provider::Gemini => {
+                material.push((
+                    "credentials".to_string(),
+                    crate::providers::gemini::credential_fingerprint(&request.ctx)?,
+                ));
+            }
+            _ => return None,
+        }
+    }
+    if material.is_empty() {
+        return None;
+    }
+    if request.provider == Provider::Gemini {
+        for name in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"] {
+            if let Some(value) = crate::providers::common::env_secret(&[name]) {
+                material.push((name.to_string(), value));
             }
         }
     }
+    if request.provider == Provider::Codex {
+        material.push((
+            "endpoint".to_string(),
+            crate::providers::codex::usage_endpoint(&request.ctx),
+        ));
+    }
+    Some(scope_fingerprint(request, mode, &material))
+}
 
-    refresh_prompt_cache(&payloads);
-    Ok(UsageResults { payloads, errors })
+fn scope_fingerprint(
+    request: &FetchRequest,
+    mode: SourceMode,
+    material: &[(String, String)],
+) -> String {
+    // JSON supplies unambiguous framing for variable-length components.
+    let scope = serde_json::json!([
+        request.provider.cli_name(),
+        format!("{mode:?}"),
+        request.ctx.api_base,
+        request.ctx.account_id,
+        request.ctx.account_label,
+        material,
+    ]);
+    hex::encode(Sha256::digest(scope.to_string().as_bytes()))
 }
 
 /// Construct the result once for rendering, history, the daemon and MCP.
@@ -401,6 +560,7 @@ async fn build_payload(
         }),
         version: None,
         source,
+        cache: None,
         status,
         usage: snapshot,
         credits,
@@ -417,6 +577,7 @@ fn refresh_prompt_cache(payloads: &[ProviderPayload]) {
     }
     let prompt_data: Vec<ProviderPromptData> = payloads
         .iter()
+        .filter(|payload| payload.cache.is_none())
         .map(|p| ProviderPromptData {
             provider: p.provider.clone(),
             primary_pct: p.usage.primary.as_ref().map(|w| w.used_percent),
@@ -425,6 +586,9 @@ fn refresh_prompt_cache(payloads: &[ProviderPayload]) {
             cost_today_usd: None,
         })
         .collect();
+    if prompt_data.is_empty() {
+        return;
+    }
     if let Err(e) = update_prompt_cache(&prompt_data) {
         tracing::warn!("Failed to update prompt cache: {}", e);
     }
@@ -519,7 +683,7 @@ mod tests {
     #[test]
     fn providers_without_token_accounts_do_not_load_the_store() {
         let requests = build_requests(
-            &[Provider::JetBrainsAI, Provider::Gemini],
+            &[Provider::JetBrainsAI, Provider::VertexAI],
             &AccountSelection::default(),
             || panic!("local providers do not need the token store"),
         )
@@ -682,5 +846,53 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn cache_scope_separates_accounts_tokens_sources_and_endpoints() {
+        let mut request = FetchRequest::new(Provider::Codex);
+        request.ctx =
+            FetchContext::with_account("work", "private-token").with_account_id("stable-id");
+        let initial = cache_scope(&request, SourceMode::Auto).unwrap();
+        assert_eq!(initial.len(), 64);
+        assert!(!initial.contains("private-token"));
+        assert_eq!(cache_scope(&request, SourceMode::Auto).unwrap(), initial);
+        assert_ne!(cache_scope(&request, SourceMode::OAuth).unwrap(), initial);
+        request.ctx.api_base = Some("http://localhost:1234".to_string());
+        assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), initial);
+        request.ctx.api_base = None;
+        request.ctx.account_id = Some("different-account".to_string());
+        assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), initial);
+        request.ctx.account_id = Some("stable-id".to_string());
+        request.ctx.account_token = Some("rotated-token".to_string());
+        assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), initial);
+    }
+
+    #[test]
+    fn offline_fallback_does_not_hide_auth_or_contract_errors() {
+        assert!(permits_cache_fallback(&CautError::Network(
+            "offline".into()
+        )));
+        assert!(permits_cache_fallback(&CautError::Timeout(1)));
+        assert!(permits_cache_fallback(&CautError::ProviderApiError {
+            provider: "codex".into(),
+            status_code: Some(503),
+            message: "unavailable".into(),
+        }));
+        assert!(!permits_cache_fallback(&CautError::AuthInvalid {
+            provider: "codex".into(),
+            reason: "rejected".into(),
+        }));
+        assert!(!permits_cache_fallback(&CautError::ParseResponse(
+            "invalid quota".into()
+        )));
+        assert!(!permits_cache_fallback(&CautError::NoAvailableStrategy(
+            "codex".into()
+        )));
+        assert!(!permits_cache_fallback(&CautError::ProviderApiError {
+            provider: "codex".into(),
+            status_code: Some(400),
+            message: "bad request".into(),
+        }));
     }
 }

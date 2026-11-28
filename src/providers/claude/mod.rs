@@ -90,7 +90,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
                         .to_string(),
                 )
             })?;
-            fetch_oauth(&token).await
+            fetch_oauth(&token, ctx.api_base.as_deref()).await
         }
         "claude-web" => {
             let session_key = session_key_for(ctx).ok_or_else(|| {
@@ -644,36 +644,18 @@ struct ClaudeUsageWindow {
 /// # Errors
 /// Returns an error if the HTTP client cannot be built, the request times out,
 /// the server returns a non-success status, or the response cannot be parsed.
-pub async fn fetch_oauth(token: &str) -> Result<UsageSnapshot> {
+pub async fn fetch_oauth(token: &str, api_base: Option<&str>) -> Result<UsageSnapshot> {
     let client = build_client(DEFAULT_TIMEOUT)?;
 
-    let url = format!("{API_BASE}/api/oauth/usage");
-
-    let response = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                CautError::Timeout(DEFAULT_TIMEOUT.as_secs())
-            } else {
-                CautError::Network(e.to_string())
-            }
-        })?;
-
-    if !response.status().is_success() {
-        return Err(CautError::FetchFailed {
-            provider: "claude".to_string(),
-            reason: format!("HTTP {}", response.status()),
-        });
-    }
-
-    let data: ClaudeOauthUsageResponse = response
-        .json()
-        .await
-        .map_err(|e| CautError::ParseResponse(e.to_string()))?;
+    let base = api_base.unwrap_or(API_BASE).trim_end_matches('/');
+    let data: ClaudeOauthUsageResponse = common::send_json(
+        Provider::Claude,
+        client
+            .get(format!("{base}/api/oauth/usage"))
+            .bearer_auth(token)
+            .header("anthropic-beta", "oauth-2025-04-20"),
+    )
+    .await?;
 
     Ok(parse_oauth_usage_response(&data))
 }
@@ -1855,5 +1837,39 @@ Plan: Pro
 
         let expected = directories::BaseDirs::new().map(|d| d.home_dir().join(".claude"));
         assert_eq!(get_claude_dir(), expected);
+    }
+
+    #[tokio::test]
+    async fn oauth_fetch_honors_endpoint_and_classifies_outages_for_offline_fallback() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oauth/usage"))
+            .and(header("authorization", "Bearer sk-ant-oat-test"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let error = fetch_oauth("sk-ant-oat-test", Some(&server.uri()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CautError::ProviderApiError {
+                status_code: Some(503),
+                ..
+            }
+        ));
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let error = fetch_oauth("sk-ant-oat-test", Some(&server.uri()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CautError::AuthInvalid { .. }));
     }
 }

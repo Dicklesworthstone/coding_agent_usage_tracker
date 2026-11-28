@@ -251,11 +251,25 @@ OPTIONS:
     --all-accounts              Query all configured accounts
     --no-credits                Hide credits in human output
     --status                    Fetch provider status
+    --offline                   Read saved usage without contacting providers
     --source <auto|web|cli|oauth>  Data source preference
     --web                       Shorthand for --source web
     --timeout <SECONDS>         Per-provider fetch timeout override
     --web-timeout <SECONDS>     Web fetch timeout (default: 30)
 ```
+
+Successful usage fetches save an observation scoped to the credential, account,
+source and API endpoint. A transient network or service failure can return that
+saved observation with a visible age badge and a `cache` object in JSON. The
+original error and nonzero exit status remain available to automation. Use
+`--offline` to explicitly read saved data without making network requests.
+Cached observations retain their original timestamps and do not create new
+history samples, renew the shell-prompt cache or drive account recommendations.
+
+Gemini usage reads the Google sign-in created by `gemini`, including a relocated
+`GEMINI_CLI_HOME`, and refreshes expired OAuth credentials when a refresh token is
+available. It reports model-specific Code Assist quotas and supports named token
+accounts. Gemini API keys do not expose Code Assist subscription quotas.
 
 ### `caut cost`
 
@@ -276,6 +290,10 @@ OPTIONS:
 caut cost --provider both --json
 caut session --provider codex --list --limit 10 --json
 ```
+
+Unchanged cost logs reuse a persistent scan cache. Appended, replaced, added or
+removed logs, a changed log directory, a new UTC day or a new binary build
+invalidate it. `--refresh` forces a fresh scan.
 
 These are API-price estimates from local records. Actual invoices and subscription
 charges can differ. `caut cost` includes unknown models in token counts but omits
@@ -377,9 +395,9 @@ call. The `caut://providers` resource describes provider metadata.
 
 | Provider | CLI Name | Source Types | Features |
 |----------|----------|--------------|----------|
-| **Codex** | `codex` | web, cli | Session, weekly, credits |
+| **Codex** | `codex` | oauth, web, cli | Session, weekly, credits |
 | **Claude** | `claude` | oauth, web, cli | Chat, weekly, opus tier |
-| **Gemini** | `gemini` | oauth | Session, weekly |
+| **Gemini** | `gemini` | oauth | Pro, Flash, Flash Lite and model-specific quotas |
 | **Cursor** | `cursor` | web | Session limits |
 | **Copilot** | `copilot` | api | Request limits |
 | **z.ai** | `zai` | api | Token limits |
@@ -393,6 +411,10 @@ call. The `caut://providers` resource describes provider metadata.
 | **OpenCode** | `opencode` | web | Cookie auth |
 | **Factory** | `factory` | web | Cookie auth |
 | **Amp** | `amp` | web | Cookie auth |
+
+Working fetchers currently cover Codex, Claude, Gemini, Kiro and JetBrains AI.
+The other entries have registry metadata but their fetch implementations remain
+pending; selecting one reports that no fetch strategy is available.
 
 ---
 
@@ -425,25 +447,37 @@ Priority order: CLI → Web → OAuth → API → Local (configurable via `--sou
 ### Example Config
 
 ```toml
-# Default provider selection
-default_provider = "both"
+[general]
+timeout_seconds = 30
+include_status = false
 
 # Output preferences
 [output]
 format = "human"
 color = true
 
-# Provider toggles
 [providers]
-codex = true
-claude = true
-gemini = false
-cursor = false
+default_providers = ["codex", "claude"]
 
-# Web fetch settings
-[web]
-timeout_seconds = 30
+[providers.gemini]
+enabled = true
+
+[storage]
+retention = "unlimited"
+# retention = 365      # Alternatively, expire history older than one year
+# max_size_mb = 512    # Optional database size cap
+
+[storage.compaction]
+enabled = false
+raw_retention_days = 90
 ```
+
+History is retained indefinitely by default. `caut history stats` reports the
+effective policy, and `caut history prune --dry-run` previews cleanup. The same
+policy is applied to CLI, watch, dashboard, daemon and MCP collection. Compaction
+is opt-in and operates on complete UTC days; the current daily-summary schema
+cannot safely combine multiple accounts or late samples, so those cases preserve
+the raw records and report an error instead of discarding them.
 
 ### Token Accounts
 

@@ -156,15 +156,15 @@ pub struct HistoryPruneArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Days to keep detailed snapshots (default: 30)
+    /// Compact detailed snapshots older than this many days (overrides config)
     #[arg(long, value_name = "DAYS")]
     pub keep_days: Option<i64>,
 
-    /// Days to keep daily aggregates (default: 365)
+    /// Days to keep daily aggregates (default: unlimited)
     #[arg(long, value_name = "DAYS")]
     pub keep_aggregates: Option<i64>,
 
-    /// Maximum database size in MB (default: 100)
+    /// Maximum database size in MB (default: unlimited)
     #[arg(long, value_name = "MB")]
     pub max_size_mb: Option<u64>,
 }
@@ -253,6 +253,10 @@ pub struct UsageArgs {
     /// Fetch provider status
     #[arg(long)]
     pub status: bool,
+
+    /// Read the last saved observation without contacting providers.
+    #[arg(long)]
+    pub offline: bool,
 
     /// Data source (auto, web, cli, oauth, api, local)
     #[arg(long, value_name = "SOURCE")]
@@ -502,6 +506,7 @@ impl ServeArgs {
             all_accounts: false,
             no_credits: false,
             status: true,
+            offline: false,
             source: self.source.clone(),
             web: false,
             timeout: None,
@@ -545,6 +550,7 @@ impl DashboardArgs {
             all_accounts: false,
             no_credits: false,
             status: true, // Always show status in dashboard
+            offline: false,
             source: self.source.clone(),
             web: false,
             timeout: None,
@@ -677,6 +683,7 @@ mod tests {
             all_accounts: true,
             no_credits: false,
             status: false,
+            offline: false,
             source: None,
             web: false,
             timeout: None,

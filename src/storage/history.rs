@@ -5,10 +5,10 @@
 //!
 //! ## Retention Policy
 //!
-//! The history layer supports a tiered retention policy:
-//! - **Detailed retention**: Individual snapshots kept for N days (default 30)
-//! - **Aggregate retention**: Daily summaries kept for N days (default 365)
-//! - **Size limit**: Maximum database size in bytes (default 100MB)
+//! History is retained indefinitely by default. Users may opt into:
+//! - **Detailed retention**: Expiration or compaction after a configured number of days
+//! - **Aggregate retention**: Expiration of daily summaries after a configured age
+//! - **Size limit**: Oldest-first cleanup when a configured database cap is exceeded
 //!
 //! Use `HistoryStore::prune()` or `maybe_prune()` to enforce the policy.
 
@@ -17,27 +17,25 @@ use std::path::Path;
 use std::time::Instant;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
 use crate::core::models::{ProviderPayload, UsageSnapshot};
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
-use crate::storage::history_schema::{
-    DEFAULT_RETENTION_DAYS, cleanup_old_snapshots, run_migrations,
-};
+use crate::storage::history_schema::{cleanup_old_snapshots, run_migrations};
 use crate::storage::multi_account::{
     Account, MultiAccountDb, NewUsageSnapshot, SnapshotTrigger, UsageSnapshotRecord,
 };
 
-/// Default retention for detailed snapshots (days).
-pub const DEFAULT_DETAILED_RETENTION_DAYS: i64 = 30;
+/// Default retention for detailed snapshots: unlimited.
+pub const DEFAULT_DETAILED_RETENTION_DAYS: Option<i64> = None;
 
-/// Default retention for daily aggregates (days).
-pub const DEFAULT_AGGREGATE_RETENTION_DAYS: i64 = 365;
+/// Default retention for daily aggregates: unlimited.
+pub const DEFAULT_AGGREGATE_RETENTION_DAYS: Option<i64> = None;
 
-/// Default maximum database size (100 MB).
-pub const DEFAULT_MAX_SIZE_BYTES: u64 = 100 * 1024 * 1024;
+/// Default maximum database size: unlimited.
+pub const DEFAULT_MAX_SIZE_BYTES: Option<u64> = None;
 
 /// Default minimum interval between prunes (hours).
 pub const DEFAULT_PRUNE_INTERVAL_HOURS: i64 = 24;
@@ -45,12 +43,14 @@ pub const DEFAULT_PRUNE_INTERVAL_HOURS: i64 = 24;
 /// Retention policy configuration.
 #[derive(Debug, Clone)]
 pub struct RetentionPolicy {
-    /// Days to keep detailed snapshots before aggregating.
-    pub detailed_retention_days: i64,
-    /// Days to keep daily aggregates.
-    pub aggregate_retention_days: i64,
-    /// Maximum database size in bytes.
-    pub max_size_bytes: u64,
+    /// Days to keep detailed snapshots, or `None` to retain them indefinitely.
+    pub detailed_retention_days: Option<i64>,
+    /// Days to keep daily aggregates, or `None` to retain them indefinitely.
+    pub aggregate_retention_days: Option<i64>,
+    /// Maximum database size in bytes, or `None` for no size-based deletion.
+    pub max_size_bytes: Option<u64>,
+    /// Aggregate detailed snapshots before deleting them. Disabled by default.
+    pub compaction_enabled: bool,
     /// Minimum hours between automatic prune runs.
     pub prune_interval_hours: i64,
 }
@@ -61,57 +61,78 @@ impl Default for RetentionPolicy {
             detailed_retention_days: DEFAULT_DETAILED_RETENTION_DAYS,
             aggregate_retention_days: DEFAULT_AGGREGATE_RETENTION_DAYS,
             max_size_bytes: DEFAULT_MAX_SIZE_BYTES,
+            compaction_enabled: false,
             prune_interval_hours: DEFAULT_PRUNE_INTERVAL_HOURS,
         }
     }
 }
 
 impl RetentionPolicy {
-    /// Create a policy with custom detailed retention days.
+    /// Opt into compaction after the given number of detailed retention days.
     #[must_use]
     pub const fn with_detailed_days(mut self, days: i64) -> Self {
-        self.detailed_retention_days = days;
+        self.detailed_retention_days = Some(days);
+        self.compaction_enabled = true;
         self
     }
 
     /// Create a policy with custom aggregate retention days.
     #[must_use]
     pub const fn with_aggregate_days(mut self, days: i64) -> Self {
-        self.aggregate_retention_days = days;
+        self.aggregate_retention_days = Some(days);
         self
     }
 
     /// Create a policy with custom max size.
     #[must_use]
     pub const fn with_max_size(mut self, bytes: u64) -> Self {
-        self.max_size_bytes = bytes;
+        self.max_size_bytes = Some(bytes);
         self
     }
 
     /// Validate the policy configuration.
     ///
     /// # Errors
-    /// Returns an error if retention days are non-positive, detailed retention
-    /// is not less than aggregate retention, or max size is zero.
+    /// Returns an error if a configured retention interval is non-positive or
+    /// outside the timestamp range, detailed retention exceeds aggregate
+    /// retention, compaction has no age threshold, or a configured size is zero.
     pub fn validate(&self) -> Result<()> {
-        if self.detailed_retention_days <= 0 {
+        for (name, days) in [
+            ("Detailed", self.detailed_retention_days),
+            ("Aggregate", self.aggregate_retention_days),
+        ] {
+            if let Some(days) = days
+                && (days <= 0
+                    || Duration::try_days(days)
+                        .and_then(|duration| Utc::now().checked_sub_signed(duration))
+                        .is_none())
+            {
+                return Err(CautError::Config(format!(
+                    "{name} retention days must be positive and within the supported timestamp range"
+                )));
+            }
+        }
+        if let (Some(detailed), Some(aggregate)) =
+            (self.detailed_retention_days, self.aggregate_retention_days)
+            && detailed > aggregate
+        {
             return Err(CautError::Config(
-                "Detailed retention days must be greater than 0".to_string(),
+                "Detailed retention must not exceed aggregate retention".to_string(),
             ));
         }
-        if self.aggregate_retention_days <= 0 {
+        if self.compaction_enabled && self.detailed_retention_days.is_none() {
             return Err(CautError::Config(
-                "Aggregate retention days must be greater than 0".to_string(),
+                "Compaction requires a detailed retention interval".to_string(),
             ));
         }
-        if self.detailed_retention_days >= self.aggregate_retention_days {
-            return Err(CautError::Config(
-                "Detailed retention must be less than aggregate retention".to_string(),
-            ));
-        }
-        if self.max_size_bytes == 0 {
+        if self.max_size_bytes == Some(0) {
             return Err(CautError::Config(
                 "Max size must be greater than 0".to_string(),
+            ));
+        }
+        if self.prune_interval_hours <= 0 {
+            return Err(CautError::Config(
+                "Prune interval must be greater than 0".to_string(),
             ));
         }
         Ok(())
@@ -577,12 +598,13 @@ impl HistoryStore {
         cleanup_old_snapshots(&self.conn, retention_days)
     }
 
-    /// Cleanup old snapshots with the default retention window.
+    /// Apply the default unlimited retention policy.
     ///
     /// # Errors
     /// Returns an error if the cleanup query fails.
     pub fn cleanup_default(&self) -> Result<usize> {
-        self.cleanup(DEFAULT_RETENTION_DAYS)
+        self.prune_default(false)
+            .map(|result| result.detailed_deleted)
     }
 
     /// Prune the database according to the retention policy.
@@ -606,24 +628,46 @@ impl HistoryStore {
 
         // Get initial size for comparison
         let initial_size = self.get_db_size()?;
-
-        // Phase 1: Aggregate old detailed data into daily summaries
-        let cutoff = Utc::now() - Duration::days(policy.detailed_retention_days);
-        result.aggregates_created = self.aggregate_old_snapshots(&cutoff, dry_run)?;
-
-        // Delete the detailed snapshots that were aggregated
-        if dry_run {
-            result.detailed_deleted = self.count_old_snapshots(&cutoff)?;
+        // Aggregation and deletion are atomic. A failed aggregation must never
+        // leave raw observations deleted or a partially-created summary behind.
+        let transaction = if dry_run {
+            None
         } else {
-            result.detailed_deleted = self.delete_old_snapshots(&cutoff)?;
+            Some(
+                self.conn
+                    .unchecked_transaction()
+                    .map_err(|e| CautError::Other(anyhow::anyhow!("begin retention: {e}")))?,
+            )
+        };
+
+        // Phase 1: Expire detailed data only when an age was configured.
+        if let Some(days) = policy.detailed_retention_days {
+            let cutoff = Utc::now() - Duration::days(days);
+            // A daily summary must never include observations that remain raw:
+            // retain the boundary day in full until it can be compacted atomically.
+            let cutoff = if policy.compaction_enabled {
+                start_of_day(cutoff.date_naive())
+            } else {
+                cutoff
+            };
+            if policy.compaction_enabled {
+                result.aggregates_created = self.aggregate_old_snapshots(&cutoff, dry_run)?;
+            }
+            if dry_run {
+                result.detailed_deleted = self.count_old_snapshots(&cutoff)?;
+            } else {
+                result.detailed_deleted = self.delete_old_snapshots(&cutoff)?;
+            }
         }
 
-        // Phase 2: Delete very old aggregates
-        let agg_cutoff = Utc::now() - Duration::days(policy.aggregate_retention_days);
-        if dry_run {
-            result.aggregates_deleted = self.count_old_aggregates(&agg_cutoff)?;
-        } else {
-            result.aggregates_deleted = self.delete_old_aggregates(&agg_cutoff)?;
+        // Phase 2: Unlimited aggregate retention never expires daily summaries.
+        if let Some(days) = policy.aggregate_retention_days {
+            let agg_cutoff = Utc::now() - Duration::days(days);
+            if dry_run {
+                result.aggregates_deleted = self.count_old_aggregates(&agg_cutoff)?;
+            } else {
+                result.aggregates_deleted = self.delete_old_aggregates(&agg_cutoff)?;
+            }
         }
 
         // Phase 3: Check size limit
@@ -632,14 +676,21 @@ impl HistoryStore {
         } else {
             self.get_db_size()?
         };
-        if current_size > policy.max_size_bytes {
+        if let Some(max_size) = policy.max_size_bytes
+            && current_size > max_size
+        {
             result.size_limit_triggered = true;
             if !dry_run {
-                let (detailed_deleted, aggregates_deleted) =
-                    self.enforce_size_limit(policy.max_size_bytes)?;
+                let (detailed_deleted, aggregates_deleted) = self.enforce_size_limit(max_size)?;
                 result.detailed_deleted += detailed_deleted;
                 result.aggregates_deleted += aggregates_deleted;
             }
+        }
+
+        if let Some(transaction) = transaction {
+            transaction
+                .commit()
+                .map_err(|e| CautError::Other(anyhow::anyhow!("commit retention: {e}")))?;
         }
 
         // Phase 4: Vacuum if significant data removed
@@ -684,6 +735,12 @@ impl HistoryStore {
     /// Returns an error if the policy is invalid or any database operation fails.
     pub fn maybe_prune(&self, policy: &RetentionPolicy) -> Result<Option<PruneResult>> {
         policy.validate()?;
+        if policy.detailed_retention_days.is_none()
+            && policy.aggregate_retention_days.is_none()
+            && policy.max_size_bytes.is_none()
+        {
+            return Ok(None);
+        }
 
         // Check last prune time
         let should_prune = self.get_last_prune_time().is_none_or(|last| {
@@ -693,7 +750,9 @@ impl HistoryStore {
 
         // Also check size - always prune if over limit
         let current_size = self.get_db_size()?;
-        let over_size = current_size > policy.max_size_bytes;
+        let over_size = policy
+            .max_size_bytes
+            .is_some_and(|limit| current_size > limit);
 
         if should_prune || over_size {
             Ok(Some(self.prune(policy, false)?))
@@ -748,7 +807,7 @@ impl HistoryStore {
 
     /// Bytes occupied by live pages, excluding pages reusable after deletion.
     ///
-    /// SQLite normally retains freed pages in the file until VACUUM. Using
+    /// `SQLite` normally retains freed pages in the file until VACUUM. Using
     /// allocated size to decide whether to delete another batch would therefore
     /// discard all history even after enough space had already been reclaimed.
     fn get_live_db_size(&self) -> Result<u64> {
@@ -804,6 +863,7 @@ impl HistoryStore {
 
     /// Aggregate old snapshots into daily summaries.
     fn aggregate_old_snapshots(&self, cutoff: &DateTime<Utc>, dry_run: bool) -> Result<usize> {
+        self.validate_compaction_range(cutoff)?;
         // Find all days with snapshots older than cutoff that don't have aggregates yet
         let days_to_aggregate: Vec<(String, String)> = {
             let mut stmt = self
@@ -848,6 +908,59 @@ impl HistoryStore {
         Ok(created)
     }
 
+    /// The legacy summaries are keyed only by provider/day. Refuse to discard
+    /// account identity or late-arriving observations until those summaries can
+    /// represent them, rather than silently merging or dropping their data.
+    fn validate_compaction_range(&self, cutoff: &DateTime<Utc>) -> Result<()> {
+        let overlapping: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM usage_snapshots AS snapshots
+                    JOIN daily_aggregates AS summaries
+                      ON summaries.provider = snapshots.provider
+                     AND summaries.date = date(snapshots.fetched_at)
+                    WHERE snapshots.fetched_at < ?1
+                 )",
+                [cutoff.to_rfc3339()],
+                |row| row.get(0),
+            )
+            .map_err(|e| CautError::Other(anyhow::anyhow!("check compaction overlap: {e}")))?;
+        if overlapping {
+            return Err(CautError::Config(
+                "History compaction found raw observations overlapping an existing daily summary; \
+                 disable compaction to retain them until daily summaries can be merged safely"
+                    .to_string(),
+            ));
+        }
+
+        let multiple_accounts: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT provider, day FROM (
+                        SELECT provider, date(fetched_at) AS day, account_id,
+                               CASE WHEN account_id IS NULL THEN account_email END AS email,
+                               CASE WHEN account_id IS NULL THEN account_org END AS org
+                        FROM usage_snapshots WHERE fetched_at < ?1
+                        GROUP BY provider, day, account_id, email, org
+                    )
+                    GROUP BY provider, day HAVING COUNT(*) > 1
+                 )",
+                [cutoff.to_rfc3339()],
+                |row| row.get(0),
+            )
+            .map_err(|e| CautError::Other(anyhow::anyhow!("check compaction accounts: {e}")))?;
+        if multiple_accounts {
+            return Err(CautError::Config(
+                "History compaction cannot combine multiple accounts on the same provider/day; \
+                 disable compaction to retain account history until account-aware summaries are available"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a daily aggregate from snapshots for a specific provider/day.
     fn create_daily_aggregate(&self, provider: &str, day: &str) -> Result<bool> {
         // Calculate aggregate stats
@@ -884,7 +997,8 @@ impl HistoryStore {
                     })
                 },
             )
-            .ok();
+            .optional()
+            .map_err(|e| CautError::Other(anyhow::anyhow!("calculate daily aggregate: {e}")))?;
 
         let Some(stats) = stats else {
             return Ok(false);
@@ -1394,6 +1508,216 @@ mod tests {
         let store = open_temp_store();
         let deleted = store.cleanup_default().expect("cleanup");
         assert_eq!(deleted, 0);
+    }
+
+    #[test]
+    fn default_retention_preserves_old_detail_and_aggregates() {
+        let store = open_temp_store();
+        let old = Utc::now() - Duration::days(2_000);
+        store
+            .record_snapshot(&make_snapshot(old, 50.0), &Provider::Codex)
+            .expect("record old history");
+        store
+            .conn
+            .execute(
+                "INSERT INTO daily_aggregates (provider, date, sample_count)
+                 VALUES ('claude', ?1, 10)",
+                [old.date_naive().to_string()],
+            )
+            .expect("record old aggregate");
+
+        assert!(
+            store
+                .maybe_prune(&RetentionPolicy::default())
+                .expect("automatic prune")
+                .is_none()
+        );
+        let result = store.prune_default(false).expect("manual default prune");
+        assert_eq!(result.detailed_deleted, 0);
+        assert_eq!(result.aggregates_deleted, 0);
+        assert_eq!(result.aggregates_created, 0);
+        assert_eq!(store.cleanup_default().expect("default cleanup"), 0);
+        assert_eq!(store.count_rows("usage_snapshots").expect("snapshots"), 1);
+        assert_eq!(store.count_rows("daily_aggregates").expect("aggregates"), 1);
+    }
+
+    #[test]
+    fn configured_expiration_does_not_enable_compaction() {
+        let store = open_temp_store();
+        let now = Utc::now();
+        for age in [1, 60] {
+            let at = now - Duration::days(age);
+            store
+                .record_snapshot(&make_snapshot(at, 50.0), &Provider::Codex)
+                .expect("record history");
+            store
+                .conn
+                .execute(
+                    "INSERT INTO daily_aggregates (provider, date, sample_count)
+                     VALUES ('claude', ?1, 10)",
+                    [at.date_naive().to_string()],
+                )
+                .expect("record aggregate");
+        }
+        let config: crate::storage::config::Config =
+            toml::from_str("[storage]\nretention = 30").expect("retention config");
+        let policy = config.storage.retention_policy().expect("retention policy");
+        let result = store.prune(&policy, false).expect("expire old history");
+
+        assert_eq!(result.detailed_deleted, 1);
+        assert_eq!(result.aggregates_deleted, 1);
+        assert_eq!(result.aggregates_created, 0);
+        assert_eq!(store.count_rows("usage_snapshots").expect("snapshots"), 1);
+        assert_eq!(store.count_rows("daily_aggregates").expect("aggregates"), 1);
+    }
+
+    #[test]
+    fn compaction_can_keep_daily_summaries_indefinitely() {
+        let store = open_temp_store();
+        store
+            .record_snapshot(
+                &make_snapshot(Utc::now() - Duration::days(800), 50.0),
+                &Provider::Codex,
+            )
+            .expect("record old history");
+
+        let policy = RetentionPolicy::default().with_detailed_days(90);
+        let result = store.prune(&policy, false).expect("compact old history");
+
+        assert_eq!(result.detailed_deleted, 1);
+        assert_eq!(result.aggregates_created, 1);
+        assert_eq!(result.aggregates_deleted, 0);
+        assert_eq!(store.count_rows("daily_aggregates").expect("aggregates"), 1);
+    }
+
+    #[test]
+    fn compaction_and_deletion_roll_back_together() {
+        let store = open_temp_store();
+        store
+            .record_snapshot(
+                &make_snapshot(Utc::now() - Duration::days(10), 50.0),
+                &Provider::Codex,
+            )
+            .expect("record old history");
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_deletion BEFORE DELETE ON usage_snapshots
+                 BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;",
+            )
+            .expect("install failure trigger");
+
+        let policy = RetentionPolicy::default().with_detailed_days(5);
+        assert!(store.prune(&policy, false).is_err());
+        assert_eq!(store.count_rows("usage_snapshots").expect("snapshots"), 1);
+        assert_eq!(store.count_rows("daily_aggregates").expect("aggregates"), 0);
+        assert_eq!(store.count_rows("prune_history").expect("prune audit"), 0);
+    }
+
+    #[test]
+    fn compaction_retains_the_whole_boundary_day() {
+        let store = open_temp_store();
+        let boundary_day = start_of_day((Utc::now() - Duration::days(5)).date_naive());
+        for at in [
+            boundary_day - Duration::hours(1),
+            boundary_day + Duration::hours(1),
+            boundary_day + Duration::hours(23),
+        ] {
+            store
+                .record_snapshot(&make_snapshot(at, 50.0), &Provider::Codex)
+                .expect("record boundary history");
+        }
+
+        let policy = RetentionPolicy::default().with_detailed_days(5);
+        let result = store.prune(&policy, false).expect("compact complete days");
+
+        assert_eq!(result.detailed_deleted, 1);
+        assert_eq!(result.aggregates_created, 1);
+        let remaining = store
+            .get_snapshots(
+                &Provider::Codex,
+                boundary_day,
+                boundary_day + Duration::days(1),
+            )
+            .expect("boundary observations");
+        assert_eq!(remaining.len(), 2);
+        let summarized: i64 = store
+            .conn
+            .query_row(
+                "SELECT SUM(sample_count) FROM daily_aggregates",
+                [],
+                |row| row.get(0),
+            )
+            .expect("summarized observations");
+        assert_eq!(summarized, 1);
+    }
+
+    #[test]
+    fn compaction_rejects_mixed_accounts_without_discarding_history() {
+        for different_organization in [false, true] {
+            let store = open_temp_store();
+            let old = start_of_day((Utc::now() - Duration::days(10)).date_naive());
+            store
+                .record_snapshot(&make_snapshot(old, 20.0), &Provider::Codex)
+                .expect("first account");
+            let mut other = make_snapshot(old + Duration::hours(1), 80.0);
+            let identity = other.identity.as_mut().expect("account identity");
+            if different_organization {
+                identity.account_organization = Some("other-organization".to_string());
+            } else {
+                identity.account_email = Some("other@example.com".to_string());
+            }
+            store
+                .record_snapshot(&other, &Provider::Codex)
+                .expect("second account");
+            let policy = RetentionPolicy::default().with_detailed_days(5);
+
+            for dry_run in [true, false] {
+                let error = store
+                    .prune(&policy, dry_run)
+                    .expect_err("reject mixed accounts");
+                assert!(error.to_string().contains("multiple accounts"));
+                assert_eq!(store.count_rows("usage_snapshots").expect("snapshots"), 2);
+                assert_eq!(store.count_rows("daily_aggregates").expect("aggregates"), 0);
+                assert_eq!(store.count_rows("prune_history").expect("prune audit"), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn compaction_preserves_late_samples_overlapping_existing_summaries() {
+        let store = open_temp_store();
+        let old = start_of_day((Utc::now() - Duration::days(10)).date_naive());
+        store
+            .record_snapshot(&make_snapshot(old, 20.0), &Provider::Codex)
+            .expect("original observation");
+        let policy = RetentionPolicy::default().with_detailed_days(5);
+        store.prune(&policy, false).expect("initial compaction");
+        store
+            .record_snapshot(
+                &make_snapshot(old + Duration::hours(1), 80.0),
+                &Provider::Codex,
+            )
+            .expect("late observation");
+
+        let error = store
+            .prune(&policy, false)
+            .expect_err("reject overlapping summary");
+        assert!(error.to_string().contains("overlapping"));
+        assert_eq!(
+            store
+                .count_rows("usage_snapshots")
+                .expect("raw observations"),
+            1
+        );
+        assert_eq!(store.count_rows("daily_aggregates").expect("summaries"), 1);
+        let summarized: i64 = store
+            .conn
+            .query_row("SELECT sample_count FROM daily_aggregates", [], |row| {
+                row.get(0)
+            })
+            .expect("unchanged summary");
+        assert_eq!(summarized, 1);
     }
 
     #[test]

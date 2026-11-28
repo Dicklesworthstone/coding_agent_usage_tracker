@@ -139,6 +139,7 @@ impl Provider {
             self,
             Self::Codex
                 | Self::Claude
+                | Self::Gemini
                 | Self::Zai
                 | Self::Cursor
                 | Self::OpenCode
@@ -322,7 +323,7 @@ impl Provider {
         match self {
             Self::Codex => "Run: codex auth login",
             Self::Claude => "Run: claude auth login",
-            Self::Gemini => "Run: gemini auth login",
+            Self::Gemini => "Run: gemini and sign in with Google",
             Self::Cursor => "Open Cursor and sign in",
             Self::Copilot => "Sign in with your GitHub account",
             Self::VertexAI => "Run: gcloud auth application-default login",
@@ -337,9 +338,27 @@ impl Provider {
         match self {
             Self::Claude => Some(".claude/.credentials.json"),
             Self::Codex => Some(".codex/auth.json"),
-            Self::Gemini => Some(".config/gemini/credentials.json"),
+            Self::Gemini => Some(".gemini/oauth_creds.json"),
             Self::Cursor => Some(".cursor/auth.json"),
             _ => None,
+        }
+    }
+
+    /// Resolve the credential file used by the installed CLI, including its
+    /// supported home/config override. Fetching, health checks and watching
+    /// must observe the same file when users run multiple local accounts.
+    #[must_use]
+    pub fn resolved_credentials_path(self) -> Option<std::path::PathBuf> {
+        use crate::providers::common;
+        match self {
+            Self::Claude => common::dir_from_env_or_home("CLAUDE_CONFIG_DIR", ".claude")
+                .map(|dir| dir.join(".credentials.json")),
+            Self::Codex => common::dir_from_env_or_home("CODEX_HOME", ".codex")
+                .map(|dir| dir.join("auth.json")),
+            Self::Gemini => crate::providers::gemini::credential_path(),
+            _ => common::home_dir()
+                .zip(self.credentials_path())
+                .map(|(home, path)| home.join(path)),
         }
     }
 }

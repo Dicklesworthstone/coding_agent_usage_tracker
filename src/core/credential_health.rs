@@ -580,6 +580,7 @@ pub fn check_oauth_file(path: &Path) -> CredentialHealth {
 /// - Codex `auth.json` format: `{"tokens": {"access_token": "...", "id_token": "..."}}`
 ///   or `{"OPENAI_API_KEY": "sk-..."}`
 /// - Claude `.credentials.json` format: `{"claudeAiOauth": {"accessToken": "..."}}`
+/// - Google OAuth credentials with opaque tokens and `expiry_date` in milliseconds
 #[must_use]
 pub fn check_oauth_json(json: &str) -> CredentialHealth {
     // Parse into a generic JSON value first so we can probe multiple shapes
@@ -594,18 +595,18 @@ pub fn check_oauth_json(json: &str) -> CredentialHealth {
         let access = value
             .get("access_token")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.trim().is_empty());
         let id = value
             .get("id_token")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.trim().is_empty());
         let refresh = value
             .get("refresh_token")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.trim().is_empty());
 
-        if access.is_some() || id.is_some() {
-            return check_token_triple(access.or(id), refresh);
+        if access.is_some() || id.is_some() || refresh.is_some() {
+            return check_token_triple(access.or(id), refresh, value.get("expiry_date"));
         }
     }
 
@@ -626,7 +627,7 @@ pub fn check_oauth_json(json: &str) -> CredentialHealth {
             .filter(|s| !s.is_empty());
 
         if access.is_some() || id.is_some() {
-            return check_token_triple(access.or(id), refresh);
+            return check_token_triple(access.or(id), refresh, None);
         }
     }
 
@@ -662,7 +663,7 @@ pub fn check_oauth_json(json: &str) -> CredentialHealth {
             .filter(|s| !s.is_empty());
 
         if access.is_some() {
-            return check_token_triple(access, refresh);
+            return check_token_triple(access, refresh, None);
         }
     }
 
@@ -671,20 +672,79 @@ pub fn check_oauth_json(json: &str) -> CredentialHealth {
 }
 
 /// Check a set of extracted token strings and return the appropriate health status.
-fn check_token_triple(access_or_id: Option<&str>, refresh: Option<&str>) -> CredentialHealth {
-    let checker = JwtHealthChecker::new();
-
+fn check_token_triple(
+    access_or_id: Option<&str>,
+    refresh: Option<&str>,
+    expiry_date: Option<&serde_json::Value>,
+) -> CredentialHealth {
     let access_health = match access_or_id {
-        Some(token) => checker.check(token),
+        Some(token) => match expiry_date.filter(|value| !value.is_null()) {
+            Some(value) => value.as_i64().map_or_else(
+                || JwtHealth::Invalid {
+                    reason: "OAuth expiry_date must be epoch milliseconds".to_string(),
+                },
+                |expiry| oauth_expiry_health(expiry, Utc::now()),
+            ),
+            None => oauth_token_health(token),
+        },
+        None if refresh.is_some() => JwtHealth::Invalid {
+            reason: "access token missing; refresh required".to_string(),
+        },
         None => return CredentialHealth::Missing,
     };
 
     match refresh {
         Some(refresh_token) => {
-            let refresh_health = checker.check(refresh_token);
+            let refresh_health = oauth_token_health(refresh_token);
             CredentialHealth::OAuth(OAuthHealth::with_refresh(access_health, refresh_health))
         }
         None => CredentialHealth::OAuth(OAuthHealth::access_only(access_health)),
+    }
+}
+
+/// OAuth access/refresh tokens need not be JWTs. An opaque token has no
+/// locally readable expiry; its validity is established by the provider.
+/// The JWT-only checker deliberately keeps rejecting non-JWT input.
+fn oauth_token_health(token: &str) -> JwtHealth {
+    if token.trim().is_empty() {
+        JwtHealth::Invalid {
+            reason: "empty OAuth token".to_string(),
+        }
+    } else if token.split('.').count() == 3 {
+        JwtHealthChecker::new().check(token)
+    } else {
+        JwtHealth::NoExpiration
+    }
+}
+
+fn oauth_expiry_health(expiry_ms: i64, now: DateTime<Utc>) -> JwtHealth {
+    let Some(expires_at) = DateTime::from_timestamp_millis(expiry_ms) else {
+        return JwtHealth::Invalid {
+            reason: "OAuth expiry_date is outside the supported timestamp range".to_string(),
+        };
+    };
+    let remaining_ms = expiry_ms.saturating_sub(now.timestamp_millis());
+    if remaining_ms <= 0 {
+        return JwtHealth::Expired {
+            expired_at: expires_at,
+        };
+    }
+    let expires_in = Duration::from_millis(remaining_ms.unsigned_abs());
+    if remaining_ms < 3_600_000 {
+        JwtHealth::ExpiringSoon {
+            expires_in,
+            expires_at,
+        }
+    } else if remaining_ms < 86_400_000 {
+        JwtHealth::ExpiringToday {
+            expires_in,
+            expires_at,
+        }
+    } else {
+        JwtHealth::Valid {
+            expires_in,
+            expires_at,
+        }
     }
 }
 
@@ -867,13 +927,18 @@ impl AuthHealthAggregator {
     /// Find and check all credential sources for a provider.
     #[allow(clippy::unused_self)]
     fn find_and_check_sources(&self, provider: Provider) -> Vec<SourceHealth> {
+        if provider == Provider::Gemini {
+            // The local CLI file can be shadowed by an environment token, or
+            // absent while ADC is selected. Check the actual fetch credential.
+            return vec![SourceHealth {
+                source_type: "oauth".to_string(),
+                health: crate::providers::gemini::credential_health(),
+            }];
+        }
         let mut sources = Vec::new();
 
         // Check the primary credentials file if it exists
-        if let Some(cred_path) = provider.credentials_path()
-            && let Some(home) = dirs::home_dir()
-        {
-            let full_path = home.join(cred_path);
+        if let Some(full_path) = provider.resolved_credentials_path() {
             if full_path.exists() {
                 let health = check_oauth_file(&full_path);
                 sources.push(SourceHealth {
@@ -929,22 +994,12 @@ pub fn get_reauth_instructions(provider: &Provider, source: &str) -> String {
     match (provider.cli_name(), source) {
         ("claude", "oauth" | _) => "Run: claude auth login".to_string(),
         ("codex", "oauth" | _) => "Run: codex auth login".to_string(),
-        ("gemini", "oauth" | _) => "Run: gemini auth login".to_string(),
+        ("gemini", "oauth" | _) => Provider::Gemini.auth_suggestion().to_string(),
         ("cursor", _) => "Open Cursor and sign in".to_string(),
         ("copilot", _) => "Sign in with your GitHub account".to_string(),
         ("vertexai", _) => "Run: gcloud auth application-default login".to_string(),
         ("jetbrains", _) => "Configure in IDE Settings > AI Assistant".to_string(),
         _ => provider.auth_suggestion().to_string(),
-    }
-}
-
-/// Helper to get home directory (wrapper for dirs crate).
-mod dirs {
-    use std::path::PathBuf;
-
-    pub fn home_dir() -> Option<PathBuf> {
-        // Use directories crate which is already a dependency
-        directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
     }
 }
 
@@ -1206,6 +1261,100 @@ mod tests {
         let health = check_oauth_json(&json);
         assert!(matches!(health, CredentialHealth::OAuth(_)));
         assert!(!health.needs_attention());
+    }
+
+    #[test]
+    fn google_opaque_tokens_use_explicit_millisecond_expiry() {
+        let expiry = Utc::now().timestamp_millis() + 2 * 86_400_000;
+        let health = check_oauth_json(
+            &serde_json::json!({
+                "access_token": "ya29.opaque-access",
+                "refresh_token": "1//opaque-refresh",
+                "expiry_date": expiry
+            })
+            .to_string(),
+        );
+        let CredentialHealth::OAuth(oauth) = health else {
+            panic!("expected OAuth health");
+        };
+        assert!(matches!(oauth.access, JwtHealth::Valid { .. }));
+        assert!(oauth.can_refresh);
+        assert!(!oauth.needs_attention());
+    }
+
+    #[test]
+    fn expired_opaque_access_token_can_refresh() {
+        let health = check_oauth_json(
+            &serde_json::json!({
+                "access_token": "ya29.opaque-access",
+                "refresh_token": "1//opaque-refresh",
+                "expiry_date": Utc::now().timestamp_millis() - 60_000
+            })
+            .to_string(),
+        );
+        let CredentialHealth::OAuth(oauth) = health else {
+            panic!("expected OAuth health");
+        };
+        assert!(matches!(oauth.access, JwtHealth::Expired { .. }));
+        assert!(oauth.can_refresh);
+        assert!(oauth.needs_attention());
+        assert!(oauth.description().contains("can refresh"));
+    }
+
+    #[test]
+    fn oauth_expiry_boundaries_are_checked_without_changing_jwt_parsing() {
+        let now = DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        assert!(matches!(
+            oauth_expiry_health(now.timestamp_millis(), now),
+            JwtHealth::Expired { .. }
+        ));
+        assert!(matches!(
+            oauth_expiry_health(now.timestamp_millis() + 1, now),
+            JwtHealth::ExpiringSoon { .. }
+        ));
+        assert!(matches!(
+            oauth_expiry_health(now.timestamp_millis() + 3_600_000, now),
+            JwtHealth::ExpiringToday { .. }
+        ));
+        assert!(matches!(
+            oauth_expiry_health(now.timestamp_millis() + 86_400_000, now),
+            JwtHealth::Valid { .. }
+        ));
+        assert!(matches!(
+            oauth_expiry_health(i64::MAX, now),
+            JwtHealth::Invalid { .. }
+        ));
+        assert!(matches!(
+            JwtHealthChecker::new().check("ya29.opaque-access"),
+            JwtHealth::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn refresh_only_adc_reports_refreshability_instead_of_missing_credentials() {
+        let health =
+            check_oauth_json(r#"{"type":"authorized_user","refresh_token":"1//refresh-only"}"#);
+        let CredentialHealth::OAuth(oauth) = health else {
+            panic!("expected OAuth health");
+        };
+        assert!(oauth.can_refresh);
+        assert!(oauth.needs_attention());
+        assert!(oauth.description().contains("refresh required"));
+    }
+
+    #[test]
+    fn opaque_tokens_without_expiry_have_no_locally_known_expiration() {
+        let health = check_oauth_json(r#"{"access_token":"ya29.opaque-access"}"#);
+        let CredentialHealth::OAuth(oauth) = health else {
+            panic!("expected OAuth health");
+        };
+        assert_eq!(oauth.access, JwtHealth::NoExpiration);
+        assert!(!oauth.can_refresh);
+        let invalid = check_oauth_json(
+            r#"{"access_token":"ya29.opaque-access","expiry_date":"secret-marker"}"#,
+        );
+        assert!(invalid.needs_attention());
+        assert!(!invalid.description().contains("secret-marker"));
     }
 
     #[test]

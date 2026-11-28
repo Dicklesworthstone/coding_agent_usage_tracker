@@ -165,10 +165,7 @@ impl ResolvedConfig {
 
     /// Load config file, respecting `CAUT_CONFIG` override.
     fn load_config() -> Result<Config> {
-        std::env::var(ENV_CONFIG).map_or_else(
-            |_| Config::load(),
-            |path| Config::load_from(Path::new(&path)),
-        )
+        Config::load_for_invocation()
     }
 
     /// Resolve providers setting.
@@ -416,6 +413,119 @@ pub struct Config {
     pub providers: ProvidersConfig,
     /// Output settings.
     pub output: OutputConfig,
+    /// History retention and optional compaction settings.
+    pub storage: StorageConfig,
+}
+
+/// Historical data lifetime. Unlimited retention is the safe default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DataRetention {
+    #[default]
+    Unlimited,
+    Days(i64),
+}
+
+impl Serialize for DataRetention {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Unlimited => serializer.serialize_str("unlimited"),
+            Self::Days(days) => serializer.serialize_i64(*days),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DataRetention {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Value {
+            Days(i64),
+            Name(String),
+        }
+
+        match Value::deserialize(deserializer)? {
+            Value::Days(days) if days > 0 => Ok(Self::Days(days)),
+            Value::Name(name) if name == "unlimited" => Ok(Self::Unlimited),
+            _ => Err(serde::de::Error::custom(
+                "retention must be 'unlimited' or a positive number of days",
+            )),
+        }
+    }
+}
+
+/// Storage settings in the `[storage]` configuration section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// Maximum age of history, or `unlimited` to preserve it indefinitely.
+    pub retention: DataRetention,
+    /// Optional size cap in MiB. No cap is applied when omitted.
+    pub max_size_mb: Option<u64>,
+    /// Optional aggregation of old detailed observations.
+    pub compaction: CompactionConfig,
+}
+
+/// Compaction is opt-in because daily summaries discard individual observations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompactionConfig {
+    pub enabled: bool,
+    pub raw_retention_days: i64,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            raw_retention_days: 90,
+        }
+    }
+}
+
+impl StorageConfig {
+    /// Resolve storage settings into the policy used by manual and automatic pruning.
+    ///
+    /// # Errors
+    /// Returns an error for non-positive or unrepresentable retention intervals,
+    /// or a zero/overflowing size cap.
+    pub fn retention_policy(&self) -> Result<super::history::RetentionPolicy> {
+        let retention_days = match self.retention {
+            DataRetention::Unlimited => None,
+            DataRetention::Days(days) => Some(days),
+        };
+        let max_size_bytes = self
+            .max_size_mb
+            .map(|mb| {
+                mb.checked_mul(1024 * 1024).ok_or_else(|| {
+                    crate::error::CautError::Config("Storage size limit is too large".to_string())
+                })
+            })
+            .transpose()?;
+        let detailed_retention_days = if self.compaction.enabled {
+            Some(
+                retention_days.map_or(self.compaction.raw_retention_days, |days| {
+                    days.min(self.compaction.raw_retention_days)
+                }),
+            )
+        } else {
+            retention_days
+        };
+        let policy = super::history::RetentionPolicy {
+            detailed_retention_days,
+            aggregate_retention_days: retention_days,
+            max_size_bytes,
+            compaction_enabled: self.compaction.enabled,
+            ..Default::default()
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
 }
 
 /// General application settings.
@@ -536,6 +646,19 @@ impl Default for OutputConfig {
 }
 
 impl Config {
+    /// Load and validate the configuration for the current invocation.
+    ///
+    /// `CAUT_CONFIG` overrides the normal configuration file location.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or any setting is invalid.
+    pub fn load_for_invocation() -> Result<Self> {
+        let config = std::env::var(ENV_CONFIG)
+            .map_or_else(|_| Self::load(), |path| Self::load_from(Path::new(&path)))?;
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Load configuration from the default config file path.
     ///
     /// Returns default config if the file doesn't exist.
@@ -669,6 +792,8 @@ impl Config {
             }
         }
 
+        self.storage.retention_policy()?;
+
         Ok(())
     }
 
@@ -747,6 +872,79 @@ mod tests {
         assert_eq!(config.general.timeout_seconds, 30);
         assert!(config.output.color);
         assert_ne!(config.providers.default_providers, [] as [String; 0]);
+    }
+
+    #[test]
+    fn storage_defaults_preserve_unlimited_history() {
+        let config = Config::default();
+        assert_eq!(config.storage.retention, DataRetention::Unlimited);
+        assert!(config.storage.max_size_mb.is_none());
+        assert!(!config.storage.compaction.enabled);
+
+        let encoded = toml::to_string(&config).expect("serialize config");
+        let decoded: Config = toml::from_str(&encoded).expect("parse config");
+        assert_eq!(decoded.storage.retention, DataRetention::Unlimited);
+        assert!(!decoded.storage.compaction.enabled);
+    }
+
+    #[test]
+    fn storage_retention_accepts_days_or_unlimited_only() {
+        let config: Config =
+            toml::from_str("[storage]\nretention = 365").expect("bounded retention");
+        assert_eq!(config.storage.retention, DataRetention::Days(365));
+        let encoded = toml::to_string(&config).expect("serialize bounded config");
+        let decoded: Config = toml::from_str(&encoded).expect("parse bounded config");
+        assert_eq!(decoded.storage.retention, DataRetention::Days(365));
+
+        for invalid in ["0", "-1", "'forever'", "'365'", "true", "1.5"] {
+            let text = format!("[storage]\nretention = {invalid}");
+            assert!(toml::from_str::<Config>(&text).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn storage_policy_resolves_compaction_and_explicit_limits() {
+        let config: Config = toml::from_str(
+            "[storage]\nretention = 365\nmax_size_mb = 64\n\
+             [storage.compaction]\nenabled = true\nraw_retention_days = 90",
+        )
+        .expect("parse storage config");
+        let policy = config.storage.retention_policy().expect("storage policy");
+        assert_eq!(policy.detailed_retention_days, Some(90));
+        assert_eq!(policy.aggregate_retention_days, Some(365));
+        assert_eq!(policy.max_size_bytes, Some(64 * 1024 * 1024));
+        assert!(policy.compaction_enabled);
+
+        let config: Config =
+            toml::from_str("[storage]\nretention = 30").expect("parse expiration config");
+        let policy = config
+            .storage
+            .retention_policy()
+            .expect("expiration policy");
+        assert_eq!(policy.detailed_retention_days, Some(30));
+        assert_eq!(policy.aggregate_retention_days, Some(30));
+        assert!(!policy.compaction_enabled);
+
+        let config: Config =
+            toml::from_str("[storage.compaction]\nenabled = true\nraw_retention_days = 90")
+                .expect("parse unlimited compaction");
+        let policy = config.storage.retention_policy().expect("unlimited policy");
+        assert_eq!(policy.detailed_retention_days, Some(90));
+        assert!(policy.aggregate_retention_days.is_none());
+        assert!(policy.max_size_bytes.is_none());
+    }
+
+    #[test]
+    fn storage_policy_rejects_unsafe_limits() {
+        for text in [
+            "[storage]\nmax_size_mb = 0",
+            "[storage]\nmax_size_mb = 9223372036854775807",
+            "[storage]\nretention = 9223372036854775807",
+            "[storage.compaction]\nenabled = true\nraw_retention_days = 0",
+        ] {
+            let config: Config = toml::from_str(text).expect("parse invalid policy");
+            assert!(config.validate().is_err(), "{text}");
+        }
     }
 
     #[test]
@@ -914,6 +1112,7 @@ pretty = true
             all_accounts: false,
             no_credits: false,
             status: false,
+            offline: false,
             source: None,
             web: false,
             timeout: None,

@@ -226,6 +226,7 @@ pub fn make_test_provider_payload(provider: &str, source: &str) -> ProviderPaylo
         account: Some("test@example.com".to_string()),
         version: Some("0.1.0".to_string()),
         source: source.to_string(),
+        cache: None,
         status: Some(make_test_status_operational()),
         usage: make_test_usage_snapshot(),
         credits: if has_credits {
@@ -249,6 +250,7 @@ pub fn make_test_provider_payload_minimal(provider: &str, source: &str) -> Provi
         account: None,
         version: None,
         source: source.to_string(),
+        cache: None,
         status: None,
         usage: make_test_usage_snapshot_minimal(),
         credits: None,

@@ -589,6 +589,28 @@ fn test_provider_payload_minimal() {
 }
 
 #[test]
+fn cached_usage_provenance_is_a_valid_typed_contract() {
+    use caut::core::models::{RobotOutput, UsageCacheInfo};
+    let mut payload = caut::test_utils::make_test_provider_payload("codex", "oauth");
+    payload.cache = Some(UsageCacheInfo {
+        cached_at: chrono::Utc::now(),
+        age_seconds: 120,
+        stale: false,
+        reason: "fallback".into(),
+        fetch_error: Some("network unavailable".into()),
+    });
+    let output = RobotOutput::usage(vec![payload], vec!["codex: network unavailable".into()]);
+    let mut value = serde_json::to_value(&output).unwrap();
+    let schema = load_schema();
+    assert!(schema.is_valid(&value));
+    value["data"][0]["cache"]["ageSeconds"] = json!(-1);
+    assert!(!schema.is_valid(&value));
+    value["data"][0]["cache"]["ageSeconds"] = json!(120);
+    value["data"][0]["cache"]["reason"] = json!("live");
+    assert!(!schema.is_valid(&value));
+}
+
+#[test]
 fn test_provider_payload_full() {
     let schema = load_schema();
 

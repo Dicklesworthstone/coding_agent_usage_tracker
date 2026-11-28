@@ -50,6 +50,13 @@ impl<'a> ProviderPanel<'a> {
         let mut lines = Vec::new();
         let usage = &self.payload.usage;
 
+        if let Some(cache) = &self.payload.cache {
+            lines.push(Line::from(Span::styled(
+                format!("[{}]", cache.label()),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+
         // Primary rate window (session)
         if let Some(primary) = &usage.primary {
             let remaining = primary.remaining_percent();

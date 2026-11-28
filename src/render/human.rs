@@ -74,6 +74,15 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
     let mut content_lines: Vec<Vec<Segment>> = Vec::new();
     let provider = Provider::from_cli_name(&payload.provider).ok();
 
+    if let Some(cache) = &payload.cache {
+        content_lines.push(vec![Segment::plain(format!("[{}]", cache.label()))]);
+        if cache.fetch_error.is_some() {
+            content_lines.push(vec![Segment::plain(
+                "Live refresh failed; showing saved usage",
+            )]);
+        }
+    }
+
     // Primary window
     if let Some(primary) = &payload.usage.primary {
         let label = provider.map_or("Session", Provider::session_label);
@@ -84,7 +93,9 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
     if let Some(secondary) = &payload.usage.secondary {
         let label = provider.map_or("Weekly", Provider::weekly_label);
         content_lines.push(format_rate_window_segments(label, secondary, no_color));
-        if let Some(pace) = weekly_pace_line(secondary) {
+        if payload.cache.is_none()
+            && let Some(pace) = weekly_pace_line(secondary)
+        {
             content_lines.push(vec![Segment::plain(pace)]);
         }
     }
@@ -787,6 +798,30 @@ mod tests {
                 "row escaped the panel border: {line:?}\n{result}"
             );
         }
+    }
+
+    #[test]
+    fn cached_usage_is_labeled_and_does_not_claim_current_pace() {
+        let mut payload = make_test_provider_payload("codex", "oauth");
+        payload.usage.secondary = Some(RateWindow {
+            used_percent: 50.0,
+            window_minutes: Some(10080),
+            resets_at: Some(chrono::Utc::now() + chrono::Duration::days(3)),
+            reset_description: None,
+        });
+        payload.cache = Some(crate::core::models::UsageCacheInfo {
+            cached_at: chrono::Utc::now() - chrono::Duration::hours(2),
+            age_seconds: 7200,
+            stale: true,
+            reason: "fallback".into(),
+            fetch_error: Some("network unavailable".into()),
+        });
+        let rendered = render_usage(&[payload.clone()], true).unwrap();
+        assert_contains!(&rendered, "stale: 2h ago");
+        assert_not_contains!(&rendered, "Pace");
+        let markdown = crate::render::robot::render_usage_md(&[payload]).unwrap();
+        assert_contains!(&markdown, "cache: stale: 2h ago (fallback)");
+        assert_contains!(&markdown, "observed_at:");
     }
 
     #[test]

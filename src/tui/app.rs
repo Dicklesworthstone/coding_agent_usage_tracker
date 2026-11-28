@@ -27,7 +27,7 @@ pub struct App {
     errors: Vec<String>,
     /// Currently selected panel index.
     selected: usize,
-    /// Last data update timestamp.
+    /// Oldest displayed observation timestamp, including cached results.
     last_update: Option<DateTime<Utc>>,
     /// Refresh interval in seconds.
     refresh_interval: Duration,
@@ -44,9 +44,6 @@ pub struct App {
 impl App {
     /// Create a new application instance.
     ///
-    /// # Panics
-    ///
-    /// Panics if the current instant minus the refresh interval overflows (should not happen in practice).
     #[must_use]
     pub fn new(args: UsageArgs, refresh_interval_secs: u64) -> Self {
         Self {
@@ -56,12 +53,11 @@ impl App {
             selected: 0,
             last_update: None,
             refresh_interval: Duration::from_secs(refresh_interval_secs),
-            last_refresh: Instant::now()
-                .checked_sub(Duration::from_secs(refresh_interval_secs + 1))
-                .unwrap(),
+            last_refresh: Instant::now(),
             show_help: false,
             should_quit: false,
-            refresh_pending: true, // Start with a refresh
+            // run() starts the initial fetch. Nothing is in flight until then.
+            refresh_pending: false,
         }
     }
 
@@ -232,7 +228,11 @@ impl App {
         // Only update payloads if we got some (preserve stale data on error)
         if !results.payloads.is_empty() {
             self.payloads = results.payloads;
-            self.last_update = Some(Utc::now());
+            self.last_update = self
+                .payloads
+                .iter()
+                .map(|payload| payload.usage.updated_at)
+                .min();
 
             // Ensure selected is in bounds
             if self.selected >= self.payloads.len() && !self.payloads.is_empty() {
@@ -241,5 +241,88 @@ impl App {
         }
 
         self.errors = results.errors;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::core::models::UsageCacheInfo;
+    use crate::test_utils::make_test_provider_payload_minimal;
+
+    fn test_args() -> UsageArgs {
+        // Invalid provider selection returns a real fetch error before any
+        // provider can be contacted, so lifecycle tests require no credentials.
+        UsageArgs::try_parse_from(["caut", "--provider", "invalid-provider"])
+            .expect("parse usage arguments")
+    }
+
+    #[tokio::test]
+    async fn initial_fetch_runs_and_manual_refresh_recovers_after_error() {
+        let mut app = App::new(test_args(), 30);
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(!app.refresh_pending);
+
+        app.spawn_fetch(tx.clone());
+        assert!(app.refresh_pending);
+        app.handle_action(KeyAction::Refresh, tx.clone());
+        assert_eq!(tx.strong_count(), 2, "only one background fetch is active");
+
+        let result = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("initial fetch must complete")
+            .expect("initial result");
+        assert!(result.payloads.is_empty());
+        assert!(!result.errors.is_empty());
+        app.update_from_results(result);
+        assert!(!app.refresh_pending);
+        assert!(!app.errors.is_empty());
+
+        app.handle_action(KeyAction::Refresh, tx);
+        assert!(app.refresh_pending);
+        let retry = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("manual retry must complete")
+            .expect("retry result");
+        app.update_from_results(retry);
+        assert!(!app.refresh_pending);
+    }
+
+    #[test]
+    fn cached_results_keep_their_observation_age() {
+        let mut app = App::new(test_args(), 30);
+        let observed_at = Utc::now() - chrono::Duration::hours(2);
+        let mut cached = make_test_provider_payload_minimal("codex", "cli");
+        cached.usage.updated_at = observed_at;
+        cached.cache = Some(UsageCacheInfo {
+            cached_at: observed_at,
+            age_seconds: 7_200,
+            stale: true,
+            reason: "fallback".to_string(),
+            fetch_error: Some("network unavailable".to_string()),
+        });
+        let fresh = make_test_provider_payload_minimal("claude", "oauth");
+        app.update_from_results(UsageResults {
+            payloads: vec![fresh, cached],
+            errors: Vec::new(),
+        });
+        assert_eq!(app.last_update, Some(observed_at));
+
+        app.update_from_results(UsageResults {
+            payloads: Vec::new(),
+            errors: vec!["refresh failed".to_string()],
+        });
+        assert_eq!(app.payloads.len(), 2);
+        assert_eq!(app.last_update, Some(observed_at));
+        assert_eq!(app.errors, ["refresh failed"]);
+    }
+
+    #[test]
+    fn construction_accepts_large_refresh_intervals_without_overflow() {
+        let app = App::new(test_args(), u64::MAX);
+        assert_eq!(app.refresh_interval, Duration::from_secs(u64::MAX));
+        assert!(!app.refresh_pending);
     }
 }

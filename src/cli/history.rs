@@ -17,7 +17,7 @@ use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::render::human::{HistoryDay, HistoryRenderOptions, render_history_chart};
 use crate::storage::{
-    AppPaths, DEFAULT_AGGREGATE_RETENTION_DAYS, DEFAULT_DETAILED_RETENTION_DAYS,
+    AppPaths, Config, DEFAULT_AGGREGATE_RETENTION_DAYS, DEFAULT_DETAILED_RETENTION_DAYS,
     DEFAULT_MAX_SIZE_BYTES, HistoryStore, RetentionPolicy, StoredSnapshot,
 };
 
@@ -286,8 +286,8 @@ fn execute_prune(args: &HistoryPruneArgs, format: OutputFormat, pretty: bool) ->
 
     let store = HistoryStore::open(&history_path)?;
 
-    // Build retention policy from args
-    let mut policy = RetentionPolicy::default();
+    // Command-line limits override the same policy used by automatic pruning.
+    let mut policy = Config::load_for_invocation()?.storage.retention_policy()?;
 
     if let Some(days) = args.keep_days {
         policy = policy.with_detailed_days(days);
@@ -298,7 +298,10 @@ fn execute_prune(args: &HistoryPruneArgs, format: OutputFormat, pretty: bool) ->
     }
 
     if let Some(mb) = args.max_size_mb {
-        policy = policy.with_max_size(mb * 1024 * 1024);
+        let bytes = mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| CautError::Config("Maximum history size is too large".to_string()))?;
+        policy = policy.with_max_size(bytes);
     }
 
     // Get pre-prune stats
@@ -325,6 +328,7 @@ fn execute_prune(args: &HistoryPruneArgs, format: OutputFormat, pretty: bool) ->
                         "detailedRetentionDays": policy.detailed_retention_days,
                         "aggregateRetentionDays": policy.aggregate_retention_days,
                         "maxSizeBytes": policy.max_size_bytes,
+                        "compactionEnabled": policy.compaction_enabled,
                     },
                     "dbSizeBefore": db_size_before,
                     "dbSizeAfter": if result.dry_run { db_size_before } else { store.get_db_size()? },
@@ -378,17 +382,18 @@ fn execute_prune(args: &HistoryPruneArgs, format: OutputFormat, pretty: bool) ->
             }
             println!("\n## Policy\n");
             println!(
-                "- Keep detailed snapshots: {} days",
-                policy.detailed_retention_days
+                "- Keep detailed snapshots: {}",
+                format_retention_days(policy.detailed_retention_days)
             );
             println!(
-                "- Keep daily aggregates: {} days",
-                policy.aggregate_retention_days
+                "- Keep daily aggregates: {}",
+                format_retention_days(policy.aggregate_retention_days)
             );
             println!(
                 "- Max database size: {}",
-                format_bytes(policy.max_size_bytes)
+                format_size_limit(policy.max_size_bytes)
             );
+            println!("- Compaction enabled: {}", policy.compaction_enabled);
         }
         OutputFormat::Human => {
             if result.dry_run {
@@ -433,23 +438,24 @@ fn execute_prune(args: &HistoryPruneArgs, format: OutputFormat, pretty: bool) ->
             if result.size_limit_triggered {
                 println!(
                     "\nSize limit ({}) was exceeded and triggered additional cleanup.",
-                    format_bytes(policy.max_size_bytes)
+                    format_size_limit(policy.max_size_bytes)
                 );
             }
 
             println!("\nPolicy:");
             println!(
-                "  Keep detailed snapshots: {} days",
-                policy.detailed_retention_days
+                "  Keep detailed snapshots: {}",
+                format_retention_days(policy.detailed_retention_days)
             );
             println!(
-                "  Keep daily aggregates: {} days",
-                policy.aggregate_retention_days
+                "  Keep daily aggregates: {}",
+                format_retention_days(policy.aggregate_retention_days)
             );
             println!(
                 "  Max database size: {}",
-                format_bytes(policy.max_size_bytes)
+                format_size_limit(policy.max_size_bytes)
             );
+            println!("  Compaction enabled: {}", policy.compaction_enabled);
         }
     }
 
@@ -482,6 +488,7 @@ fn execute_stats(format: OutputFormat, pretty: bool) -> Result<()> {
 
     let store = HistoryStore::open(&history_path)?;
     let db_size = store.get_db_size()?;
+    let policy = Config::load_for_invocation()?.storage.retention_policy()?;
 
     // Count snapshots and aggregates (use raw SQL for efficiency)
     let snapshot_count = count_table(&store, "usage_snapshots")?;
@@ -503,7 +510,14 @@ fn execute_stats(format: OutputFormat, pretty: bool) -> Result<()> {
                         "detailedRetentionDays": DEFAULT_DETAILED_RETENTION_DAYS,
                         "aggregateRetentionDays": DEFAULT_AGGREGATE_RETENTION_DAYS,
                         "maxSizeBytes": DEFAULT_MAX_SIZE_BYTES,
-                    }
+                        "compactionEnabled": false,
+                    },
+                    "policy": {
+                        "detailedRetentionDays": policy.detailed_retention_days,
+                        "aggregateRetentionDays": policy.aggregate_retention_days,
+                        "maxSizeBytes": policy.max_size_bytes,
+                        "compactionEnabled": policy.compaction_enabled,
+                    },
                 }
             });
             if pretty {
@@ -521,10 +535,6 @@ fn execute_stats(format: OutputFormat, pretty: bool) -> Result<()> {
             println!("| Snapshots | {snapshot_count} |");
             println!("| Daily aggregates | {aggregate_count} |");
             println!("| Prune operations | {prune_count} |");
-            println!("\n## Default Retention Policy\n");
-            println!("- Detailed retention: {DEFAULT_DETAILED_RETENTION_DAYS} days");
-            println!("- Aggregate retention: {DEFAULT_AGGREGATE_RETENTION_DAYS} days");
-            println!("- Max size: {}", format_bytes(DEFAULT_MAX_SIZE_BYTES));
         }
         OutputFormat::Human => {
             println!("History Database Statistics");
@@ -536,15 +546,39 @@ fn execute_stats(format: OutputFormat, pretty: bool) -> Result<()> {
             println!("  Snapshots: {snapshot_count}");
             println!("  Daily aggregates: {aggregate_count}");
             println!("  Prune history: {prune_count}");
-            println!();
-            println!("Default retention policy:");
-            println!("  Detailed: {DEFAULT_DETAILED_RETENTION_DAYS} days");
-            println!("  Aggregates: {DEFAULT_AGGREGATE_RETENTION_DAYS} days");
-            println!("  Max size: {}", format_bytes(DEFAULT_MAX_SIZE_BYTES));
         }
     }
+    render_retention_policy(&policy, format);
 
     Ok(())
+}
+
+/// Render the effective retention settings alongside database statistics.
+fn render_retention_policy(policy: &RetentionPolicy, format: OutputFormat) {
+    let (heading, prefix, detailed, aggregates) = match format {
+        OutputFormat::Json => return,
+        OutputFormat::Md => (
+            "\n## Retention Policy\n",
+            "-",
+            "Detailed retention",
+            "Aggregate retention",
+        ),
+        OutputFormat::Human => ("\nRetention policy:", " ", "Detailed", "Aggregates"),
+    };
+    println!("{heading}");
+    println!(
+        "{prefix} {detailed}: {}",
+        format_retention_days(policy.detailed_retention_days)
+    );
+    println!(
+        "{prefix} {aggregates}: {}",
+        format_retention_days(policy.aggregate_retention_days)
+    );
+    println!(
+        "{prefix} Max size: {}",
+        format_size_limit(policy.max_size_bytes)
+    );
+    println!("{prefix} Compaction enabled: {}", policy.compaction_enabled);
 }
 
 /// Execute the export subcommand - export history data to JSON or CSV.
@@ -803,6 +837,14 @@ fn csv_opt_str(v: Option<&String>) -> String {
 /// Count rows in a table.
 fn count_table(store: &HistoryStore, table: &str) -> Result<i64> {
     store.count_rows(table)
+}
+
+fn format_retention_days(days: Option<i64>) -> String {
+    days.map_or_else(|| "unlimited".to_string(), |days| format!("{days} days"))
+}
+
+fn format_size_limit(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "unlimited".to_string(), format_bytes)
 }
 
 /// Format bytes in human-readable form.

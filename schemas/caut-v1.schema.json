@@ -274,6 +274,9 @@
           "type": "string",
           "description": "Data source (e.g., 'cli', 'oauth', 'config')"
         },
+        "cache": {
+          "$ref": "#/$defs/UsageCacheInfo"
+        },
         "status": {
           "$ref": "#/$defs/StatusPayload"
         },
@@ -290,6 +293,17 @@
         "openaiDashboard": {
           "$ref": "#/$defs/OpenAIDashboardSnapshot"
         }
+      }
+    },
+    "UsageCacheInfo": {
+      "type": "object",
+      "required": ["cachedAt", "ageSeconds", "stale", "reason"],
+      "properties": {
+        "cachedAt": { "type": "string", "format": "date-time" },
+        "ageSeconds": { "type": "integer", "minimum": 0 },
+        "stale": { "type": "boolean" },
+        "reason": { "type": "string", "enum": ["offline", "fallback"] },
+        "fetchError": { "type": "string" }
       }
     },
     "OpenAIDashboardDailyBreakdown": {

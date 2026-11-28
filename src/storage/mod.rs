@@ -10,8 +10,9 @@ pub mod token_accounts;
 
 pub use cache::{CacheSource, CacheStaleness, OfflineCache, OfflineCacheConfig, OfflineCacheEntry};
 pub use config::{
-    Config, ConfigSource, ConfigSources, ENV_CONFIG, ENV_FORMAT, ENV_NO_COLOR, ENV_NO_COLOR_STD,
-    ENV_PRETTY, ENV_PROVIDERS, ENV_TIMEOUT, ENV_VERBOSE, ResolvedConfig,
+    CompactionConfig, Config, ConfigSource, ConfigSources, DataRetention, ENV_CONFIG, ENV_FORMAT,
+    ENV_NO_COLOR, ENV_NO_COLOR_STD, ENV_PRETTY, ENV_PROVIDERS, ENV_TIMEOUT, ENV_VERBOSE,
+    ResolvedConfig, StorageConfig,
 };
 pub use history::{
     DEFAULT_AGGREGATE_RETENTION_DAYS, DEFAULT_DETAILED_RETENTION_DAYS, DEFAULT_MAX_SIZE_BYTES,

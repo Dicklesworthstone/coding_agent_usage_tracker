@@ -199,6 +199,7 @@ pub fn provider_payload(provider: &str, source: &str, usage: UsageSnapshot) -> P
         account: Some("fixture@example.com".to_string()),
         version: Some("0.1.0-fixture".to_string()),
         source: source.to_string(),
+        cache: None,
         status: Some(status_payload(
             StatusIndicator::None,
             "All Systems Operational",

@@ -96,6 +96,7 @@ const fn make_test_usage_args() -> UsageArgs {
         all_accounts: false,
         no_credits: false,
         status: false,
+        offline: false,
         source: None,
         web: false,
         timeout: None,
@@ -139,6 +140,156 @@ fn caut_cmd() -> Command {
         cmd.env_remove(key);
     }
     cmd
+}
+
+/// Exercise the real command and persistence boundary: saved observations are
+/// visible during outages, but never become new history or prompt samples.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let codex_home = temp.path().join("codex");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::write(
+        codex_home.join("auth.json"),
+        r#"{"tokens":{"access_token":"account-a-token","account_id":"account-a"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        codex_home.join("config.toml"),
+        "chatgpt_base_url = 'http://127.0.0.1:1'\n",
+    )
+    .unwrap();
+    let config_path = temp.path().join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[storage]\nretention = 'unlimited'\n[providers.codex]\napi_base = '{}'\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let command = |offline| {
+        let mut command = caut_cmd();
+        command
+            .args([
+                "usage",
+                "--provider",
+                "codex",
+                "--source",
+                "oauth",
+                "--json",
+            ])
+            .env("CAUT_CONFIG", &config_path)
+            .env("CODEX_HOME", &codex_home)
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("XDG_CACHE_HOME", temp.path().join("cache"))
+            .env("XDG_DATA_HOME", temp.path().join("data"))
+            .env_remove("CODEX_COOKIE")
+            .env_remove("CHATGPT_COOKIE");
+        if offline {
+            command.arg("--offline");
+        }
+        command
+    };
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plan_type": "pro",
+            "rate_limit": {"primary_window": {"used_percent": 42, "limit_window_seconds": 18000}}
+        })))
+        .mount(&server)
+        .await;
+    let live = command(false).output().unwrap();
+    assert!(
+        live.status.success(),
+        "{}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let live: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(live["data"][0]["usage"]["primary"]["usedPercent"], 42.0);
+    assert!(live["data"][0].get("cache").is_none());
+    let observed_at = live["data"][0]["usage"]["updatedAt"].clone();
+    let history =
+        rusqlite::Connection::open(temp.path().join("data/caut/usage-history.sqlite")).unwrap();
+    let count = || {
+        history
+            .query_row("SELECT COUNT(*) FROM usage_snapshots", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(), 1);
+    let prompt_path = temp.path().join("cache/caut/prompt-cache.json");
+    let prompt_before = fs::read(&prompt_path).unwrap();
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let fallback = command(false).output().unwrap();
+    assert!(
+        !fallback.status.success(),
+        "degraded data must retain the live error status"
+    );
+    let fallback: serde_json::Value = serde_json::from_slice(&fallback.stdout).unwrap();
+    assert_eq!(fallback["data"][0]["cache"]["reason"], "fallback");
+    assert_eq!(fallback["data"][0]["usage"]["updatedAt"], observed_at);
+    assert!(!fallback["errors"].as_array().unwrap().is_empty());
+    assert_eq!(count(), 1);
+    assert_eq!(fs::read(&prompt_path).unwrap(), prompt_before);
+    let requests_before = server.received_requests().await.unwrap().len();
+
+    let offline = command(true).output().unwrap();
+    assert!(
+        offline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    let offline: serde_json::Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert_eq!(offline["data"][0]["cache"]["reason"], "offline");
+    assert_eq!(offline["data"][0]["usage"]["updatedAt"], observed_at);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        requests_before
+    );
+    assert_eq!(count(), 1);
+    assert_eq!(fs::read(&prompt_path).unwrap(), prompt_before);
+
+    // Changing either the login or the backend must never reveal saved data
+    // from the previous scope, even when the provider name is identical.
+    fs::write(
+        codex_home.join("auth.json"),
+        r#"{"tokens":{"access_token":"account-b-token","account_id":"account-b"}}"#,
+    )
+    .unwrap();
+    let changed_account = command(true).output().unwrap();
+    assert!(!changed_account.status.success());
+    let changed_account: serde_json::Value =
+        serde_json::from_slice(&changed_account.stdout).unwrap();
+    assert!(changed_account["data"].as_array().unwrap().is_empty());
+    fs::write(
+        codex_home.join("auth.json"),
+        r#"{"tokens":{"access_token":"account-a-token","account_id":"account-a"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &config_path,
+        "[providers.codex]\napi_base = 'http://127.0.0.1:2'\n",
+    )
+    .unwrap();
+    let changed_endpoint = command(true).output().unwrap();
+    assert!(!changed_endpoint.status.success());
+    let changed_endpoint: serde_json::Value =
+        serde_json::from_slice(&changed_endpoint.stdout).unwrap();
+    assert!(changed_endpoint["data"].as_array().unwrap().is_empty());
+    assert_eq!(count(), 1);
 }
 
 /// Setup a test environment with a temporary directory.

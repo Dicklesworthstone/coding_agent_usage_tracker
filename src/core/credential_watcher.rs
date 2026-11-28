@@ -178,17 +178,7 @@ impl CredentialWatcher {
     ///
     /// Returns an error if registering the path with the filesystem watcher fails.
     pub fn watch_provider(&mut self, provider: Provider) -> Result<Option<PathBuf>> {
-        let Some(cred_path) = provider.credentials_path() else {
-            return Ok(None);
-        };
-        let override_path = match provider {
-            Provider::Claude => credential_override("CLAUDE_CONFIG_DIR", ".credentials.json"),
-            Provider::Codex => credential_override("CODEX_HOME", "auth.json"),
-            _ => None,
-        };
-        let Some(full_path) =
-            override_path.or_else(|| dirs::home_dir().map(|home| home.join(cred_path)))
-        else {
+        let Some(full_path) = provider.resolved_credentials_path() else {
             return Ok(None);
         };
         self.watch_path(&full_path, provider)?;
@@ -377,13 +367,6 @@ impl CredentialWatcher {
     }
 }
 
-fn credential_override(variable: &str, filename: &str) -> Option<PathBuf> {
-    std::env::var(variable)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| PathBuf::from(value.trim()).join(filename))
-}
-
 fn read_hash(hasher: &CredentialHasher, path: &Path) -> Result<Option<CredentialHashes>> {
     match std::fs::read_to_string(path) {
         Ok(content) => hasher.hash_content(&content).map(Some),
@@ -564,14 +547,6 @@ fn collect_paths_from_event(
 }
 
 /// Helper to get home directory.
-mod dirs {
-    use std::path::PathBuf;
-
-    pub fn home_dir() -> Option<PathBuf> {
-        directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

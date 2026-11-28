@@ -294,6 +294,7 @@ const fn base_usage_args() -> UsageArgs {
         all_accounts: false,
         no_credits: false,
         status: false,
+        offline: false,
         source: None,
         web: false,
         timeout: None,
@@ -312,6 +313,7 @@ fn usage_args_from_tool(args: &Value) -> Result<UsageArgs> {
         all_accounts: bool_arg(args, "all_accounts")?.unwrap_or(false),
         source: str_arg(args, "source")?,
         status: bool_arg(args, "status")?.unwrap_or(false),
+        offline: bool_arg(args, "offline")?.unwrap_or(false),
         ..base_usage_args()
     };
     usage_args.validate()?;
@@ -419,6 +421,8 @@ fn payload_summary(payload: &ProviderPayload, now: DateTime<Utc>) -> Value {
         "email": identity.and_then(|i| i.account_email.clone()),
         "plan": identity.and_then(crate::core::models::ProviderIdentity::plan),
         "source": payload.source,
+        "cache": payload.cache,
+        "updatedAt": payload.usage.updated_at,
         "health": health(worst),
         "worstUsedPercent": worst.map(round1),
         "windows": windows,
@@ -453,6 +457,9 @@ fn recommendation(
     let mut candidates: Vec<(Option<String>, f64, &ProviderPayload)> = results
         .payloads
         .iter()
+        // Cached headroom is useful context, but cannot justify switching an
+        // agent onto an account whose current quota could not be verified.
+        .filter(|payload| payload.cache.is_none())
         .filter_map(|p| {
             worst_used_percent(p).map(|worst| (p.account.clone(), (100.0 - worst).max(0.0), p))
         })
@@ -547,7 +554,11 @@ fn forecast_payload(
     let windows: Vec<Value> = named_windows(payload)
         .iter()
         .map(|(name, window)| {
-            let pace = UsagePace::of(window, now);
+            let pace = payload
+                .cache
+                .is_none()
+                .then(|| UsagePace::of(window, now))
+                .flatten();
             json!({
                 "name": name,
                 "usedPercent": round1(window.used_percent),
@@ -557,14 +568,19 @@ fn forecast_payload(
             })
         })
         .collect();
-    let primary_forecast = payload.usage.primary.as_ref().map(|primary| {
-        forecast_primary(
-            primary,
-            history.unwrap_or_default(),
-            chrono::Duration::hours(6),
-            now,
-        )
-    });
+    let primary_forecast = payload
+        .usage
+        .primary
+        .as_ref()
+        .filter(|_| payload.cache.is_none())
+        .map(|primary| {
+            forecast_primary(
+                primary,
+                history.unwrap_or_default(),
+                chrono::Duration::hours(6),
+                now,
+            )
+        });
     let velocity = primary_forecast.and_then(|forecast| forecast.velocity_percent_per_hour);
     let hours_to_limit = primary_forecast
         .and_then(|forecast| forecast.time_to_limit_seconds)
@@ -573,6 +589,8 @@ fn forecast_payload(
         "provider": payload.provider,
         "account": payload.account,
         "windows": windows,
+        "cache": payload.cache,
+        "updatedAt": payload.usage.updated_at,
         "primaryVelocityPercentPerHour": velocity.map(round1),
         "primaryHoursToLimit": hours_to_limit,
         "primaryForecast": primary_forecast,
@@ -669,6 +687,7 @@ fn tool_definitions() -> Value {
                     "account": { "type": "string", "description": "Token account label (needs a single provider)." },
                     "all_accounts": { "type": "boolean", "description": "Report every token account of the provider." },
                     "source": { "type": "string", "enum": ["auto", "web", "cli", "oauth", "api", "local"] },
+                    "offline": { "type": "boolean", "description": "Use saved observations without contacting providers" },
                     "status": { "type": "boolean", "description": "Also fetch the provider status page." }
                 }
             }
@@ -800,6 +819,7 @@ mod tests {
             account: account.map(str::to_string),
             version: None,
             source: "api".to_string(),
+            cache: None,
             status: None,
             usage: UsageSnapshot {
                 primary: Some(window(primary)),
@@ -1001,6 +1021,30 @@ mod tests {
         let summary = payload_summary(&q, Utc::now());
         assert_eq!(summary["health"], "critical");
         assert_eq!(summary["windows"][0]["name"], "Total");
+    }
+
+    #[test]
+    fn cached_headroom_never_drives_switch_recommendations_or_forecasts() {
+        let mut cached = payload("codex", Some("cached"), 1.0, 1.0);
+        cached.cache = Some(crate::core::models::UsageCacheInfo {
+            cached_at: Utc::now() - chrono::Duration::hours(2),
+            age_seconds: 7200,
+            stale: true,
+            reason: "fallback".to_string(),
+            fetch_error: Some("offline".to_string()),
+        });
+        let summary = payload_summary(&cached, Utc::now());
+        assert_eq!(summary["cache"]["reason"], "fallback");
+        let forecast = forecast_payload(&cached, None, Utc::now());
+        assert!(forecast["primaryForecast"].is_null());
+        assert!(forecast["windows"][0]["pace"].is_null());
+        let results = UsageResults {
+            payloads: vec![cached, payload("codex", Some("live"), 40.0, 50.0)],
+            errors: vec!["cached account unavailable".to_string()],
+        };
+        let recommendation = recommendation(Provider::Codex, &results, 20.0, None);
+        assert_eq!(recommendation["recommended"]["account"], "live");
+        assert_eq!(recommendation["candidates"].as_array().unwrap().len(), 1);
     }
 
     #[test]

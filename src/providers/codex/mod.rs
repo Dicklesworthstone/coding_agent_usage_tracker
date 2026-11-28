@@ -105,7 +105,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<ProviderFetc
                     "run `codex login` (no ChatGPT tokens in <CODEX_HOME>/auth.json)",
                 )
             })?;
-            fetch_oauth(&creds).await
+            fetch_oauth(&creds, ctx).await
         }
         "codex-cli-rpc" => rpc::fetch_via_app_server().await,
         "codex-web" => {
@@ -115,7 +115,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<ProviderFetc
                     "set CODEX_COOKIE to a chatgpt.com Cookie header or add a token account",
                 )
             })?;
-            fetch_web(&cookie).await
+            fetch_web(&cookie, ctx).await
         }
         _ => Err(crate::providers::unknown_strategy(
             Provider::Codex,
@@ -337,11 +337,18 @@ fn usage_url_for_base(base: &str) -> String {
     format!("{base}{path}")
 }
 
-/// The usage endpoint, honoring `chatgpt_base_url` in Codex's config.
-fn usage_url() -> String {
-    let base = codex_home()
-        .and_then(|home| fs::read_to_string(home.join("config.toml")).ok())
-        .and_then(|config| parse_chatgpt_base_url(&config))
+/// The effective usage endpoint. Caut's provider override takes precedence over
+/// `chatgpt_base_url` in Codex's config. Shared with cache scoping so observations
+/// from different endpoints cannot be mixed.
+pub(crate) fn usage_endpoint(ctx: &FetchContext) -> String {
+    let base = ctx
+        .api_base
+        .clone()
+        .or_else(|| {
+            codex_home()
+                .and_then(|home| fs::read_to_string(home.join("config.toml")).ok())
+                .and_then(|config| parse_chatgpt_base_url(&config))
+        })
         .unwrap_or_else(|| DEFAULT_CHATGPT_BASE_URL.to_string());
     usage_url_for_base(&base)
 }
@@ -351,22 +358,26 @@ fn usage_url() -> String {
 /// # Errors
 /// Returns `AuthExpired` for an expired token (the CLI strategy can refresh
 /// it), `AuthInvalid` for a rejected one, or a network/parse error.
-async fn fetch_oauth(creds: &CodexCredentials) -> Result<ProviderFetch> {
+async fn fetch_oauth(creds: &CodexCredentials, ctx: &FetchContext) -> Result<ProviderFetch> {
     if creds.needs_refresh(Utc::now()) {
         return Err(CautError::AuthExpired {
             provider: Provider::Codex.cli_name().to_string(),
         });
     }
-    let value = request_usage(&creds.access_token, creds.account_id.as_deref()).await?;
+    let value = request_usage(&creds.access_token, creds.account_id.as_deref(), ctx).await?;
     let (email, plan) = identity_from_id_token(creds.id_token.as_deref());
     Ok(map_usage_response(&value, email, plan, Utc::now()))
 }
 
 /// `GET` the usage endpoint.
-async fn request_usage(access_token: &str, account_id: Option<&str>) -> Result<Value> {
+async fn request_usage(
+    access_token: &str,
+    account_id: Option<&str>,
+    ctx: &FetchContext,
+) -> Result<Value> {
     let client = common::http_client()?;
     let mut request = client
-        .get(usage_url())
+        .get(usage_endpoint(ctx))
         .bearer_auth(access_token)
         .header("Accept", "application/json");
     if let Some(account_id) = account_id.filter(|id| !id.is_empty()) {
@@ -380,7 +391,7 @@ async fn request_usage(access_token: &str, account_id: Option<&str>) -> Result<V
 /// # Errors
 /// Returns `AuthInvalid` when the session yields no access token, or the
 /// usage request's error.
-async fn fetch_web(cookie_header: &str) -> Result<ProviderFetch> {
+async fn fetch_web(cookie_header: &str, ctx: &FetchContext) -> Result<ProviderFetch> {
     let client = common::http_client()?;
     let session: Value = common::send_json(
         Provider::Codex,
@@ -398,7 +409,7 @@ async fn fetch_web(cookie_header: &str) -> Result<ProviderFetch> {
     let account_id = decode_jwt_claims(&access_token)
         .as_ref()
         .and_then(account_id_from_claims);
-    let value = request_usage(&access_token, account_id.as_deref()).await?;
+    let value = request_usage(&access_token, account_id.as_deref(), ctx).await?;
     let email = non_empty(session.pointer("/user/email"));
     Ok(map_usage_response(&value, email, None, Utc::now()))
 }
@@ -696,6 +707,8 @@ fn first_object<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn jwt(claims: &Value) -> String {
         let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -874,6 +887,35 @@ mod tests {
             usage_url_for_base(""),
             "https://chatgpt.com/backend-api/wham/usage"
         );
+    }
+
+    #[tokio::test]
+    async fn oauth_fetch_uses_context_endpoint_and_selected_account() {
+        let server = MockServer::start().await;
+        let token = jwt(&json!({
+            "https://api.openai.com/auth": {"chatgpt_account_id": "selected-account"}
+        }));
+        let ctx = FetchContext {
+            api_base: Some(format!("{}/", server.uri())),
+            ..FetchContext::with_account("work", &token)
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/codex/usage"))
+            .and(header("authorization", format!("Bearer {token}")))
+            .and(header("ChatGPT-Account-Id", "selected-account"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(spark_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            usage_endpoint(&ctx),
+            format!("{}/api/codex/usage", server.uri())
+        );
+        let result = fetch("codex-oauth", &ctx).await.unwrap();
+        assert!((result.usage.primary.unwrap().used_percent - 22.0).abs() < f64::EPSILON);
+        assert!((result.credits.unwrap().remaining - 12.5).abs() < f64::EPSILON);
+        server.verify().await;
     }
 
     // ---------------------------------------------------------------------
