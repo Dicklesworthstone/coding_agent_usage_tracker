@@ -417,6 +417,15 @@ pub struct Config {
     pub storage: StorageConfig,
     /// Opt-in quota warnings for continuous monitoring.
     pub notifications: crate::core::quota_alerts::QuotaAlertConfig,
+    /// HTTP monitor request limits.
+    pub api: ApiConfig,
+}
+
+/// Settings for the HTTP monitor.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiConfig {
+    pub rate_limit: crate::core::api_rate_limit::ApiRateLimitConfig,
 }
 
 /// Historical data lifetime. Unlimited retention is the safe default.
@@ -796,6 +805,7 @@ impl Config {
 
         self.storage.retention_policy()?;
         self.notifications.validate()?;
+        self.api.rate_limit.validate()?;
 
         Ok(())
     }
@@ -1036,6 +1046,33 @@ pretty = true
             assert!(config.validate().is_err(), "{invalid}");
         }
         assert!(toml::from_str::<Config>("[notifications]\nunknown_setting = true").is_err());
+    }
+
+    #[test]
+    fn api_rate_limits_are_configurable_and_validated() {
+        assert!(Config::default().api.rate_limit.enabled);
+        let configured: Config = toml::from_str(
+            "[api.rate_limit]\nenabled = false\nrequests_per_minute = 120\nburst = 30\nmax_clients = 256",
+        )
+        .unwrap();
+        assert!(configured.validate().is_ok());
+        let saved: Config = toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
+        assert!(!saved.api.rate_limit.enabled);
+        assert_eq!(saved.api.rate_limit.requests_per_minute, 120);
+        assert_eq!(saved.api.rate_limit.burst, 30);
+        assert_eq!(saved.api.rate_limit.max_clients, 256);
+        for invalid in [
+            "requests_per_minute = 0",
+            "requests_per_minute = 60001",
+            "burst = 0",
+            "burst = 10001",
+            "max_clients = 0",
+            "max_clients = 65537",
+        ] {
+            let config: Config = toml::from_str(&format!("[api.rate_limit]\n{invalid}")).unwrap();
+            assert!(config.validate().is_err(), "{invalid}");
+        }
+        assert!(toml::from_str::<Config>("[api.rate_limit]\nrequests_per_minte = 100").is_err());
     }
 
     #[test]

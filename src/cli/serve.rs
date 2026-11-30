@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, HOST, WWW_AUTHENTICATE};
+use hyper::header::{AUTHORIZATION, CACHE_CONTROL, HOST, RETRY_AFTER, WWW_AUTHENTICATE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
@@ -21,7 +21,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio::time::{Duration, interval};
 
 use crate::cli::args::ServeArgs;
@@ -29,6 +29,7 @@ use crate::cli::daemon::Registration;
 use crate::cli::usage::{
     UsageFetchReport, fetch_local_usage_with_trigger, resolve_usage_providers,
 };
+use crate::core::api_rate_limit::{ApiRateLimiter, RateLimitExceeded};
 use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
 use crate::core::credential_watcher::{CredentialWatcher, WatchEvent};
 use crate::core::models::{ProviderPayload, UsageCacheInfo};
@@ -195,7 +196,14 @@ async fn handle_request<B: Send>(
     state: Arc<RwLock<ServerState>>,
     started_at: std::time::Instant,
     auth: ApiAuth,
+    limits: Arc<Mutex<ApiRateLimiter>>,
+    peer: IpAddr,
 ) -> std::result::Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    // Use the transport peer only. Forwarded headers and reconnecting with a
+    // different source port must not reset a client's request budget.
+    if let Err(limited) = limits.lock().await.check(peer, Instant::now()) {
+        return Ok(rate_limited_response(limited));
+    }
     // Authenticate before route selection or data access so every endpoint,
     // including health checks and future routes, shares the same boundary.
     if !auth.allows(req.headers()) {
@@ -335,6 +343,21 @@ fn ok_raw_json(json: String) -> Response<Full<Bytes>> {
         .header(CACHE_CONTROL, "no-store")
         .body(Full::new(Bytes::from(json)))
         .expect("response builder should not fail")
+}
+
+fn rate_limited_response(limited: RateLimitExceeded) -> Response<Full<Bytes>> {
+    let mut response = json_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        &serde_json::json!({
+            "error": "Rate limit exceeded",
+            "retryAfterSeconds": limited.retry_after_seconds,
+        }),
+    );
+    response.headers_mut().insert(
+        RETRY_AFTER,
+        hyper::header::HeaderValue::from(limited.retry_after_seconds),
+    );
+    response
 }
 
 async fn fetch_cost_data() -> Result<String> {
@@ -693,6 +716,7 @@ async fn accept_loop(
     started_at: std::time::Instant,
     registration: &Registration,
     auth: ApiAuth,
+    limits: Arc<Mutex<ApiRateLimiter>>,
 ) {
     let shutdown = wait_for_shutdown();
     tokio::pin!(shutdown);
@@ -704,10 +728,18 @@ async fn accept_loop(
                 match result {
                     Ok((stream, peer_addr)) => {
                         let state = Arc::clone(&state);
+                        let limits = Arc::clone(&limits);
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let service = service_fn(move |req| {
-                                handle_request(req, Arc::clone(&state), started_at, auth)
+                                handle_request(
+                                    req,
+                                    Arc::clone(&state),
+                                    started_at,
+                                    auth,
+                                    Arc::clone(&limits),
+                                    peer_addr.ip(),
+                                )
                             });
                             if let Err(error) = http1::Builder::new()
                                 .serve_connection(io, service)
@@ -748,7 +780,9 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     let usage_args = args.to_usage_args();
     usage_args.validate()?;
     let providers = resolve_usage_providers(&usage_args)?;
-    let notifications = crate::storage::config::Config::load_for_invocation()?.notifications;
+    let config = crate::storage::config::Config::load_for_invocation()?;
+    let limits = Arc::new(Mutex::new(ApiRateLimiter::new(&config.api.rate_limit)?));
+    let notifications = config.notifications;
     let paths = AppPaths::new();
     paths.ensure_dirs()?;
     let addr = SocketAddr::new(ip, args.port);
@@ -792,7 +826,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
         watcher,
         notifications,
     );
-    accept_loop(listener, state, started_at, &registration, auth).await;
+    accept_loop(listener, state, started_at, &registration, auth, limits).await;
     refresh_task.abort();
     let _ = refresh_task.await;
     Ok(())
@@ -801,8 +835,15 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::api_rate_limit::ApiRateLimitConfig;
     use clap::Parser;
     use http_body_util::BodyExt;
+
+    fn default_limits() -> Arc<Mutex<ApiRateLimiter>> {
+        Arc::new(Mutex::new(
+            ApiRateLimiter::new(&ApiRateLimitConfig::default()).unwrap(),
+        ))
+    }
 
     #[test]
     fn remote_listeners_require_authentication() {
@@ -888,6 +929,8 @@ mod tests {
                 Arc::new(RwLock::new(ServerState::default())),
                 Instant::now(),
                 ApiAuth::default(),
+                default_limits(),
+                IpAddr::from([127, 0, 0, 1]),
             )
             .await
             .unwrap();
@@ -929,6 +972,8 @@ mod tests {
                 Arc::clone(&state),
                 Instant::now(),
                 auth,
+                default_limits(),
+                IpAddr::from([127, 0, 0, 1]),
             )
             .await
             .unwrap();
@@ -954,6 +999,8 @@ mod tests {
             state,
             Instant::now(),
             auth,
+            default_limits(),
+            IpAddr::from([127, 0, 0, 1]),
         )
         .await
         .unwrap();
@@ -970,6 +1017,151 @@ mod tests {
         assert_eq!(health_response(&state, start).status, "ok");
         state.errors.push("provider unavailable".into());
         assert_eq!(health_response(&state, start).status, "degraded");
+    }
+
+    #[tokio::test]
+    async fn rate_limiting_precedes_auth_routing_and_ignores_forwarded_headers() {
+        let auth = ApiAuth::for_bind("127.0.0.1".parse().unwrap(), Some("secret-token")).unwrap();
+        let state = Arc::new(RwLock::new(ServerState::default()));
+        let limits = Arc::new(Mutex::new(
+            ApiRateLimiter::new(&ApiRateLimitConfig {
+                requests_per_minute: 1,
+                burst: 1,
+                ..ApiRateLimitConfig::default()
+            })
+            .unwrap(),
+        ));
+        let peer = IpAddr::from([192, 0, 2, 1]);
+        let first = handle_request(
+            Request::builder().uri("/health").body(()).unwrap(),
+            Arc::clone(&state),
+            Instant::now(),
+            auth,
+            Arc::clone(&limits),
+            peer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+
+        // No throttled request may reach the data lock, even with valid auth.
+        let guard = state.write().await;
+        for (index, path) in [
+            "/usage",
+            "/accounts",
+            "/cost",
+            "/session",
+            "/health",
+            "/unknown",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                handle_request(
+                    Request::builder()
+                        .uri(path)
+                        .header(AUTHORIZATION, "Bearer secret-token")
+                        .header("X-Forwarded-For", format!("203.0.113.{index}"))
+                        .header("Forwarded", format!("for=203.0.113.{index}"))
+                        .body(())
+                        .unwrap(),
+                    Arc::clone(&state),
+                    Instant::now(),
+                    auth,
+                    Arc::clone(&limits),
+                    peer,
+                ),
+            )
+            .await
+            .expect("rate limit before data access")
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            let retry: u64 = response.headers()[RETRY_AFTER]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((1..=60).contains(&retry));
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["error"], "Rate limit exceeded");
+            assert_eq!(value["retryAfterSeconds"], retry);
+        }
+        drop(guard);
+        let independent = handle_request(
+            Request::builder()
+                .uri("/health")
+                .header(AUTHORIZATION, "Bearer secret-token")
+                .body(())
+                .unwrap(),
+            state,
+            Instant::now(),
+            auth,
+            limits,
+            IpAddr::from([192, 0, 2, 2]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(independent.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn reconnecting_http_clients_share_the_transport_peer_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let registration =
+            Registration::publish(Some(&temp.path().join("server.json")), addr).unwrap();
+        let limits = Arc::new(Mutex::new(
+            ApiRateLimiter::new(&ApiRateLimitConfig {
+                requests_per_minute: 1,
+                burst: 1,
+                ..ApiRateLimitConfig::default()
+            })
+            .unwrap(),
+        ));
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(async move {
+            accept_loop(
+                listener,
+                Arc::new(RwLock::new(ServerState::default())),
+                Instant::now(),
+                &registration,
+                ApiAuth::default(),
+                limits,
+            )
+            .await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let first = client
+            .get(format!("http://{addr}/health"))
+            .header("Connection", "close")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        first.bytes().await.unwrap();
+        let second = client
+            .get(format!("http://{addr}/usage"))
+            .header("Connection", "close")
+            .header("X-Forwarded-For", "198.51.100.1")
+            .header("Forwarded", "for=198.51.100.2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(second.headers().contains_key(RETRY_AFTER));
+        let body: serde_json::Value = second.json().await.unwrap();
+        assert_eq!(body["error"], "Rate limit exceeded");
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -1004,6 +1196,8 @@ mod tests {
             Arc::new(RwLock::new(ServerState::default())),
             std::time::Instant::now(),
             ApiAuth::default(),
+            default_limits(),
+            IpAddr::from([127, 0, 0, 1]),
         )
         .await
         .unwrap();
@@ -1190,6 +1384,8 @@ mod tests {
             Arc::clone(&state),
             Instant::now(),
             ApiAuth::default(),
+            default_limits(),
+            IpAddr::from([127, 0, 0, 1]),
         )
         .await
         .unwrap();

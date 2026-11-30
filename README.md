@@ -814,6 +814,26 @@ Unauthenticated loopback access accepts `localhost` or loopback IP hostnames.
 The built-in listener uses HTTP; use a protected tunnel or TLS proxy for remote
 access. `caut query` sends the token as a header and does not follow redirects.
 
+All HTTP routes share a request budget per connection IP address, including
+requests with missing or invalid authentication. The defaults allow 100 requests
+per minute with a burst of 20. Configure the monitor at startup with:
+
+```toml
+[api.rate_limit]
+enabled = true
+requests_per_minute = 100
+burst = 20
+max_clients = 4096
+```
+
+Exhausted budgets return HTTP `429` with a `Retry-After` header and a JSON retry
+delay. Reconnecting does not reset the budget. Forwarded-address headers are
+ignored, so clients behind a reverse proxy share the proxy's budget. Client
+tracking is bounded; when full, new addresses receive `429` until an idle entry
+can expire without restoring unearned capacity. Set `enabled = false` to disable
+limiting for a trusted deployment. This is an IP-based budget for the current
+shared-token server, not separate quotas for individual API keys.
+
 The server follows installed provider logins, even when caut has saved active
 token accounts. `/usage` returns the latest refresh; `/accounts` returns the most
 recent stored observation of each identified account, including accounts used
