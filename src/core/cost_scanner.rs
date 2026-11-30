@@ -201,7 +201,7 @@ pub struct CostScanner {
 }
 
 impl CostScanner {
-    /// Create a scanner with the built-in rates.
+    /// Create a scanner with built-in prices, without reading configuration.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -216,7 +216,7 @@ impl CostScanner {
     /// Returns an error if the optional pricing file is unreadable or invalid.
     pub fn configured() -> Result<Self> {
         let paths = AppPaths::new();
-        let pricing = PricingTable::load(&paths.config.join("pricing.toml"))?;
+        let pricing = PricingTable::configured()?;
         Ok(Self { paths, pricing })
     }
 

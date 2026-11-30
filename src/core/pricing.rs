@@ -10,8 +10,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 // Start of the month for which the embedded Claude rate table was reviewed.
 const BUILTIN_EFFECTIVE_DATE: DateTime<Utc> = DateTime::from_timestamp(1_793_491_200, 0).unwrap();
@@ -29,6 +29,8 @@ pub struct ModelPricing {
     pub cache_read_per_million: f64,
     /// Cost per million cache creation tokens (USD).
     pub cache_creation_per_million: f64,
+    /// Explicit 1-hour cache-write rate, or twice the input rate when absent.
+    pub cache_creation_1h_per_million: Option<f64>,
 }
 
 impl ModelPricing {
@@ -47,6 +49,7 @@ impl ModelPricing {
             output_per_million,
             cache_read_per_million,
             cache_creation_per_million,
+            cache_creation_1h_per_million: None,
         }
     }
 
@@ -63,14 +66,16 @@ impl ModelPricing {
             output_per_million,
             cache_read_per_million,
             cache_creation_per_million,
+            cache_creation_1h_per_million: None,
         }
     }
 
-    /// Cost per million 1-hour cache-write tokens: 2x base input on every Claude model
-    /// (the 5-minute write rate, 1.25x, is `cache_creation_per_million`).
+    /// Cost per million 1-hour cache-write tokens. Built-in Claude prices use
+    /// twice the base input rate; custom pricing may supply an explicit rate.
     #[must_use]
     pub fn cache_write_1h_per_million(&self) -> f64 {
-        self.input_per_million * 2.0
+        self.cache_creation_1h_per_million
+            .unwrap_or(self.input_per_million * 2.0)
     }
 
     /// Calculate cost for given token counts.
@@ -117,6 +122,8 @@ pub struct PricingTable {
     /// Higher rates a model charges when a request's prompt (input plus cache reads and
     /// writes) is over a threshold: canonical model id -> (threshold tokens, pricing).
     long_prompt: HashMap<String, (i64, ModelPricing)>,
+    /// Exact family tariffs take precedence over broad pattern rules.
+    exact_overrides: BTreeSet<String>,
     overrides: Vec<(Regex, ModelPricing)>,
     /// Identifies the exact user rates used to calculate a cached report.
     pub(crate) override_digest: Option<String>,
@@ -128,7 +135,10 @@ pub struct PricingTable {
 #[serde(deny_unknown_fields)]
 struct PricingFile {
     updated_at: Option<NaiveDate>,
+    #[serde(default)]
     model: Vec<PricingRule>,
+    #[serde(default)]
+    models: BTreeMap<String, PricingOverride>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +149,56 @@ struct PricingRule {
     output_per_mtok: f64,
     cache_read_per_mtok: Option<f64>,
     cache_write_per_mtok: Option<f64>,
+    cache_write_1h_per_mtok: Option<f64>,
+}
+
+/// Each override describes the complete tariff for one normalized model family.
+/// Requiring every ordinary rate avoids silently inventing cache discounts for
+/// new models or inheriting stale rates when a model's tariff changes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PricingOverride {
+    input_per_million: f64,
+    output_per_million: f64,
+    cache_read_per_million: f64,
+    cache_creation_per_million: f64,
+    cache_creation_1h_per_million: Option<f64>,
+    long_prompt: Option<LongPromptOverride>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LongPromptOverride {
+    threshold_tokens: i64,
+    input_per_million: f64,
+    output_per_million: f64,
+    cache_read_per_million: f64,
+    cache_creation_per_million: f64,
+    cache_creation_1h_per_million: Option<f64>,
+}
+
+fn validate_prices(pricing: &ModelPricing) -> Result<()> {
+    for (field, rate) in [
+        ("input_per_million", pricing.input_per_million),
+        ("output_per_million", pricing.output_per_million),
+        ("cache_read_per_million", pricing.cache_read_per_million),
+        (
+            "cache_creation_per_million",
+            pricing.cache_creation_per_million,
+        ),
+        (
+            "cache_creation_1h_per_million",
+            pricing.cache_write_1h_per_million(),
+        ),
+    ] {
+        if !rate.is_finite() || rate < 0.0 {
+            return Err(CautError::Config(format!(
+                "Invalid pricing for {}.{field}: rates must be finite and nonnegative",
+                pricing.model
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Disjoint token counts of one billable response; output includes reasoning.
@@ -212,7 +272,18 @@ pub fn canonical_model_id(model: &str) -> String {
     {
         id = &id[..id.len() - 11];
     }
-    id.to_string()
+    // These spellings already occur as aliases in the built-in table. Keep
+    // them in one family so an override cannot leave an older alias priced at
+    // a different tariff simply because exact-match lookup happens first.
+    match id {
+        "claude-opus-4.5" => "claude-opus-4-5",
+        "claude-4-opus" => "claude-opus-4",
+        "claude-4-sonnet" => "claude-sonnet-4",
+        "claude-3.5-sonnet" => "claude-3-5-sonnet",
+        "claude-3.5-haiku" => "claude-3-5-haiku",
+        _ => id,
+    }
+    .to_string()
 }
 
 impl Default for PricingTable {
@@ -222,6 +293,173 @@ impl Default for PricingTable {
 }
 
 impl PricingTable {
+    /// Load built-in prices plus `pricing.toml` in caut's config directory.
+    /// `CAUT_PRICING_PATH` selects a different file; an explicitly selected
+    /// missing file is an error, while an absent default file uses built-ins.
+    ///
+    /// # Errors
+    /// Returns an error for an unreadable or invalid pricing file.
+    pub fn configured() -> Result<Self> {
+        let explicit = std::env::var_os("CAUT_PRICING_PATH")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        if let Some(path) = explicit {
+            Self::report_age("built-in", BUILTIN_EFFECTIVE_DATE.date_naive());
+            Self::from_file(&path)
+        } else {
+            Self::load(&AppPaths::new().config.join("pricing.toml"))
+        }
+    }
+
+    /// Load a required pricing file over the built-in model table.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or contains invalid rates.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let source = std::fs::read_to_string(path).map_err(|error| {
+            CautError::Config(format!(
+                "Cannot read pricing file {}: {error}",
+                path.display()
+            ))
+        })?;
+        Self::parse_file(&source, path)
+    }
+
+    fn parse_file(source: &str, path: &Path) -> Result<Self> {
+        Self::with_overrides(source).map_err(|error| {
+            CautError::Config(format!("Invalid pricing file {}: {error}", path.display()))
+        })
+    }
+
+    /// Apply complete custom tariffs from TOML. Keys are normalized like model
+    /// lookups, so dated and provider-prefixed aliases share the overridden
+    /// rates. An override replaces a built-in long-prompt tier too: without a
+    /// `long_prompt` section, its ordinary rates apply to every prompt size.
+    ///
+    /// # Errors
+    /// Returns an error for unknown fields, incomplete tariffs, duplicate model
+    /// families, invalid rates or nonpositive long-prompt thresholds.
+    pub fn with_overrides(source: &str) -> Result<Self> {
+        let overrides: PricingFile = toml::from_str(source)
+            .map_err(|error| CautError::Config(format!("Invalid pricing TOML: {error}")))?;
+        let mut table = Self::current();
+        let mut normalized = BTreeMap::new();
+        for (name, rates) in overrides.models {
+            let model = canonical_model_id(&name);
+            if model.is_empty()
+                || model
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control())
+            {
+                return Err(CautError::Config(format!(
+                    "Invalid pricing model name {name:?}"
+                )));
+            }
+            if let Some(previous) = normalized.insert(model.clone(), name.clone()) {
+                return Err(CautError::Config(format!(
+                    "Duplicate pricing for model family {model}: {previous:?} and {name:?}"
+                )));
+            }
+            let pricing = ModelPricing {
+                model: model.clone(),
+                input_per_million: rates.input_per_million,
+                output_per_million: rates.output_per_million,
+                cache_read_per_million: rates.cache_read_per_million,
+                cache_creation_per_million: rates.cache_creation_per_million,
+                cache_creation_1h_per_million: rates.cache_creation_1h_per_million,
+            };
+            validate_prices(&pricing)?;
+            // Exact built-in snapshot aliases must not mask a family override.
+            table
+                .models
+                .retain(|name, _| canonical_model_id(name) != model);
+            table.models.insert(model.clone(), pricing);
+            table.exact_overrides.insert(model.clone());
+            table.long_prompt.remove(&model);
+            if let Some(long) = rates.long_prompt {
+                if long.threshold_tokens <= 0 {
+                    return Err(CautError::Config(format!(
+                        "Long-prompt threshold for {model} must be positive"
+                    )));
+                }
+                let pricing = ModelPricing {
+                    model: model.clone(),
+                    input_per_million: long.input_per_million,
+                    output_per_million: long.output_per_million,
+                    cache_read_per_million: long.cache_read_per_million,
+                    cache_creation_per_million: long.cache_creation_per_million,
+                    cache_creation_1h_per_million: long.cache_creation_1h_per_million,
+                };
+                validate_prices(&pricing)?;
+                table
+                    .long_prompt
+                    .insert(model, (long.threshold_tokens, pricing));
+            }
+        }
+        for rule in overrides.model {
+            let pattern = rule.pattern.trim();
+            if pattern.is_empty() {
+                return Err(CautError::Config("Empty pricing model pattern".into()));
+            }
+            let matcher = Regex::new(&format!(r"\A(?:{pattern})\z")).map_err(|error| {
+                CautError::Config(format!(
+                    "Invalid pricing model pattern {pattern:?}: {error}"
+                ))
+            })?;
+            let pricing = ModelPricing {
+                model: pattern.to_owned(),
+                input_per_million: rule.input_per_mtok,
+                output_per_million: rule.output_per_mtok,
+                cache_read_per_million: rule.cache_read_per_mtok.unwrap_or(rule.input_per_mtok),
+                cache_creation_per_million: rule
+                    .cache_write_per_mtok
+                    .unwrap_or(rule.input_per_mtok),
+                cache_creation_1h_per_million: rule.cache_write_1h_per_mtok,
+            };
+            validate_prices(&pricing)?;
+            table.overrides.push((matcher, pricing));
+        }
+        if let Some(updated_at) = overrides.updated_at {
+            Self::report_age("user-configured", updated_at);
+        }
+        table.override_digest = Some(table.fingerprint());
+        Ok(table)
+    }
+
+    /// Stable identity of all effective rates, excluding the load timestamp.
+    /// Cached costs must be recomputed whenever this identity changes.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let mut hash = Sha256::new();
+        let models: BTreeMap<_, _> = self.models.iter().collect();
+        let tiers: BTreeMap<_, _> = self.long_prompt.iter().collect();
+        for (name, pricing) in models {
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            hash_prices(&mut hash, pricing);
+        }
+        hash.update(b"\0long_prompt\0");
+        for (name, (threshold, pricing)) in tiers {
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            hash.update(threshold.to_le_bytes());
+            hash_prices(&mut hash, pricing);
+        }
+        hash.update(b"\0exact_overrides\0");
+        for name in &self.exact_overrides {
+            hash.update(name.as_bytes());
+            hash.update([0]);
+        }
+        hash.update(b"\0pattern_overrides\0");
+        // Rule order is significant: the first matching pattern wins.
+        for (matcher, pricing) in &self.overrides {
+            hash.update(matcher.as_str().as_bytes());
+            hash.update([0]);
+            hash_prices(&mut hash, pricing);
+        }
+        hex::encode(hash.finalize())
+    }
+
     /// Create a pricing table with current pricing.
     ///
     /// Pricing sources:
@@ -396,22 +634,15 @@ impl PricingTable {
         Self {
             models,
             long_prompt,
+            exact_overrides: BTreeSet::new(),
             overrides: Vec::new(),
             override_digest: None,
             effective_date: BUILTIN_EFFECTIVE_DATE,
         }
     }
 
-    /// Load built-in rates and user rules from the application's configuration directory.
-    ///
-    /// # Errors
-    /// Returns a configuration error for an unreadable or invalid pricing file.
-    pub fn configured() -> Result<Self> {
-        Self::load(&AppPaths::new().config.join("pricing.toml"))
-    }
-
     pub(crate) fn load(path: &Path) -> Result<Self> {
-        let mut table = Self::current();
+        let table = Self::current();
         Self::report_age("built-in", table.effective_date.date_naive());
         let contents = match std::fs::read_to_string(path) {
             Ok(contents) => contents,
@@ -423,43 +654,7 @@ impl PricingTable {
                 )));
             }
         };
-        let invalid =
-            |message: String| CautError::Config(format!("Invalid {}: {message}", path.display()));
-        let config: PricingFile =
-            toml::from_str(&contents).map_err(|e: toml::de::Error| invalid(e.to_string()))?;
-        for rule in config.model {
-            let pattern = rule.pattern.trim();
-            if pattern.is_empty() {
-                return Err(invalid("empty model pattern".into()));
-            }
-            let matcher = Regex::new(&format!(r"\A(?:{pattern})\z"))
-                .map_err(|e| invalid(format!("model pattern '{pattern}': {e}")))?;
-            let read = rule.cache_read_per_mtok.unwrap_or(rule.input_per_mtok);
-            let write = rule.cache_write_per_mtok.unwrap_or(rule.input_per_mtok);
-            if [rule.input_per_mtok, rule.output_per_mtok, read, write]
-                .iter()
-                .any(|rate| !rate.is_finite() || *rate < 0.0)
-            {
-                return Err(invalid(format!(
-                    "'{pattern}' rates must be finite and nonnegative"
-                )));
-            }
-            table.overrides.push((
-                matcher,
-                ModelPricing::from_static(
-                    pattern,
-                    rule.input_per_mtok,
-                    rule.output_per_mtok,
-                    read,
-                    write,
-                ),
-            ));
-        }
-        if let Some(updated_at) = config.updated_at {
-            Self::report_age("user-configured", updated_at);
-        }
-        table.override_digest = Some(hex::encode(Sha256::digest(contents.as_bytes())));
-        Ok(table)
+        Self::parse_file(&contents, path)
     }
 
     fn report_age(source: &str, date: NaiveDate) {
@@ -498,6 +693,14 @@ impl PricingTable {
     #[must_use]
     pub fn get_for_prompt(&self, model: &str, prompt_tokens: i64) -> Option<&ModelPricing> {
         let id = canonical_model_id(model);
+        if self.exact_overrides.contains(&id) {
+            if let Some((threshold, pricing)) = self.long_prompt.get(&id)
+                && prompt_tokens > *threshold
+            {
+                return Some(pricing);
+            }
+            return self.models.get(&id);
+        }
         if let Some((_, pricing)) = self
             .overrides
             .iter()
@@ -511,7 +714,7 @@ impl PricingTable {
             return Some(pricing);
         }
         self.models
-            .get(&model.to_lowercase())
+            .get(&model.trim().to_lowercase())
             .or_else(|| self.models.get(&id))
     }
 
@@ -557,6 +760,18 @@ impl PricingTable {
     #[must_use]
     pub fn known_models(&self) -> Vec<&str> {
         self.models.keys().map(String::as_str).collect()
+    }
+}
+
+fn hash_prices(hash: &mut Sha256, pricing: &ModelPricing) {
+    for rate in [
+        pricing.input_per_million,
+        pricing.output_per_million,
+        pricing.cache_read_per_million,
+        pricing.cache_creation_per_million,
+        pricing.cache_write_1h_per_million(),
+    ] {
+        hash.update(rate.to_bits().to_le_bytes());
     }
 }
 
@@ -800,6 +1015,7 @@ impl SessionCostCalculator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assert_float_eq;
     use std::collections::HashSet;
 
     #[test]
@@ -858,6 +1074,243 @@ output_per_mtok = 3.0
             let error = PricingTable::load(&path).unwrap_err().to_string();
             assert!(error.contains("pricing.toml"), "{error}");
         }
+    }
+
+    const CUSTOM_RATES: &str = r#"
+[models."claude-custom-model"]
+input_per_million = 2.0
+output_per_million = 4.0
+cache_read_per_million = 0.5
+cache_creation_per_million = 3.0
+cache_creation_1h_per_million = 7.0
+"#;
+
+    #[test]
+    fn exact_tariffs_take_precedence_while_pattern_order_and_cache_ttl_are_preserved() {
+        let broad = r#"
+[[model]]
+pattern = "claude-.*"
+input_per_mtok = 10.0
+output_per_mtok = 20.0
+cache_write_1h_per_mtok = 7.0
+"#;
+        let narrow = r#"
+[[model]]
+pattern = "claude-team-model"
+input_per_mtok = 5.0
+output_per_mtok = 10.0
+"#;
+        let table =
+            PricingTable::with_overrides(&format!("{broad}{narrow}{CUSTOM_RATES}")).unwrap();
+        assert_float_eq!(
+            table
+                .get("claude-custom-model-20261130")
+                .unwrap()
+                .input_per_million,
+            2.0
+        );
+        assert_float_eq!(
+            table.get("claude-team-model").unwrap().input_per_million,
+            10.0
+        );
+        assert_float_eq!(
+            table
+                .get("claude-team-model")
+                .unwrap()
+                .cache_write_1h_per_million(),
+            7.0
+        );
+        let reordered =
+            PricingTable::with_overrides(&format!("{narrow}{broad}{CUSTOM_RATES}")).unwrap();
+        assert_float_eq!(
+            reordered
+                .get("claude-team-model")
+                .unwrap()
+                .input_per_million,
+            5.0
+        );
+        assert_ne!(table.fingerprint(), reordered.fingerprint());
+        let annotated =
+            PricingTable::with_overrides(&format!("# reviewed\n{broad}{narrow}{CUSTOM_RATES}"))
+                .unwrap();
+        assert_eq!(table.override_digest, annotated.override_digest);
+        let changed = PricingTable::with_overrides(&format!(
+            "{}{}{CUSTOM_RATES}",
+            broad.replace("7.0", "8.0"),
+            narrow
+        ))
+        .unwrap();
+        assert_ne!(table.override_digest, changed.override_digest);
+    }
+
+    #[test]
+    fn custom_prices_cover_every_token_type_and_session_costs() {
+        let table = PricingTable::with_overrides(CUSTOM_RATES).unwrap();
+        let tokens = ResponseTokens {
+            input: 1_000_000,
+            output: 100_000,
+            cache_read: 200_000,
+            cache_write_5m: 50_000,
+            cache_write_1h: 10_000,
+            ..ResponseTokens::default()
+        };
+        let cost = table
+            .response_breakdown("us.anthropic.claude-custom-model-20261130-v1:0", &tokens)
+            .unwrap();
+        assert!((cost.total_cost_usd - 2.72).abs() < 1e-12);
+        assert!((cost.cache_creation_cost_usd - 0.22).abs() < 1e-12);
+        let mut usage = make_usage(1_000_000, 100_000, &["claude-custom-model"]);
+        usage
+            .responses
+            .push(crate::core::session_logs::SessionResponse {
+                timestamp: Some(Utc::now()),
+                model: "claude-custom-model".into(),
+                tokens,
+                dedup_key: None,
+            });
+        let session = SessionCostCalculator::with_pricing(table).calculate(&usage);
+        assert!((session.total_usd - 2.72).abs() < 1e-12);
+        assert_float_eq!(session.fallback_cost_usd, 0.0);
+        assert!(session.model_known);
+        assert_eq!(session.confidence, CostConfidence::High);
+    }
+
+    #[test]
+    fn family_overrides_replace_exact_snapshot_aliases_and_old_tiers() {
+        let table =
+            PricingTable::with_overrides(&CUSTOM_RATES.replace("claude-custom-model", "GPT-4O"))
+                .unwrap();
+        for model in ["gpt-4o", "GPT-4O-2024-11-20", " gpt-4o-2026-11-30 "] {
+            assert_float_eq!(table.get(model).unwrap().input_per_million, 2.0);
+        }
+        assert_float_eq!(table.get("gpt-4o-mini").unwrap().input_per_million, 0.15);
+
+        for (canonical, alias) in [
+            ("claude-opus-4-5", "claude-opus-4.5"),
+            ("claude-opus-4", "claude-4-opus"),
+            ("claude-sonnet-4", "claude-4-sonnet"),
+            ("claude-3-5-sonnet", "claude-3.5-sonnet"),
+            ("claude-3-5-haiku", "claude-3.5-haiku"),
+        ] {
+            let table = PricingTable::with_overrides(
+                &CUSTOM_RATES.replace("claude-custom-model", canonical),
+            )
+            .unwrap();
+            assert_float_eq!(table.get(alias).unwrap().input_per_million, 2.0);
+        }
+
+        let table = PricingTable::with_overrides(
+            &CUSTOM_RATES.replace("claude-custom-model", "claude-haiku-5-5"),
+        )
+        .unwrap();
+        assert_float_eq!(
+            table
+                .get_for_prompt("claude-haiku-5-5", 200_000)
+                .unwrap()
+                .input_per_million,
+            2.0
+        );
+    }
+
+    #[test]
+    fn configured_long_prompts_use_per_response_boundaries_and_cache_ttl() {
+        let source = format!(
+            r#"{CUSTOM_RATES}
+[models."claude-custom-model".long_prompt]
+threshold_tokens = 1000
+input_per_million = 6
+output_per_million = 12
+cache_read_per_million = 1.5
+cache_creation_per_million = 9
+cache_creation_1h_per_million = 21
+"#
+        );
+        let table = PricingTable::with_overrides(&source).unwrap();
+        let mut tokens = ResponseTokens {
+            input: 500,
+            cache_read: 200,
+            cache_write_5m: 200,
+            cache_write_1h: 100,
+            output: 100,
+            ..ResponseTokens::default()
+        };
+        assert!(
+            (table.response_cost("claude-custom-model", &tokens).unwrap() - 0.0028).abs() < 1e-12
+        );
+        tokens.input += 1;
+        assert!(
+            (table
+                .response_cost("claude-custom-model@20261130", &tokens)
+                .unwrap()
+                - 0.008406)
+                .abs()
+                < 1e-12
+        );
+        tokens.fast = true;
+        tokens.us_only_inference = true;
+        assert!(
+            (table.response_cost("claude-custom-model", &tokens).unwrap() - 0.008406 * 2.2).abs()
+                < 1e-12
+        );
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_custom_prices_are_rejected() {
+        for source in [
+            "[unknown]\ninput_per_million=1".to_string(),
+            "[models.test]\ninput_per_million=1".to_string(),
+            CUSTOM_RATES.replace("2.0", "-1.0"),
+            CUSTOM_RATES.replace("2.0", "nan"),
+            CUSTOM_RATES.replace("2.0", "inf"),
+            CUSTOM_RATES.replace("cache_read_per_million", "cache_read_per_millon"),
+            CUSTOM_RATES.replace("claude-custom-model", "   "),
+            format!(
+                "{CUSTOM_RATES}{}",
+                CUSTOM_RATES.replace("claude-custom-model", "CLAUDE-CUSTOM-MODEL-20261130")
+            ),
+            format!(
+                "{CUSTOM_RATES}\n[models.\"claude-custom-model\".long_prompt]\nthreshold_tokens=0\ninput_per_million=2\noutput_per_million=4\ncache_read_per_million=0.5\ncache_creation_per_million=3"
+            ),
+        ] {
+            assert!(PricingTable::with_overrides(&source).is_err(), "{source}");
+        }
+        let free = CUSTOM_RATES.replace("2.0", "0").replace("4.0", "0");
+        assert!(PricingTable::with_overrides(&free).is_ok());
+    }
+
+    #[test]
+    fn pricing_fingerprint_tracks_effective_rates_not_load_time_or_comments() {
+        let first = PricingTable::with_overrides(CUSTOM_RATES).unwrap();
+        let equivalent =
+            PricingTable::with_overrides(&format!("# comment\n{CUSTOM_RATES}")).unwrap();
+        assert_eq!(first.fingerprint(), equivalent.fingerprint());
+        assert_ne!(first.fingerprint(), PricingTable::current().fingerprint());
+        for changed in [
+            CUSTOM_RATES.replace("2.0", "2.1"),
+            CUSTOM_RATES.replace("7.0", "7.1"),
+        ] {
+            assert_ne!(
+                first.fingerprint(),
+                PricingTable::with_overrides(&changed)
+                    .unwrap()
+                    .fingerprint()
+            );
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("pricing.toml");
+        assert!(PricingTable::from_file(&file).is_err());
+        std::fs::write(&file, CUSTOM_RATES).unwrap();
+        assert_eq!(
+            first.fingerprint(),
+            PricingTable::from_file(&file).unwrap().fingerprint()
+        );
+        std::fs::write(&file, "[models.bad]\ninput_per_million=-1").unwrap();
+        assert!(
+            PricingTable::from_file(&file)
+                .unwrap_err()
+                .to_string()
+                .contains("pricing.toml")
+        );
     }
 
     fn make_usage(input: i64, output: i64, models: &[&str]) -> SessionUsage {

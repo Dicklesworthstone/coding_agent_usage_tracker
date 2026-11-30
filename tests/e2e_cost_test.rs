@@ -772,6 +772,117 @@ fn configured_prices_reprice_cached_usage_session_and_budget() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One fixture follows pricing changes through all three commands.
+fn configured_prices_agree_across_cost_session_and_budget_and_invalidate_cache() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path();
+    let project = root.join("projects/priced");
+    let config = root.join("caut-config");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    let pricing = config.join("pricing.toml");
+    let budget = config.join("budgets.toml");
+    fs::write(
+        &budget,
+        "[settings]\ntimezone='utc'\n[claude]\ndaily_cost_usd=1\n",
+    )
+    .unwrap();
+    let timestamp = chrono::Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    let response = serde_json::json!({
+        "type": "assistant", "sessionId": "custom-pricing", "requestId": "request-one",
+        "timestamp": timestamp.to_rfc3339(),
+        "message": {"id": "message-one", "model": "claude-private-model-20261130", "usage": {
+            "input_tokens": 1000, "output_tokens": 200
+        }}
+    });
+    fs::write(project.join("session.jsonl"), response.to_string()).unwrap();
+    let command = |kind: &str| {
+        let mut command = caut_cmd();
+        command
+            .args([kind, "--provider", "claude", "--json"])
+            .env("CLAUDE_CONFIG_DIR", root)
+            .env("CODEX_HOME", root.join("codex"))
+            .env("CAUT_CONFIG_DIR", &config)
+            .env("CAUT_CACHE_DIR", root.join("caut-cache"))
+            .env("CAUT_DATA_DIR", root.join("caut-data"))
+            .env_remove("CAUT_PRICING_PATH");
+        if kind == "session" {
+            command.arg("--list");
+        } else if kind == "budget" {
+            command.arg("--config").arg(&budget);
+        }
+        command
+    };
+    let run = |kind: &str| {
+        let output = command(kind).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{kind}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let unpriced = run("cost");
+    assert!(unpriced["data"][0]["last30DaysCostUsd"].is_null());
+    assert_eq!(run("budget")["health"], "unknown");
+    assert!(
+        run("session")["totals"]["fallbackCostUsd"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    for (input, output, expected) in [(10, 20, 0.014), (20, 40, 0.028)] {
+        fs::write(&pricing, format!(
+            "[models.\"claude-private-model\"]\ninput_per_million={input}\noutput_per_million={output}\ncache_read_per_million=1\ncache_creation_per_million=2\n"
+        )).unwrap();
+        let cost = run("cost");
+        assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], expected);
+        let session = run("session");
+        assert_json_cost(&session["totals"]["totalCostUsd"], expected);
+        assert_json_cost(&session["totals"]["fallbackCostUsd"], 0.0);
+        let budget = run("budget");
+        assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
+        assert_eq!(budget["health"], "ok");
+        let cached = run("cost");
+        assert_eq!(
+            cached["data"], cost["data"],
+            "unchanged prices should still permit cache reuse"
+        );
+    }
+
+    // Invalid config must not silently reuse yesterday's valid tariff or cache.
+    fs::write(
+        &pricing,
+        "[models.\"claude-private-model\"]\ninput_per_million=-1\n",
+    )
+    .unwrap();
+    for kind in ["cost", "session", "budget"] {
+        let output = command(kind).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "{kind} must reject invalid pricing"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("pricing"));
+    }
+    fs::rename(&pricing, config.join("disabled-pricing.toml")).unwrap();
+    assert!(run("cost")["data"][0]["last30DaysCostUsd"].is_null());
+    assert_eq!(run("budget")["health"], "unknown");
+    let missing = command("cost")
+        .env("CAUT_PRICING_PATH", root.join("missing.toml"))
+        .output()
+        .unwrap();
+    assert!(
+        !missing.status.success(),
+        "an explicit missing file is a configuration error"
+    );
+}
+
+#[test]
 fn codex_local_cost_and_session_agree_with_archived_replays() {
     let temp = tempfile::TempDir::new().unwrap();
     let sessions = temp.path().join("sessions");
