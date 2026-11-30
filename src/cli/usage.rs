@@ -331,7 +331,7 @@ pub(crate) async fn fetch_usage_with_trigger(
     args: &UsageArgs,
     trigger: SnapshotTrigger,
 ) -> Result<UsageResults> {
-    fetch_usage_context(args, trigger, true, None)
+    fetch_usage_context(args, trigger, true, None, load_token_accounts)
         .await
         .map(|report| report.commit().results)
 }
@@ -345,7 +345,50 @@ pub(crate) async fn fetch_local_usage_with_trigger(
     trigger: SnapshotTrigger,
     permitted_providers: &[Provider],
 ) -> Result<PendingUsageReport> {
-    fetch_usage_context(args, trigger, false, Some(permitted_providers)).await
+    fetch_usage_context(
+        args,
+        trigger,
+        false,
+        Some(permitted_providers),
+        load_token_accounts,
+    )
+    .await
+}
+
+fn load_token_accounts() -> Result<TokenAccountStore> {
+    TokenAccountStore::load(&AppPaths::new().token_accounts_file())
+}
+
+/// Associate each admitted live measurement with the exact saved credential
+/// used for that request. Project names in Vertex history are not token labels.
+pub(super) async fn fetch_token_account_usage(
+    provider: Provider,
+    store: TokenAccountStore,
+) -> Result<UsageResults> {
+    let args = UsageArgs {
+        provider: Some(provider.cli_name().to_string()),
+        all_accounts: true,
+        ..UsageArgs::default()
+    };
+    let report =
+        fetch_usage_context(&args, SnapshotTrigger::Manual, true, None, || Ok(store)).await?;
+    let labels: HashMap<_, _> = report
+        .requests
+        .iter()
+        .zip(&report.cache_scopes)
+        .filter_map(|(request, scope)| {
+            Some((scope.clone()?, request.ctx.account_label.clone()?))
+        })
+        .collect();
+    let mut results = report.commit().results;
+    for payload in &mut results.payloads {
+        payload.account = payload
+            .observation_scope
+            .as_ref()
+            .and_then(|scope| labels.get(scope))
+            .cloned();
+    }
+    Ok(results)
 }
 
 async fn fetch_usage_context(
@@ -353,10 +396,11 @@ async fn fetch_usage_context(
     trigger: SnapshotTrigger,
     use_active_account: bool,
     permitted_providers: Option<&[Provider]>,
+    load_store: impl FnOnce() -> Result<TokenAccountStore>,
 ) -> Result<PendingUsageReport> {
     let config = load_config()?;
     let source_mode = args.effective_source();
-    let mut requests = prepare_usage_requests(args, &config, source_mode, use_active_account)?;
+    let mut requests = prepare_usage_requests(args, &config, source_mode, use_active_account, load_store)?;
     if let Some(permitted) = permitted_providers {
         requests.retain(|request| permitted.contains(&request.provider));
     }
@@ -612,6 +656,7 @@ fn prepare_usage_requests(
     config: &Config,
     source_mode: SourceMode,
     use_active_account: bool,
+    load_store: impl FnOnce() -> Result<TokenAccountStore>,
 ) -> Result<Vec<FetchRequest>> {
     let providers = resolve_providers(
         args.provider.as_deref(),
@@ -630,9 +675,7 @@ fn prepare_usage_requests(
     let select_active =
         use_active_account && !matches!(source_mode, SourceMode::Cli | SourceMode::Local);
     let mut requests = if select_active || account_selection.is_explicit() {
-        build_requests(&providers, &account_selection, || {
-            TokenAccountStore::load(&AppPaths::new().token_accounts_file())
-        })?
+        build_requests(&providers, &account_selection, load_store)?
     } else {
         providers
             .iter()

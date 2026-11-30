@@ -28,9 +28,10 @@ use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::Duration;
 
 use crate::cli::args::UsageArgs;
+use crate::cli::rotation::{self, DEFAULT_MIN_REMAINING, ranked_accounts};
 use crate::cli::usage::{UsageResults, fetch_usage};
 use crate::core::cost_scanner::CostScanner;
-use crate::core::models::{ProviderPayload, RateWindow, UsageSnapshot};
+use crate::core::models::{ProviderPayload, RateWindow};
 use crate::core::prediction::{
     UsageForecasts, UsagePace, forecast_account_secondary, forecast_account_tertiary,
     forecast_additional_quotas, forecast_from_store as shared_forecast_from_store,
@@ -49,9 +50,6 @@ use crate::storage::{HistoryStore, StoredSnapshot};
 
 /// Protocol revisions this server speaks, newest first.
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-
-/// Default `min_remaining_percent` for account recommendations.
-const DEFAULT_MIN_REMAINING: f64 = 20.0;
 
 /// Usage at or above which an account is reported as `warning`.
 const WARNING_PERCENT: f64 = 75.0;
@@ -459,31 +457,13 @@ impl McpServer {
     async fn recommend_account(&self, args: &Value) -> Result<Value> {
         let provider = required_provider(args)?;
         let min_remaining = minimum_remaining(args)?;
-        if !provider.supports_token_accounts() {
-            return Err(CautError::Config(format!(
-                "{} does not support token accounts",
-                provider.cli_name()
-            )));
-        }
-        let store = TokenAccountStore::load(&self.token_accounts_path)?;
-        if store.get_all(provider).is_empty() {
-            return Err(CautError::Config(format!(
-                "No token accounts are configured for {}",
-                provider.cli_name()
-            )));
-        }
-        let usage_args = UsageArgs {
-            provider: Some(provider.cli_name().to_string()),
-            all_accounts: true,
-            ..base_usage_args()
-        };
-        let results = fetch_usage(&usage_args).await?;
-        let active = store.get_active(provider).map(|a| a.label.clone());
+        let (accounts, results) = rotation::observe(provider, &self.token_accounts_path).await?;
+        let active = &accounts.accounts[accounts.clamped_active_index()].label;
         Ok(recommendation(
             provider,
             &results,
             min_remaining,
-            active.as_deref(),
+            Some(active),
         ))
     }
 
@@ -641,26 +621,6 @@ async fn cost(args: &Value) -> Result<Value> {
 // =============================================================================
 
 /// `UsageArgs` with every flag off.
-const fn base_usage_args() -> UsageArgs {
-    UsageArgs {
-        provider: None,
-        account: None,
-        account_index: None,
-        all_accounts: false,
-        no_credits: false,
-        status: false,
-        offline: false,
-        source: None,
-        web: false,
-        timeout: None,
-        web_timeout: None,
-        web_debug_dump_html: false,
-        watch: false,
-        interval: 30,
-        tui: false,
-    }
-}
-
 fn usage_args_from_tool(args: &Value) -> Result<UsageArgs> {
     let usage_args = UsageArgs {
         provider: str_arg(args, "provider")?,
@@ -669,7 +629,7 @@ fn usage_args_from_tool(args: &Value) -> Result<UsageArgs> {
         source: str_arg(args, "source")?,
         status: bool_arg(args, "status")?.unwrap_or(false),
         offline: bool_arg(args, "offline")?.unwrap_or(false),
-        ..base_usage_args()
+        ..UsageArgs::default()
     };
     usage_args.validate()?;
     Ok(usage_args)
@@ -735,28 +695,7 @@ fn named_windows(payload: &ProviderPayload) -> Vec<(String, &RateWindow)> {
 
 /// The highest usage percent across every window and the spend budget.
 fn worst_used_percent(payload: &ProviderPayload) -> Option<f64> {
-    worst_usage_percent(&payload.usage)
-}
-
-/// Apply the same quota and budget grading to live and persisted snapshots.
-fn worst_usage_percent(usage: &UsageSnapshot) -> Option<f64> {
-    [
-        usage.primary.as_ref(),
-        usage.secondary.as_ref(),
-        usage.tertiary.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(usage.scoped.iter().map(|scoped| &scoped.window))
-    .map(|window| window.used_percent)
-    .chain(
-        usage
-            .provider_cost
-            .as_ref()
-            .and_then(crate::core::models::ProviderCostSnapshot::used_percent),
-    )
-    .filter(|value| value.is_finite() && *value >= 0.0)
-    .reduce(f64::max)
+    payload.usage.worst_used_percent()
 }
 
 /// `ok` / `warning` / `critical` / `exhausted` / `unknown` from the worst window.
@@ -818,60 +757,39 @@ fn recommendation(
     min_remaining: f64,
     active: Option<&str>,
 ) -> Value {
-    let mut candidates: Vec<(Option<String>, f64, &ProviderPayload)> = results
-        .payloads
-        .iter()
-        // Cached headroom is useful context, but cannot justify switching an
-        // agent onto an account whose current quota could not be verified.
-        .filter(|payload| payload.cache.is_none())
-        .filter_map(|p| {
-            worst_used_percent(p).map(|worst| (p.account.clone(), (100.0 - worst).max(0.0), p))
-        })
-        .collect();
-    candidates.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| {
-                let a_active = a.0.as_deref().is_some_and(|label| Some(label) == active);
-                let b_active = b.0.as_deref().is_some_and(|label| Some(label) == active);
-                b_active.cmp(&a_active)
-            })
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    let candidates = ranked_accounts(results, active);
     let best = candidates
         .first()
-        .filter(|(_, headroom, _)| *headroom > 0.0 && *headroom >= min_remaining);
+        .filter(|candidate| candidate.qualifies(min_remaining));
     let reason = match (best, candidates.first()) {
-        (Some((account, headroom, _)), _) => format!(
+        (Some(candidate), _) => format!(
             "{} has the most headroom: {:.0}% left in its tightest window",
-            account.as_deref().unwrap_or("The current login"),
-            headroom
+            candidate.account, candidate.remaining_percent
         ),
-        (None, Some((_, headroom, _))) if *headroom <= 0.0 => {
+        (None, Some(candidate)) if candidate.remaining_percent <= 0.0 => {
             "Every account with known quota is exhausted".to_string()
         }
-        (None, Some((_, headroom, _))) => {
-            format!("No account has at least {min_remaining:.0}% left; the best has {headroom:.0}%")
-        }
-        (None, None) => "No usage data could be fetched for any account".to_string(),
+        (None, Some(candidate)) => format!(
+            "No account has at least {min_remaining:.0}% left; the best has {:.0}%",
+            candidate.remaining_percent
+        ),
+        (None, None) => "No live percentage quota could be verified for any account".to_string(),
     };
     json!({
         "provider": provider.cli_name(),
-        "recommended": best.map(|(account, headroom, _)| json!({
-            "account": account,
-            "remainingPercent": round1(*headroom),
-            "isActive": account.as_deref().is_some_and(|a| Some(a) == active),
+        "recommended": best.map(|candidate| json!({
+            "account": candidate.account,
+            "remainingPercent": round1(candidate.remaining_percent),
+            "isActive": Some(candidate.account) == active,
         })),
         "activeAccount": active,
         "minRemainingPercent": min_remaining,
         "reason": reason,
-        "candidates": candidates
-            .iter()
-            .map(|(account, headroom, payload)| json!({
-                "account": account,
-                "remainingPercent": round1(*headroom),
-                "health": health(worst_used_percent(payload)),
-            }))
-            .collect::<Vec<_>>(),
+        "candidates": candidates.iter().map(|candidate| json!({
+            "account": candidate.account,
+            "remainingPercent": round1(candidate.remaining_percent),
+            "health": health(Some(candidate.used_percent)),
+        })).collect::<Vec<_>>(),
         "errors": results.errors,
         "howToSwitch": best.map(|_| {
             "Call caut_switch_account (or `caut token-accounts use`) to make it the default."
@@ -1666,7 +1584,7 @@ const fn quota_coverage(complete: bool) -> &'static [&'static str] {
 }
 
 fn stored_health(summary: &AccountUsageSummary) -> &'static str {
-    let worst = worst_usage_percent(&summary.usage);
+    let worst = summary.usage.worst_used_percent();
     // Legacy rows never captured scoped allowances or spend budgets. They
     // can prove exhaustion, but cannot establish that an account is healthy.
     if summary.usage_complete || worst.is_some_and(|used| used >= 100.0) {

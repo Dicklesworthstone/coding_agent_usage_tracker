@@ -183,6 +183,28 @@ impl UsageSnapshot {
             || self.provider_cost.is_some()
     }
 
+    /// Highest known utilization among standard windows, scoped quotas, and capped spend.
+    #[must_use]
+    pub fn worst_used_percent(&self) -> Option<f64> {
+        [
+            self.primary.as_ref(),
+            self.secondary.as_ref(),
+            self.tertiary.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.scoped.iter().map(|scoped| &scoped.window))
+        .map(|window| window.used_percent)
+        .chain(
+            self
+                .provider_cost
+                .as_ref()
+                .and_then(ProviderCostSnapshot::used_percent),
+        )
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .reduce(f64::max)
+    }
+
     /// The model-scoped quota closest to its cap, if any.
     ///
     /// This is the one that decides whether the account can still do work on

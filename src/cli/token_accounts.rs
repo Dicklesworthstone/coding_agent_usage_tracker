@@ -3,7 +3,7 @@
 use std::io::{IsTerminal as _, Read as _};
 use std::path::Path;
 
-use crate::cli::args::TokenAccountsCommand;
+use crate::cli::args::{OutputFormat, TokenAccountsCommand};
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::storage::paths::AppPaths;
@@ -14,7 +14,7 @@ use crate::storage::token_accounts::{TokenAccount, TokenAccountStore, convert};
 /// # Errors
 /// Returns an error for an unknown provider, an unreadable or invalid
 /// accounts file, or a failed add/remove/activate.
-pub fn execute(cmd: TokenAccountsCommand) -> Result<()> {
+pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bool) -> Result<()> {
     let path = AppPaths::new().token_accounts_file();
     match cmd {
         TokenAccountsCommand::List { provider } => {
@@ -71,6 +71,13 @@ pub fn execute(cmd: TokenAccountsCommand) -> Result<()> {
                 label.trim()
             );
             Ok(())
+        }
+        TokenAccountsCommand::Rotate {
+            provider,
+            min_remaining,
+            apply,
+        } => {
+            super::rotation::execute(&provider, min_remaining, apply, format, pretty, &path).await
         }
         TokenAccountsCommand::Convert { from, to } => convert_accounts(&from, &to, &path),
     }

@@ -1042,6 +1042,21 @@ and `--source local` use the installed login unless an account is explicitly
 selected. Activating an account changes caut's default; the provider's own CLI
 login remains independent.
 
+Preview a quota-based rotation or apply it to caut's saved default:
+
+```bash
+caut token-accounts rotate --provider codex --min-remaining 20 --json
+caut token-accounts rotate --provider codex --min-remaining 20 --apply
+```
+
+Rotation fetches the configured accounts and keeps the active one when all its
+measured limits have sufficient headroom. Otherwise it selects the account
+with the most capacity in its tightest limit. Model-specific quotas and capped
+spending are included. A cached observation or a wallet balance alone cannot
+establish a current percentage. If no account qualifies, the command returns
+a nonzero exit status. Applying a switch rechecks the saved credentials under
+the account-file lock to avoid overwriting a concurrent change.
+
 Claude's OAuth quota endpoint does not identify the account. Usage fetched with
 a selected token account or a standalone caut keyring token therefore leaves
 email and organization unknown instead of borrowing another local login's

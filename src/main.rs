@@ -116,7 +116,9 @@ async fn run(cli: Cli) -> caut::Result<ExitCode> {
 
         Some(Commands::Budget(args)) => caut::cli::budget::execute(&args, format, pretty),
 
-        Some(Commands::TokenAccounts(cmd)) => caut::cli::token_accounts::execute(cmd),
+        Some(Commands::TokenAccounts(cmd)) => {
+            caut::cli::token_accounts::execute(cmd, format, pretty).await
+        }
 
         Some(Commands::Accounts(cmd)) => caut::cli::accounts::execute(&cmd, format, pretty),
 

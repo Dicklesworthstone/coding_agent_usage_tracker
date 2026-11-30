@@ -429,6 +429,28 @@ pub struct UsageArgs {
     pub tui: bool,
 }
 
+impl Default for UsageArgs {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            account: None,
+            account_index: None,
+            all_accounts: false,
+            no_credits: false,
+            status: false,
+            offline: false,
+            source: None,
+            web: false,
+            timeout: None,
+            web_timeout: None,
+            web_debug_dump_html: false,
+            watch: false,
+            interval: 30,
+            tui: false,
+        }
+    }
+}
+
 impl UsageArgs {
     /// Validate argument combinations.
     ///
@@ -869,6 +891,21 @@ pub enum TokenAccountsCommand {
         /// Label of the account to activate
         #[arg(long)]
         label: String,
+    },
+
+    /// Check live quotas and rotate caut's default token account when it needs more headroom
+    Rotate {
+        /// Provider whose saved token accounts to measure
+        #[arg(long)]
+        provider: String,
+
+        /// Minimum percent left in every measured quota
+        #[arg(long, default_value_t = crate::cli::rotation::DEFAULT_MIN_REMAINING, value_name = "PERCENT")]
+        min_remaining: f64,
+
+        /// Activate the selected account (the default is to preview the decision)
+        #[arg(long)]
+        apply: bool,
     },
 
     /// Convert between `CodexBar` and caut formats

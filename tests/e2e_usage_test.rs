@@ -1964,3 +1964,71 @@ fn antigravity_statusline_reaches_local_usage_without_a_provider_process() {
     assert_eq!(data["usage"]["scoped"][0]["label"], "gemini-weekly");
     assert_eq!(data["usage"]["scoped"][0]["window"]["usedPercent"], 75.0);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_rotation_previews_applies_and_excludes_cached_candidates() {
+    use caut::storage::{TokenAccount, TokenAccountStore};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let (temp, server, codex_home, config) = setup_offline_usage().await;
+    let accounts = temp.path().join("token-accounts.json");
+    TokenAccountStore::update(&accounts, |store| {
+        store.add(Provider::Codex, TokenAccount::new("work", "work-key"))?;
+        store.add(Provider::Codex, TokenAccount::new("team", "team-key"))
+    })
+    .unwrap();
+    for (token, used) in [("work-key", 96), ("team-key", 15)] {
+        Mock::given(method("GET"))
+            .and(path("/api/codex/usage"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "rate_limit": {"primary_window": {"used_percent": used, "limit_window_seconds": 18000}}
+            })))
+            .mount(&server)
+            .await;
+    }
+    let run = |apply: bool| {
+        let mut command = caut_cmd();
+        command
+            .args(["token-accounts", "rotate", "--provider", "codex", "--json"])
+            .env("CAUT_CONFIG", &config)
+            .env("CAUT_CONFIG_DIR", temp.path())
+            .env("CAUT_DATA_DIR", temp.path().join("data"))
+            .env("CAUT_CACHE_DIR", temp.path().join("cache"))
+            .env("CODEX_HOME", &codex_home);
+        if apply {
+            command.arg("--apply");
+        }
+        command.output().unwrap()
+    };
+    let active = || {
+        TokenAccountStore::load(&accounts)
+            .unwrap()
+            .get_active(Provider::Codex)
+            .unwrap()
+            .label
+            .clone()
+    };
+    let preview = assert_successful_json(&run(false));
+    assert_eq!(preview["selectedAccount"], "team");
+    assert_eq!(preview["applied"], false);
+    assert_eq!(active(), "work");
+    let applied = assert_successful_json(&run(true));
+    assert_eq!(applied["applied"], true);
+    assert_eq!(active(), "team");
+    assert_eq!(assert_successful_json(&run(true))["applied"], false);
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let unavailable = run(true);
+    assert!(!unavailable.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&unavailable.stdout).unwrap();
+    assert!(report["selectedAccount"].is_null());
+    assert_eq!(report["candidates"], serde_json::json!([]));
+    assert_eq!(active(), "team");
+}

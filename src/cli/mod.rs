@@ -12,6 +12,7 @@ pub mod history;
 pub mod mcp;
 pub mod prompt;
 pub mod query;
+mod rotation;
 pub mod serve;
 pub mod session;
 pub mod status;
