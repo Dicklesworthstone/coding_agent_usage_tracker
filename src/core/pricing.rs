@@ -4,8 +4,17 @@
 //! session token usage data parsed by the `session_logs` module.
 
 use crate::core::session_logs::SessionUsage;
-use chrono::{DateTime, Utc};
+use crate::error::{CautError, Result};
+use crate::storage::paths::AppPaths;
+use chrono::{DateTime, NaiveDate, Utc};
+use regex::Regex;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::Path;
+
+// Start of the month for which the embedded Claude rate table was reviewed.
+const BUILTIN_EFFECTIVE_DATE: DateTime<Utc> = DateTime::from_timestamp(1_793_491_200, 0).unwrap();
 
 /// Per-million token pricing for a specific model.
 #[derive(Debug, Clone)]
@@ -108,8 +117,28 @@ pub struct PricingTable {
     /// Higher rates a model charges when a request's prompt (input plus cache reads and
     /// writes) is over a threshold: canonical model id -> (threshold tokens, pricing).
     long_prompt: HashMap<String, (i64, ModelPricing)>,
+    overrides: Vec<(Regex, ModelPricing)>,
+    /// Identifies the exact user rates used to calculate a cached report.
+    pub(crate) override_digest: Option<String>,
     /// When this pricing data became effective.
     pub effective_date: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PricingFile {
+    updated_at: Option<NaiveDate>,
+    model: Vec<PricingRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PricingRule {
+    pattern: String,
+    input_per_mtok: f64,
+    output_per_mtok: f64,
+    cache_read_per_mtok: Option<f64>,
+    cache_write_per_mtok: Option<f64>,
 }
 
 /// Disjoint token counts of one billable response; output includes reasoning.
@@ -367,7 +396,78 @@ impl PricingTable {
         Self {
             models,
             long_prompt,
-            effective_date: Utc::now(),
+            overrides: Vec::new(),
+            override_digest: None,
+            effective_date: BUILTIN_EFFECTIVE_DATE,
+        }
+    }
+
+    /// Load built-in rates and user rules from the application's configuration directory.
+    ///
+    /// # Errors
+    /// Returns a configuration error for an unreadable or invalid pricing file.
+    pub fn configured() -> Result<Self> {
+        Self::load(&AppPaths::new().config.join("pricing.toml"))
+    }
+
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let mut table = Self::current();
+        Self::report_age("built-in", table.effective_date.date_naive());
+        let contents = match std::fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(table),
+            Err(error) => {
+                return Err(CautError::Config(format!(
+                    "Cannot read {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        let invalid =
+            |message: String| CautError::Config(format!("Invalid {}: {message}", path.display()));
+        let config: PricingFile =
+            toml::from_str(&contents).map_err(|e: toml::de::Error| invalid(e.to_string()))?;
+        for rule in config.model {
+            let pattern = rule.pattern.trim();
+            if pattern.is_empty() {
+                return Err(invalid("empty model pattern".into()));
+            }
+            let matcher = Regex::new(&format!(r"\A(?:{pattern})\z"))
+                .map_err(|e| invalid(format!("model pattern '{pattern}': {e}")))?;
+            let read = rule.cache_read_per_mtok.unwrap_or(rule.input_per_mtok);
+            let write = rule.cache_write_per_mtok.unwrap_or(rule.input_per_mtok);
+            if [rule.input_per_mtok, rule.output_per_mtok, read, write]
+                .iter()
+                .any(|rate| !rate.is_finite() || *rate < 0.0)
+            {
+                return Err(invalid(format!(
+                    "'{pattern}' rates must be finite and nonnegative"
+                )));
+            }
+            table.overrides.push((
+                matcher,
+                ModelPricing::from_static(
+                    pattern,
+                    rule.input_per_mtok,
+                    rule.output_per_mtok,
+                    read,
+                    write,
+                ),
+            ));
+        }
+        if let Some(updated_at) = config.updated_at {
+            Self::report_age("user-configured", updated_at);
+        }
+        table.override_digest = Some(hex::encode(Sha256::digest(contents.as_bytes())));
+        Ok(table)
+    }
+
+    fn report_age(source: &str, date: NaiveDate) {
+        let days = (Utc::now().date_naive() - date).num_days();
+        if days > 90 {
+            tracing::warn!(source, %date, "Model pricing is over 90 days old; review the rates in pricing.toml");
+        } else if days > 30 {
+            tracing::info!(source, %date, "Model pricing is over 30 days old");
         }
     }
 
@@ -390,21 +490,29 @@ impl PricingTable {
     /// Returns None if the model is not in the pricing table.
     #[must_use]
     pub fn get(&self, model: &str) -> Option<&ModelPricing> {
-        self.models
-            .get(&model.to_lowercase())
-            .or_else(|| self.models.get(&canonical_model_id(model)))
+        self.get_for_prompt(model, 0)
     }
 
     /// Pricing for one request with `prompt_tokens` of input (including cache reads and
     /// writes): a model's long-prompt rates when the prompt is over its threshold.
     #[must_use]
     pub fn get_for_prompt(&self, model: &str, prompt_tokens: i64) -> Option<&ModelPricing> {
-        if let Some((threshold, pricing)) = self.long_prompt.get(&canonical_model_id(model))
+        let id = canonical_model_id(model);
+        if let Some((_, pricing)) = self
+            .overrides
+            .iter()
+            .find(|(matcher, _)| matcher.is_match(&id))
+        {
+            return Some(pricing);
+        }
+        if let Some((threshold, pricing)) = self.long_prompt.get(&id)
             && prompt_tokens > *threshold
         {
             return Some(pricing);
         }
-        self.get(model)
+        self.models
+            .get(&model.to_lowercase())
+            .or_else(|| self.models.get(&id))
     }
 
     /// API-rate cost in USD of one response, or None when the model is not priced.
@@ -693,6 +801,64 @@ impl SessionCostCalculator {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn user_rates_override_snapshots_and_long_prompt_tiers_in_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pricing.toml");
+        std::fs::write(
+            &path,
+            r#"
+updated_at = "2026-11-01"
+[[model]]
+pattern = "claude-haiku-5-5"
+input_per_mtok = 4.0
+output_per_mtok = 6.0
+cache_read_per_mtok = 0.5
+cache_write_per_mtok = 5.0
+[[model]]
+pattern = "claude-haiku-.*"
+input_per_mtok = 2.0
+output_per_mtok = 3.0
+"#,
+        )
+        .unwrap();
+        let table = PricingTable::load(&path).unwrap();
+        let tokens = ResponseTokens {
+            input: 1_000_000,
+            cache_read: 1_000_000,
+            output: 1_000_000,
+            cache_write_5m: 1_000_000,
+            cache_write_1h: 1_000_000,
+            ..ResponseTokens::default()
+        };
+        let cost = table.response_cost("us.anthropic.claude-haiku-5-5-20261101-v1:0", &tokens);
+        assert_eq!(cost, Some(23.5));
+        assert_eq!(
+            table.response_cost("claude-haiku-future", &tokens),
+            Some(13.0)
+        );
+        assert!(table.get("custom-unknown").is_none());
+        assert!(table.get("gpt-4o").is_some());
+    }
+
+    #[test]
+    fn malformed_rates_are_rejected_as_configuration_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pricing.toml");
+        for (pattern, rate) in [
+            ("", "1.0"),
+            ("[", "1.0"),
+            ("model", "nan"),
+            ("model", "-2.0"),
+        ] {
+            std::fs::write(&path, format!(
+                "[[model]]\npattern = '{pattern}'\ninput_per_mtok = {rate}\noutput_per_mtok = 1.0"
+            )).unwrap();
+            let error = PricingTable::load(&path).unwrap_err().to_string();
+            assert!(error.contains("pricing.toml"), "{error}");
+        }
+    }
 
     fn make_usage(input: i64, output: i64, models: &[&str]) -> SessionUsage {
         SessionUsage {

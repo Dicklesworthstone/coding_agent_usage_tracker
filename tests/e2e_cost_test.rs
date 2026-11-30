@@ -712,6 +712,9 @@ fn isolated_local_json_with(
         .args(args)
         .env("CODEX_HOME", root)
         .env("CLAUDE_CONFIG_DIR", root)
+        .env("CAUT_CONFIG_DIR", root.join("caut-config"))
+        .env("CAUT_CACHE_DIR", root.join("caut-cache"))
+        .env("CAUT_DATA_DIR", root.join("caut-data"))
         .env("XDG_CONFIG_HOME", root.join("caut-config"))
         .env("XDG_CACHE_HOME", root.join("caut-cache"))
         .env("XDG_DATA_HOME", root.join("caut-data"))
@@ -728,6 +731,44 @@ fn isolated_local_json_with(
 fn assert_json_cost(value: &serde_json::Value, expected: f64) {
     let actual = value.as_f64().expect("numeric cost");
     assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+}
+
+#[test]
+fn configured_prices_reprice_cached_usage_session_and_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("projects/work");
+    let config = root.join("caut-config");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    let transcript = serde_json::json!({
+        "type": "assistant", "sessionId": "project", "requestId": "request",
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "message": {"id": "message", "model": "claude-team-model", "usage": {"input_tokens": 1000}}
+    });
+    fs::write(project.join("session.jsonl"), transcript.to_string()).unwrap();
+    fs::write(
+        config.join("budgets.toml"),
+        "[claude]\ndaily_cost_usd = 1.0\n",
+    )
+    .unwrap();
+
+    let scan = || isolated_local_json("cost", "claude", root);
+    assert!(scan()["data"][0]["last30DaysCostUsd"].is_null());
+    let rates = config.join("pricing.toml");
+    for rate in [4.0_f64, 6.0] {
+        fs::write(&rates, format!(
+            "[[model]]\npattern = 'claude-team-model'\ninput_per_mtok = {rate:.1}\noutput_per_mtok = 8.0\n"
+        )).unwrap();
+        let expected = rate / 1000.0;
+        assert_json_cost(&scan()["data"][0]["last30DaysCostUsd"], expected);
+        let session = isolated_local_json("session", "claude", root);
+        assert_json_cost(&session["totals"]["totalCostUsd"], expected);
+        let budget = isolated_local_json("budget", "claude", root);
+        assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
+    }
+    fs::remove_file(rates).unwrap();
+    assert!(scan()["data"][0]["last30DaysCostUsd"].is_null());
 }
 
 #[test]

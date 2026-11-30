@@ -48,7 +48,7 @@ pub async fn execute(
     );
 
     // Scan each provider
-    let scanner = CostScanner::new();
+    let scanner = CostScanner::configured()?;
     let mut results: Vec<CostPayload> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 

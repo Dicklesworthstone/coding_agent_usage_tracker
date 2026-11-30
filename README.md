@@ -471,6 +471,28 @@ are unavailable when usage exists but none can be priced. Claude's stats-cache f
 without estimating dollars. `caut session` can use fallback prices for unknown
 models and marks those estimates with low confidence.
 
+To price a new model or use negotiated rates, add `pricing.toml` to the caut
+configuration directory (`CAUT_CONFIG_DIR` overrides the directory). The cost,
+session and budget commands share these rates with the daemon and MCP reports.
+
+```toml
+updated_at = "2026-11-01" # optional date when you verified these rates
+
+[[model]]
+pattern = "claude-team-model"
+input_per_mtok = 3.0
+output_per_mtok = 15.0
+cache_read_per_mtok = 0.3
+cache_write_per_mtok = 3.75
+```
+
+Rates are USD per million tokens. Each pattern is a regular expression matching
+the entire canonical model ID after date suffixes and Claude provider prefixes
+are removed. The first matching rule sets rates for all prompt sizes. Omitted
+cache-read and 5-minute write rates default to the rule's input rate. Claude
+1-hour writes use twice the input rate. Editing or removing the file invalidates
+cached cost estimates. Invalid rules produce a configuration error.
+
 ### `caut budget`
 
 Check daily, weekly and monthly dollar budgets against deduplicated local Claude

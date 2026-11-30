@@ -374,7 +374,7 @@ async fn fetch_cost_data() -> Result<String> {
         .into_iter()
         .filter(|provider| provider.supports_cost_scan())
         .collect();
-    let scanner = CostScanner::new();
+    let scanner = CostScanner::configured()?;
     let mut results = Vec::new();
     let mut errors = Vec::new();
     for provider in &providers {

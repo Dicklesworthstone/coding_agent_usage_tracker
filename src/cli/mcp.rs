@@ -623,7 +623,7 @@ async fn cost(args: &Value) -> Result<Value> {
             "Local cost scanning supports claude and codex only".to_string(),
         ));
     }
-    let scanner = CostScanner::new();
+    let scanner = CostScanner::configured()?;
     let mut costs = Vec::new();
     let mut errors = Vec::new();
     for provider in providers {

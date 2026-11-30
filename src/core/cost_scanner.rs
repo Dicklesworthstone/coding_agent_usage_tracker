@@ -78,6 +78,7 @@ impl CostInputFile {
 struct CachedCostScan {
     version: u32,
     build: String,
+    pricing_digest: Option<String>,
     day: NaiveDate,
     roots: Vec<PathBuf>,
     inputs: Vec<CostInputFile>,
@@ -194,13 +195,23 @@ pub struct CostScanner {
 }
 
 impl CostScanner {
-    /// Create a new cost scanner.
+    /// Create a scanner with the built-in rates.
     #[must_use]
     pub fn new() -> Self {
         Self {
             paths: AppPaths::new(),
             pricing: PricingTable::current(),
         }
+    }
+
+    /// Create a scanner using the application's configured prices.
+    ///
+    /// # Errors
+    /// Returns an error if the optional pricing file is unreadable or invalid.
+    pub fn configured() -> Result<Self> {
+        let paths = AppPaths::new();
+        let pricing = PricingTable::load(&paths.config.join("pricing.toml"))?;
+        Ok(Self { paths, pricing })
     }
 
     /// Scan cost data for a provider. Unchanged inputs reuse a persistent cache;
@@ -250,6 +261,7 @@ impl CostScanner {
             && let Ok(cached) = serde_json::from_reader::<_, CachedCostScan>(file)
             && cached.version == COST_CACHE_VERSION
             && cached.build == COST_CACHE_BUILD
+            && cached.pricing_digest == self.pricing.override_digest
             && cached.day == now.date_naive()
             && cached.roots == roots
             && cached.inputs == *inputs
@@ -285,6 +297,7 @@ impl CostScanner {
             let cached = CachedCostScan {
                 version: COST_CACHE_VERSION,
                 build: COST_CACHE_BUILD.to_string(),
+                pricing_digest: self.pricing.override_digest.clone(),
                 day: now.date_naive(),
                 roots,
                 inputs,

@@ -4,7 +4,7 @@
 //! Claude Code and Codex session logs.
 
 use crate::cli::args::{OutputFormat, SessionArgs};
-use crate::core::pricing::SessionCostCalculator;
+use crate::core::pricing::{PricingTable, SessionCostCalculator};
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
     ClaudeSessionParser, CodexSessionParser, SessionLogFinder, SessionLogPath, SessionUsage,
@@ -258,7 +258,7 @@ fn build_session_output_with(
 
     let mut usages = Vec::new();
     let mut errors = Vec::new();
-    let calculator = SessionCostCalculator::new();
+    let calculator = SessionCostCalculator::with_pricing(PricingTable::configured()?);
 
     for provider in providers {
         usages.extend(collect_provider_sessions(provider, finder, &mut errors));

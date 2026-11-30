@@ -437,7 +437,7 @@ pub fn build_budget_report(
         <[Provider]>::to_vec,
     );
     let configs = configuration.budgets.to_configs();
-    let pricing = PricingTable::current();
+    let pricing = PricingTable::configured()?;
     let mut seen = HashSet::new();
     let mut reports = Vec::new();
     for provider in providers {
