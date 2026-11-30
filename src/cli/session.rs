@@ -13,6 +13,7 @@ use crate::core::session_logs::{
 use crate::error::{CautError, Result};
 use chrono::{DateTime, Duration, Local, Utc};
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// Single session summary for output.
 #[derive(Debug, Clone, Serialize)]
@@ -37,8 +38,7 @@ pub struct SessionSummary {
 }
 
 impl SessionSummary {
-    fn from_usage(usage: &SessionUsage, provider: Provider) -> Self {
-        let calc = SessionCostCalculator::new();
+    fn from_usage(usage: &SessionUsage, provider: Provider, calc: &SessionCostCalculator) -> Self {
         let cost = calc.calculate(usage);
 
         let duration_minutes = match (usage.started_at, usage.ended_at) {
@@ -77,9 +77,20 @@ pub struct SessionOutput {
     pub command: &'static str,
     pub sessions: Vec<SessionSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<ProjectSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub totals: Option<SessionTotals>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
+}
+
+/// Estimated cost of all matching sessions attributed to a working directory.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub project_path: Option<String>,
+    #[serde(flatten)]
+    pub totals: SessionTotals,
 }
 
 /// Aggregate totals for multiple sessions.
@@ -90,6 +101,8 @@ pub struct SessionTotals {
     pub total_cost_usd: f64,
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
+    pub total_cache_read_tokens: i64,
+    pub total_cache_creation_tokens: i64,
     pub total_duration_minutes: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_per_hour_usd: Option<f64>,
@@ -104,35 +117,47 @@ pub struct SessionTotals {
 /// Returns an error if session log discovery fails or log parsing fails
 /// for all sessions.
 pub fn build_session_output(args: &SessionArgs) -> Result<SessionOutput> {
-    let finder = SessionLogFinder::new()?;
+    collect_sessions(args, &SessionLogFinder::new()?, Utc::now())
+}
 
-    // Determine time range
-    let (since, until) = if args.today {
-        let now = Local::now();
-        let start_of_day = now
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .and_then(|dt| dt.and_local_timezone(now.timezone()).single())
-            .map(|dt| dt.with_timezone(&Utc));
-        (start_of_day, None)
-    } else {
-        // Default: last 24 hours for recent sessions
-        let since = Utc::now() - Duration::hours(24);
-        (Some(since), None)
-    };
+fn collect_sessions(
+    args: &SessionArgs,
+    finder: &SessionLogFinder,
+    now: DateTime<Utc>,
+) -> Result<SessionOutput> {
+    let today = now.with_timezone(&Local).date_naive();
+    let since_date = args.since.or_else(|| {
+        if args.today {
+            Some(today)
+        } else if args.by_project && args.id.is_none() {
+            Some(today - Duration::days(29))
+        } else {
+            None
+        }
+    });
+    let recent_since =
+        (since_date.is_none() && args.id.is_none()).then(|| now - Duration::hours(24));
 
     // Determine which providers to query
     let providers = match &args.provider {
-        Some(name) => vec![Provider::from_cli_name(name)?],
+        Some(name) => match Provider::from_cli_name(name)? {
+            provider @ (Provider::Claude | Provider::Codex) => vec![provider],
+            _ => {
+                return Err(CautError::Config(format!(
+                    "No local session logs for {name}"
+                )));
+            }
+        },
         None => vec![Provider::Claude, Provider::Codex],
     };
 
     let mut sessions = Vec::new();
     let mut errors = Vec::new();
+    let calculator = SessionCostCalculator::new();
 
     // Collect sessions from each provider
     for provider in providers {
-        let logs = finder.find_sessions(provider, since, until);
+        let logs = finder.find_sessions(provider, recent_since, None);
 
         let mut usages = Vec::new();
         for log in logs {
@@ -147,7 +172,19 @@ pub fn build_session_output(args: &SessionArgs) -> Result<SessionOutput> {
             {
                 continue;
             }
-            sessions.push(SessionSummary::from_usage(&usage, provider));
+            // Restoring an archive changes file mtime without changing recorded activity.
+            if let Some(end) = usage.ended_at {
+                if end > now
+                    || recent_since.is_some_and(|start| end < start)
+                    || since_date
+                        .is_some_and(|start| end.with_timezone(&Local).date_naive() < start)
+                {
+                    continue;
+                }
+            } else if since_date.is_some() || recent_since.is_some() {
+                continue;
+            }
+            sessions.push(SessionSummary::from_usage(&usage, provider, &calculator));
         }
     }
 
@@ -160,20 +197,45 @@ pub fn build_session_output(args: &SessionArgs) -> Result<SessionOutput> {
     }
 
     // Calculate totals if showing multiple sessions
-    let totals = if sessions.len() > 1 || args.list || args.today {
+    let totals = if sessions.len() > 1 || args.list || args.today || args.by_project {
         Some(calculate_totals(&sessions))
     } else {
         None
     };
 
+    let projects = args
+        .by_project
+        .then(|| group_projects(std::mem::take(&mut sessions)));
+
     Ok(SessionOutput {
         schema_version: "caut.v1",
-        generated_at: Utc::now(),
+        generated_at: now,
         command: "session",
         sessions,
+        projects,
         totals,
         errors,
     })
+}
+
+fn group_projects(sessions: Vec<SessionSummary>) -> Vec<ProjectSummary> {
+    let mut groups = BTreeMap::<Option<String>, Vec<SessionSummary>>::new();
+    for session in sessions {
+        groups
+            .entry(session.project_path.clone())
+            .or_default()
+            .push(session);
+    }
+    let mut projects: Vec<_> = groups
+        .into_iter()
+        .map(|(project_path, members)| ProjectSummary {
+            project_path,
+            totals: calculate_totals(&members),
+        })
+        .collect();
+    // Equal-cost groups retain deterministic path order.
+    projects.sort_by(|a, b| b.totals.total_cost_usd.total_cmp(&a.totals.total_cost_usd));
+    projects
 }
 
 /// Execute the session command.
@@ -242,6 +304,8 @@ fn calculate_totals(sessions: &[SessionSummary]) -> SessionTotals {
         total_cost_usd,
         total_input_tokens,
         total_output_tokens,
+        total_cache_read_tokens: sessions.iter().map(|s| s.cache_read_tokens).sum(),
+        total_cache_creation_tokens: sessions.iter().map(|s| s.cache_creation_tokens).sum(),
         total_duration_minutes,
         cost_per_hour_usd,
     }
@@ -251,6 +315,10 @@ fn calculate_totals(sessions: &[SessionSummary]) -> SessionTotals {
 fn render_human(output: &SessionOutput, no_color: bool) -> String {
     use std::fmt::Write;
     let mut buf = String::new();
+
+    if let Some(projects) = &output.projects {
+        return render_projects(projects, output, false);
+    }
 
     if output.sessions.is_empty() {
         writeln!(buf, "No sessions found in the specified time range.").ok();
@@ -291,6 +359,63 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
         }
     }
 
+    buf
+}
+
+fn render_projects(projects: &[ProjectSummary], output: &SessionOutput, markdown: bool) -> String {
+    use std::fmt::Write;
+    let mut buf = String::new();
+    if markdown {
+        writeln!(buf, "# Session costs by project\n").ok();
+        writeln!(
+            buf,
+            "| Project | Sessions | Duration (min) | Estimated cost |"
+        )
+        .ok();
+        writeln!(buf, "| --- | ---: | ---: | ---: |").ok();
+    } else {
+        writeln!(buf, "Session costs by project").ok();
+    }
+    for project in projects {
+        let path = project
+            .project_path
+            .as_deref()
+            .unwrap_or("(unknown project)");
+        let totals = &project.totals;
+        let path = path.replace(['\n', '\r'], " ");
+        if markdown {
+            writeln!(
+                buf,
+                "| {} | {} | {} | ${:.2} |",
+                path.replace('|', "\\|"),
+                totals.session_count,
+                totals.total_duration_minutes,
+                totals.total_cost_usd
+            )
+            .ok();
+        } else {
+            writeln!(
+                buf,
+                "${:.2}  {} sessions  {} min  {}",
+                totals.total_cost_usd, totals.session_count, totals.total_duration_minutes, path
+            )
+            .ok();
+        }
+    }
+    if projects.is_empty() {
+        writeln!(buf, "\nNo sessions found in the specified time range.").ok();
+    }
+    if let Some(totals) = &output.totals {
+        writeln!(
+            buf,
+            "\nTotal: ${:.2} across {} sessions",
+            totals.total_cost_usd, totals.session_count
+        )
+        .ok();
+    }
+    for warning in &output.errors {
+        writeln!(buf, "\nWarning: {warning}").ok();
+    }
     buf
 }
 
@@ -440,6 +565,9 @@ fn render_totals(buf: &mut String, totals: &SessionTotals, no_color: bool) {
 /// Render Markdown output.
 fn render_markdown(output: &SessionOutput) -> String {
     use std::fmt::Write;
+    if let Some(projects) = &output.projects {
+        return render_projects(projects, output, true);
+    }
     let mut buf = String::new();
 
     writeln!(buf, "# Session Summary\n").ok();
@@ -539,7 +667,8 @@ mod tests {
     #[test]
     fn session_summary_from_usage() {
         let usage = make_test_usage();
-        let summary = SessionSummary::from_usage(&usage, Provider::Claude);
+        let summary =
+            SessionSummary::from_usage(&usage, Provider::Claude, &SessionCostCalculator::new());
 
         assert_eq!(summary.session_id, "test-session-123");
         assert_eq!(summary.provider, "claude");
@@ -552,8 +681,10 @@ mod tests {
     #[test]
     fn calculate_totals_aggregates() {
         let usage = make_test_usage();
-        let summary1 = SessionSummary::from_usage(&usage, Provider::Claude);
-        let summary2 = SessionSummary::from_usage(&usage, Provider::Codex);
+        let summary1 =
+            SessionSummary::from_usage(&usage, Provider::Claude, &SessionCostCalculator::new());
+        let summary2 =
+            SessionSummary::from_usage(&usage, Provider::Codex, &SessionCostCalculator::new());
 
         let totals = calculate_totals(&[summary1, summary2]);
 
@@ -564,12 +695,95 @@ mod tests {
     }
 
     #[test]
+    fn project_and_id_queries_use_activity_instead_of_archive_mtime() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let claude = root.path().join("claude");
+        let codex = root.path().join("codex");
+        let project_dir = claude.join("projects/repo");
+        fs::create_dir_all(&project_dir).unwrap();
+        let archive = codex.join("archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        let now = Utc::now();
+        for (id, days, tokens) in [("recent", 2, 1_000), ("old", 60, 8_000)] {
+            let entry = serde_json::json!({
+                "type": "assistant", "sessionId": id, "cwd": "/work/repo",
+                "timestamp": now - Duration::days(days),
+                "message": {"id": id, "model": "claude-sonnet-4-6", "usage": {
+                    "input_tokens": tokens, "cache_read_input_tokens": 20
+                }}
+            });
+            fs::write(project_dir.join(format!("{id}.jsonl")), entry.to_string()).unwrap();
+        }
+        let codex_log = serde_json::json!({
+            "cwd": "/work/repo", "timestamp": now, "model": "gpt-4o",
+            "usage": {"input_tokens": 100, "output_tokens": 50}
+        });
+        for (name, entry) in [
+            ("codex", codex_log),
+            (
+                "unknown-project",
+                serde_json::json!({
+                    "timestamp": now, "model": "gpt-4o", "usage": {"input_tokens": 1}
+                }),
+            ),
+        ] {
+            fs::write(archive.join(format!("{name}.jsonl")), entry.to_string()).unwrap();
+        }
+        let finder = SessionLogFinder::with_paths(claude, codex);
+        let mut args = SessionArgs {
+            by_project: true,
+            ..SessionArgs::default()
+        };
+        let report = collect_sessions(&args, &finder, now).unwrap();
+        let projects = report.projects.as_ref().unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].project_path.as_deref(), Some("/work/repo"));
+        assert_eq!(projects[0].totals.session_count, 2);
+        assert_eq!(projects[0].totals.total_input_tokens, 1_100);
+        assert_eq!(projects[0].totals.total_cache_read_tokens, 20);
+        assert_eq!(projects[1].project_path, None);
+        assert_eq!(report.totals.as_ref().unwrap().session_count, 3);
+        assert!(render_markdown(&report).contains("| /work/repo | 2 |"));
+        assert!(render_human(&report, true).contains("/work/repo"));
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["projects"][0]["totalOutputTokens"],
+            50
+        );
+
+        args.by_project = false;
+        args.id = Some("old".to_string());
+        let archived = collect_sessions(&args, &finder, now).unwrap();
+        assert_eq!(archived.sessions.len(), 1);
+        assert_eq!(archived.sessions[0].input_tokens, 8_000);
+        args.since = Some((now - Duration::days(7)).date_naive());
+        assert!(
+            collect_sessions(&args, &finder, now)
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        args.id = None;
+        args.since = None;
+        args.today = true;
+        assert_eq!(
+            collect_sessions(&args, &finder, now)
+                .unwrap()
+                .sessions
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn render_human_empty_sessions() {
         let output = SessionOutput {
             schema_version: "caut.v1",
             generated_at: Utc::now(),
             command: "session",
             sessions: vec![],
+            projects: None,
             totals: None,
             errors: vec![],
         };
@@ -581,7 +795,8 @@ mod tests {
     #[test]
     fn render_markdown_format() {
         let usage = make_test_usage();
-        let summary = SessionSummary::from_usage(&usage, Provider::Claude);
+        let summary =
+            SessionSummary::from_usage(&usage, Provider::Claude, &SessionCostCalculator::new());
         let totals = calculate_totals(std::slice::from_ref(&summary));
 
         let output = SessionOutput {
@@ -589,6 +804,7 @@ mod tests {
             generated_at: Utc::now(),
             command: "session",
             sessions: vec![summary],
+            projects: None,
             totals: Some(totals),
             errors: vec![],
         };

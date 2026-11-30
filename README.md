@@ -289,6 +289,8 @@ OPTIONS:
 ```bash
 caut cost --provider both --json
 caut session --provider codex --list --limit 10 --json
+caut session --by-project --json
+caut session --by-project --since 2026-10-01 --format md
 ```
 
 Unchanged cost logs reuse a persistent scan cache. Appended, replaced, added or
@@ -301,6 +303,13 @@ their dollar cost: a mixed-model total covers only priced responses, and dollars
 are unavailable when usage exists but none can be priced. Claude's stats-cache fallback reports tokens
 without estimating dollars. `caut session` can use fallback prices for unknown
 models and marks those estimates with low confidence.
+
+`session --by-project` ranks working directories by the combined estimated
+cost of their Claude and Codex sessions. By default it includes sessions last
+active in the most recent 30 local calendar days. `--since YYYY-MM-DD` and
+`--today` filter by recorded session activity. Each matching session contributes
+its full cost and duration, including work before the selected date. Use
+`session --id <id>` to look up an older session across local history.
 
 ### API providers: z.ai and Copilot
 

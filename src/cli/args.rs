@@ -449,9 +449,17 @@ pub struct SessionArgs {
     #[arg(long, short = 'l')]
     pub list: bool,
 
-    /// Show all sessions from today
-    #[arg(long)]
+    /// Show sessions whose last activity was today (local time)
+    #[arg(long, conflicts_with = "since")]
     pub today: bool,
+
+    /// Include sessions last active on or after this local date
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub since: Option<chrono::NaiveDate>,
+
+    /// Group whole-session costs by project (default: last 30 days)
+    #[arg(long, conflicts_with = "list")]
+    pub by_project: bool,
 
     /// Filter by provider (claude, codex)
     #[arg(long, short = 'p', value_name = "PROVIDER")]
