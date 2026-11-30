@@ -275,12 +275,13 @@ fn format_provider_compact(provider: &ProviderPromptData, use_color: bool) -> St
     if provider.cost_today_usd.is_none()
         && let Some(credits) = provider.credits_remaining
     {
-        let credits_str = if credits >= 100.0 {
-            format!("${credits:.0}")
+        let precision = usize::from(credits < 100.0);
+        let amount = format!("{credits:.precision$}");
+        if provider.provider == Provider::Factory.cli_name() {
+            parts.push(format!("${amount}"));
         } else {
-            format!("${credits:.1}")
-        };
-        parts.push(credits_str);
+            parts.push(format!("{amount}cr"));
+        }
     }
 
     if parts.is_empty() {
@@ -316,7 +317,11 @@ fn format_provider_full(provider: &ProviderPromptData, use_color: bool) -> Strin
 
     // Add credits
     if let Some(credits) = provider.credits_remaining {
-        parts.push(format!("cr:${credits:.2}"));
+        if provider.provider == Provider::Factory.cli_name() {
+            parts.push(format!("cr:${credits:.2}"));
+        } else {
+            parts.push(format!("cr:{credits:.2}"));
+        }
     }
 
     if parts.is_empty() {
@@ -335,6 +340,7 @@ fn short_provider_name(name: &str) -> &str {
         "gemini" => "gm",
         "cursor" => "cu",
         "copilot" => "cp",
+        "kimik2" => "k2",
         _ => &name[..2.min(name.len())],
     }
 }
@@ -661,6 +667,27 @@ mod tests {
         };
         let output = format_icon(&[&high_usage], false);
         assert!(output.contains("⚠️"));
+    }
+
+    #[test]
+    fn wallet_credits_are_distinct_from_dollar_spend() {
+        let mut data = ProviderPromptData {
+            provider: "kimik2".into(),
+            credits_remaining: Some(4523.0),
+            primary_pct: None,
+            secondary_pct: None,
+            cost_today_usd: None,
+            observed_at: None,
+        };
+        assert_eq!(format_provider_compact(&data, false), "k2:4523cr");
+        assert_eq!(format_provider_full(&data, false), "k2:cr:4523.00");
+        data.cost_today_usd = Some(7.25);
+        assert_eq!(format_provider_full(&data, false), "k2:$7.25|cr:4523.00");
+        data.provider = "factory".into();
+        data.cost_today_usd = None;
+        data.credits_remaining = Some(12.5);
+        assert_eq!(format_provider_compact(&data, false), "fa:$12.5");
+        assert_eq!(format_provider_full(&data, false), "fa:cr:$12.50");
     }
 
     #[test]

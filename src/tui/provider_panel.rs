@@ -185,7 +185,16 @@ impl<'a> ProviderPanel<'a> {
             lines.push(Line::from(Self::reset_text(cost.resets_at, now)));
         }
 
-        if !usage.has_quota() {
+        for balance in &usage.balances {
+            let scope = crate::render::safe_text(&balance.scope, false);
+            let currency = crate::render::safe_text(&balance.currency_code, false);
+            lines.push(Line::from(format!(
+                "{scope}: {:.2} {currency} remaining",
+                balance.remaining
+            )));
+        }
+
+        if !usage.has_quota() && usage.balances.is_empty() && self.payload.credits.is_none() {
             lines.push(Line::from(Span::styled(
                 "No usage data",
                 Style::default().fg(Color::DarkGray),
@@ -314,13 +323,17 @@ impl<'a> ProviderPanel<'a> {
             )));
         }
 
-        // Credits info (Codex)
+        // Factory converts its prepaid cents to USD. Other scalar balances are native credits.
         if let Some(credits) = &self.payload.credits {
             let remaining = credits.remaining;
             lines.push(Line::from(vec![
                 Span::raw("Credits: "),
                 Span::styled(
-                    format!("${remaining:.2}"),
+                    if provider == Some(Provider::Factory) {
+                        format!("${remaining:.2}")
+                    } else {
+                        format!("{remaining:.2}")
+                    },
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
@@ -504,6 +517,39 @@ mod tests {
         payload.account = None;
         assert_eq!(account_label(&payload), Some("person@example.test"));
         assert!(!text(&payload, now()).contains("Email:"));
+    }
+
+    #[test]
+    fn wallet_panels_show_credit_units_and_each_currency_balance() {
+        let mut payload = make_test_provider_payload_minimal("kimik2", "api");
+        payload.usage = crate::core::models::UsageSnapshot::empty();
+        payload.credits = Some(crate::core::models::CreditsSnapshot {
+            remaining: 4523.0,
+            events: Vec::new(),
+            updated_at: now(),
+        });
+        let rendered = text(&payload, now());
+        assert!(rendered.contains("Credits: 4523.00"));
+        assert!(!rendered.contains('$'));
+        assert!(!rendered.contains("No usage data"));
+
+        payload.provider = "factory".into();
+        assert!(text(&payload, now()).contains("Credits: $4523.00"));
+
+        payload.provider = "amp".into();
+        payload.credits = None;
+        for (scope, remaining) in [("Personal", 0.0), ("Workspace: Studio", 12.5)] {
+            payload.usage.balances.push(crate::core::models::CreditBalance {
+                scope: scope.into(),
+                remaining,
+                currency_code: "USD".into(),
+            });
+        }
+        let rendered = text(&payload, now());
+        assert!(rendered.contains("Personal: 0.00 USD remaining"));
+        assert!(rendered.contains("Workspace: Studio: 12.50 USD remaining"));
+        assert!(!rendered.contains("No usage data"));
+        assert!(!rendered.contains("% left"));
     }
 
     #[test]
