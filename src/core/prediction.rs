@@ -3,12 +3,13 @@
 //! Provides velocity calculations over recent history snapshots. Velocity is
 //! measured as percentage points per hour.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
-use crate::core::models::RateWindow;
-
-use crate::storage::StoredSnapshot;
+use crate::core::models::{ProviderCostSnapshot, RateWindow, ScopedWindow, UsageSnapshot};
+use crate::storage::{StoredSnapshot, StoredUsageSnapshot};
 
 /// Calculate usage velocity over a time window.
 ///
@@ -215,6 +216,348 @@ fn segment_velocity(points: &[&StoredSnapshot]) -> Option<f64> {
     let segment = strip_resets(points);
     let velocity = linear_regression_slope(&segment)? * 3600.0;
     (velocity.is_finite() && velocity >= 0.0).then_some(velocity)
+}
+
+// =============================================================================
+// Scoped-window and provider-budget forecasts
+// =============================================================================
+
+/// One account-selected row and its complete provider document.
+///
+/// Callers must resolve an exact account before constructing this history.
+/// Legacy documents remain present as continuity barriers; they never supply
+/// model-quota or budget evidence.
+#[derive(Debug, Clone)]
+pub struct UsageHistorySample {
+    pub record: StoredSnapshot,
+    pub usage: StoredUsageSnapshot,
+}
+
+/// Why an additional quota cannot currently produce a useful estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdditionalForecastReason {
+    InsufficientHistory,
+    UnknownReset,
+    AmbiguousScope,
+    InvalidQuota,
+    Uncapped,
+    InvalidBudget,
+    FutureObservation,
+}
+
+/// A forecast for one exact provider model/window key.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedQuotaForecast {
+    #[serde(flatten)]
+    pub scope: ScopedWindow,
+    pub forecast_as_of: DateTime<Utc>,
+    /// Distinct observations in the latest continuous segment, including current.
+    pub sample_count: usize,
+    pub forecast: UsageForecast,
+    pub reason: Option<AdditionalForecastReason>,
+}
+
+/// A spending-cap forecast in the provider's own currency or credit units.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCostForecast {
+    #[serde(flatten)]
+    pub budget: ProviderCostSnapshot,
+    /// The budget observation's time, which can precede the enclosing usage poll.
+    pub forecast_as_of: DateTime<Utc>,
+    pub sample_count: usize,
+    pub velocity_units_per_hour: Option<f64>,
+    pub forecast: UsageForecast,
+    pub reason: Option<AdditionalForecastReason>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdditionalQuotaForecasts {
+    pub scoped_forecasts: Vec<ScopedQuotaForecast>,
+    pub provider_cost_forecast: Option<ProviderCostForecast>,
+}
+
+/// Forecast model-specific windows and spending caps from complete observations.
+///
+/// Model labels and window kinds match exactly. Missing documents, quota changes,
+/// account-identity changes and reset boundaries stop a series. Budget timestamps
+/// are deduplicated independently of poll timestamps; period labels never imply
+/// a duration. Estimates are evaluated at the observation, not at read time.
+#[must_use]
+pub fn forecast_additional_quotas(
+    usage: &UsageSnapshot,
+    history: &[UsageHistorySample],
+    lookback: Duration,
+    reference_time: DateTime<Utc>,
+) -> AdditionalQuotaForecasts {
+    AdditionalQuotaForecasts {
+        scoped_forecasts: usage
+            .scoped
+            .iter()
+            .map(|scope| forecast_scope(scope, usage, history, lookback, reference_time))
+            .collect(),
+        provider_cost_forecast: usage
+            .provider_cost
+            .as_ref()
+            .map(|budget| forecast_budget(budget, usage, history, lookback, reference_time)),
+    }
+}
+
+fn forecast_scope(
+    scope: &ScopedWindow,
+    usage: &UsageSnapshot,
+    history: &[UsageHistorySample],
+    lookback: Duration,
+    reference_time: DateTime<Utc>,
+) -> ScopedQuotaForecast {
+    let mut result = ScopedQuotaForecast {
+        scope: scope.clone(),
+        forecast_as_of: usage.updated_at,
+        sample_count: 0,
+        forecast: insufficient_forecast(),
+        reason: None,
+    };
+    let invalid = if usage.updated_at > reference_time {
+        Some(AdditionalForecastReason::FutureObservation)
+    } else if unique_scope(usage, scope).is_none() {
+        Some(AdditionalForecastReason::AmbiguousScope)
+    } else if !valid_window(&scope.window) {
+        Some(AdditionalForecastReason::InvalidQuota)
+    } else {
+        None
+    };
+    if let Some(reason) = invalid {
+        result.reason = Some(reason);
+        return result;
+    }
+    let points = project_history(usage, history, usage.updated_at, lookback, |old| {
+        let previous = unique_scope(old, scope)?;
+        (previous.window.window_minutes == scope.window.window_minutes
+            && same_reset(previous.window.resets_at, scope.window.resets_at))
+        .then(|| (previous.window.clone(), old.updated_at))
+    });
+    (result.forecast, result.sample_count) =
+        forecast_projected(&scope.window, points, lookback, usage.updated_at);
+    result.reason = forecast_gap(result.forecast);
+    result
+}
+
+fn forecast_budget(
+    budget: &ProviderCostSnapshot,
+    usage: &UsageSnapshot,
+    history: &[UsageHistorySample],
+    lookback: Duration,
+    reference_time: DateTime<Utc>,
+) -> ProviderCostForecast {
+    let mut result = ProviderCostForecast {
+        budget: budget.clone(),
+        forecast_as_of: budget.updated_at,
+        sample_count: 0,
+        velocity_units_per_hour: None,
+        forecast: insufficient_forecast(),
+        reason: None,
+    };
+    let invalid = if usage.updated_at > reference_time
+        || budget.updated_at > usage.updated_at
+        || budget.updated_at > reference_time
+    {
+        Some(AdditionalForecastReason::FutureObservation)
+    } else if !valid_budget(budget) {
+        Some(AdditionalForecastReason::InvalidBudget)
+    } else if budget.limit <= 0.0 {
+        Some(AdditionalForecastReason::Uncapped)
+    } else {
+        None
+    };
+    if let Some(reason) = invalid {
+        result.reason = Some(reason);
+        return result;
+    }
+    let points = project_history(usage, history, budget.updated_at, lookback, |old| {
+        let previous = old.provider_cost.as_ref()?;
+        (valid_budget(previous)
+            && previous.limit.total_cmp(&budget.limit).is_eq()
+            && previous.currency_code == budget.currency_code
+            && previous.period == budget.period
+            && same_reset(previous.resets_at, budget.resets_at)
+            && previous.updated_at <= old.updated_at)
+            .then(|| (budget_window(previous), previous.updated_at))
+    });
+    (result.forecast, result.sample_count) =
+        forecast_projected(&budget_window(budget), points, lookback, budget.updated_at);
+    result.velocity_units_per_hour = result
+        .forecast
+        .velocity_percent_per_hour
+        .map(|velocity| (velocity / 100.0) * budget.limit)
+        .filter(|velocity| velocity.is_finite());
+    result.reason = forecast_gap(result.forecast);
+    result
+}
+
+fn unique_scope<'a>(usage: &'a UsageSnapshot, scope: &ScopedWindow) -> Option<&'a ScopedWindow> {
+    let mut matches = usage
+        .scoped
+        .iter()
+        .filter(|candidate| candidate.label == scope.label && candidate.kind == scope.kind);
+    let selected = matches.next()?;
+    matches.next().is_none().then_some(selected)
+}
+
+fn same_reset(previous: Option<DateTime<Utc>>, current: Option<DateTime<Utc>>) -> bool {
+    match (previous, current) {
+        (Some(previous), Some(current)) => (previous - current).num_seconds().abs() <= 60,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn valid_window(window: &RateWindow) -> bool {
+    window.used_percent.is_finite() && window.used_percent >= 0.0
+}
+
+fn valid_budget(budget: &ProviderCostSnapshot) -> bool {
+    budget.used.is_finite()
+        && budget.used >= 0.0
+        && budget.limit.is_finite()
+        && budget.limit >= 0.0
+        && !budget.currency_code.trim().is_empty()
+}
+
+fn budget_window(budget: &ProviderCostSnapshot) -> RateWindow {
+    RateWindow {
+        used_percent: if budget.used >= budget.limit {
+            100.0
+        } else {
+            budget.used / budget.limit * 100.0
+        },
+        // "Monthly" and other display labels do not establish a period length.
+        window_minutes: None,
+        resets_at: budget.resets_at,
+        reset_description: None,
+    }
+}
+
+fn same_observed_identity(current: &UsageSnapshot, previous: &UsageSnapshot) -> bool {
+    current
+        .identity
+        .as_ref()
+        .and_then(|id| id.account_email.as_deref())
+        == previous
+            .identity
+            .as_ref()
+            .and_then(|id| id.account_email.as_deref())
+        && current
+            .identity
+            .as_ref()
+            .and_then(|id| id.account_organization.as_deref())
+            == previous
+                .identity
+                .as_ref()
+                .and_then(|id| id.account_organization.as_deref())
+}
+
+/// Preserve poll order for continuity decisions, then deduplicate the quota's own
+/// observation timestamps. Filtering incompatible records would reconnect A→B→A.
+fn project_history(
+    current: &UsageSnapshot,
+    history: &[UsageHistorySample],
+    as_of: DateTime<Utc>,
+    lookback: Duration,
+    project: impl Fn(&UsageSnapshot) -> Option<(RateWindow, DateTime<Utc>)>,
+) -> Vec<StoredSnapshot> {
+    if lookback <= Duration::zero() {
+        return Vec::new();
+    }
+    let Some(cutoff) = as_of.checked_sub_signed(lookback) else {
+        return Vec::new();
+    };
+    let mut ordered: Vec<_> = history
+        .iter()
+        .filter(|sample| sample.record.fetched_at <= current.updated_at)
+        .collect();
+    ordered.sort_by_key(|sample| (sample.record.fetched_at, sample.record.id));
+    let mut points = BTreeMap::new();
+    for sample in ordered {
+        if !sample.usage.complete || !same_observed_identity(current, &sample.usage.usage) {
+            points.clear();
+            continue;
+        }
+        let Some((window, observed_at)) = project(&sample.usage.usage) else {
+            points.clear();
+            continue;
+        };
+        if !valid_window(&window) {
+            points.clear();
+            continue;
+        }
+        if observed_at < cutoff || observed_at > as_of {
+            continue;
+        }
+        let mut point = sample.record.clone();
+        point.fetched_at = observed_at;
+        point.primary_used_pct = Some(window.used_percent);
+        point.primary_window_minutes = window.window_minutes;
+        point.primary_resets_at = window.resets_at;
+        points.insert(observed_at, point);
+    }
+    points.into_values().collect()
+}
+
+fn forecast_projected(
+    window: &RateWindow,
+    mut points: Vec<StoredSnapshot>,
+    lookback: Duration,
+    as_of: DateTime<Utc>,
+) -> (UsageForecast, usize) {
+    points.retain(|point| same_primary_window(point, window));
+    if let Some(mut current) = points.last().cloned() {
+        current.fetched_at = as_of;
+        current.primary_used_pct = Some(window.used_percent);
+        current.primary_window_minutes = window.window_minutes;
+        current.primary_resets_at = window.resets_at;
+        if points.last().is_some_and(|point| point.fetched_at == as_of) {
+            points.pop();
+        }
+        points.push(current);
+    }
+    let mut segment = Vec::new();
+    for point in points {
+        if segment
+            .last()
+            .is_some_and(|previous| detect_reset(previous, &point))
+        {
+            segment.clear();
+        }
+        segment.push(point);
+    }
+    let sample_count = segment.len().max(1);
+    (
+        forecast_primary(window, &segment, lookback, as_of),
+        sample_count,
+    )
+}
+
+const fn insufficient_forecast() -> UsageForecast {
+    UsageForecast {
+        status: ForecastStatus::InsufficientData,
+        method: None,
+        velocity_percent_per_hour: None,
+        time_to_limit_seconds: None,
+        will_last_to_reset: None,
+    }
+}
+
+fn forecast_gap(forecast: UsageForecast) -> Option<AdditionalForecastReason> {
+    (forecast.status == ForecastStatus::InsufficientData).then_some(
+        if forecast.method == Some(ForecastMethod::RecentHistory) {
+            AdditionalForecastReason::UnknownReset
+        } else {
+            AdditionalForecastReason::InsufficientHistory
+        },
+    )
 }
 
 // =============================================================================
@@ -814,5 +1157,342 @@ mod tests {
         assert_eq!(format_duration_secs(18_720.0), "5h 12m");
         assert_eq!(format_duration_secs(273_600.0), "3d 4h");
         assert_eq!(format_duration_secs(-5.0), "0m");
+    }
+
+    fn additional_usage(at: DateTime<Utc>, scoped_used: f64, spent: f64) -> UsageSnapshot {
+        UsageSnapshot {
+            scoped: vec![ScopedWindow {
+                label: "Opus".to_string(),
+                kind: Some("weekly_scoped".to_string()),
+                severity: Some("normal".to_string()),
+                is_active: false,
+                window: RateWindow::new(scoped_used),
+            }],
+            provider_cost: Some(ProviderCostSnapshot {
+                used: spent,
+                limit: 200.0,
+                currency_code: "USD".to_string(),
+                period: Some("Monthly".to_string()),
+                resets_at: None,
+                updated_at: at,
+            }),
+            updated_at: at,
+            ..UsageSnapshot::empty()
+        }
+    }
+
+    fn additional_sample(usage: UsageSnapshot, id: i64) -> UsageHistorySample {
+        let mut record = make_snapshot_at(usage.updated_at, 0.0);
+        record.id = id;
+        record.primary_used_pct = None;
+        record.account_email = usage
+            .identity
+            .as_ref()
+            .and_then(|id| id.account_email.clone());
+        record.account_org = usage
+            .identity
+            .as_ref()
+            .and_then(|id| id.account_organization.clone());
+        UsageHistorySample {
+            record,
+            usage: StoredUsageSnapshot {
+                usage,
+                complete: true,
+            },
+        }
+    }
+
+    #[test]
+    fn additional_forecasts_cover_inactive_scoped_and_budget_only_usage() {
+        let now = Utc::now();
+        let previous = additional_usage(now - Duration::hours(1), 10.0, 20.0);
+        let current = additional_usage(now, 30.0, 40.0);
+        let result = forecast_additional_quotas(
+            &current,
+            &[additional_sample(previous, 1)],
+            Duration::hours(6),
+            now,
+        );
+        assert!(current.primary.is_none());
+        let scoped = &result.scoped_forecasts[0];
+        assert_eq!(scoped.scope.label, "Opus");
+        assert!(!scoped.scope.is_active);
+        assert_eq!(scoped.sample_count, 2);
+        assert_eq!(scoped.forecast.status, ForecastStatus::Exhausting);
+        assert_eq!(scoped.forecast.method, Some(ForecastMethod::RecentHistory));
+        assert_float_eq!(
+            scoped.forecast.velocity_percent_per_hour.unwrap(),
+            20.0,
+            0.01
+        );
+        assert_float_eq!(
+            scoped.forecast.time_to_limit_seconds.unwrap(),
+            12_600.0,
+            0.01
+        );
+        assert!(scoped.forecast.will_last_to_reset.is_none());
+        let budget = result.provider_cost_forecast.unwrap();
+        assert_eq!(budget.sample_count, 2);
+        assert_eq!(budget.forecast.status, ForecastStatus::Exhausting);
+        assert_float_eq!(budget.velocity_units_per_hour.unwrap(), 20.0, 0.01);
+        assert_float_eq!(
+            budget.forecast.time_to_limit_seconds.unwrap(),
+            28_800.0,
+            0.01
+        );
+    }
+
+    #[test]
+    fn additional_forecasts_do_not_invent_period_lengths() {
+        let now = Utc::now();
+        let mut current = additional_usage(now, 30.0, 40.0);
+        current.scoped[0].window.resets_at = Some(now + Duration::hours(1));
+        current.provider_cost.as_mut().unwrap().resets_at = Some(now + Duration::days(10));
+        let result = forecast_additional_quotas(&current, &[], Duration::hours(6), now);
+        for forecast in [
+            result.scoped_forecasts[0].forecast,
+            result.provider_cost_forecast.unwrap().forecast,
+        ] {
+            assert_eq!(forecast.status, ForecastStatus::InsufficientData);
+            assert!(forecast.method.is_none());
+            assert!(forecast.time_to_limit_seconds.is_none());
+        }
+        current.scoped[0].window.window_minutes = Some(600);
+        let result = forecast_additional_quotas(&current, &[], Duration::hours(6), now);
+        assert_eq!(
+            result.scoped_forecasts[0].forecast.method,
+            Some(ForecastMethod::WindowPace),
+        );
+    }
+
+    #[test]
+    fn scoped_forecasts_require_an_exact_unambiguous_model_and_kind() {
+        let now = Utc::now();
+        let mut previous = additional_usage(now - Duration::hours(1), 10.0, 20.0);
+        previous.scoped[0].label = "Sonnet".to_string();
+        let mut current = additional_usage(now, 30.0, 40.0);
+        let result = forecast_additional_quotas(
+            &current,
+            &[additional_sample(previous, 1)],
+            Duration::hours(6),
+            now,
+        );
+        assert_eq!(result.scoped_forecasts[0].sample_count, 1);
+        assert_eq!(
+            result.scoped_forecasts[0].reason,
+            Some(AdditionalForecastReason::InsufficientHistory),
+        );
+        current.scoped.push(current.scoped[0].clone());
+        let result = forecast_additional_quotas(&current, &[], Duration::hours(6), now);
+        assert_eq!(result.scoped_forecasts.len(), 2);
+        for scoped in result.scoped_forecasts {
+            assert_eq!(scoped.sample_count, 0);
+            assert_eq!(
+                scoped.reason,
+                Some(AdditionalForecastReason::AmbiguousScope)
+            );
+            assert!(scoped.forecast.velocity_percent_per_hour.is_none());
+        }
+    }
+
+    #[test]
+    fn scoped_discontinuities_and_legacy_rows_do_not_reconnect_older_samples() {
+        let now = Utc::now();
+        let first = additional_sample(additional_usage(now - Duration::hours(2), 10.0, 20.0), 1);
+        let current = additional_usage(now, 30.0, 40.0);
+        let middle = additional_sample(additional_usage(now - Duration::hours(1), 20.0, 30.0), 2);
+        let mut discontinuities = vec![middle.clone(); 6];
+        discontinuities[0].usage.usage.scoped.clear();
+        discontinuities[1].usage.usage.scoped[0].kind = Some("daily_scoped".to_string());
+        discontinuities[2].usage.usage.scoped[0]
+            .window
+            .window_minutes = Some(300);
+        discontinuities[3].usage.usage.scoped[0].window.resets_at = Some(now + Duration::days(1));
+        let duplicate = discontinuities[4].usage.usage.scoped[0].clone();
+        discontinuities[4].usage.usage.scoped.push(duplicate);
+        discontinuities[5].usage.complete = false;
+        for middle in discontinuities {
+            let result = forecast_additional_quotas(
+                &current,
+                &[first.clone(), middle],
+                Duration::hours(6),
+                now,
+            );
+            assert_eq!(result.scoped_forecasts[0].sample_count, 1);
+            assert_eq!(
+                result.scoped_forecasts[0].reason,
+                Some(AdditionalForecastReason::InsufficientHistory),
+            );
+        }
+    }
+
+    #[test]
+    fn budget_discontinuities_do_not_reconnect_a_previous_matching_cap() {
+        let now = Utc::now();
+        let first = additional_sample(additional_usage(now - Duration::hours(2), 10.0, 20.0), 1);
+        let current = additional_usage(now, 30.0, 40.0);
+        let middle = additional_sample(additional_usage(now - Duration::hours(1), 20.0, 30.0), 2);
+        let mut discontinuities = vec![middle.clone(); 6];
+        discontinuities[0]
+            .usage
+            .usage
+            .provider_cost
+            .as_mut()
+            .unwrap()
+            .limit = 400.0;
+        discontinuities[1]
+            .usage
+            .usage
+            .provider_cost
+            .as_mut()
+            .unwrap()
+            .currency_code = "EUR".to_string();
+        discontinuities[2]
+            .usage
+            .usage
+            .provider_cost
+            .as_mut()
+            .unwrap()
+            .period = Some("New period".to_string());
+        discontinuities[3]
+            .usage
+            .usage
+            .provider_cost
+            .as_mut()
+            .unwrap()
+            .resets_at = Some(now + Duration::days(1));
+        discontinuities[4].usage.usage.provider_cost = None;
+        discontinuities[5].usage.complete = false;
+        for middle in discontinuities {
+            let result = forecast_additional_quotas(
+                &current,
+                &[first.clone(), middle],
+                Duration::hours(6),
+                now,
+            )
+            .provider_cost_forecast
+            .unwrap();
+            assert_eq!(result.sample_count, 1);
+            assert_eq!(
+                result.reason,
+                Some(AdditionalForecastReason::InsufficientHistory)
+            );
+            assert!(result.velocity_units_per_hour.is_none());
+        }
+    }
+
+    #[test]
+    fn repeated_budget_timestamps_neither_create_samples_nor_refresh_the_forecast() {
+        let now = Utc::now();
+        let observed = now - Duration::hours(3);
+        let mut first = additional_usage(now - Duration::hours(2), 10.0, 40.0);
+        first.provider_cost.as_mut().unwrap().updated_at = observed;
+        let mut second = first.clone();
+        second.updated_at = now - Duration::hours(1);
+        let mut current = first.clone();
+        current.updated_at = now;
+        let history = [additional_sample(first, 1), additional_sample(second, 2)];
+        let forecast = forecast_additional_quotas(&current, &history, Duration::hours(6), now)
+            .provider_cost_forecast
+            .unwrap();
+        assert_eq!(forecast.forecast_as_of, observed);
+        assert_eq!(forecast.sample_count, 1);
+        assert_eq!(
+            forecast.reason,
+            Some(AdditionalForecastReason::InsufficientHistory)
+        );
+        assert!(forecast.forecast.time_to_limit_seconds.is_none());
+        current.updated_at = now + Duration::hours(1);
+        let later =
+            forecast_additional_quotas(&current, &history, Duration::hours(6), current.updated_at)
+                .provider_cost_forecast
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(forecast).unwrap(),
+            serde_json::to_value(later).unwrap()
+        );
+    }
+
+    #[test]
+    fn budget_velocity_uses_cost_observations_and_restarts_after_counter_reset() {
+        let now = Utc::now();
+        let mut older = additional_usage(now - Duration::hours(2), 10.0, 100.0);
+        older.provider_cost.as_mut().unwrap().updated_at = now - Duration::hours(4);
+        let mut reset = additional_usage(now - Duration::hours(1), 20.0, 10.0);
+        reset.provider_cost.as_mut().unwrap().updated_at = now - Duration::hours(3);
+        let mut current = additional_usage(now, 30.0, 20.0);
+        current.provider_cost.as_mut().unwrap().updated_at = now - Duration::hours(2);
+        let result = forecast_additional_quotas(
+            &current,
+            &[additional_sample(older, 1), additional_sample(reset, 2)],
+            Duration::hours(6),
+            now + Duration::hours(4),
+        )
+        .provider_cost_forecast
+        .unwrap();
+        assert_eq!(result.forecast_as_of, now - Duration::hours(2));
+        assert_eq!(result.sample_count, 2);
+        assert_float_eq!(result.velocity_units_per_hour.unwrap(), 10.0, 0.01);
+        assert_float_eq!(
+            result.forecast.time_to_limit_seconds.unwrap(),
+            64_800.0,
+            0.01
+        );
+    }
+
+    #[test]
+    fn additional_forecasts_reject_changed_identity_and_future_observations() {
+        let now = Utc::now();
+        let mut previous = additional_usage(now - Duration::hours(1), 10.0, 20.0);
+        previous.identity = Some(crate::core::models::ProviderIdentity {
+            account_email: Some("old@example.com".to_string()),
+            ..Default::default()
+        });
+        let mut current = additional_usage(now, 30.0, 40.0);
+        current.identity = Some(crate::core::models::ProviderIdentity {
+            account_email: Some("new@example.com".to_string()),
+            ..Default::default()
+        });
+        let history = [additional_sample(previous, 1)];
+        let result = forecast_additional_quotas(&current, &history, Duration::hours(6), now);
+        assert_eq!(result.scoped_forecasts[0].sample_count, 1);
+        assert_eq!(result.provider_cost_forecast.unwrap().sample_count, 1);
+        current.updated_at = now + Duration::minutes(1);
+        let result = forecast_additional_quotas(&current, &history, Duration::hours(6), now);
+        assert_eq!(
+            result.scoped_forecasts[0].reason,
+            Some(AdditionalForecastReason::FutureObservation),
+        );
+        assert_eq!(
+            result.provider_cost_forecast.unwrap().reason,
+            Some(AdditionalForecastReason::FutureObservation),
+        );
+    }
+
+    #[test]
+    fn uncapped_invalid_and_spent_budgets_report_explicit_states() {
+        let now = Utc::now();
+        let mut current = additional_usage(now, 30.0, 40.0);
+        current.provider_cost.as_mut().unwrap().limit = 0.0;
+        let uncapped = forecast_additional_quotas(&current, &[], Duration::hours(6), now)
+            .provider_cost_forecast
+            .unwrap();
+        assert_eq!(uncapped.reason, Some(AdditionalForecastReason::Uncapped));
+        assert!(uncapped.forecast.time_to_limit_seconds.is_none());
+        current.provider_cost.as_mut().unwrap().limit = -1.0;
+        let invalid = forecast_additional_quotas(&current, &[], Duration::hours(6), now)
+            .provider_cost_forecast
+            .unwrap();
+        assert_eq!(
+            invalid.reason,
+            Some(AdditionalForecastReason::InvalidBudget)
+        );
+        current.provider_cost.as_mut().unwrap().limit = 40.0;
+        let spent = forecast_additional_quotas(&current, &[], Duration::hours(6), now)
+            .provider_cost_forecast
+            .unwrap();
+        assert_eq!(spent.forecast.status, ForecastStatus::LimitReached);
+        assert_eq!(spent.forecast.method, Some(ForecastMethod::CurrentUsage));
+        assert_float_eq!(spent.forecast.time_to_limit_seconds.unwrap(), 0.0);
     }
 }

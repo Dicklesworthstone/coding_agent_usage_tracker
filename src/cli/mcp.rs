@@ -30,7 +30,9 @@ use crate::cli::args::UsageArgs;
 use crate::cli::usage::{UsageResults, fetch_usage};
 use crate::core::cost_scanner::CostScanner;
 use crate::core::models::{ProviderPayload, RateWindow, UsageSnapshot};
-use crate::core::prediction::{UsagePace, forecast_primary};
+use crate::core::prediction::{
+    UsageHistorySample, UsagePace, forecast_additional_quotas, forecast_primary,
+};
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::error::{CautError, Result};
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
@@ -38,7 +40,7 @@ use crate::storage::history::AccountUsageSummary;
 use crate::storage::multi_account::{MultiAccountDb, UsageSnapshotRecord};
 use crate::storage::paths::AppPaths;
 use crate::storage::token_accounts::TokenAccountStore;
-use crate::storage::{HistoryStore, StoredSnapshot};
+use crate::storage::{HistoryStore, StoredSnapshot, StoredUsageSnapshot};
 
 /// Protocol revisions this server speaks, newest first.
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -56,6 +58,9 @@ const CRITICAL_PERCENT: f64 = 90.0;
 const MAX_SUBSCRIPTIONS: usize = 128;
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const RESOURCE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bound JSON decoding while retaining existing primary-window history behavior.
+const MAX_ADDITIONAL_HISTORY_SAMPLES: usize = 512;
 
 type ProtocolResult<T> = std::result::Result<T, (i64, String)>;
 
@@ -715,6 +720,7 @@ fn forecast_from_store(
     store: Option<&HistoryStore>,
     now: DateTime<Utc>,
 ) -> Value {
+    let mut history_error = None;
     // Never borrow provider-wide history when the current identity is unknown.
     let snapshots = payload
         .account
@@ -732,18 +738,61 @@ fn forecast_from_store(
                 Ok(snapshots) => Some(snapshots),
                 Err(error) => {
                     tracing::warn!(%error, "Could not load account history for forecast");
+                    history_error = Some(error.to_string());
                     None
                 }
             }
         });
-    forecast_payload(payload, snapshots.as_deref(), now)
+    let mut usage_history = Vec::new();
+    if payload.cache.is_none()
+        && let (Some(store), Some(snapshots)) = (store, snapshots.as_deref())
+    {
+        match load_usage_history(snapshots, |id| store.get_usage_snapshot(id)) {
+            Ok(loaded) => usage_history = loaded,
+            Err(error) => {
+                tracing::warn!(%error, "Could not load complete forecast observations");
+                history_error = Some(error.to_string());
+            }
+        }
+    }
+    let mut result = forecast_payload(payload, snapshots.as_deref(), &usage_history, now);
+    if let Some(error) = history_error {
+        result["historyError"] = json!(error);
+    }
+    result
 }
 
-/// Forecast for one provider: per-window pace plus, with enough history,
-/// the primary window's recent burn rate.
+/// Decode only the latest bounded set of already account-selected documents.
+fn load_usage_history(
+    snapshots: &[StoredSnapshot],
+    mut read: impl FnMut(i64) -> Result<Option<StoredUsageSnapshot>>,
+) -> Result<Vec<UsageHistorySample>> {
+    let mut recent: Vec<_> = snapshots.iter().collect();
+    recent.sort_by_key(|snapshot| (snapshot.fetched_at, snapshot.id));
+    recent
+        .into_iter()
+        .rev()
+        .take(MAX_ADDITIONAL_HISTORY_SAMPLES)
+        .map(|record| {
+            let usage = read(record.id)?.ok_or_else(|| {
+                CautError::Config(format!(
+                    "History observation {} disappeared while loading forecast",
+                    record.id,
+                ))
+            })?;
+            Ok(UsageHistorySample {
+                record: record.clone(),
+                usage,
+            })
+        })
+        .collect()
+}
+
+/// Forecast primary, model-specific, and budget quotas using their own evidence.
 fn forecast_payload(
     payload: &ProviderPayload,
     history: Option<&[StoredSnapshot]>,
+    usage_history: &[UsageHistorySample],
     now: DateTime<Utc>,
 ) -> Value {
     let windows: Vec<Value> = named_windows(payload)
@@ -776,6 +825,14 @@ fn forecast_payload(
                 now,
             )
         });
+    let additional = payload.cache.is_none().then(|| {
+        forecast_additional_quotas(
+            &payload.usage,
+            usage_history,
+            chrono::Duration::hours(6),
+            now,
+        )
+    });
     let velocity = primary_forecast.and_then(|forecast| forecast.velocity_percent_per_hour);
     let hours_to_limit = primary_forecast
         .and_then(|forecast| forecast.time_to_limit_seconds)
@@ -789,6 +846,8 @@ fn forecast_payload(
         "primaryVelocityPercentPerHour": velocity.map(round1),
         "primaryHoursToLimit": hours_to_limit,
         "primaryForecast": primary_forecast,
+        "scopedForecasts": additional.as_ref().map(|value| &value.scoped_forecasts),
+        "providerCostForecast": additional.as_ref().and_then(|value| value.provider_cost_forecast.as_ref()),
     })
 }
 
@@ -1319,13 +1378,22 @@ impl<'a> ResourceReader<'a> {
         })?;
         // Query only this registry ID. Evaluate at its observation time, never
         // synthesize a current sample for an inactive or stale account.
-        let history: Vec<_> = MultiAccountDb::new(connection)
+        let db = MultiAccountDb::new(connection);
+        let history: Vec<_> = db
             .get_snapshots_in_range(id, as_of - chrono::Duration::hours(6), as_of)
             .map_err(resource_error)?
             .into_iter()
             .filter(|record| record.provider == provider.cli_name())
             .map(|record| forecast_sample(record, provider))
             .collect();
+        let usage_history =
+            load_usage_history(&history, |id| db.get_usage_snapshot(id)).map_err(resource_error)?;
+        let additional = forecast_additional_quotas(
+            &summary.usage,
+            &usage_history,
+            chrono::Duration::hours(6),
+            as_of,
+        );
         let forecast =
             summary.usage.primary.as_ref().map(|primary| {
                 forecast_primary(primary, &history, chrono::Duration::hours(6), as_of)
@@ -1343,6 +1411,8 @@ impl<'a> ResourceReader<'a> {
             "primaryUsedPercent": latest.primary_used_pct,
             "primaryResetsAt": latest.primary_resets_at,
             "primaryForecast": forecast,
+            "scopedForecasts": additional.scoped_forecasts,
+            "providerCostForecast": additional.provider_cost_forecast,
             "usage": summary.usage,
             "usageComplete": summary.usage_complete,
             "quotaCoverage": quota_coverage(summary.usage_complete),
@@ -1757,7 +1827,7 @@ mod tests {
         });
         let summary = payload_summary(&cached, Utc::now());
         assert_eq!(summary["cache"]["reason"], "fallback");
-        let forecast = forecast_payload(&cached, None, Utc::now());
+        let forecast = forecast_payload(&cached, None, &[], Utc::now());
         assert!(forecast["primaryForecast"].is_null());
         assert!(forecast["windows"][0]["pace"].is_null());
         let results = UsageResults {
@@ -1812,7 +1882,7 @@ mod tests {
             resets_at: Some(now + chrono::Duration::hours(84)),
             reset_description: None,
         });
-        let value = forecast_payload(&p, None, now);
+        let value = forecast_payload(&p, None, &[], now);
         assert_eq!(
             value["windows"][1]["summary"],
             "20% in deficit · Runs out in 1d 12h"
@@ -2590,5 +2660,328 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    fn quota_observation(
+        label: &str,
+        observed: DateTime<Utc>,
+        scoped_used: f64,
+        spent: f64,
+    ) -> ProviderPayload {
+        let mut observation = payload("claude", Some(label), 0.0, 0.0);
+        observation.usage = UsageSnapshot {
+            scoped: vec![ScopedWindow {
+                label: "Opus".to_string(),
+                kind: Some("weekly_scoped".to_string()),
+                severity: Some("normal".to_string()),
+                is_active: false,
+                window: RateWindow::new(scoped_used),
+            }],
+            provider_cost: Some(ProviderCostSnapshot {
+                used: spent,
+                limit: 200.0,
+                currency_code: "USD".to_string(),
+                period: Some("Monthly".to_string()),
+                resets_at: None,
+                updated_at: observed,
+            }),
+            updated_at: observed,
+            identity: Some(crate::core::models::ProviderIdentity {
+                account_email: Some("shared@example.com".to_string()),
+                ..Default::default()
+            }),
+            ..UsageSnapshot::empty()
+        };
+        observation
+    }
+
+    #[test]
+    fn additional_forecasts_use_exact_account_ids_even_when_emails_match() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        for (label, token, previous, current) in [
+            ("personal", "personal-id", 10.0, 20.0),
+            ("team", "team-id", 10.0, 60.0),
+        ] {
+            for (observed, used) in [(now - chrono::Duration::hours(1), previous), (now, current)] {
+                store
+                    .record_fetch(
+                        &quota_observation(label, observed, used, used),
+                        SnapshotTrigger::Manual,
+                        Some(token),
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        let accounts = read_stored_resource(&server, "caut://accounts/claude");
+        for (label, velocity) in [("personal", 10.0), ("team", 50.0)] {
+            let account = accounts["observedAccounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|account| account["label"] == label)
+                .unwrap();
+            let forecast = read_stored_resource(&server, account["forecastUri"].as_str().unwrap());
+            assert_eq!(forecast["accountId"], account["accountId"]);
+            assert!(forecast["primaryForecast"].is_null());
+            assert!(forecast["primaryUsedPercent"].is_null());
+            assert_eq!(forecast["historySamples"], 2);
+            assert_eq!(forecast["scopedForecasts"][0]["sampleCount"], 2);
+            assert_eq!(forecast["scopedForecasts"][0]["isActive"], false);
+            assert_eq!(
+                forecast["scopedForecasts"][0]["forecast"]["velocityPercentPerHour"],
+                velocity
+            );
+            assert_eq!(
+                forecast["providerCostForecast"]["velocityUnitsPerHour"],
+                velocity
+            );
+            let current = if label == "personal" { 20.0 } else { 60.0 };
+            let live = forecast_from_store(
+                &quota_observation(label, now, current, current),
+                Some(&store),
+                now,
+            );
+            assert_eq!(live["scopedForecasts"], forecast["scopedForecasts"]);
+            assert_eq!(
+                live["providerCostForecast"],
+                forecast["providerCostForecast"]
+            );
+        }
+        let ambiguous = server
+            .read_resource(&json!({ "uri": "caut://forecast/claude/shared%40example.com" }))
+            .unwrap_err();
+        assert_eq!(ambiguous.0, code::INVALID_PARAMS);
+        let live = forecast_from_store(
+            &quota_observation("shared@example.com", now, 70.0, 70.0),
+            Some(&store),
+            now,
+        );
+        // Token-account registry keys do not resolve the provider's email.
+        // An unresolved selector must not borrow either account's history.
+        assert_eq!(
+            live["scopedForecasts"][0]["forecast"]["status"],
+            "insufficientData"
+        );
+        assert_eq!(live["providerCostForecast"]["sampleCount"], 1);
+        let unknown = forecast_from_store(
+            &quota_observation("unknown", now, 70.0, 70.0),
+            Some(&store),
+            now,
+        );
+        assert_eq!(unknown["scopedForecasts"][0]["sampleCount"], 1);
+        assert_eq!(unknown["providerCostForecast"]["sampleCount"], 1);
+    }
+
+    #[test]
+    fn live_forecasts_report_ambiguous_labels_without_borrowing_usage() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        for token in ["first-id", "second-id"] {
+            store
+                .record_fetch(
+                    &quota_observation("ambiguous", now, 10.0, 20.0),
+                    SnapshotTrigger::Manual,
+                    Some(token),
+                    None,
+                )
+                .unwrap();
+        }
+        let live = forecast_from_store(
+            &quota_observation("ambiguous", now, 30.0, 40.0),
+            Some(&store),
+            now,
+        );
+        assert!(live["historyError"].as_str().unwrap().contains("ambiguous"));
+        assert_eq!(live["scopedForecasts"][0]["sampleCount"], 1);
+        assert_eq!(live["providerCostForecast"]["sampleCount"], 1);
+    }
+
+    #[test]
+    fn cached_live_payloads_suppress_scoped_and_budget_forecasts() {
+        let now = Utc::now();
+        let mut cached =
+            quota_observation("cached", now - chrono::Duration::hours(2), 100.0, 200.0);
+        cached.cache = Some(crate::core::models::UsageCacheInfo {
+            cached_at: cached.usage.updated_at,
+            age_seconds: 7200,
+            stale: true,
+            reason: "fallback".to_string(),
+            fetch_error: Some("offline".to_string()),
+        });
+        let result = forecast_payload(&cached, None, &[], now);
+        assert!(result["scopedForecasts"].is_null());
+        assert!(result["providerCostForecast"].is_null());
+        assert!(result["primaryForecast"].is_null());
+        assert_eq!(result["windows"][0]["usedPercent"], 100.0);
+        assert!(result["windows"][0]["pace"].is_null());
+    }
+
+    #[test]
+    fn stored_budget_forecasts_keep_the_budget_timestamp_across_polls_and_reads() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        let cost_time = now - chrono::Duration::hours(2);
+        for (index, observed) in [now - chrono::Duration::hours(1), now]
+            .into_iter()
+            .enumerate()
+        {
+            let mut observation = quota_observation("budget", observed, 30.0, 40.0);
+            observation.usage.provider_cost.as_mut().unwrap().updated_at = cost_time;
+            store
+                .record_fetch(
+                    &observation,
+                    SnapshotTrigger::Manual,
+                    Some("budget-id"),
+                    Some(i64::try_from(index).unwrap()),
+                )
+                .unwrap();
+        }
+        let resource = StoredResource::parse("caut://forecast/claude/budget").unwrap();
+        let first = ResourceReader::new(&server, now).read(&resource).unwrap();
+        let later = ResourceReader::new(&server, now + chrono::Duration::hours(24))
+            .read(&resource)
+            .unwrap();
+        let forecast = &first.contents["providerCostForecast"];
+        assert_eq!(first.contents["forecastAsOf"], json!(now));
+        assert_eq!(forecast["forecastAsOf"], json!(cost_time));
+        assert_eq!(forecast["sampleCount"], 1);
+        assert_eq!(forecast["reason"], "insufficientHistory");
+        assert!(forecast["forecast"]["timeToLimitSeconds"].is_null());
+        assert_eq!(forecast, &later.contents["providerCostForecast"]);
+        assert_eq!(first.revision, later.revision);
+        assert_eq!(store.count_rows("usage_snapshots").unwrap(), 2);
+    }
+
+    #[test]
+    fn additional_forecasts_treat_legacy_documents_as_gaps() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        let mut middle_id = 0;
+        for (hours_ago, used) in [(2, 10.0), (1, 20.0), (0, 30.0)] {
+            let id = store
+                .record_fetch(
+                    &quota_observation(
+                        "legacy-gap",
+                        now - chrono::Duration::hours(hours_ago),
+                        used,
+                        used,
+                    ),
+                    SnapshotTrigger::Manual,
+                    Some("legacy-gap-id"),
+                    None,
+                )
+                .unwrap();
+            if hours_ago == 1 {
+                middle_id = id;
+            }
+        }
+        Connection::open(&server.history_path)
+            .unwrap()
+            .execute(
+                "UPDATE usage_snapshots SET usage_json = NULL WHERE id = ?1",
+                [middle_id],
+            )
+            .unwrap();
+        let forecast = read_stored_resource(&server, "caut://forecast/claude/legacy-gap");
+        assert_eq!(forecast["usageComplete"], true);
+        assert_eq!(forecast["historySamples"], 3);
+        assert_eq!(forecast["scopedForecasts"][0]["sampleCount"], 1);
+        assert_eq!(
+            forecast["scopedForecasts"][0]["reason"],
+            "insufficientHistory"
+        );
+        assert_eq!(forecast["providerCostForecast"]["sampleCount"], 1);
+        assert_eq!(
+            forecast["providerCostForecast"]["reason"],
+            "insufficientHistory"
+        );
+    }
+
+    #[test]
+    fn corrupt_full_history_is_reported_instead_of_silently_dropping_samples() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        let first_id = store
+            .record_fetch(
+                &quota_observation("corrupt", now - chrono::Duration::hours(1), 10.0, 20.0),
+                SnapshotTrigger::Manual,
+                Some("corrupt-id"),
+                None,
+            )
+            .unwrap();
+        let current = quota_observation("corrupt", now, 30.0, 40.0);
+        store
+            .record_fetch(&current, SnapshotTrigger::Manual, Some("corrupt-id"), None)
+            .unwrap();
+        Connection::open(&server.history_path)
+            .unwrap()
+            .execute(
+                "UPDATE usage_snapshots SET usage_json = 'invalid-json' WHERE id = ?1",
+                [first_id],
+            )
+            .unwrap();
+        let error = server
+            .read_resource(&json!({ "uri": "caut://forecast/claude/corrupt" }))
+            .unwrap_err();
+        assert_eq!(error.0, code::INTERNAL_ERROR);
+        let live = forecast_from_store(&current, Some(&store), now);
+        assert!(live["historyError"].is_string());
+        assert_eq!(live["scopedForecasts"][0]["sampleCount"], 1);
+        assert_eq!(
+            live["providerCostForecast"]["forecast"]["status"],
+            "insufficientData"
+        );
+    }
+
+    #[test]
+    fn full_forecast_document_loading_is_bounded_and_missing_rows_are_errors() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        persist_observation(&store, "claude", "bounded", "bounded-id", 30.0, now);
+        let template = store
+            .get_snapshots_for_account(
+                &Provider::Claude,
+                Some("bounded"),
+                now - chrono::Duration::hours(1),
+                now,
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+        let total = MAX_ADDITIONAL_HISTORY_SAMPLES + 16;
+        let snapshots: Vec<_> = (0..total)
+            .map(|index| {
+                let mut row = template.clone();
+                row.id = i64::try_from(index).unwrap();
+                row.fetched_at =
+                    now - chrono::Duration::seconds(i64::try_from(total - index).unwrap());
+                row
+            })
+            .collect();
+        let mut decoded_ids = Vec::new();
+        let loaded = load_usage_history(&snapshots, |id| {
+            decoded_ids.push(id);
+            Ok(Some(StoredUsageSnapshot {
+                usage: UsageSnapshot::empty(),
+                complete: true,
+            }))
+        })
+        .unwrap();
+        assert_eq!(loaded.len(), MAX_ADDITIONAL_HISTORY_SAMPLES);
+        assert_eq!(decoded_ids.len(), MAX_ADDITIONAL_HISTORY_SAMPLES);
+        assert_eq!(
+            decoded_ids.first().copied(),
+            Some(i64::try_from(total - 1).unwrap())
+        );
+        assert_eq!(decoded_ids.last().copied(), Some(16));
+        assert!(load_usage_history(&snapshots, |_| Ok(None)).is_err());
     }
 }

@@ -482,6 +482,21 @@ can report window pace or insufficient data. Recommendations exclude exhausted
 accounts and accounts without known quota; switching requires a separate tool
 call. The `caut://providers` resource describes provider metadata.
 
+Forecast results also include `scopedForecasts` for model-specific allowances and
+`providerCostForecast` for spending caps. These use complete observations from
+the selected account, keeping different models, resets, currencies, caps and
+billing periods separate. An ambiguous account or malformed stored observation
+is reported through `historyError` on the live tool instead of borrowing another
+account's history.
+
+Spending forecasts use the cost counter's own `updatedAt` as `forecastAsOf`, which
+can precede the enclosing usage observation. Repeated polls of the same cost
+counter do not create extra samples. A label such as "Monthly" does not imply a
+period length; uncapped spending has no exhaustion estimate. Each added forecast
+includes a sample count and an explicit reason when evidence is insufficient.
+Cached live observations suppress these forecasts. Stored-resource estimates
+remain evaluated at the observation time.
+
 Clients can also read stored state through MCP resources without making provider
 requests. `resources/templates/list` advertises these URI templates:
 
