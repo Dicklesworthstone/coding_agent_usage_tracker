@@ -13,6 +13,7 @@ use crate::error::{CautError, Result};
 use super::Tui;
 use super::dashboard::{Dashboard, grid_columns};
 use super::event::{Event, EventHandler, KeyAction};
+use super::fleet::{AccountKey, DaemonSource, FleetSnapshot, FleetState};
 use super::provider_panel::account_label;
 
 /// Result type for the app.
@@ -24,10 +25,17 @@ enum PanelView {
     Details,
 }
 
+enum RefreshMessage {
+    Providers(UsageResults),
+    Daemon(Result<FleetSnapshot>),
+}
+
 /// Application state for the TUI dashboard.
 pub struct App {
     /// Usage command arguments.
     args: UsageArgs,
+    /// Read-only daemon fleet mode; provider polling is disabled in this mode.
+    daemon: Option<FleetState>,
     /// Current provider payloads.
     payloads: Vec<ProviderPayload>,
     /// Current error messages.
@@ -59,6 +67,7 @@ impl App {
     pub fn new(args: UsageArgs, refresh_interval_secs: u64) -> Self {
         Self {
             args,
+            daemon: None,
             payloads: Vec::new(),
             errors: Vec::new(),
             selected: 0,
@@ -74,6 +83,11 @@ impl App {
         }
     }
 
+    pub(super) fn with_daemon(mut self, source: DaemonSource) -> Self {
+        self.daemon = Some(FleetState::new(source));
+        self
+    }
+
     /// Run the application event loop.
     ///
     /// # Errors
@@ -81,7 +95,7 @@ impl App {
     /// Returns an error if rendering or event handling fails.
     pub async fn run(mut self, terminal: &mut Tui) -> Result<()> {
         let event_handler = EventHandler::new(100); // 100ms tick rate
-        let (tx, mut rx) = mpsc::channel::<UsageResults>(1);
+        let (tx, mut rx) = mpsc::channel::<RefreshMessage>(1);
 
         // Initial fetch
         self.spawn_fetch(tx.clone());
@@ -97,7 +111,8 @@ impl App {
                             .min(self.payloads.len())
                             .max(1)
                     };
-                    let dashboard = Dashboard::new(
+                    let fleet = self.daemon.as_ref().map(|state| state.view(Utc::now()));
+                    let mut dashboard = Dashboard::new(
                         &self.payloads,
                         &self.errors,
                         self.selected,
@@ -105,6 +120,9 @@ impl App {
                         self.show_help,
                     )
                     .with_details(self.view == PanelView::Details);
+                    if let Some(fleet) = &fleet {
+                        dashboard = dashboard.with_fleet(fleet);
+                    }
                     frame.render_widget(dashboard, frame.area());
                 })
                 .map_err(CautError::Io)?;
@@ -117,8 +135,22 @@ impl App {
                 }
                 Ok(Event::Tick) => {
                     // Check for fetch results
-                    if let Ok(results) = rx.try_recv() {
-                        self.update_from_results(results);
+                    if let Ok(message) = rx.try_recv() {
+                        match message {
+                            RefreshMessage::Providers(results) => self.update_from_results(results),
+                            RefreshMessage::Daemon(result) => self.update_from_daemon(result),
+                        }
+                    }
+
+                    // Reset and age boundaries still matter when the daemon
+                    // is unreachable. Keep unknown capacity below known rows.
+                    let selected = self.daemon_key().cloned();
+                    if self
+                        .daemon
+                        .as_mut()
+                        .is_some_and(|state| state.refresh_order(Utc::now()))
+                    {
+                        self.project_daemon(selected.as_ref());
                     }
 
                     // Check if we need to refresh
@@ -140,7 +172,7 @@ impl App {
     }
 
     /// Handle a key action.
-    fn handle_action(&mut self, action: KeyAction, tx: mpsc::Sender<UsageResults>) {
+    fn handle_action(&mut self, action: KeyAction, tx: mpsc::Sender<RefreshMessage>) {
         // If help is shown, any key dismisses it
         if self.show_help && action != KeyAction::None {
             self.show_help = false;
@@ -175,6 +207,17 @@ impl App {
                         PanelView::Grid => PanelView::Details,
                         PanelView::Details => PanelView::Grid,
                     };
+                }
+            }
+            KeyAction::NextProvider | KeyAction::PreviousProvider | KeyAction::Sort => {
+                let selected = self.daemon_key().cloned();
+                if let Some(state) = &mut self.daemon {
+                    if action == KeyAction::Sort {
+                        state.cycle_order(Utc::now());
+                    } else {
+                        state.cycle_provider(action == KeyAction::PreviousProvider, Utc::now());
+                    }
+                    self.project_daemon(selected.as_ref());
                 }
             }
             KeyAction::None => {}
@@ -220,7 +263,7 @@ impl App {
     }
 
     /// Spawn a background fetch task.
-    fn spawn_fetch(&mut self, tx: mpsc::Sender<UsageResults>) {
+    fn spawn_fetch(&mut self, tx: mpsc::Sender<RefreshMessage>) {
         if self.refresh_pending {
             return; // Already fetching
         }
@@ -229,23 +272,49 @@ impl App {
         self.last_refresh = Instant::now();
 
         let args = self.args.clone();
+        let daemon = self.daemon.as_ref().map(|state| state.source.clone());
         tokio::spawn(async move {
-            let results = fetch_usage(&args).await;
-            match results {
-                Ok(results) => {
-                    let _ = tx.send(results).await;
-                }
-                Err(e) => {
-                    // Send empty results with error
-                    let _ = tx
-                        .send(UsageResults {
-                            payloads: Vec::new(),
-                            errors: vec![e.to_string()],
-                        })
-                        .await;
-                }
-            }
+            let message = if let Some(source) = daemon {
+                RefreshMessage::Daemon(source.fetch().await)
+            } else {
+                RefreshMessage::Providers(match fetch_usage(&args).await {
+                    Ok(results) => results,
+                    Err(error) => UsageResults {
+                        payloads: Vec::new(),
+                        errors: vec![error.to_string()],
+                    },
+                })
+            };
+            let _ = tx.send(message).await;
         });
+    }
+
+    fn daemon_key(&self) -> Option<&AccountKey> {
+        self.daemon.as_ref()?.key_at(self.selected)
+    }
+
+    fn update_from_daemon(&mut self, result: Result<FleetSnapshot>) {
+        self.refresh_pending = false;
+        let selected = self.daemon_key().cloned();
+        if let Some(state) = &mut self.daemon {
+            match result {
+                Ok(snapshot) => state.update(snapshot, Utc::now()),
+                Err(error) => state.fail(&error),
+            }
+            self.project_daemon(selected.as_ref());
+        }
+    }
+
+    /// Reordering and renamed labels preserve the selected registry identity.
+    fn project_daemon(&mut self, selected: Option<&AccountKey>) {
+        if let Some(state) = &self.daemon {
+            self.payloads = state.payloads();
+            self.errors = state.warnings();
+            self.last_update = state.oldest_observation();
+            self.selected = selected
+                .and_then(|key| state.position(key))
+                .unwrap_or_else(|| self.selected.min(self.payloads.len().saturating_sub(1)));
+        }
     }
 
     /// Update state from fetch results.
@@ -310,6 +379,9 @@ mod tests {
             .await
             .expect("initial fetch must complete")
             .expect("initial result");
+        let RefreshMessage::Providers(result) = result else {
+            panic!("expected a provider refresh");
+        };
         assert!(result.payloads.is_empty());
         assert_ne!(result.errors, Vec::<String>::new());
         app.update_from_results(result);
@@ -322,6 +394,9 @@ mod tests {
             .await
             .expect("manual retry must complete")
             .expect("retry result");
+        let RefreshMessage::Providers(retry) = retry else {
+            panic!("expected a provider refresh");
+        };
         app.update_from_results(retry);
         assert!(!app.refresh_pending);
     }
@@ -468,5 +543,94 @@ mod tests {
         assert_eq!(app.view, PanelView::Details);
         app.handle_action(KeyAction::Select, tx);
         assert_eq!(app.view, PanelView::Grid);
+    }
+
+    fn daemon_snapshot(rows: &[(&str, &str, &str, f64)], observed: DateTime<Utc>) -> FleetSnapshot {
+        let accounts: Vec<_> = rows
+            .iter()
+            .map(|&(id, provider, label, used)| {
+                serde_json::json!({
+                    "account_id":id, "provider":provider, "label":label,
+                    "fetched_at":observed, "source":"oauth", "usage_complete":true,
+                    "usage": {"updatedAt":observed, "primary":{"usedPercent":used}}
+                })
+            })
+            .collect();
+        super::super::fleet::parse_snapshot(
+            &serde_json::json!({
+                "schemaVersion":"caut.v1", "accounts":accounts
+            })
+            .to_string(),
+            observed,
+        )
+        .unwrap()
+    }
+
+    fn daemon_app() -> App {
+        let args = crate::cli::args::DashboardArgs::parse_from(["dashboard", "--daemon"]);
+        App::new(args.to_usage_args(), 30).with_daemon(DaemonSource::from_args(&args).unwrap())
+    }
+
+    #[test]
+    fn daemon_selection_survives_duplicate_labels_renaming_and_sort_changes() {
+        let observed = Utc::now() - chrono::Duration::seconds(10);
+        let mut app = daemon_app();
+        app.update_from_daemon(Ok(daemon_snapshot(
+            &[
+                ("a", "claude", "same", 20.0),
+                ("b", "claude", "same", 80.0),
+                ("c", "codex", "work", 5.0),
+            ],
+            observed,
+        )));
+        app.selected = 1;
+        let selected = app.daemon_key().unwrap().clone();
+        app.update_from_daemon(Ok(daemon_snapshot(
+            &[
+                ("a", "claude", "same", 80.0),
+                ("c", "codex", "work", 5.0),
+                ("b", "claude", "renamed", 10.0),
+            ],
+            observed,
+        )));
+        assert_eq!(app.daemon_key(), Some(&selected));
+        assert_eq!(app.selected, 0);
+        assert_eq!(
+            app.payloads[app.selected].account.as_deref(),
+            Some("renamed")
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        app.handle_action(KeyAction::Sort, tx.clone());
+        assert_eq!(app.daemon_key(), Some(&selected));
+        app.handle_action(KeyAction::NextProvider, tx);
+        assert_eq!(app.payloads.len(), 2);
+        assert_eq!(app.daemon_key(), Some(&selected));
+    }
+
+    #[test]
+    fn daemon_failure_keeps_old_data_but_successful_empty_response_clears_it() {
+        let observed = Utc::now() - chrono::Duration::hours(2);
+        let mut app = daemon_app();
+        app.update_from_daemon(Ok(daemon_snapshot(
+            &[("a", "claude", "work", 25.0)],
+            observed,
+        )));
+        app.refresh_pending = true;
+        app.update_from_daemon(Err(CautError::Config("connection refused".into())));
+        assert!(!app.refresh_pending);
+        assert_eq!(app.payloads.len(), 1);
+        assert_eq!(app.last_update, Some(observed));
+        assert_eq!(app.payloads[0].usage.updated_at, observed);
+        assert!(app.errors[0].contains("Daemon unavailable"));
+        assert_eq!(
+            app.daemon.as_ref().unwrap().view(Utc::now()).counts.stale,
+            1
+        );
+
+        app.update_from_daemon(Ok(daemon_snapshot(&[], observed)));
+        assert!(app.payloads.is_empty());
+        assert_eq!(app.errors, Vec::<String>::new());
+        assert_eq!(app.last_update, None);
+        assert_eq!(app.selected, 0);
     }
 }

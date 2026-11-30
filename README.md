@@ -344,6 +344,33 @@ The layout adapts to the terminal size and pages through accounts as selection
 moves. Refreshes preserve the selected provider and account when it remains
 available.
 
+To browse the accounts accumulated by a running daemon, use its saved
+observations as the dashboard source:
+
+```bash
+caut daemon start --provider both --interval 60
+caut dashboard --daemon
+caut dashboard --daemon --provider claude --interval 10
+caut dashboard --daemon --pid-file ./monitor.json --api-token-file ./caut-api-token
+```
+
+Daemon mode defaults to all observed providers. It polls `/accounts` at the
+chosen interval, using the same discovery and authentication as `caut query`.
+It does not fetch provider credentials or switch installed provider logins.
+Press Tab/Shift+Tab to change the provider filter and `o` to cycle account order
+within each provider: reported headroom, name, or observation recency. Selection
+tracks the stable account ID through sorting, refreshes, and label changes.
+
+The fleet summary distinguishes available, near-limit, limit-reached, stale,
+and unknown observations. Near-limit means a reported quota is at least 75%
+used; limit-reached means at least one quota is exhausted. These assessments
+consider all reported windows, model quotas, and capped spending, without
+summing incompatible plans. Legacy/partial records cannot establish available
+capacity, and observations over an hour old, future timestamps, elapsed resets,
+or invalid counters are marked conservatively. Panels retain their original
+observation time and coverage. A failed daemon read leaves the last observations
+visible with an explicit connection warning; it never refreshes their age.
+
 ### Quota alerts in watch mode and the daemon
 
 Quota alerts are opt-in. Add this to `config.toml` to warn at usage thresholds

@@ -119,8 +119,12 @@ async fn run(cli: Cli) -> caut::Result<()> {
         }
 
         Some(Commands::Dashboard(args)) => {
-            let usage_args = args.to_usage_args();
-            caut::tui::run_dashboard(&usage_args, args.interval).await
+            if args.daemon {
+                caut::tui::run_daemon_dashboard(&args).await
+            } else {
+                let usage_args = args.to_usage_args();
+                caut::tui::run_dashboard(&usage_args, args.interval).await
+            }
         }
 
         Some(Commands::Serve(args)) => caut::cli::serve::execute(&args).await,

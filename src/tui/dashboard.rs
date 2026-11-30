@@ -4,11 +4,12 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
 };
 
 use crate::core::models::ProviderPayload;
 
+use super::fleet::{FleetView, age_seconds};
 use super::provider_panel::ProviderPanel;
 
 const MIN_PANEL_HEIGHT: u16 = 14;
@@ -37,6 +38,8 @@ pub struct Dashboard<'a> {
     show_help: bool,
     /// Give the selected account the full content area.
     show_details: bool,
+    /// Saved fleet observations and connection state, when reading a daemon.
+    fleet: Option<&'a FleetView>,
 }
 
 impl<'a> Dashboard<'a> {
@@ -56,6 +59,7 @@ impl<'a> Dashboard<'a> {
             last_update,
             show_help,
             show_details: false,
+            fleet: None,
         }
     }
 
@@ -63,6 +67,11 @@ impl<'a> Dashboard<'a> {
     #[must_use]
     pub const fn with_details(mut self, show_details: bool) -> Self {
         self.show_details = show_details;
+        self
+    }
+
+    pub(super) const fn with_fleet(mut self, fleet: &'a FleetView) -> Self {
+        self.fleet = Some(fleet);
         self
     }
 
@@ -149,7 +158,12 @@ impl<'a> Dashboard<'a> {
             |ts| {
                 let now = chrono::Utc::now();
                 let secs_ago = (now - ts).num_seconds().max(0);
-                format!("Last updated: {secs_ago}s ago")
+                let label = if self.fleet.is_some() {
+                    "Oldest observation"
+                } else {
+                    "Last updated"
+                };
+                format!("{label}: {secs_ago}s ago")
             },
         );
 
@@ -171,6 +185,41 @@ impl<'a> Dashboard<'a> {
 
         let paragraph = Paragraph::new(footer);
         paragraph.render(area, buf);
+    }
+
+    fn render_fleet(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        let Some(fleet) = self.fleet else {
+            return;
+        };
+        let counts = &fleet.counts;
+        let collector = fleet.last_refresh.map_or_else(
+            || "collector: no refresh yet".to_string(),
+            |time| format!("collector: {}s ago", age_seconds(time, chrono::Utc::now())),
+        );
+        let lines = vec![
+            Line::from(format!("{} | {collector}", fleet.connection)),
+            Line::from(format!(
+                "Accounts {}/{} | OK {} | Near {} | Limit {} | Stale {} | Unknown {}",
+                fleet.panels.len(),
+                fleet.total_accounts,
+                counts.available,
+                counts.near_limit,
+                counts.limit_reached,
+                counts.stale,
+                counts.unknown,
+            )),
+            Line::from(format!(
+                "Provider: {} | Order: {} | Tab: filter  o: sort",
+                fleet.filter, fleet.order,
+            )),
+        ];
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" Fleet · saved observations ")
+                    .borders(Borders::ALL),
+            )
+            .render(area, buf);
     }
 
     /// Render errors panel.
@@ -202,7 +251,7 @@ impl<'a> Dashboard<'a> {
     /// Render the help overlay.
     #[allow(clippy::unused_self)] // method for consistent API with other render methods
     fn render_help(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
-        let help_text = vec![
+        let mut help_text = vec![
             Line::from(""),
             Line::from(Span::styled(
                 "  caut dashboard - Keyboard Shortcuts",
@@ -220,16 +269,32 @@ impl<'a> Dashboard<'a> {
             Line::from("    Enter, Space  Toggle account details"),
             Line::from("    ?, F1         Toggle this help"),
             Line::from("    q, Esc        Quit"),
+        ];
+        if self.fleet.is_some() {
+            help_text.extend([
+                Line::from(""),
+                Line::from("  Daemon fleet:"),
+                Line::from("    Tab, Shift+Tab  Filter saved accounts by provider"),
+                Line::from("    o               Order by headroom/name/recency"),
+                Line::from("  OK/Near/Limit describe reported quotas at observation."),
+                Line::from("  Stale/partial/reset data cannot establish capacity."),
+                Line::from("  This view does not select or change login credentials."),
+            ]);
+        }
+        help_text.extend([
             Line::from(""),
             Line::from(Span::styled(
                 "  Press any key to close",
                 Style::default().fg(Color::DarkGray),
             )),
-        ];
+        ]);
 
         // Center the help box
-        let help_width = 50.min(area.width);
-        let help_height = 16.min(area.height);
+        let help_width = if self.fleet.is_some() { 64 } else { 50 }.min(area.width);
+        let help_height = u16::try_from(help_text.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(2)
+            .min(area.height);
         let x = area.x + (area.width.saturating_sub(help_width)) / 2;
         let y = area.y + (area.height.saturating_sub(help_height)) / 2;
         let help_area = Rect::new(x, y, help_width, help_height);
@@ -257,20 +322,13 @@ impl Widget for Dashboard<'_> {
             0
         };
 
-        let constraints = if has_errors {
-            vec![
-                Constraint::Length(1),            // Header
-                Constraint::Min(10),              // Provider panels
-                Constraint::Length(error_height), // Errors
-                Constraint::Length(1),            // Footer
-            ]
-        } else {
-            vec![
-                Constraint::Length(1), // Header
-                Constraint::Min(10),   // Provider panels
-                Constraint::Length(1), // Footer
-            ]
-        };
+        let constraints = [
+            Constraint::Length(1), // Header
+            Constraint::Length(if self.fleet.is_some() { 5 } else { 0 }),
+            Constraint::Min(0), // Provider panels
+            Constraint::Length(error_height),
+            Constraint::Length(1), // Footer
+        ];
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -279,10 +337,18 @@ impl Widget for Dashboard<'_> {
 
         // Render header
         self.render_header(chunks[0], buf);
+        self.render_fleet(chunks[1], buf);
 
         // Render provider panels
-        let content_area = chunks[1];
+        let content_area = chunks[2];
         let (first, panel_areas) = self.calculate_grid(content_area);
+
+        if self.fleet.is_some() && self.payloads.is_empty() {
+            Paragraph::new("No saved account observations for this view.\nThe daemon records identified accounts as usage is captured; Tab changes the provider filter.")
+                .wrap(Wrap { trim: false })
+                .block(Block::default().title(" Observed accounts ").borders(Borders::ALL))
+                .render(content_area, buf);
+        }
 
         for (i, (payload, panel_area)) in self
             .payloads
@@ -292,17 +358,18 @@ impl Widget for Dashboard<'_> {
             .enumerate()
         {
             let is_selected = first + i == self.selected;
-            let panel = ProviderPanel::new(payload, is_selected);
+            let mut panel = ProviderPanel::new(payload, is_selected);
+            if let Some(stored) = self.fleet.and_then(|fleet| fleet.panels.get(first + i)) {
+                panel = panel.with_stored(stored);
+            }
             panel.render(*panel_area, buf);
         }
 
         // Render errors if present
         if has_errors {
-            self.render_errors(chunks[2], buf);
-            self.render_footer(chunks[3], buf);
-        } else {
-            self.render_footer(chunks[2], buf);
+            self.render_errors(chunks[3], buf);
         }
+        self.render_footer(chunks[4], buf);
 
         // Render help overlay if active
         if self.show_help {
@@ -383,6 +450,58 @@ mod tests {
                 let mut buffer = Buffer::empty(area);
                 dashboard.render(area, &mut buffer);
             }
+        }
+    }
+
+    #[test]
+    fn daemon_view_renders_saved_coverage_and_disconnect_state_at_small_sizes() {
+        use crate::cli::args::DashboardArgs;
+        use crate::error::CautError;
+        use crate::tui::fleet::{DaemonSource, FleetState, parse_snapshot};
+        use clap::Parser;
+
+        let now = chrono::Utc::now();
+        let observed = now - chrono::Duration::hours(2);
+        let body = serde_json::json!({
+            "schemaVersion":"caut.v1", "accounts":[{
+                "account_id":"stable-account", "provider":"claude", "label":"work",
+                "fetched_at":observed, "source":"oauth", "usage_complete":false,
+                "usage":{"updatedAt":observed, "primary":{"usedPercent":25.0}}
+            }]
+        });
+        let args = DashboardArgs::parse_from(["dashboard", "--daemon"]);
+        let mut state = FleetState::new(DaemonSource::from_args(&args).unwrap());
+        state.update(parse_snapshot(&body.to_string(), now).unwrap(), now);
+        state.fail(&CautError::Config("offline".into()));
+        let payloads = state.payloads();
+        let fleet = state.view(now);
+        let warnings = state.warnings();
+        let area = Rect::new(0, 0, 100, 34);
+        let mut buffer = Buffer::empty(area);
+        Dashboard::new(&payloads, &warnings, 0, Some(observed), false)
+            .with_fleet(&fleet)
+            .render(area, &mut buffer);
+        let text: String = buffer
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        for expected in [
+            "Fleet · saved observations",
+            "Daemon unavailable",
+            "Stale 1",
+            "partial snapshot",
+            "Account ID: stable-account",
+            "Oldest observation",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        for (width, height) in [(0, 0), (1, 1), (30, 8), (80, 24)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(area);
+            Dashboard::new(&payloads, &warnings, 0, Some(observed), true)
+                .with_fleet(&fleet)
+                .render(area, &mut buffer);
         }
     }
 }

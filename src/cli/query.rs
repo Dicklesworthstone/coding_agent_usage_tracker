@@ -14,6 +14,25 @@ use tokio::time::Duration;
 /// Returns an error if the server is unreachable, the endpoint is invalid,
 /// or the response cannot be read.
 pub async fn execute(args: &QueryArgs, pretty: bool) -> Result<()> {
+    let body = fetch_response(args).await?;
+
+    if pretty {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+            let pretty_json = serde_json::to_string_pretty(&value).unwrap_or(body);
+            println!("{pretty_json}");
+        } else {
+            println!("{body}");
+        }
+    } else {
+        println!("{body}");
+    }
+
+    Ok(())
+}
+
+/// Read one daemon response without writing to the terminal. The dashboard
+/// shares query's discovery, authentication and redirect policy.
+pub(crate) async fn fetch_response(args: &QueryArgs) -> Result<String> {
     let endpoint = normalize_endpoint(&args.endpoint);
 
     let authority = server_authority(args)?;
@@ -56,24 +75,10 @@ pub async fn execute(args: &QueryArgs, pretty: bool) -> Result<()> {
             "Server at {authority} returned {status} for {endpoint}"
         )));
     }
-    let body = response
+    response
         .text()
         .await
-        .map_err(|e| CautError::Config(format!("Failed to read response body: {e}")))?;
-
-    // Pretty-print if requested
-    if pretty {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
-            let pretty_json = serde_json::to_string_pretty(&value).unwrap_or(body);
-            println!("{pretty_json}");
-        } else {
-            println!("{body}");
-        }
-    } else {
-        println!("{body}");
-    }
-
-    Ok(())
+        .map_err(|e| CautError::Config(format!("Failed to read response body: {e}")))
 }
 
 /// Explicit network arguments select a direct connection. Otherwise prefer

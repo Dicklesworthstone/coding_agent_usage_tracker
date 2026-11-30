@@ -8,6 +8,7 @@ use ratatui::{
     widgets::{Block, Borders, Gauge, Paragraph, Widget, Wrap},
 };
 
+use super::fleet::{QuotaState, StoredPanel, age_seconds};
 use crate::core::models::{ProviderPayload, RateWindow};
 use crate::core::prediction::{ForecastStatus, UsageForecast};
 use crate::core::provider::Provider;
@@ -35,13 +36,23 @@ pub struct ProviderPanel<'a> {
     payload: &'a ProviderPayload,
     /// Whether this panel is currently selected.
     selected: bool,
+    stored: Option<&'a StoredPanel>,
 }
 
 impl<'a> ProviderPanel<'a> {
     /// Create a new provider panel.
     #[must_use]
     pub const fn new(payload: &'a ProviderPayload, selected: bool) -> Self {
-        Self { payload, selected }
+        Self {
+            payload,
+            selected,
+            stored: None,
+        }
+    }
+
+    pub(super) const fn with_stored(mut self, stored: &'a StoredPanel) -> Self {
+        self.stored = Some(stored);
+        self
     }
 
     /// Get the color for a usage percentage.
@@ -252,7 +263,29 @@ impl<'a> ProviderPanel<'a> {
         {
             lines.push(Line::from(format!("Email: {email}")));
         }
-        if let Some(cache) = &self.payload.cache {
+        if let Some(stored) = self.stored {
+            let coverage = if stored.complete {
+                "full snapshot"
+            } else {
+                "partial snapshot"
+            };
+            lines.push(Line::from(format!(
+                "Saved: {} UTC ({}s ago)",
+                stored.observed_at.format("%Y-%m-%d %H:%M:%S"),
+                age_seconds(stored.observed_at, now),
+            )));
+            lines.push(Line::from(format!("Coverage: {coverage}")));
+            let color = match stored.assessment.state {
+                QuotaState::Available => Color::Green,
+                QuotaState::NearLimit => Color::Yellow,
+                QuotaState::LimitReached => Color::Red,
+                QuotaState::Stale | QuotaState::Unknown => Color::DarkGray,
+            };
+            lines.push(Line::from(Span::styled(
+                stored.assessment.detail,
+                Style::default().fg(color),
+            )));
+        } else if let Some(cache) = &self.payload.cache {
             lines.push(Line::from(Span::styled(
                 format!("[{}]", cache.label()),
                 Style::default().fg(Color::Yellow),
@@ -261,6 +294,10 @@ impl<'a> ProviderPanel<'a> {
 
         self.append_quotas(&mut lines, provider, now);
         self.append_forecasts(&mut lines, provider, now);
+
+        if let Some(stored) = self.stored {
+            lines.push(Line::from(format!("Account ID: {}", stored.account_id)));
+        }
 
         if let Some(warning) = &self.payload.auth_warning {
             lines.push(Line::from(Span::styled(
@@ -347,7 +384,16 @@ impl Widget for ProviderPanel<'_> {
         {
             let remaining = primary.remaining_percent();
             let used = 100.0 - remaining;
-            let color = Self::usage_color(remaining);
+            let color = if self.stored.is_some_and(|stored| {
+                matches!(
+                    stored.assessment.state,
+                    QuotaState::Stale | QuotaState::Unknown
+                )
+            }) {
+                Color::DarkGray
+            } else {
+                Self::usage_color(remaining)
+            };
 
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             // percentage is 0-100

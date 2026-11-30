@@ -5,6 +5,7 @@
 mod app;
 mod dashboard;
 mod event;
+mod fleet;
 mod provider_panel;
 
 pub use app::{App, AppResult};
@@ -20,7 +21,7 @@ use crossterm::{
 };
 use ratatui::prelude::*;
 
-use crate::cli::args::UsageArgs;
+use crate::cli::args::{DashboardArgs, UsageArgs};
 use crate::error::Result;
 
 /// Terminal type alias for the TUI backend.
@@ -61,11 +62,24 @@ pub fn restore_terminal(terminal: &mut Tui) -> io::Result<()> {
 ///
 /// Returns an error if the dashboard fails to run.
 pub async fn run_dashboard(args: &UsageArgs, refresh_interval_secs: u64) -> Result<()> {
+    args.validate()?;
+    run_app(App::new(args.clone(), refresh_interval_secs)).await
+}
+
+/// Display saved account observations from a running daemon, without fetching
+/// providers or modifying the history database or login credentials.
+///
+/// # Errors
+/// Returns an error for invalid arguments or terminal setup/rendering failures.
+pub async fn run_daemon_dashboard(args: &DashboardArgs) -> Result<()> {
+    let source = fleet::DaemonSource::from_args(args)?;
+    run_app(App::new(args.to_usage_args(), args.interval).with_daemon(source)).await
+}
+
+async fn run_app(app: App) -> Result<()> {
     let mut terminal = init_terminal().map_err(crate::error::CautError::Io)?;
 
-    let app_result = App::new(args.clone(), refresh_interval_secs)
-        .run(&mut terminal)
-        .await;
+    let app_result = app.run(&mut terminal).await;
 
     // Always try to restore terminal, even if app failed
     if let Err(e) = restore_terminal(&mut terminal) {

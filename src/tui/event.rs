@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use crossterm::event::{self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+};
 
 /// TUI events.
 #[derive(Debug, Clone)]
@@ -72,6 +74,12 @@ pub enum KeyAction {
     Select,
     /// Toggle help.
     Help,
+    /// Show the next provider's saved accounts (daemon mode).
+    NextProvider,
+    /// Show the previous provider's saved accounts (daemon mode).
+    PreviousProvider,
+    /// Change account ordering (daemon mode).
+    Sort,
     /// No action.
     None,
 }
@@ -80,6 +88,9 @@ impl KeyAction {
     /// Parse a key event into an action.
     #[must_use]
     pub const fn from_key_event(key: KeyEvent) -> Self {
+        if matches!(key.kind, KeyEventKind::Release) {
+            return Self::None;
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => Self::Quit,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Self::Quit,
@@ -90,7 +101,29 @@ impl KeyAction {
             KeyCode::Right | KeyCode::Char('l') => Self::Right,
             KeyCode::Enter | KeyCode::Char(' ') => Self::Select,
             KeyCode::Char('?') | KeyCode::F(1) => Self::Help,
+            KeyCode::Tab => Self::NextProvider,
+            KeyCode::BackTab => Self::PreviousProvider,
+            KeyCode::Char('o') => Self::Sort,
             _ => Self::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fleet_shortcuts_ignore_key_release_events() {
+        for (key, action) in [
+            (KeyCode::Tab, KeyAction::NextProvider),
+            (KeyCode::BackTab, KeyAction::PreviousProvider),
+            (KeyCode::Char('o'), KeyAction::Sort),
+        ] {
+            let mut event = KeyEvent::new(key, KeyModifiers::NONE);
+            assert_eq!(KeyAction::from_key_event(event), action);
+            event.kind = KeyEventKind::Release;
+            assert_eq!(KeyAction::from_key_event(event), KeyAction::None);
         }
     }
 }

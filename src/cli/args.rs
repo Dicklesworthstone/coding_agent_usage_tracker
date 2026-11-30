@@ -534,17 +534,29 @@ pub struct PromptArgs {
 /// Arguments for the `dashboard` command.
 #[derive(Parser, Debug)]
 pub struct DashboardArgs {
-    /// Provider to query (name, "both", or "all")
+    /// Provider to query/filter (name, "both", or "all"; daemon defaults to all)
     #[arg(long, value_name = "PROVIDER")]
     pub provider: Option<String>,
 
     /// Data source (auto, web, cli, oauth, api, local)
-    #[arg(long, value_name = "SOURCE")]
+    #[arg(long, value_name = "SOURCE", conflicts_with = "daemon")]
     pub source: Option<String>,
 
     /// Interval between updates in seconds (default: 30)
-    #[arg(long, default_value = "30")]
+    #[arg(long, default_value = "30", value_parser = clap::value_parser!(u64).range(1..))]
     pub interval: u64,
+
+    /// Show all saved account observations from a running caut daemon
+    #[arg(long)]
+    pub daemon: bool,
+
+    /// Discover a separate daemon instance from its server discovery file
+    #[arg(long, value_name = "PATH", requires = "daemon")]
+    pub pid_file: Option<std::path::PathBuf>,
+
+    /// Read the daemon bearer token from this file (otherwise `CAUT_API_TOKEN`)
+    #[arg(long, value_name = "PATH", requires = "daemon")]
+    pub api_token_file: Option<std::path::PathBuf>,
 }
 
 /// Arguments for the `session` command.
@@ -674,7 +686,7 @@ impl ServeArgs {
 }
 
 /// Arguments for the `query` command (client for the background daemon).
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 pub struct QueryArgs {
     /// Endpoint to query: usage, cost, session, health (default: usage)
     #[arg(default_value = "usage")]
