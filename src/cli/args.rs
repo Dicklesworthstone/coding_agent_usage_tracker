@@ -590,6 +590,11 @@ pub struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1")]
     pub bind: String,
 
+    /// Read the HTTP bearer token from this file (otherwise `CAUT_API_TOKEN`).
+    /// Authentication is required when binding to a non-loopback address.
+    #[arg(long, value_name = "PATH")]
+    pub api_token_file: Option<std::path::PathBuf>,
+
     /// Background refresh interval in seconds (default: 30).
     /// The server caches usage data and refreshes it at this interval.
     #[arg(long, default_value = "30")]
@@ -678,6 +683,10 @@ pub struct QueryArgs {
     /// Connect directly to this host (default for direct connections: 127.0.0.1)
     #[arg(long)]
     pub host: Option<String>,
+
+    /// Read the HTTP bearer token from this file (otherwise `CAUT_API_TOKEN`)
+    #[arg(long, value_name = "PATH")]
+    pub api_token_file: Option<std::path::PathBuf>,
 
     /// Discover a running monitor from this server discovery file
     #[arg(long, conflicts_with_all = ["host", "port"])]

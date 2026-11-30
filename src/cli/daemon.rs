@@ -203,6 +203,9 @@ async fn start(args: &ServeArgs, path: &Path) -> Result<ServerInfo> {
     if let Some(source) = &args.source {
         command.arg("--source").arg(source);
     }
+    if let Some(path) = &args.api_token_file {
+        command.arg("--api-token-file").arg(path);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

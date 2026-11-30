@@ -415,6 +415,8 @@ pub struct Config {
     pub output: OutputConfig,
     /// History retention and optional compaction settings.
     pub storage: StorageConfig,
+    /// Opt-in quota warnings for continuous monitoring.
+    pub notifications: crate::core::quota_alerts::QuotaAlertConfig,
 }
 
 /// Historical data lifetime. Unlimited retention is the safe default.
@@ -793,6 +795,7 @@ impl Config {
         }
 
         self.storage.retention_policy()?;
+        self.notifications.validate()?;
 
         Ok(())
     }
@@ -1008,6 +1011,31 @@ pretty = true
     fn validate_default_config_is_valid() {
         let config = Config::default();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn notification_settings_are_opt_in_and_validated() {
+        assert!(!Config::default().notifications.enabled);
+        let configured: Config = toml::from_str(
+            "[notifications]\nenabled = true\nthresholds_percent = [80,95]\ncooldown_seconds = 60\n\
+             [notifications.forecast]\nwarning_minutes = 45\nurgent_minutes = 20\ncritical_minutes = 5",
+        ).unwrap();
+        assert!(configured.validate().is_ok());
+        let roundtrip: Config = toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
+        assert!(roundtrip.notifications.enabled);
+        assert_eq!(roundtrip.notifications.forecast.warning_minutes, 45);
+        for invalid in [
+            "thresholds_percent = [95,80]",
+            "thresholds_percent = []",
+            "cooldown_seconds = 0",
+            "cooldown_seconds = 86401",
+            "forecast.warning_minutes = 10",
+            "forecast.critical_minutes = 0",
+        ] {
+            let config: Config = toml::from_str(&format!("[notifications]\n{invalid}")).unwrap();
+            assert!(config.validate().is_err(), "{invalid}");
+        }
+        assert!(toml::from_str::<Config>("[notifications]\nunknown_setting = true").is_err());
     }
 
     #[test]

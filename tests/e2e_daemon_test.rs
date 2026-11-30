@@ -2,7 +2,263 @@
 
 #![cfg(target_os = "linux")]
 
+use std::path::Path;
 use std::process::{Command, Output};
+use std::time::Duration;
+
+fn isolated_command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_caut"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CACHE_HOME", home.join("cache"));
+    command
+}
+
+fn query_monitor(
+    home: &Path,
+    discovery: &Path,
+    token: Option<&str>,
+    token_file: Option<&Path>,
+) -> Output {
+    let mut command = isolated_command(home);
+    command
+        .args(["query", "health", "--pid-file"])
+        .arg(discovery);
+    if let Some(token) = token {
+        command.env("CAUT_API_TOKEN", token);
+    }
+    if let Some(path) = token_file {
+        command.arg("--api-token-file").arg(path);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn authenticated_monitor_supports_files_and_environment_without_leaking_tokens() {
+    let temp = tempfile::tempdir().unwrap();
+    let discovery = temp.path().join("monitor.json");
+    let token_file = temp.path().join("api-token");
+    let token = "correct-api-token-0123456789abcdef";
+    std::fs::write(&token_file, format!("{token}\n")).unwrap();
+    let started = isolated_command(temp.path())
+        .env("CAUT_API_TOKEN", "ignored-environment-token")
+        .args([
+            "--json",
+            "daemon",
+            "start",
+            "--bind",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--interval",
+            "900",
+            "--provider",
+            "codex",
+            "--pid-file",
+        ])
+        .arg(&discovery)
+        .arg("--api-token-file")
+        .arg(&token_file)
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    let unauthenticated = query_monitor(temp.path(), &discovery, None, None);
+    let incorrect = query_monitor(temp.path(), &discovery, Some("wrong-token"), None);
+    let from_env = query_monitor(temp.path(), &discovery, Some(token), None);
+    let from_file = query_monitor(
+        temp.path(),
+        &discovery,
+        Some("wrong-token"),
+        Some(&token_file),
+    );
+    let empty_env = query_monitor(temp.path(), &discovery, Some(""), None);
+    let missing_file = query_monitor(
+        temp.path(),
+        &discovery,
+        Some(token),
+        Some(&temp.path().join("missing-token")),
+    );
+    let saved_discovery = std::fs::read_to_string(&discovery).unwrap();
+    let logs = isolated_command(temp.path())
+        .args(["--json", "daemon", "logs", "--pid-file"])
+        .arg(&discovery)
+        .output()
+        .unwrap();
+    let stopped = isolated_command(temp.path())
+        .args(["--json", "daemon", "stop", "--pid-file"])
+        .arg(&discovery)
+        .output()
+        .unwrap();
+
+    for output in [&from_env, &from_file, &logs, &stopped] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for output in [&unauthenticated, &incorrect] {
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("401"));
+        assert_eq!(output.stdout, [] as [u8; 0]);
+    }
+    for output in [&empty_env, &missing_file] {
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("API token"));
+    }
+    assert!(!saved_discovery.contains(token));
+    for output in [&started, &from_env, &from_file, &logs, &stopped, &incorrect] {
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
+    }
+}
+
+#[test]
+fn remote_listeners_and_invalid_configured_tokens_fail_before_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    for (bind, token) in [
+        ("0.0.0.0", None),
+        ("::", None),
+        ("127.0.0.1", Some("")),
+        ("127.0.0.1", Some("private token with spaces")),
+    ] {
+        let mut command = isolated_command(temp.path());
+        command.args(["serve", "--bind", bind, "--port", "0"]);
+        if let Some(token) = token {
+            command.env("CAUT_API_TOKEN", token);
+        }
+        let mut command = assert_cmd::Command::from_std(command);
+        let assertion = command.timeout(Duration::from_secs(10)).assert().failure();
+        let stderr = String::from_utf8_lossy(&assertion.get_output().stderr);
+        assert!(stderr.contains("API token") || stderr.contains("authentication"));
+        assert!(!stderr.contains("private token with spaces"));
+    }
+}
+
+async fn next_quota_warning<R>(messages: &mut tokio::io::Lines<R>) -> String
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let line = messages
+                .next_line()
+                .await
+                .expect("read monitor stderr")
+                .expect("quota warning before stderr closes");
+            if line.starts_with("[quota]") {
+                break line;
+            }
+        }
+    })
+    .await
+    .expect("quota warning within timeout")
+}
+
+#[tokio::test]
+async fn watch_quota_alerts_keep_json_clean_and_escalate_without_repeats() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let temp = tempfile::tempdir().unwrap();
+    let claude = temp.path().join("claude");
+    std::fs::create_dir(&claude).unwrap();
+    std::fs::write(
+        claude.join(".credentials.json"),
+        serde_json::json!({
+            "claudeAiOauth": { "accessToken": "fixture-token", "expiresAt":
+                (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp_millis() }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = temp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[providers.claude]\napi_base = {:?}\n[notifications]\nenabled = true\n\
+         thresholds_percent = [70,85,95]\ncooldown_seconds = 900\n",
+            server.uri(),
+        ),
+    )
+    .unwrap();
+    let utilization = Arc::new(AtomicU64::new(90));
+    let response_utilization = Arc::clone(&utilization);
+    let resets_at = (chrono::Utc::now() + chrono::Duration::hours(4)).to_rfc3339();
+    Mock::given(method("GET"))
+        .and(path("/api/oauth/usage"))
+        .and(header("Authorization", "Bearer fixture-token"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "five_hour": {
+                "utilization": response_utilization.load(Ordering::SeqCst),
+                "resets_at": resets_at,
+            }}))
+        })
+        .mount(&server)
+        .await;
+    let mut command = isolated_command(temp.path());
+    command
+        .env("CLAUDE_CONFIG_DIR", &claude)
+        .env("CAUT_CONFIG", &config)
+        .args([
+            "usage",
+            "--provider",
+            "claude",
+            "--source",
+            "oauth",
+            "--watch",
+            "--interval",
+            "1",
+            "--json",
+        ]);
+    let mut child = tokio::process::Command::from(command)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut frames = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut messages = BufReader::new(child.stderr.take().unwrap()).lines();
+    for index in 0..2 {
+        let frame = tokio::time::timeout(Duration::from_secs(15), frames.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("usage frame");
+        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["schemaVersion"], "caut.v1");
+        assert_eq!(
+            frame["data"][0]["usage"]["primary"]["usedPercent"],
+            90.0,
+            "{frame}"
+        );
+        if index == 0 {
+            let warning = next_quota_warning(&mut messages).await;
+            assert!(warning.contains("85% threshold reached"));
+        }
+    }
+    // Keep one responder installed so an in-flight poll never sees a mock gap.
+    // Stderr preserves warning order: a repeated 85% warning from either 90%
+    // frame would be the next quota line and fail the escalation assertion.
+    utilization.store(96, Ordering::SeqCst);
+    let escalation = next_quota_warning(&mut messages).await;
+    assert!(escalation.contains("95% threshold reached"), "{escalation}");
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+}
 
 #[test]
 fn manage_background_monitor_through_cli() {

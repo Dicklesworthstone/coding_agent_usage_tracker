@@ -71,6 +71,7 @@ rusqlite = "0.38.0"
 
 # Cryptography for credential hashing
 sha2 = "0.11"
+subtle = "2.6.1"
 hex = "0.4"
 base64 = "0.23"
 

@@ -17,6 +17,7 @@ pub mod pipeline;
 pub mod prediction;
 pub mod pricing;
 pub mod provider;
+pub(crate) mod quota_alerts;
 pub mod session_logs;
 pub mod status;
 

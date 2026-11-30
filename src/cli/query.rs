@@ -23,10 +23,20 @@ pub async fn execute(args: &QueryArgs, pretty: bool) -> Result<()> {
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(args.timeout))
+        // A query targets one monitor. Never forward its bearer token to a
+        // redirect target, even when that target uses the same authority.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| CautError::Config(format!("Failed to build HTTP client: {e}")))?;
 
-    let response = client.get(&url).send().await.map_err(|e| {
+    let mut request = client.get(&url);
+    if let Some(token) = crate::cli::serve::load_api_token(args.api_token_file.as_deref())? {
+        let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| CautError::Config("Invalid API bearer token".into()))?;
+        header.set_sensitive(true);
+        request = request.header(reqwest::header::AUTHORIZATION, header);
+    }
+    let response = request.send().await.map_err(|e| {
         if e.is_connect() {
             CautError::Config(format!(
                 "Cannot connect to caut server at {authority}. Is `caut serve` running?"
@@ -39,16 +49,17 @@ pub async fn execute(args: &QueryArgs, pretty: bool) -> Result<()> {
     })?;
 
     let status = response.status();
+    if !status.is_success() {
+        // A proxy or server may echo request credentials in its error body.
+        // Report the endpoint and status without reflecting untrusted content.
+        return Err(CautError::Config(format!(
+            "Server at {authority} returned {status} for {endpoint}"
+        )));
+    }
     let body = response
         .text()
         .await
         .map_err(|e| CautError::Config(format!("Failed to read response body: {e}")))?;
-
-    if !status.is_success() {
-        return Err(CautError::Config(format!(
-            "Server returned {status}: {body}"
-        )));
-    }
 
     // Pretty-print if requested
     if pretty {
@@ -140,5 +151,42 @@ mod tests {
         assert_eq!(normalize_endpoint("/usage"), "/usage");
         assert_eq!(normalize_endpoint("  health  "), "/health");
         assert_eq!(normalize_endpoint("/COST"), "/cost");
+    }
+
+    #[tokio::test]
+    async fn authenticated_queries_do_not_follow_redirects_or_reflect_error_bodies() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/usage"))
+            .and(header("authorization", "Bearer query-secret"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/redirect-target", server.uri()))
+                    .set_body_string("Authorization: Bearer query-secret; private diagnostic"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/redirect-target"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let token_file = temp.path().join("api-token");
+        std::fs::write(&token_file, "query-secret\n").unwrap();
+        let mut args = QueryArgs::parse_from(["query", "usage"]);
+        args.host = Some(server.address().ip().to_string());
+        args.port = Some(server.address().port());
+        args.api_token_file = Some(token_file);
+        let error = execute(&args, false).await.unwrap_err().to_string();
+        assert!(error.contains("302"));
+        assert!(error.contains("/usage"));
+        assert!(!error.contains("query-secret"));
+        assert!(!error.contains("private diagnostic"));
+        server.verify().await;
     }
 }

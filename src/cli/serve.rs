@@ -5,17 +5,21 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use http_body_util::Full;
 use hyper::body::Bytes;
+use hyper::header::{AUTHORIZATION, CACHE_CONTROL, HOST, WWW_AUTHENTICATE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tokio::time::{Duration, interval};
@@ -29,11 +33,132 @@ use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
 use crate::core::credential_watcher::{CredentialWatcher, WatchEvent};
 use crate::core::models::{ProviderPayload, UsageCacheInfo};
 use crate::core::provider::Provider;
+use crate::core::quota_alerts::{QuotaAlertConfig, QuotaAlerts};
 use crate::error::{CautError, Result};
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 use crate::storage::history::AccountUsageSummary;
 use crate::storage::multi_account::SnapshotTrigger;
 use crate::storage::{AppPaths, HistoryStore};
+
+/// A configured secret is never kept in discovery files, logs or debug output.
+/// Authentication state retains only its digest after reading the configuration.
+#[derive(Clone, Copy, Default)]
+struct ApiAuth {
+    token_digest: Option<[u8; 32]>,
+}
+
+impl ApiAuth {
+    fn for_bind(ip: IpAddr, token: Option<&str>) -> Result<Self> {
+        if token.is_none() && !ip.is_loopback() {
+            return Err(CautError::Config(
+                "Non-loopback HTTP listeners require authentication. Set CAUT_API_TOKEN or use --api-token-file."
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            token_digest: token.map(|token| Sha256::digest(token.as_bytes()).into()),
+        })
+    }
+
+    fn allows(&self, headers: &HeaderMap) -> bool {
+        let Some(expected) = &self.token_digest else {
+            return true;
+        };
+        let mut values = headers.get_all(AUTHORIZATION).iter();
+        let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
+            return false;
+        };
+        // Multiple credentials are ambiguous; never let proxies and the server
+        // disagree on which Authorization field authenticates a request.
+        if values.next().is_some() {
+            return false;
+        }
+        let Some((scheme, token)) = value.split_once(' ') else {
+            return false;
+        };
+        let token = token.trim_start_matches(' ');
+        if !scheme.eq_ignore_ascii_case("Bearer") || !valid_api_token(token) {
+            return false;
+        }
+        let actual: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        bool::from(expected.ct_eq(&actual))
+    }
+}
+
+/// Resolve the same secret for the server and CLI client. An explicitly selected
+/// file wins over the environment, including when it is missing or invalid.
+/// Tokens must use the bearer-token character set and fit in an HTTP header.
+pub(super) fn load_api_token(path: Option<&Path>) -> Result<Option<String>> {
+    let value = if let Some(path) = path {
+        Some(std::fs::read_to_string(path).map_err(|error| {
+            CautError::Config(format!(
+                "Cannot read API token file {}: {error}",
+                path.display()
+            ))
+        })?)
+    } else {
+        match std::env::var("CAUT_API_TOKEN") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(CautError::Config(
+                    "CAUT_API_TOKEN must contain a valid bearer token".into(),
+                ));
+            }
+        }
+    };
+    value
+        .map(|value| {
+            let token = value.trim();
+            if !valid_api_token(token) {
+                return Err(CautError::Config(
+                    "The API token must contain 1 to 4096 bearer-token characters (letters, digits, - . _ ~ + / =), with no embedded whitespace."
+                        .into(),
+                ));
+            }
+            Ok(token.to_string())
+        })
+        .transpose()
+}
+
+fn valid_api_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 4096
+        && token.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
+        })
+}
+
+/// Unauthenticated local access must not be reachable through an arbitrary DNS
+/// name: a browser could rebind that name to loopback and read private usage.
+fn has_local_host(headers: &HeaderMap) -> bool {
+    let mut hosts = headers.get_all(HOST).iter();
+    let Some(host) = hosts.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    if hosts.next().is_some() || host.contains('@') {
+        return false;
+    }
+    let Ok(uri) = format!("http://{host}").parse::<hyper::Uri>() else {
+        return false;
+    };
+    if uri
+        .authority()
+        .is_none_or(|authority| authority.as_str() != host)
+    {
+        return false;
+    }
+    uri.host().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host.eq_ignore_ascii_case("localhost.")
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    })
+}
 
 /// Cached observations shared between refreshes and HTTP handlers.
 #[derive(Debug, Clone, Default)]
@@ -69,7 +194,27 @@ async fn handle_request<B: Send>(
     req: Request<B>,
     state: Arc<RwLock<ServerState>>,
     started_at: std::time::Instant,
+    auth: ApiAuth,
 ) -> std::result::Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    // Authenticate before route selection or data access so every endpoint,
+    // including health checks and future routes, shares the same boundary.
+    if !auth.allows(req.headers()) {
+        let mut response = json_response(
+            StatusCode::UNAUTHORIZED,
+            &serde_json::json!({ "error": "Authentication required" }),
+        );
+        response.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            hyper::header::HeaderValue::from_static("Bearer realm=\"caut\""),
+        );
+        return Ok(response);
+    }
+    if auth.token_digest.is_none() && !has_local_host(req.headers()) {
+        return Ok(json_response(
+            StatusCode::FORBIDDEN,
+            &serde_json::json!({ "error": "Unauthenticated requests must use localhost or a loopback IP address" }),
+        ));
+    }
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     tracing::debug!(%method, %path, "Handling request");
@@ -178,6 +323,7 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<By
     Response::builder()
         .status(status)
         .header("Content-Type", "application/json")
+        .header(CACHE_CONTROL, "no-store")
         .body(Full::new(Bytes::from(json)))
         .expect("response builder should not fail")
 }
@@ -186,6 +332,7 @@ fn ok_raw_json(json: String) -> Response<Full<Bytes>> {
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/json")
+        .header(CACHE_CONTROL, "no-store")
         .body(Full::new(Bytes::from(json)))
         .expect("response builder should not fail")
 }
@@ -451,6 +598,7 @@ fn spawn_refresh_task(
     refresh_interval: Duration,
     usage_args: crate::cli::args::UsageArgs,
     watcher: Option<CredentialWatcher>,
+    notifications: QuotaAlertConfig,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = interval(refresh_interval);
@@ -458,6 +606,7 @@ fn spawn_refresh_task(
         let mut credential_timer = interval(Duration::from_millis(200));
         credential_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut circuits = HashMap::new();
+        let mut quota_alerts = QuotaAlerts::new(notifications);
         loop {
             let changed = tokio::select! {
                 _ = ticker.tick() => None,
@@ -514,6 +663,12 @@ fn spawn_refresh_task(
                 )
                 .await;
             }
+            let payloads = state.read().await.payloads.clone();
+            for alert in quota_alerts.observe(&payloads, chrono::Utc::now()) {
+                // Foreground serve uses stderr; detached daemon retains the same
+                // warnings in its private log, accessible with `caut daemon logs`.
+                eprintln!("{}", alert.message());
+            }
         }
     })
 }
@@ -537,6 +692,7 @@ async fn accept_loop(
     state: Arc<RwLock<ServerState>>,
     started_at: std::time::Instant,
     registration: &Registration,
+    auth: ApiAuth,
 ) {
     let shutdown = wait_for_shutdown();
     tokio::pin!(shutdown);
@@ -551,7 +707,7 @@ async fn accept_loop(
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let service = service_fn(move |req| {
-                                handle_request(req, Arc::clone(&state), started_at)
+                                handle_request(req, Arc::clone(&state), started_at, auth)
                             });
                             if let Err(error) = http1::Builder::new()
                                 .serve_connection(io, service)
@@ -581,15 +737,20 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
             "Refresh interval must be greater than 0 seconds".into(),
         ));
     }
-    let usage_args = args.to_usage_args();
-    usage_args.validate()?;
-    let providers = resolve_usage_providers(&usage_args)?;
-    let paths = AppPaths::new();
-    paths.ensure_dirs()?;
     let ip = args
         .bind
         .parse()
         .map_err(|error| CautError::Config(format!("Invalid bind address: {error}")))?;
+    let auth = ApiAuth::for_bind(
+        ip,
+        load_api_token(args.api_token_file.as_deref())?.as_deref(),
+    )?;
+    let usage_args = args.to_usage_args();
+    usage_args.validate()?;
+    let providers = resolve_usage_providers(&usage_args)?;
+    let notifications = crate::storage::config::Config::load_for_invocation()?.notifications;
+    let paths = AppPaths::new();
+    paths.ensure_dirs()?;
     let addr = SocketAddr::new(ip, args.port);
     let listener = TcpListener::bind(addr)
         .await
@@ -629,8 +790,9 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
         Duration::from_secs(args.interval),
         usage_args,
         watcher,
+        notifications,
     );
-    accept_loop(listener, state, started_at, &registration).await;
+    accept_loop(listener, state, started_at, &registration, auth).await;
     refresh_task.abort();
     let _ = refresh_task.await;
     Ok(())
@@ -641,6 +803,163 @@ mod tests {
     use super::*;
     use clap::Parser;
     use http_body_util::BodyExt;
+
+    #[test]
+    fn remote_listeners_require_authentication() {
+        for ip in ["127.0.0.1", "127.0.0.2", "::1"] {
+            assert!(ApiAuth::for_bind(ip.parse().unwrap(), None).is_ok());
+        }
+        for ip in ["0.0.0.0", "::", "192.0.2.1", "2001:db8::1"] {
+            assert!(ApiAuth::for_bind(ip.parse().unwrap(), None).is_err());
+            assert!(ApiAuth::for_bind(ip.parse().unwrap(), Some("secret-token")).is_ok());
+        }
+    }
+
+    #[test]
+    fn authentication_requires_one_matching_bearer_token() {
+        let auth = ApiAuth::for_bind("127.0.0.1".parse().unwrap(), Some("secret-token")).unwrap();
+        assert!(!auth.allows(&HeaderMap::new()));
+        for (value, expected) in [
+            ("Bearer secret-token", true),
+            ("bearer secret-token", true),
+            ("BEARER  secret-token", true),
+            ("Bearer Secret-token", false),
+            ("Bearer secret-tokeN", false),
+            ("Bearer secret-token-extra", false),
+            ("Basic secret-token", false),
+            ("Bearer", false),
+            ("Bearer ", false),
+            ("Bearer secret-token ", false),
+            ("Bearer secret-token, Bearer secret-token", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, value.parse().unwrap());
+            assert_eq!(auth.allows(&headers), expected, "{value}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.append(AUTHORIZATION, "Bearer secret-token".parse().unwrap());
+        headers.append(AUTHORIZATION, "Bearer secret-token".parse().unwrap());
+        assert!(!auth.allows(&headers));
+        assert!(ApiAuth::default().allows(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn token_files_are_validated_without_exposing_their_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("api-token");
+        std::fs::write(&path, "  a-valid_token.with+padding/=\n").unwrap();
+        assert_eq!(
+            load_api_token(Some(&path)).unwrap().as_deref(),
+            Some("a-valid_token.with+padding/=")
+        );
+        for invalid in ["\n", "private secret", "private\nsecret", "秘密"] {
+            std::fs::write(&path, invalid).unwrap();
+            let error = load_api_token(Some(&path)).unwrap_err().to_string();
+            assert!(error.contains("API token"));
+            assert!(!error.contains("private"));
+            assert!(!error.contains("秘密"));
+        }
+        std::fs::write(&path, "a".repeat(4097)).unwrap();
+        assert!(load_api_token(Some(&path)).is_err());
+        assert!(load_api_token(Some(&temp.path().join("missing"))).is_err());
+        assert!(valid_api_token(&"a".repeat(4096)));
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_local_monitor_rejects_arbitrary_hostnames() {
+        for (host, allowed) in [
+            ("localhost:19485", true),
+            ("LOCALHOST.", true),
+            ("127.0.0.1:19485", true),
+            ("[::1]:19485", true),
+            ("attacker.example:19485", false),
+            ("localhost.attacker.example", false),
+            ("192.0.2.1", false),
+            ("attacker@localhost", false),
+            ("localhost/usage", false),
+            ("localhost?query", false),
+        ] {
+            let response = handle_request(
+                Request::builder()
+                    .uri("/usage")
+                    .header(HOST, host)
+                    .body(())
+                    .unwrap(),
+                Arc::new(RwLock::new(ServerState::default())),
+                Instant::now(),
+                ApiAuth::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                response.status(),
+                if allowed {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+                "{host}"
+            );
+        }
+        assert!(!has_local_host(&HeaderMap::new()));
+        let mut ambiguous = HeaderMap::new();
+        ambiguous.append(HOST, "localhost".parse().unwrap());
+        ambiguous.append(HOST, "attacker.example".parse().unwrap());
+        assert!(!has_local_host(&ambiguous));
+    }
+
+    #[tokio::test]
+    async fn authentication_guards_every_route_before_accessing_data() {
+        let auth = ApiAuth::for_bind("127.0.0.1".parse().unwrap(), Some("secret-token")).unwrap();
+        let state = Arc::new(RwLock::new(ServerState {
+            errors: vec!["private-provider-detail".into()],
+            ..ServerState::default()
+        }));
+        for path in [
+            "/",
+            "/usage",
+            "/accounts",
+            "/cost",
+            "/session",
+            "/health",
+            "/new-route",
+        ] {
+            let response = handle_request(
+                Request::builder().uri(path).body(()).unwrap(),
+                Arc::clone(&state),
+                Instant::now(),
+                auth,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(
+                response.headers()[WWW_AUTHENTICATE],
+                "Bearer realm=\"caut\""
+            );
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({ "error": "Authentication required" })
+            );
+        }
+        let response = handle_request(
+            Request::builder()
+                .uri("/health")
+                .header(AUTHORIZATION, "Bearer secret-token")
+                .body(())
+                .unwrap(),
+            state,
+            Instant::now(),
+            auth,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    }
 
     #[test]
     fn health_distinguishes_startup_success_and_failure() {
@@ -677,9 +996,14 @@ mod tests {
     #[tokio::test]
     async fn health_responds_before_provider_fetch_completes() {
         let response = handle_request(
-            Request::builder().uri("/health").body(()).unwrap(),
+            Request::builder()
+                .uri("/health")
+                .header(HOST, "localhost")
+                .body(())
+                .unwrap(),
             Arc::new(RwLock::new(ServerState::default())),
             std::time::Instant::now(),
+            ApiAuth::default(),
         )
         .await
         .unwrap();
@@ -858,9 +1182,14 @@ mod tests {
         assert!(!called);
         assert!(!refreshed);
         let response = handle_request(
-            Request::builder().uri("/health").body(()).unwrap(),
+            Request::builder()
+                .uri("/health")
+                .header(HOST, "localhost")
+                .body(())
+                .unwrap(),
             Arc::clone(&state),
             Instant::now(),
+            ApiAuth::default(),
         )
         .await
         .unwrap();
