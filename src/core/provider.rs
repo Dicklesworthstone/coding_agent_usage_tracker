@@ -275,6 +275,7 @@ impl Provider {
             Self::Claude => Some("Opus/Sonnet"),
             Self::Gemini => Some("Flash Lite"),
             Self::Cursor => Some("Third Party"),
+            Self::Zai => Some("MCP (monthly)"),
             _ => None,
         }
     }
@@ -580,6 +581,7 @@ mod tests {
             ("Pro", "Flash", Some("Flash Lite"))
         );
         assert_eq!(Provider::Copilot.session_label(), "Premium");
+        assert_eq!(Provider::Zai.tertiary_label(), Some("MCP (monthly)"));
         assert_eq!(Provider::Codex.tertiary_label(), None);
     }
 
