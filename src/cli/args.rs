@@ -70,6 +70,9 @@ pub enum Commands {
     /// Capture a quota observation from Antigravity CLI's status line on stdin
     AntigravityStatusline,
 
+    /// Check public provider service status without signing in
+    Status(StatusArgs),
+
     /// Show local cost usage
     Cost(CostArgs),
 
@@ -307,6 +310,22 @@ impl std::fmt::Display for ExportFormat {
             Self::Csv => write!(f, "csv"),
         }
     }
+}
+
+/// Arguments for the public service status command.
+#[derive(Parser, Debug)]
+pub struct StatusArgs {
+    /// Provider name, "both", or "all"
+    #[arg(default_value = "all", value_name = "PROVIDER")]
+    pub provider: String,
+
+    /// Bypass the one-minute status cache
+    #[arg(long)]
+    pub refresh: bool,
+
+    /// Print nothing and return the aggregate status as an exit code
+    #[arg(long, short)]
+    pub quiet: bool,
 }
 
 /// Arguments for the `usage` command.

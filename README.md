@@ -247,6 +247,20 @@ one affecting the selected service, with its latest update time.
 
 Prints quickstart help with top commands and examples.
 
+### `caut status`
+
+Check public service health without credentials. Run `caut status` for every
+provider, `caut status both` for Codex and Claude, or `caut status claude` for
+one service. Use `--json` or `--format md` for structured output. Status is
+cached for one minute across invocations. Use `--refresh` to fetch immediately.
+
+`caut status claude --quiet` produces only an exit code. A major or critical
+incident returns **2**, a minor incident or maintenance returns **1**, and
+operational services return **0**. If any monitored feed is unavailable and
+there is no known incident, the result is **3**. Providers without a registered
+public feed appear with a null status in JSON and only determine the exit code
+when no selected provider has a feed.
+
 ### `caut usage`
 
 Show rate limit usage for selected providers.

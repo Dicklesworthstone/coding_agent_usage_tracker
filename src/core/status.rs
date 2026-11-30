@@ -16,7 +16,7 @@ use crate::error::{CautError, Result};
 
 /// Default timeout for status fetches.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-const STATUS_TTL: Duration = Duration::from_secs(60);
+pub(crate) const STATUS_TTL: Duration = Duration::from_secs(60);
 
 pub(crate) const GEMINI_STATUS_PAGE: &str =
     "https://status.cloud.google.com/products/deUeOEPYanfJ9w8cpyBJ/history";

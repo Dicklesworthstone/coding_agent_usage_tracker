@@ -64,7 +64,7 @@ async fn main() -> ExitCode {
     let result = run(cli).await;
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             tracing::error!("{}", e);
             // Use rich error rendering (respects format, no_color, TTY, and pretty)
@@ -75,7 +75,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> caut::Result<()> {
+async fn run(cli: Cli) -> caut::Result<ExitCode> {
     let format = cli.effective_format();
     let pretty = cli.pretty;
     let no_color = cli.no_color || !caut::util::env::should_use_color(cli.no_color);
@@ -85,6 +85,12 @@ async fn run(cli: Cli) -> caut::Result<()> {
         None => {
             print_quickstart();
             Ok(())
+        }
+
+        Some(Commands::Status(args)) => {
+            return caut::cli::status::execute(&args, format, pretty)
+                .await
+                .map(ExitCode::from);
         }
 
         Some(Commands::Usage(ref args)) => {
@@ -139,6 +145,7 @@ async fn run(cli: Cli) -> caut::Result<()> {
 
         Some(Commands::Mcp) => caut::cli::mcp::execute().await,
     }
+    .map(|()| ExitCode::SUCCESS)
 }
 
 /// Print quickstart help when no command is given.
@@ -153,6 +160,7 @@ USAGE:
 
 COMMANDS:
     usage           Show usage for providers (default)
+    status          Check public provider service status
     cost            Show local cost usage
     budget          Check calendar spending limits and alert thresholds
     session         Show session cost attribution
@@ -169,6 +177,7 @@ QUICK START:
     caut usage                    # Show usage for primary providers
     caut usage --provider all     # Show usage for all providers
     caut usage --status           # Include provider status
+    caut status claude --quiet    # Get a service-health exit code
     caut dashboard                # Launch interactive TUI dashboard
     caut cost --provider claude   # Show Claude cost usage
     caut budget                   # Check configured daily/weekly/monthly spending
