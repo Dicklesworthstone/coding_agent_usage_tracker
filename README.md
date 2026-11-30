@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg" alt="License: MIT+Rider"></a>
-  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.88%2B-orange.svg" alt="Rust 1.88+"></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.89%2B-orange.svg" alt="Rust 1.89+"></a>
 </p>
 
 ---
@@ -171,8 +171,14 @@ cargo install --locked --git https://github.com/Dicklesworthstone/coding_agent_u
 
 | Requirement | Version | Notes |
 |-------------|---------|-------|
-| **Rust** | 1.88+ | Stable toolchain supported |
-| **OpenSSL** | Any | Linux only, for TLS |
+| **Rust** | 1.89+ | Package minimum; source checkout selects the pinned nightly below |
+| **C compiler** | Platform toolchain | Builds the bundled SQLite library |
+| **SQLite** | Bundled | No separately installed SQLite library or headers required |
+
+The checkout uses `nightly-2026-08-31` from `rust-toolchain.toml`, including
+`rustfmt` and `clippy`. Its Cargo configuration enables nightly compiler options;
+run the source-build commands with that toolchain. Keep `--locked` to use the
+tested dependency versions.
 
 ### Verify Installation
 
@@ -256,6 +262,9 @@ OPTIONS:
     --web                       Shorthand for --source web
     --timeout <SECONDS>         Per-provider fetch timeout override
     --web-timeout <SECONDS>     Web fetch timeout (default: 30)
+    --watch                     Refresh continuously
+    --interval <SECONDS>        Refresh interval (default: 30)
+    --tui                       Interactive dashboard; implies watch mode
 ```
 
 Successful usage fetches save an observation scoped to the credential, account,
@@ -300,6 +309,76 @@ Gemini usage reads the Google sign-in created by `gemini`, including a relocated
 `GEMINI_CLI_HOME`, and refreshes expired OAuth credentials when a refresh token is
 available. It reports model-specific Code Assist quotas and supports named token
 accounts. Gemini API keys do not expose Code Assist subscription quotas.
+
+Claude's CLI source reads authentication status without starting a conversation.
+caut checks `claude --help` and `claude auth --help` before invoking the supported
+`claude auth status` command; older CLIs fall back to local identity metadata.
+This source reports identity only. Use OAuth or web sources for Claude quotas;
+authentication status alone leaves usage unknown.
+
+### `caut dashboard` and `caut usage --tui`
+
+Monitor providers in an interactive terminal, or use the usage command's account
+selectors to show every saved login for one provider:
+
+```bash
+caut dashboard --provider both --interval 30
+caut usage --provider claude --all-accounts --tui
+```
+
+Panels identify saved account labels and show available quota windows,
+model-specific allowances and spending caps. Reset countdowns use the provider's
+reported reset timestamp; a window duration alone does not imply a reset time.
+Available forecasts include their observation time and evidence. Cached data and
+failed refreshes retain the observation age and omit forecasts.
+
+| Key | Action |
+|-----|--------|
+| Arrow keys or `h` / `j` / `k` / `l` | Move between panels in the current grid |
+| Enter or Space | Expand the selected account; press again to return to the grid |
+| `r` or F5 | Refresh now |
+| `?` or F1 | Show help |
+| `q`, Esc or Ctrl+C | Quit |
+
+The layout adapts to the terminal size and pages through accounts as selection
+moves. Refreshes preserve the selected provider and account when it remains
+available.
+
+### Quota alerts in watch mode and the daemon
+
+Quota alerts are opt-in. Add this to `config.toml` to warn at usage thresholds
+and when recent history predicts an approaching limit:
+
+```toml
+[notifications]
+enabled = true
+thresholds_percent = [70, 85, 95]
+cooldown_seconds = 900
+
+[notifications.forecast]
+enabled = true
+warning_minutes = 60
+urgent_minutes = 30
+critical_minutes = 10
+```
+
+```bash
+caut usage --provider both --watch --json
+# Or select a separate configuration for a background collector:
+CAUT_CONFIG=./monitor.toml caut daemon start --provider both
+caut daemon logs --lines 20
+```
+
+Watch mode and foreground `serve` write `[quota]` warnings to **stderr**; a
+background daemon retains them in its log. JSON usage frames on stdout keep
+their normal format. Forecast alerts require measured recent history; window
+pace estimates do not trigger them. Cached or stale observations do not generate
+new alerts.
+
+Cooldowns track each account and quota within the running monitor and reset when
+that process restarts. Settings are read at startup. Percentages must be strictly
+increasing from 1 through 100, cooldowns must be 1–86400 seconds, and forecast
+minutes must satisfy `0 < critical < urgent < warning <= 1440`.
 
 ### `caut cost`
 
@@ -715,6 +794,26 @@ caut query accounts
 caut query health
 ```
 
+To require authentication, put a bearer token in a private file and pass the
+same file to the server and client:
+
+```bash
+caut serve --api-token-file ./caut-api-token
+caut query usage --api-token-file ./caut-api-token
+
+# Background alternative to serve:
+caut daemon start --api-token-file ./caut-api-token
+caut query health --api-token-file ./caut-api-token
+```
+
+`CAUT_API_TOKEN` supplies the token when `--api-token-file` is absent; an explicit
+file takes precedence. All HTTP routes, including `/health`, then require
+`Authorization: Bearer <token>`. Empty or invalid configured tokens are errors.
+Binding to a non-loopback address, such as `--bind 0.0.0.0`, requires a token.
+Unauthenticated loopback access accepts `localhost` or loopback IP hostnames.
+The built-in listener uses HTTP; use a protected tunnel or TLS proxy for remote
+access. `caut query` sends the token as a header and does not follow redirects.
+
 The server follows installed provider logins, even when caut has saved active
 token accounts. `/usage` returns the latest refresh; `/accounts` returns the most
 recent stored observation of each identified account, including accounts used
@@ -884,9 +983,25 @@ use `--source` to select a specific supported source.
 
 | Platform | Path |
 |----------|------|
-| macOS | `~/Library/Application Support/caut/config.toml` |
+| macOS | `~/Library/Application Support/com.steipete.caut/config.toml` |
 | Linux | `~/.config/caut/config.toml` |
-| Windows | `%APPDATA%\caut\config.toml` |
+| Windows | `%APPDATA%\steipete\caut\config\config.toml` |
+
+Linux follows the XDG base directories when set. These environment variables
+override the corresponding application directories on every platform:
+
+| Variable | Directory contents |
+|----------|--------------------|
+| `CAUT_CONFIG_DIR` | `config.toml`, `token-accounts.json`, default `budgets.toml` |
+| `CAUT_CACHE_DIR` | Usage, cost, dashboard and shell-prompt caches |
+| `CAUT_DATA_DIR` | `usage-history.sqlite` and default daemon discovery/log files |
+
+Each nonempty override is the exact directory to use; caut does not append a
+`caut` suffix. Empty directory overrides use the platform default.
+`CAUT_CONFIG` selects the main TOML **file** and takes precedence over
+`CAUT_CONFIG_DIR/config.toml`. It does not relocate token accounts, budgets,
+caches or history. For example, `CAUT_CONFIG=./monitor.toml caut serve` uses that
+file while retaining the configured storage directories.
 
 ### Example Config
 

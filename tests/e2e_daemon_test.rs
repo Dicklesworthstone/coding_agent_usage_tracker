@@ -241,8 +241,7 @@ async fn watch_quota_alerts_keep_json_clean_and_escalate_without_repeats() {
         let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
         assert_eq!(frame["schemaVersion"], "caut.v1");
         assert_eq!(
-            frame["data"][0]["usage"]["primary"]["usedPercent"],
-            90.0,
+            frame["data"][0]["usage"]["primary"]["usedPercent"], 90.0,
             "{frame}"
         );
         if index == 0 {

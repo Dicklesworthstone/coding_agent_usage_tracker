@@ -36,9 +36,9 @@ fn caut_cmd() -> Command {
 fn setup_env() -> (Command, TempDir) {
     let temp_dir = TempDir::new().expect("failed to create temp dir");
 
-    // Simulate XDG_DATA_HOME structure: <data_home>/caut/usage-history.sqlite
-    let data_home = temp_dir.path();
-    let app_data_dir = data_home.join("caut");
+    // Explicit application paths isolate the child on Linux, macOS, and
+    // Windows, where the native directory APIs do not all honor XDG variables.
+    let app_data_dir = temp_dir.path().join("history data");
     std::fs::create_dir_all(&app_data_dir).expect("failed to create app data dir");
 
     let db_path = app_data_dir.join("usage-history.sqlite");
@@ -53,9 +53,10 @@ fn setup_env() -> (Command, TempDir) {
     }
 
     let mut cmd = caut_cmd();
-    cmd.env("XDG_DATA_HOME", data_home)
-        .env("XDG_CONFIG_HOME", data_home) // Isolate config as well
-        .env("XDG_CACHE_HOME", data_home); // Isolate cache
+    cmd.env("CAUT_DATA_DIR", &app_data_dir)
+        .env("CAUT_CONFIG_DIR", temp_dir.path().join("config"))
+        .env("CAUT_CACHE_DIR", temp_dir.path().join("cache"))
+        .env_remove("CAUT_CONFIG");
 
     (cmd, temp_dir)
 }
@@ -78,7 +79,7 @@ fn history_stats_human_output() {
 
 #[test]
 fn history_stats_json_output() {
-    let (mut cmd, _temp) = setup_env();
+    let (mut cmd, temp) = setup_env();
 
     let output = cmd
         .arg("history")
@@ -98,6 +99,14 @@ fn history_stats_json_output() {
     // Verify data is present (not null) because DB exists
     assert!(json["data"].is_object());
     assert!(json["data"]["snapshotCount"].is_number());
+    assert_eq!(
+        json["data"]["databasePath"],
+        temp.path()
+            .join("history data")
+            .join("usage-history.sqlite")
+            .to_string_lossy()
+            .as_ref()
+    );
 }
 
 // =============================================================================

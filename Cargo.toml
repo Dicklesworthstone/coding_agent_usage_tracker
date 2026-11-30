@@ -2,7 +2,7 @@
 name = "caut"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Coding Agent Usage Tracker - CLI for monitoring LLM provider usage"
 license = "MIT"
 repository = "https://github.com/Dicklesworthstone/coding_agent_usage_tracker"
@@ -67,7 +67,7 @@ which = "8.0.0"
 # Regex for markup stripping
 regex = "1.12.3"
 futures = "0.3.32"
-rusqlite = "0.38.0"
+rusqlite = { version = "0.41.0", features = ["bundled"] }
 
 # Cryptography for credential hashing
 sha2 = "0.11"

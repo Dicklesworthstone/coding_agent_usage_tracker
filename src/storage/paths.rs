@@ -15,9 +15,14 @@ pub struct AppPaths {
 
 impl AppPaths {
     /// Create paths for the caut application.
+    ///
+    /// Nonempty `CAUT_CONFIG_DIR`, `CAUT_CACHE_DIR`, and `CAUT_DATA_DIR`
+    /// environment variables override the corresponding directory exactly on
+    /// every platform. Otherwise the platform's standard application paths
+    /// apply. No application-name suffix is added to an override.
     #[must_use]
     pub fn new() -> Self {
-        ProjectDirs::from("com", "steipete", "caut").map_or_else(
+        let defaults = ProjectDirs::from("com", "steipete", "caut").map_or_else(
             || {
                 // Fallback to home directory
                 let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -32,7 +37,12 @@ impl AppPaths {
                 cache: proj_dirs.cache_dir().to_path_buf(),
                 data: proj_dirs.data_dir().to_path_buf(),
             },
-        )
+        );
+        Self {
+            config: directory_override("CAUT_CONFIG_DIR").unwrap_or(defaults.config),
+            cache: directory_override("CAUT_CACHE_DIR").unwrap_or(defaults.cache),
+            data: directory_override("CAUT_DATA_DIR").unwrap_or(defaults.data),
+        }
     }
 
     /// Path to token accounts file.
@@ -97,6 +107,12 @@ impl Default for AppPaths {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn directory_override(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Module-level function for accessing dirs crate.
