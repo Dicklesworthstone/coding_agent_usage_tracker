@@ -2,14 +2,26 @@
 //!
 //! Provides the core loop and state management for continuous updates.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
 use chrono::{DateTime, Utc};
-use tokio::time::{Duration, interval};
+use tokio::time::{Duration, Instant, MissedTickBehavior, interval, sleep_until};
 
 use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::usage::{UsageResults, fetch_usage, render_usage_results};
+use crate::core::budget_status::{
+    BudgetHealth, BudgetReport, CostBudgetStatus, build_budget_report,
+};
 use crate::core::models::UsageCacheInfo;
 use crate::error::{CautError, Result};
+use crate::storage::AppPaths;
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
+
+/// Cost scans are independent of the provider refresh interval and never overlap.
+const BUDGET_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+type BudgetCheck = tokio::sync::oneshot::Receiver<Result<BudgetReport>>;
+type BudgetWindowKey = (String, &'static str, DateTime<Utc>);
 
 /// State tracking across watch iterations.
 #[derive(Debug, Default)]
@@ -72,11 +84,200 @@ impl WatchState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BudgetSignal {
+    health: BudgetHealth,
+    threshold: Option<u8>,
+    coverage_complete: bool,
+}
+
+impl BudgetSignal {
+    fn from_status(status: &CostBudgetStatus) -> Self {
+        let health = if !status.coverage_complete && status.health == BudgetHealth::Ok {
+            BudgetHealth::Unknown
+        } else {
+            status.health
+        };
+        Self {
+            health,
+            threshold: status.reached_threshold_percent,
+            coverage_complete: status.coverage_complete,
+        }
+    }
+
+    const fn needs_attention(self) -> bool {
+        matches!(
+            self.health,
+            BudgetHealth::Warning | BudgetHealth::Exceeded | BudgetHealth::Unknown
+        )
+    }
+}
+
+/// Only transitions matter: changing dollar totals within a band must not spam.
+#[derive(Default)]
+struct BudgetAlerts {
+    windows: BTreeMap<BudgetWindowKey, BudgetSignal>,
+    unsupported: BTreeMap<String, Vec<String>>,
+    failure: Option<String>,
+}
+
+impl BudgetAlerts {
+    fn record_failure(&mut self, message: &str) -> Vec<String> {
+        if self.failure.as_deref() == Some(message) {
+            return Vec::new();
+        }
+        self.failure = Some(message.to_string());
+        // Once observation has failed, fresh warnings after recovery are useful.
+        self.windows.clear();
+        self.unsupported.clear();
+        vec![format!(
+            "[budget] monitoring unavailable: {}; spending is unknown",
+            safe_line(message)
+        )]
+    }
+
+    fn record_report(&mut self, report: &BudgetReport) -> Vec<String> {
+        if !report.configuration_present {
+            return self.record_failure(&format!(
+                "configuration {} does not exist; create it with caut budget init or correct CAUT_BUDGETS",
+                report.config_path
+            ));
+        }
+        self.failure = None;
+        let mut messages = Vec::new();
+        let mut windows = BTreeMap::new();
+        let mut unsupported = BTreeMap::new();
+        for provider in &report.providers {
+            for budget in &provider.budgets {
+                let key = (
+                    provider.provider.clone(),
+                    budget.window.period.name(),
+                    budget.window.start_inclusive.with_timezone(&Utc),
+                );
+                let signal = BudgetSignal::from_status(budget);
+                if signal.needs_attention() && self.windows.get(&key) != Some(&signal) {
+                    messages.push(budget_message(&provider.provider, budget, signal));
+                }
+                windows.insert(key, signal);
+            }
+            if !provider.unsupported_limits.is_empty() {
+                if self.unsupported.get(&provider.provider) != Some(&provider.unsupported_limits) {
+                    messages.push(format!(
+                        "[budget] {}: {} limits cannot be evaluated as dollar spending; coverage is unknown; run caut budget for details",
+                        safe_line(&provider.provider),
+                        safe_line(&provider.unsupported_limits.join(", "))
+                    ));
+                }
+                unsupported.insert(
+                    provider.provider.clone(),
+                    provider.unsupported_limits.clone(),
+                );
+            }
+        }
+        // Prune old periods and removed budgets. Recovery below a threshold
+        // records the healthy state so another crossing can alert again.
+        self.windows = windows;
+        self.unsupported = unsupported;
+        messages
+    }
+}
+
+fn budget_message(provider: &str, budget: &CostBudgetStatus, signal: BudgetSignal) -> String {
+    let condition = match signal.health {
+        BudgetHealth::Exceeded => "budget exceeded".to_string(),
+        BudgetHealth::Warning => signal.threshold.map_or_else(
+            || "budget warning".to_string(),
+            |threshold| format!("{threshold}% threshold reached"),
+        ),
+        BudgetHealth::Unknown => "spending unknown".to_string(),
+        BudgetHealth::Ok | BudgetHealth::Unconfigured => "budget status".to_string(),
+    };
+    let amount = if signal.coverage_complete {
+        format!("USD {:.4}", budget.known_cost_usd)
+    } else {
+        format!(
+            "at least USD {:.4} (coverage incomplete)",
+            budget.known_cost_usd
+        )
+    };
+    format!(
+        "[budget] {} {} local cost: {condition}; {amount} / USD {:.2}; resets {}; run caut budget for details",
+        safe_line(provider),
+        budget.window.period.name(),
+        budget.limit_usd,
+        budget.window.resets_at.to_rfc3339()
+    )
+}
+
+fn safe_line(value: &str) -> String {
+    let mut result = String::new();
+    for character in value.chars() {
+        if character.is_control() {
+            result.extend(character.escape_default());
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
+fn budget_config_path() -> Option<PathBuf> {
+    // Match caut budget's path precedence. An empty override is ignored there.
+    let explicit = std::env::var_os("CAUT_BUDGETS")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    configured_budget_path(explicit, AppPaths::new().config.join("budgets.toml"))
+}
+
+fn configured_budget_path(explicit: Option<PathBuf>, default: PathBuf) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path);
+    }
+    match default.try_exists() {
+        Ok(false) => None,
+        // An unreadable configured path must produce a visible warning.
+        Ok(true) | Err(_) => Some(default),
+    }
+}
+
+fn start_budget_check(path: PathBuf) -> Result<BudgetCheck> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    // A running spawn_blocking task cannot be cancelled and keeps Tokio's
+    // shutdown waiting. A detached read-only worker lets Ctrl+C return promptly.
+    // Retaining its receiver prevents any overlapping cost scan.
+    let _worker = std::thread::Builder::new()
+        .name("caut-budget-watch".to_string())
+        .spawn(move || {
+            let report = build_budget_report(&path, None, Utc::now());
+            let _ = sender.send(report);
+        })
+        .map_err(|error| CautError::Config(format!("Cannot start budget evaluation: {error}")))?;
+    Ok(receiver)
+}
+
+async fn receive_budget_report(check: &mut Option<BudgetCheck>) -> Result<BudgetReport> {
+    match check.as_mut() {
+        Some(receiver) => receiver.await.unwrap_or_else(|_| {
+            Err(CautError::Config(
+                "Budget evaluation ended without a result".to_string(),
+            ))
+        }),
+        None => std::future::pending().await,
+    }
+}
+
+fn emit_budget_messages(messages: Vec<String>) {
+    for message in messages {
+        // Provider frames keep their existing JSON/Markdown stdout contract.
+        eprintln!("{message}");
+    }
+}
+
 /// Run watch mode for the usage command.
 ///
 /// # Errors
-/// Returns an error if the initial fetch fails or if rendering encounters
-/// an I/O or serialization error.
+/// Returns an error if rendering encounters an I/O or serialization error.
+/// Provider and budget failures are reported while watching continues.
 pub async fn run_watch(
     args: &UsageArgs,
     format: OutputFormat,
@@ -86,6 +287,16 @@ pub async fn run_watch(
 ) -> Result<()> {
     let mut state = WatchState::new();
     let mut ticker = interval(interval_duration);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let budget_path = budget_config_path();
+    let mut budget_check = None;
+    let mut budget_due = Instant::now();
+    let mut budget_alerts = BudgetAlerts::default();
+
+    let usage_fetch = fetch_usage(args);
+    tokio::pin!(usage_fetch);
+    let mut fetching_usage = false;
 
     // Ctrl+C handler for clean shutdown.
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
@@ -95,15 +306,46 @@ pub async fn run_watch(
     });
 
     loop {
+        let checking_budget = budget_check.is_some();
+        let budget_enabled = budget_path.is_some() && !checking_budget;
         tokio::select! {
-            _ = ticker.tick() => {
-                let results = fetch_usage(args).await;
+            biased;
+            _ = &mut shutdown_rx => {
+                // Do not wait for the detached cost scan or in-flight API fetch.
+                drop(budget_check.take());
+                render_final_snapshot(&state, format, pretty, no_color)?;
+                break;
+            }
+            results = &mut usage_fetch, if fetching_usage => {
+                fetching_usage = false;
                 state.update(results);
                 render_watch_frame(&state, format, pretty, no_color)?;
             }
-            _ = &mut shutdown_rx => {
-                render_final_snapshot(&state, format, pretty, no_color)?;
-                break;
+            result = receive_budget_report(&mut budget_check), if checking_budget => {
+                budget_check = None;
+                budget_due = Instant::now() + BUDGET_CHECK_INTERVAL;
+                let messages = match result {
+                    Ok(report) => budget_alerts.record_report(&report),
+                    Err(error) => budget_alerts.record_failure(&error.to_string()),
+                };
+                emit_budget_messages(messages);
+            }
+            _ = sleep_until(budget_due), if budget_enabled => {
+                if let Some(path) = &budget_path {
+                    match start_budget_check(path.clone()) {
+                        Ok(check) => budget_check = Some(check),
+                        Err(error) => {
+                            budget_due = Instant::now() + BUDGET_CHECK_INTERVAL;
+                            emit_budget_messages(
+                                budget_alerts.record_failure(&error.to_string())
+                            );
+                        }
+                    }
+                }
+            }
+            _ = ticker.tick(), if !fetching_usage => {
+                usage_fetch.set(fetch_usage(args));
+                fetching_usage = true;
             }
         }
     }
@@ -144,7 +386,266 @@ fn render_final_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::budget_status::{
+        BUDGET_NOTE, BudgetPeriod, BudgetSettings, CostPeriod, ProviderBudgetStatus,
+    };
+    use crate::core::budgets::BudgetPriority;
     use crate::test_utils::make_test_provider_payload;
+
+    fn budget(
+        start: &str,
+        health: BudgetHealth,
+        threshold: Option<u8>,
+        complete: bool,
+        cost: f64,
+    ) -> CostBudgetStatus {
+        let start = DateTime::parse_from_rfc3339(start).unwrap();
+        CostBudgetStatus {
+            window: BudgetPeriod {
+                period: CostPeriod::Daily,
+                start_inclusive: start,
+                resets_at: start + chrono::Duration::days(1),
+            },
+            limit_usd: 100.0,
+            limit_source: BudgetPriority::Global,
+            known_cost_usd: cost,
+            spent_usd: complete.then_some(cost),
+            remaining_usd: complete.then_some((100.0 - cost).max(0.0)),
+            percent_used: complete.then_some(cost),
+            known_percent_used: Some(cost),
+            health,
+            coverage_complete: complete,
+            priced_responses: 1,
+            unpriced_responses: usize::from(!complete),
+            unpriced_models: Vec::new(),
+            reached_threshold_percent: threshold,
+            next_alert_percent: None,
+            next_alert_cost_usd: None,
+            remaining_to_next_alert_usd: None,
+        }
+    }
+
+    fn report(budgets: Vec<CostBudgetStatus>) -> BudgetReport {
+        let health = budgets
+            .first()
+            .map_or(BudgetHealth::Unconfigured, |b| b.health);
+        let now = Utc::now();
+        BudgetReport {
+            schema_version: "caut.v1",
+            command: "budget",
+            generated_at: now,
+            config_path: "budgets.toml".to_string(),
+            configuration_present: true,
+            settings: BudgetSettings::default(),
+            health,
+            providers: vec![ProviderBudgetStatus {
+                provider: "claude".to_string(),
+                health,
+                source: "localResponseLogs",
+                observed_through_exclusive: now,
+                log_files: 1,
+                undated_responses: 0,
+                budgets,
+                unsupported_limits: Vec::new(),
+                issues: Vec::new(),
+            }],
+            note: BUDGET_NOTE,
+        }
+    }
+
+    #[test]
+    fn budget_alerts_suppress_repeated_polls_but_emit_threshold_escalations() {
+        let mut alerts = BudgetAlerts::default();
+        let mut current = budget(
+            "2026-11-30T00:00:00Z",
+            BudgetHealth::Warning,
+            Some(50),
+            true,
+            55.0,
+        );
+        let initial = alerts.record_report(&report(vec![current.clone()]));
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].contains("50% threshold reached"));
+
+        current.known_cost_usd = 60.0;
+        current.spent_usd = Some(60.0);
+        assert!(
+            alerts
+                .record_report(&report(vec![current.clone()]))
+                .is_empty()
+        );
+
+        current.health = BudgetHealth::Warning;
+        current.reached_threshold_percent = Some(75);
+        current.known_cost_usd = 80.0;
+        assert_eq!(
+            alerts.record_report(&report(vec![current.clone()])).len(),
+            1
+        );
+
+        current.health = BudgetHealth::Exceeded;
+        current.reached_threshold_percent = Some(90);
+        current.known_cost_usd = 110.0;
+        let exceeded = alerts.record_report(&report(vec![current.clone()]));
+        assert_eq!(exceeded.len(), 1);
+        assert!(exceeded[0].contains("budget exceeded"));
+        current.known_cost_usd = 120.0;
+        assert!(alerts.record_report(&report(vec![current])).is_empty());
+    }
+
+    #[test]
+    fn recovery_and_new_calendar_periods_rearm_alerts() {
+        let mut alerts = BudgetAlerts::default();
+        let warning = budget(
+            "2026-11-30T00:00:00Z",
+            BudgetHealth::Warning,
+            Some(50),
+            true,
+            55.0,
+        );
+        assert_eq!(
+            alerts.record_report(&report(vec![warning.clone()])).len(),
+            1
+        );
+        let recovered = budget("2026-11-30T00:00:00Z", BudgetHealth::Ok, None, true, 20.0);
+        assert!(alerts.record_report(&report(vec![recovered])).is_empty());
+        assert_eq!(alerts.record_report(&report(vec![warning])).len(), 1);
+
+        let next_day = budget(
+            "2026-12-01T00:00:00Z",
+            BudgetHealth::Warning,
+            Some(50),
+            true,
+            55.0,
+        );
+        assert_eq!(
+            alerts.record_report(&report(vec![next_day.clone()])).len(),
+            1
+        );
+        assert!(alerts.record_report(&report(vec![next_day])).is_empty());
+        assert_eq!(alerts.windows.len(), 1);
+    }
+
+    #[test]
+    fn incomplete_coverage_is_unknown_but_known_thresholds_and_excess_still_alert() {
+        let mut alerts = BudgetAlerts::default();
+        let start = "2026-11-30T00:00:00Z";
+        let unknown = budget(start, BudgetHealth::Unknown, None, false, 0.0);
+        let messages = alerts.record_report(&report(vec![unknown]));
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("spending unknown"));
+        assert!(messages[0].contains("at least USD"));
+        assert!(messages[0].contains("coverage incomplete"));
+
+        let unknown = budget(start, BudgetHealth::Unknown, None, false, 20.0);
+        assert!(alerts.record_report(&report(vec![unknown])).is_empty());
+        let warning = budget(start, BudgetHealth::Warning, Some(50), false, 55.0);
+        let messages = alerts.record_report(&report(vec![warning]));
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("50% threshold reached"));
+        assert!(messages[0].contains("coverage incomplete"));
+
+        let exceeded = budget(start, BudgetHealth::Exceeded, Some(90), false, 110.0);
+        let messages = alerts.record_report(&report(vec![exceeded]));
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("budget exceeded"));
+        assert!(messages[0].contains("at least USD 110.0000"));
+
+        let complete = budget(start, BudgetHealth::Exceeded, Some(90), true, 110.0);
+        let messages = alerts.record_report(&report(vec![complete.clone()]));
+        assert_eq!(messages.len(), 1);
+        assert!(!messages[0].contains("coverage incomplete"));
+        assert!(alerts.record_report(&report(vec![complete])).is_empty());
+    }
+
+    #[test]
+    fn provider_and_period_kind_are_part_of_each_alert_identity() {
+        let daily = budget(
+            "2026-11-30T00:00:00Z",
+            BudgetHealth::Warning,
+            Some(50),
+            true,
+            55.0,
+        );
+        let mut weekly = daily.clone();
+        weekly.window.period = CostPeriod::Weekly;
+        weekly.window.resets_at = weekly.window.start_inclusive + chrono::Duration::days(7);
+        let mut current = report(vec![daily, weekly]);
+        let mut codex = current.providers[0].clone();
+        codex.provider = "codex".to_string();
+        current.providers.push(codex);
+        let mut alerts = BudgetAlerts::default();
+        assert_eq!(alerts.record_report(&current).len(), 4);
+        assert_eq!(alerts.windows.len(), 4);
+        assert!(alerts.record_report(&current).is_empty());
+    }
+
+    #[test]
+    fn missing_or_broken_config_warns_once_and_recovery_rearms_observation() {
+        let mut alerts = BudgetAlerts::default();
+        let mut missing = report(Vec::new());
+        missing.configuration_present = false;
+        missing.config_path = "missing.toml".to_string();
+        let messages = alerts.record_report(&missing);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("does not exist"));
+        assert!(messages[0].contains("spending is unknown"));
+        assert!(alerts.record_report(&missing).is_empty());
+
+        assert_eq!(alerts.record_failure("invalid configuration").len(), 1);
+        assert!(alerts.record_failure("invalid configuration").is_empty());
+        let warning = report(vec![budget(
+            "2026-11-30T00:00:00Z",
+            BudgetHealth::Warning,
+            Some(50),
+            true,
+            55.0,
+        )]);
+        assert_eq!(alerts.record_report(&warning).len(), 1);
+        assert!(alerts.record_report(&warning).is_empty());
+        assert_eq!(alerts.record_failure("invalid configuration").len(), 1);
+        assert_eq!(alerts.record_report(&warning).len(), 1);
+    }
+
+    #[test]
+    fn unconfigured_reports_are_quiet_and_unsupported_limits_remain_unknown() {
+        let mut alerts = BudgetAlerts::default();
+        let mut current = report(Vec::new());
+        assert!(alerts.record_report(&current).is_empty());
+        current.providers[0].unsupported_limits = vec!["daily_credits".to_string()];
+        let messages = alerts.record_report(&current);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("coverage is unknown"));
+        assert!(alerts.record_report(&current).is_empty());
+        current.providers[0].unsupported_limits.clear();
+        assert!(alerts.record_report(&current).is_empty());
+        current.providers[0].unsupported_limits = vec!["daily_credits".to_string()];
+        assert_eq!(alerts.record_report(&current).len(), 1);
+    }
+
+    #[test]
+    fn default_budget_file_is_opt_in_but_explicit_missing_paths_are_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let default = temp.path().join("budgets.toml");
+        let explicit = temp.path().join("chosen.toml");
+        assert!(configured_budget_path(None, default.clone()).is_none());
+        assert_eq!(
+            configured_budget_path(Some(explicit.clone()), default.clone()),
+            Some(explicit)
+        );
+        std::fs::write(&default, "[global]\ndaily_cost_usd = 10\n").unwrap();
+        assert_eq!(configured_budget_path(None, default.clone()), Some(default));
+    }
+
+    #[test]
+    fn budget_messages_keep_control_characters_out_of_terminal_output() {
+        let mut alerts = BudgetAlerts::default();
+        let messages = alerts.record_failure("bad\npath\u{1b}[31m");
+        assert_eq!(messages.len(), 1);
+        assert!(!messages[0].contains('\n'));
+        assert!(!messages[0].contains('\u{1b}'));
+        assert!(messages[0].contains("\\n"));
+    }
 
     #[test]
     fn watch_state_updates_on_success() {

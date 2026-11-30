@@ -859,7 +859,10 @@ mod tests {
             resolved.limits.alert_at_percent,
             vec![10, 20, 30, 40, 50, 75, 90]
         );
-        assert_eq!(resolved.sources.alert_at_percent, Some(BudgetPriority::Global));
+        assert_eq!(
+            resolved.sources.alert_at_percent,
+            Some(BudgetPriority::Global)
+        );
     }
 
     #[test]

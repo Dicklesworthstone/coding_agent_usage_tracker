@@ -14,7 +14,9 @@ struct BudgetHome {
 
 impl BudgetHome {
     fn new() -> Self {
-        Self { root: TempDir::new().unwrap() }
+        Self {
+            root: TempDir::new().unwrap(),
+        }
     }
 
     fn config(&self) -> PathBuf {
@@ -28,12 +30,14 @@ impl BudgetHome {
     fn run(&self, arguments: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_caut"))
             .arg("budget")
-            .arg("--config").arg(self.config())
+            .arg("--config")
+            .arg(self.config())
             .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
             .env("CODEX_HOME", self.root.path().join("codex"))
             .env("NO_COLOR", "1")
             .args(arguments)
-            .output().unwrap()
+            .output()
+            .unwrap()
     }
 
     fn write_config(&self, limit: f64) {
@@ -44,21 +48,31 @@ impl BudgetHome {
 
     fn write_responses(&self, unknown: bool) {
         fs::create_dir_all(self.log().parent().unwrap()).unwrap();
-        let today = Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
-        let response = |id: &str, model: &str| serde_json::json!({
-            "type": "assistant",
-            "sessionId": "budget-session",
-            "timestamp": today.to_rfc3339(),
-            "requestId": id,
-            "message": {
-                "id": id,
-                "model": model,
-                "usage": { "input_tokens": 1000, "output_tokens": 0 }
-            }
-        }).to_string();
+        let today = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let response = |id: &str, model: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "budget-session",
+                "timestamp": today.to_rfc3339(),
+                "requestId": id,
+                "message": {
+                    "id": id,
+                    "model": model,
+                    "usage": { "input_tokens": 1000, "output_tokens": 0 }
+                }
+            })
+            .to_string()
+        };
         let known = response("known", "claude-sonnet-4-5");
         let contents = if unknown {
-            format!("{known}\n{}\n", response("unpriced", "claude-unpriced-future-model"))
+            format!(
+                "{known}\n{}\n",
+                response("unpriced", "claude-unpriced-future-model")
+            )
         } else {
             format!("{known}\n{known}\n")
         };
@@ -67,11 +81,13 @@ impl BudgetHome {
 }
 
 fn json(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!(
-        "invalid JSON: {error}; stdout={}, stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    ))
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "invalid JSON: {error}; stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
 }
 
 #[test]
@@ -80,7 +96,11 @@ fn budget_status_prices_deduplicated_usage_and_supports_every_output_format() {
     home.write_config(0.01);
     home.write_responses(false);
     let output = home.run(&["status", "--provider", "claude", "--check", "--json"]);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let report = json(&output);
     assert_eq!(report["schemaVersion"], "caut.v1");
     assert_eq!(report["command"], "budget");
@@ -157,18 +177,26 @@ fn malformed_numeric_settings_are_rejected_and_all_thresholds_are_retained() {
     let home = BudgetHome::new();
     home.write_responses(false);
     for value in ["'ten'", "true", "[]", "{ amount = 10 }"] {
-        fs::write(home.config(), format!("[claude]\ndaily_cost_usd = {value}\n")).unwrap();
+        fs::write(
+            home.config(),
+            format!("[claude]\ndaily_cost_usd = {value}\n"),
+        )
+        .unwrap();
         let invalid = home.run(&["--provider", "claude", "--check", "--json"]);
         assert!(!invalid.status.success(), "{value}");
         assert!(invalid.stdout.is_empty(), "{value}");
     }
-    fs::write(home.config(), r#"
+    fs::write(
+        home.config(),
+        r#"
 [global]
 alert_at_percent = [10, 20, 30, 40, 50]
 [claude]
 daily_cost_usd = 0.0035
 alert_at_percent = [75, 90]
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let warning = home.run(&["--provider", "claude", "--json"]);
     assert!(warning.status.success());
     let status = json(&warning);

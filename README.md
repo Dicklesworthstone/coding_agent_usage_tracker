@@ -331,6 +331,78 @@ are unavailable when usage exists but none can be priced. Claude's stats-cache f
 without estimating dollars. `caut session` can use fallback prices for unknown
 models and marks those estimates with low confidence.
 
+### `caut budget`
+
+Check daily, weekly and monthly dollar budgets against deduplicated local Claude
+and Codex response logs. `caut budgets` is an alias; omitting `status` shows the
+same report. Human, JSON and Markdown output include limits, known costs,
+coverage, alert thresholds and calendar reset times.
+
+```bash
+# Create a commented starter file, then edit it to enable your limits
+caut budget init
+
+caut budget status --provider both
+caut budget --format md
+
+# Print the report and return a nonzero exit status if a check fails
+caut budget --check --json
+
+# Choose a different configuration file
+caut budget --config ./budgets.toml --provider claude
+```
+
+Configuration defaults to `budgets.toml` in caut's platform configuration
+directory (`~/.config/caut` on Linux, or `$XDG_CONFIG_HOME/caut` when set).
+`--config PATH` takes precedence over `CAUT_BUDGETS`, which takes precedence over
+the default path. `init` creates a new file and refuses to overwrite an existing
+one. A minimal configuration is:
+
+```toml
+[settings]
+timezone = "local"       # "local" or "utc"
+week_starts_on = "monday" # "monday" or "sunday"
+
+[global]
+daily_cost_usd = 10.0
+weekly_cost_usd = 50.0
+monthly_cost_usd = 150.0
+alert_at_percent = [50, 75, 90]
+
+[claude]
+monthly_cost_usd = 75.0
+```
+
+Global limits are **per-provider defaults**: the example gives Claude and Codex
+separate budgets. Provider settings override individual global limits;
+`[claude.override]` or `[codex.override]` takes priority over both. Alert thresholds
+are merged. Periods begin at calendar midnight, the configured start of the week,
+or the first day of the month; full months are counted, including 31-day months.
+The default calendar uses local time and Monday weeks.
+
+Costs are API-rate estimates from local records, so subscription charges and
+invoices can differ. Alternate log locations honor `CLAUDE_CONFIG_DIR` and
+`CODEX_HOME`. Missing or unreadable logs, malformed or changing files, undated
+responses and unpriced models leave coverage incomplete. JSON keeps the priced
+lower bound in `knownCostUsd` and makes `spentUsd` null when a complete total is
+unavailable. Known spending can still prove that a threshold or limit was
+reached. `--check` fails for these warnings, exceeded limits, incomplete coverage,
+unsupported limit types, or an absence of configured dollar budgets.
+
+`caut usage --watch` automatically monitors budgets when the default file exists
+at startup or `CAUT_BUDGETS` selects a file:
+
+```bash
+CAUT_BUDGETS=./budgets.toml caut usage --provider both --watch --json
+```
+
+Budget scans run independently of provider refreshes, with at least one minute
+between completed scans and the next scan. Threshold crossings, incomplete
+coverage and configuration failures produce transition alerts on **stderr**;
+repeated unchanged states stay quiet and provider frames retain their stdout
+format. Budgets cover each provider's discovered local responses independently
+of the token account selected for usage monitoring.
+
 ### `caut session`
 
 Inspect costs and token usage from local Claude Code and Codex transcripts, or

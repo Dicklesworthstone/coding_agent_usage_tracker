@@ -50,7 +50,9 @@ pub fn execute(args: &BudgetArgs, format: OutputFormat, pretty: bool) -> Result<
         return Ok(());
     }
 
-    let selected = args.provider.as_deref()
+    let selected = args
+        .provider
+        .as_deref()
         .map(ProviderSelection::from_arg)
         .transpose()?
         .map(|selection| selection.providers());
@@ -76,19 +78,33 @@ pub fn execute(args: &BudgetArgs, format: OutputFormat, pretty: bool) -> Result<
 }
 
 fn config_path(args: &BudgetArgs) -> PathBuf {
-    args.config.clone()
-        .or_else(|| std::env::var_os("CAUT_BUDGETS").filter(|path| !path.is_empty()).map(PathBuf::from))
+    args.config
+        .clone()
+        .or_else(|| {
+            std::env::var_os("CAUT_BUDGETS")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| AppPaths::new().config.join("budgets.toml"))
 }
 
 fn initialize(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)
-        .map_err(|error| CautError::Config(format!(
-            "Cannot create budget configuration {}: {error}", path.display()
-        )))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            CautError::Config(format!(
+                "Cannot create budget configuration {}: {error}",
+                path.display()
+            ))
+        })?;
     file.write_all(STARTER_BUDGET_CONFIG.as_bytes())?;
     Ok(())
 }
@@ -108,19 +124,29 @@ fn render_report(report: &BudgetReport, markdown: bool) -> String {
     let heading = if markdown { "# " } else { "" };
     let _ = writeln!(output, "{heading}Cost budgets — {}\n", report.health.name());
     let _ = writeln!(
-        output, "Configuration: {}",
+        output,
+        "Configuration: {}",
         safe_text(&report.config_path, markdown)
     );
-    let _ = writeln!(output, "Observed through: {}", report.generated_at.to_rfc3339());
+    let _ = writeln!(
+        output,
+        "Observed through: {}",
+        report.generated_at.to_rfc3339()
+    );
     let _ = writeln!(output, "{}\n", report.note);
     if !report.configuration_present {
-        let _ = writeln!(output, "No budget configuration found. Run caut budget init, then set your dollar limits.\n");
+        let _ = writeln!(
+            output,
+            "No budget configuration found. Run caut budget init, then set your dollar limits.\n"
+        );
     }
     for provider in &report.providers {
         let heading = if markdown { "## " } else { "" };
         let _ = writeln!(
-            output, "{heading}{} — {}\n",
-            provider.provider, provider.health.name()
+            output,
+            "{heading}{} — {}\n",
+            provider.provider,
+            provider.health.name()
         );
         if provider.budgets.is_empty() {
             let _ = writeln!(output, "No dollar budgets configured.\n");
@@ -133,7 +159,9 @@ fn render_report(report: &BudgetReport, markdown: bool) -> String {
         }
         if !provider.unsupported_limits.is_empty() {
             let _ = writeln!(
-                output, "- Unevaluated limits: {}", provider.unsupported_limits.join(", ")
+                output,
+                "- Unevaluated limits: {}",
+                provider.unsupported_limits.join(", ")
             );
         }
         let _ = writeln!(output);
@@ -147,8 +175,12 @@ fn render_window(output: &mut String, budget: &CostBudgetStatus, markdown: bool)
         |spent| format!("USD {spent:.4}"),
     );
     let _ = writeln!(
-        output, "- {}: {} / USD {:.2} — {}",
-        budget.window.period.name(), amount, budget.limit_usd, budget.health.name()
+        output,
+        "- {}: {} / USD {:.2} — {}",
+        budget.window.period.name(),
+        amount,
+        budget.limit_usd,
+        budget.health.name()
     );
     if let Some(percent) = budget.percent_used {
         let _ = writeln!(output, "  Used: {percent:.1}%");
@@ -157,7 +189,8 @@ fn render_window(output: &mut String, budget: &CostBudgetStatus, markdown: bool)
         let _ = writeln!(output, "  Remaining: USD {remaining:.4}");
     }
     let _ = writeln!(
-        output, "  Period: {} to {} (reset); limit source: {}",
+        output,
+        "  Period: {} to {} (reset); limit source: {}",
         budget.window.start_inclusive.to_rfc3339(),
         budget.window.resets_at.to_rfc3339(),
         budget.limit_source
@@ -165,17 +198,20 @@ fn render_window(output: &mut String, budget: &CostBudgetStatus, markdown: bool)
     if let Some(threshold) = budget.reached_threshold_percent {
         let _ = writeln!(output, "  Highest alert reached: {threshold}%");
     }
-    if let (Some(percent), Some(amount)) = (
-        budget.next_alert_percent, budget.next_alert_cost_usd
-    ) {
+    if let (Some(percent), Some(amount)) = (budget.next_alert_percent, budget.next_alert_cost_usd) {
         let _ = writeln!(output, "  Next alert: {percent}% at USD {amount:.4}");
     }
     if !budget.unpriced_models.is_empty() {
-        let models: Vec<_> = budget.unpriced_models.iter()
-            .map(|model| safe_text(model, markdown)).collect();
+        let models: Vec<_> = budget
+            .unpriced_models
+            .iter()
+            .map(|model| safe_text(model, markdown))
+            .collect();
         let _ = writeln!(
-            output, "  Unpriced responses: {} ({})",
-            budget.unpriced_responses, models.join(", ")
+            output,
+            "  Unpriced responses: {} ({})",
+            budget.unpriced_responses,
+            models.join(", ")
         );
     }
 }
