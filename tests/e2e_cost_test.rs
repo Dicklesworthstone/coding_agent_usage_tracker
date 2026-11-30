@@ -698,8 +698,18 @@ fn cost_json_daily_entries_valid() {
 
 // Local fixture regressions exercise the real cost/session command boundary.
 fn isolated_local_json(command: &str, provider: &str, root: &Path) -> serde_json::Value {
+    isolated_local_json_with(command, provider, root, &[])
+}
+
+fn isolated_local_json_with(
+    command: &str,
+    provider: &str,
+    root: &Path,
+    args: &[&str],
+) -> serde_json::Value {
     let output = caut_cmd()
         .args([command, "--provider", provider, "--json"])
+        .args(args)
         .env("CODEX_HOME", root)
         .env("CLAUDE_CONFIG_DIR", root)
         .env("XDG_CONFIG_HOME", root.join("caut-config"))
@@ -753,7 +763,9 @@ fn codex_local_cost_and_session_agree_with_archived_replays() {
     assert_json_cost(&data["last30DaysCostUsd"], 0.006_925);
     assert_json_cost(&data["sessionCostUsd"], 0.002_675);
 
-    let session = isolated_local_json("session", "codex", temp.path());
+    // Compare complete sessions with the 30-day cost total. The default session
+    // report deliberately includes only usage recorded in the last 24 hours.
+    let session = isolated_local_json_with("session", "codex", temp.path(), &["--list"]);
     let rows = session["sessions"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "one row per metadata id, not per file");
     assert_eq!(session["totals"]["sessionCount"], 2);
@@ -768,6 +780,123 @@ fn codex_local_cost_and_session_agree_with_archived_replays() {
     assert_eq!(first["output_tokens"], 500);
     assert_eq!(first["cache_read_tokens"], 600);
     assert_json_cost(&first["total_cost_usd"], 0.00455);
+}
+
+#[test]
+fn session_cli_filters_resumed_usage_and_groups_projects_after_deduplication() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let logs = temp.path().join("projects/project");
+    fs::create_dir_all(&logs).unwrap();
+    let record = |session, id, project, timestamp, input| {
+        serde_json::json!({
+            "type": "assistant", "sessionId": session, "requestId": id,
+            "cwd": project, "timestamp": timestamp,
+            "message": {"id": id, "model": "claude-sonnet-4-6", "usage": {
+                "input_tokens": input, "output_tokens": 100, "cache_read_input_tokens": 50
+            }}
+        })
+        .to_string()
+    };
+    let fixture = [
+        record("resumed", "old", "/work/a", "2026-11-19T23:59:59Z", 90_000),
+        record("resumed", "first", "/work/a", "2026-11-20T00:00:00Z", 1_000),
+        record(
+            "resumed",
+            "second",
+            "/work/a",
+            "2026-11-20T12:00:00Z",
+            2_000,
+        ),
+        record("other", "third", "/work/b", "2026-11-20T12:00:00Z", 500),
+        record("resumed", "end", "/work/a", "2026-11-21T00:00:00Z", 80_000),
+    ]
+    .join("\n");
+    fs::write(logs.join("active.jsonl"), &fixture).unwrap();
+    fs::write(logs.join("copied.jsonl"), &fixture).unwrap();
+
+    let output = isolated_local_json_with(
+        "session",
+        "claude",
+        temp.path(),
+        &[
+            "--by-project",
+            "--since",
+            "2026-11-20T00:00:00Z",
+            "--until",
+            "2026-11-21T00:00:00Z",
+        ],
+    );
+    assert_eq!(output["period"]["startInclusive"], "2026-11-20T00:00:00Z");
+    assert_eq!(output["period"]["endExclusive"], "2026-11-21T00:00:00Z");
+    assert_eq!(output["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(output["totals"]["sessionCount"], 2);
+    assert_eq!(output["totals"]["totalInputTokens"], 3_500);
+    assert_eq!(output["totals"]["totalOutputTokens"], 300);
+    assert_eq!(output["totals"]["totalCacheReadTokens"], 150);
+    assert_json_cost(&output["totals"]["totalCostUsd"], 0.015_045);
+    let projects = output["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2);
+    assert_eq!(projects[0]["projectPath"], "/work/a");
+    assert_eq!(projects[0]["totalInputTokens"], 3_000);
+    assert_json_cost(&projects[0]["totalCostUsd"], 0.012_03);
+    assert_eq!(projects[1]["projectPath"], "/work/b");
+    assert_json_cost(&projects[1]["totalCostUsd"], 0.003_015);
+}
+
+#[test]
+fn session_cli_can_find_old_sessions_without_misattributing_them_to_today() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let logs = temp.path().join("sessions");
+    fs::create_dir_all(&logs).unwrap();
+    let fixture = [
+        serde_json::json!({"timestamp": "2020-01-01T12:00:00Z", "type": "session_meta", "payload": {"id": "historic-session", "cwd": "/work/history"}}),
+        serde_json::json!({"timestamp": "2020-01-01T12:01:00Z", "model": "gpt-4o", "usage": {"input_tokens": 1_000, "output_tokens": 200}}),
+    ].iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n");
+    fs::write(logs.join("copied-today.jsonl"), fixture).unwrap();
+    let recent = isolated_local_json("session", "codex", temp.path());
+    assert_eq!(recent["sessions"], serde_json::json!([]));
+    let today = isolated_local_json_with("session", "codex", temp.path(), &["--today"]);
+    assert_eq!(today["sessions"], serde_json::json!([]));
+
+    let file = fs::File::options()
+        .write(true)
+        .open(logs.join("copied-today.jsonl"))
+        .unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+        .unwrap();
+    let historical =
+        isolated_local_json_with("session", "codex", temp.path(), &["--id", "historic"]);
+    assert_eq!(historical["sessions"][0]["session_id"], "historic-session");
+    assert_json_cost(&historical["sessions"][0]["total_cost_usd"], 0.004_5);
+    assert!(historical["period"]["startInclusive"].is_null());
+    let listed = isolated_local_json_with("session", "codex", temp.path(), &["--list"]);
+    assert_eq!(listed["totals"]["sessionCount"], 1);
+    assert_eq!(listed["sessions"][0]["input_tokens"], 1_000);
+}
+
+#[test]
+fn session_cli_rejects_invalid_ranges_and_unsupported_providers() {
+    for args in [
+        vec!["--since", "not-a-date"],
+        vec!["--since", "2026-11-21", "--until", "2026-11-19"],
+        vec!["--provider", "gemini"],
+        vec!["--list", "--limit", "0"],
+    ] {
+        caut_cmd()
+            .arg("session")
+            .args(args)
+            .assert()
+            .failure()
+            .code(3);
+    }
+    caut_cmd()
+        .args(["session", "--today", "--since", "2026-11-20"])
+        .assert()
+        .failure();
+    caut_cmd()
+        .args(["session", "--project", "--list"])
+        .assert()
+        .failure();
 }
 
 #[test]

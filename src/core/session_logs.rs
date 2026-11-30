@@ -201,6 +201,32 @@ impl SessionResponses {
 }
 
 impl SessionUsage {
+    /// Keep billable responses in a half-open event-time interval. File mtimes
+    /// cannot identify when usage was incurred: copies and resumed transcripts
+    /// commonly contain older responses. Call this after merging replays.
+    ///
+    /// Returns the number of undated responses omitted from the report. The
+    /// reported session span describes the retained responses, so period costs
+    /// are never divided by an unrelated full-session duration.
+    pub(crate) fn retain_response_period(
+        &mut self,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    ) -> usize {
+        let mut undated = 0;
+        self.responses.retain(|response| {
+            let Some(timestamp) = response.timestamp else {
+                undated += 1;
+                return false;
+            };
+            since.is_none_or(|start| timestamp >= start) && until.is_none_or(|end| timestamp < end)
+        });
+        self.started_at = self.responses.iter().filter_map(|r| r.timestamp).min();
+        self.ended_at = self.responses.iter().filter_map(|r| r.timestamp).max();
+        self.refresh_totals();
+        undated
+    }
+
     fn record_timestamp(&mut self, ts: DateTime<Utc>) {
         self.started_at = Some(self.started_at.map_or(ts, |cur| cur.min(ts)));
         self.ended_at = Some(self.ended_at.map_or(ts, |cur| cur.max(ts)));

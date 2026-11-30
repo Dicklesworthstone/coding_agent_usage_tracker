@@ -288,9 +288,6 @@ OPTIONS:
 
 ```bash
 caut cost --provider both --json
-caut session --provider codex --list --limit 10 --json
-caut session --by-project --json
-caut session --by-project --since 2026-10-01 --format md
 ```
 
 Unchanged cost logs reuse a persistent scan cache. Appended, replaced, added or
@@ -304,14 +301,52 @@ are unavailable when usage exists but none can be priced. Claude's stats-cache f
 without estimating dollars. `caut session` can use fallback prices for unknown
 models and marks those estimates with low confidence.
 
-`session --by-project` ranks working directories by the combined estimated
-cost of their Claude and Codex sessions. By default it includes sessions last
-active in the most recent 30 local calendar days. `--since YYYY-MM-DD` and
-`--today` filter by recorded session activity. Each matching session contributes
-its full cost and duration, including work before the selected date. Use
-`session --id <id>` to look up an older session across local history. Project
-reports flag totals that include unknown-model pricing. Their JSON field
-`fallbackCostUsd` gives the portion calculated at fallback rates.
+### `caut session`
+
+Inspect costs and token usage from local Claude Code and Codex transcripts, or
+aggregate them by project. Without other options, `caut session` includes usage
+recorded in the preceding 24 hours. `--by-project` (also spelled `--project`)
+defaults to the preceding 30 days and ranks working directories by their combined
+estimated Claude and Codex costs. Both defaults are rolling time windows ending
+at the start of the report.
+
+```bash
+caut session --today
+caut session --provider codex --list --limit 10 --json
+caut session --id session-id-or-unique-prefix
+caut session --by-project --json
+caut session --by-project --since 2026-10-01 --until 2026-10-31 --format md
+caut session --since 2026-10-01T09:00:00Z --until 2026-10-01T17:00:00Z --json
+```
+
+Date filters apply to individual usage records after replayed responses and
+resumed transcript fragments are merged and deduplicated. A session resumed
+today contributes only its included responses; its older work does not inflate
+today's cost. Token counts, models, costs, and session durations reflect the
+included records. File modification times do not determine whether usage belongs
+in a report.
+
+`--today` starts at local midnight. `--since` and `--until` accept either a local
+`YYYY-MM-DD` date or an RFC 3339 timestamp with an explicit offset. The start is
+inclusive and a timestamp end is exclusive. A date-only `--until` includes that
+entire local day by ending at the following midnight. With only `--since`, the
+end is the report's start time; with only `--until`, there is no lower bound.
+Invalid or reversed ranges are rejected, and `--today` cannot be combined with
+`--since` or `--until`. JSON reports expose the resolved `period.startInclusive`
+and `period.endExclusive` bounds.
+
+Without date filters, `--id` searches all local history and reports the complete
+matching session; an exact ID takes precedence over a unique partial match.
+Missing or ambiguous matches are errors. `--list` likewise searches all history,
+showing the newest 10 complete sessions by default (`--limit` changes the count).
+Explicit date filters also work with ID and list queries. Records without a
+usable timestamp are excluded from bounded reports with a warning; unrestricted
+`--id` and `--list` retain them.
+
+Project reports combine matching working directories across providers and keep
+sessions with unknown project paths in a separate group. Reports flag project
+totals that include unknown-model pricing; `fallbackCostUsd` in JSON totals and
+project summaries identifies the portion calculated at fallback rates.
 
 ### API providers: z.ai and Copilot
 

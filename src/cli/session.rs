@@ -11,9 +11,102 @@ use crate::core::session_logs::{
     merge_session_usages,
 };
 use crate::error::{CautError, Result};
-use chrono::{DateTime, Duration, Local, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Event-time bounds for the report. An absent bound means unrestricted history.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPeriod {
+    pub start_inclusive: Option<DateTime<Utc>>,
+    pub end_exclusive: Option<DateTime<Utc>>,
+}
+
+impl SessionPeriod {
+    fn from_args(args: &SessionArgs, now: DateTime<Utc>) -> Result<Self> {
+        if args.today && (args.since.is_some() || args.until.is_some()) {
+            return Err(CautError::Config(
+                "--today cannot be combined with --since or --until".to_string(),
+            ));
+        }
+        let period = if args.today {
+            Self {
+                start_inclusive: Some(local_midnight(now.with_timezone(&Local).date_naive())?),
+                end_exclusive: Some(now),
+            }
+        } else if args.since.is_some() || args.until.is_some() {
+            Self {
+                start_inclusive: args
+                    .since
+                    .as_deref()
+                    .map(|value| parse_boundary(value, false))
+                    .transpose()?,
+                end_exclusive: Some(
+                    args.until
+                        .as_deref()
+                        .map(|value| parse_boundary(value, true))
+                        .transpose()?
+                        .unwrap_or(now),
+                ),
+            }
+        } else if args.id.is_some() || args.list {
+            Self::default()
+        } else {
+            Self {
+                start_inclusive: Some(
+                    now - if args.by_project {
+                        Duration::days(30)
+                    } else {
+                        Duration::hours(24)
+                    },
+                ),
+                end_exclusive: Some(now),
+            }
+        };
+        if let (Some(start), Some(end)) = (period.start_inclusive, period.end_exclusive)
+            && start >= end
+        {
+            return Err(CautError::Config(
+                "Start date (--since) must be before end date (--until)".to_string(),
+            ));
+        }
+        Ok(period)
+    }
+
+    const fn is_bounded(&self) -> bool {
+        self.start_inclusive.is_some() || self.end_exclusive.is_some()
+    }
+}
+
+fn local_midnight(date: NaiveDate) -> Result<DateTime<Utc>> {
+    date.and_hms_opt(0, 0, 0)
+        .and_then(|midnight| Local.from_local_datetime(&midnight).single())
+        .map(|time| time.with_timezone(&Utc))
+        .ok_or_else(|| {
+            CautError::Config(format!(
+                "Local midnight on {date} is ambiguous or unavailable; use an RFC 3339 timestamp with an explicit offset"
+            ))
+        })
+}
+
+fn parse_boundary(value: &str, end: bool) -> Result<DateTime<Utc>> {
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
+        return Ok(timestamp.with_timezone(&Utc));
+    }
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| {
+        CautError::Config(format!(
+            "Invalid session date '{value}'; use YYYY-MM-DD or an RFC 3339 timestamp"
+        ))
+    })?;
+    let date = if end {
+        date.succ_opt()
+            .ok_or_else(|| CautError::Config("Session end date is out of range".to_string()))?
+    } else {
+        date
+    };
+    local_midnight(date)
+}
 
 /// Single session summary for output.
 #[derive(Debug, Clone, Serialize)]
@@ -78,22 +171,14 @@ pub struct SessionOutput {
     pub schema_version: &'static str,
     pub generated_at: DateTime<Utc>,
     pub command: &'static str,
+    pub period: SessionPeriod,
     pub sessions: Vec<SessionSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub projects: Option<Vec<ProjectSummary>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub totals: Option<SessionTotals>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
-}
-
-/// Estimated cost of all matching sessions attributed to a working directory.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectSummary {
-    pub project_path: Option<String>,
-    #[serde(flatten)]
-    pub totals: SessionTotals,
 }
 
 /// Aggregate totals for multiple sessions.
@@ -113,6 +198,16 @@ pub struct SessionTotals {
     pub cost_per_hour_usd: Option<f64>,
 }
 
+/// Combined cost for one project across providers and logical sessions.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub project_path: Option<String>,
+    pub providers: Vec<String>,
+    #[serde(flatten)]
+    pub totals: SessionTotals,
+}
+
 /// Build session output data without rendering.
 ///
 /// This is the shared data-building logic used by both `execute` (the CLI
@@ -122,79 +217,92 @@ pub struct SessionTotals {
 /// Returns an error if session log discovery fails or log parsing fails
 /// for all sessions.
 pub fn build_session_output(args: &SessionArgs) -> Result<SessionOutput> {
-    collect_sessions(args, &SessionLogFinder::new()?, Utc::now())
+    let finder = SessionLogFinder::new()?;
+    build_session_output_with(args, &finder, Utc::now())
 }
 
-fn collect_sessions(
+fn build_session_output_with(
     args: &SessionArgs,
     finder: &SessionLogFinder,
     now: DateTime<Utc>,
 ) -> Result<SessionOutput> {
-    let today = now.with_timezone(&Local).date_naive();
-    let since_date = args.since.or_else(|| {
-        if args.today {
-            Some(today)
-        } else if args.by_project && args.id.is_none() {
-            Some(today - Duration::days(29))
-        } else {
-            None
-        }
-    });
-    let recent_since =
-        (since_date.is_none() && args.id.is_none()).then(|| now - Duration::hours(24));
+    let period = SessionPeriod::from_args(args, now)?;
+    if (args.id.is_some() && (args.list || args.by_project)) || (args.list && args.by_project) {
+        return Err(CautError::Config(
+            "Choose only one of --id, --list, or --by-project".to_string(),
+        ));
+    }
+    if args.id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+        return Err(CautError::Config("Session ID cannot be empty".to_string()));
+    }
+    if args.list && args.limit == 0 {
+        return Err(CautError::Config(
+            "--limit must be greater than zero".to_string(),
+        ));
+    }
 
     // Determine which providers to query
     let providers = match &args.provider {
-        Some(name) => match Provider::from_cli_name(name)? {
-            provider @ (Provider::Claude | Provider::Codex) => vec![provider],
-            _ => {
-                return Err(CautError::Config(format!(
-                    "No local session logs for {name}"
-                )));
-            }
-        },
+        Some(name) => vec![Provider::from_cli_name(name)?],
         None => vec![Provider::Claude, Provider::Codex],
     };
+    if let Some(provider) = providers
+        .iter()
+        .find(|provider| !matches!(provider, Provider::Claude | Provider::Codex))
+    {
+        return Err(CautError::Config(format!(
+            "Session logs not supported for provider: {}",
+            provider.cli_name()
+        )));
+    }
 
-    let mut sessions = Vec::new();
+    let mut usages = Vec::new();
     let mut errors = Vec::new();
     let calculator = SessionCostCalculator::new();
 
-    // Collect sessions from each provider
     for provider in providers {
-        let logs = finder.find_sessions(provider, recent_since, None);
+        usages.extend(collect_provider_sessions(provider, finder, &mut errors));
+    }
 
-        let mut usages = Vec::new();
-        for log in logs {
-            match parse_log(&log) {
-                Ok(log_sessions) => usages.extend(log_sessions),
-                Err(e) => errors.push(format!("{}: {}", log.path.display(), e)),
+    select_session_id(&mut usages, args.id.as_deref())?;
+
+    let mut sessions = Vec::new();
+    let mut undated_by_provider = BTreeMap::new();
+    for (provider, mut usage) in usages {
+        if period.is_bounded() {
+            let undated =
+                usage.retain_response_period(period.start_inclusive, period.end_exclusive);
+            if undated > 0 {
+                *undated_by_provider
+                    .entry(provider.cli_name().to_string())
+                    .or_insert(0_usize) += undated;
             }
-        }
-        for usage in merge_session_usages(usages) {
-            if let Some(ref id) = args.id
-                && !usage.session_id.contains(id)
-            {
+            if usage.responses.is_empty() {
                 continue;
             }
-            // Restoring an archive changes file mtime without changing recorded activity.
-            if let Some(end) = usage.ended_at {
-                if end > now
-                    || recent_since.is_some_and(|start| end < start)
-                    || since_date
-                        .is_some_and(|start| end.with_timezone(&Local).date_naive() < start)
-                {
-                    continue;
-                }
-            } else if since_date.is_some() || recent_since.is_some() {
-                continue;
-            }
-            sessions.push(SessionSummary::from_usage(&usage, provider, &calculator));
         }
+        sessions.push(SessionSummary::from_usage(&usage, provider, &calculator));
+    }
+    for (provider, undated) in undated_by_provider {
+        errors.push(format!(
+            "{provider}: omitted {undated} response(s) without timestamps from the selected period; use --list or --id without dates to inspect complete sessions"
+        ));
+    }
+    if let Some(id) = args.id.as_deref()
+        && sessions.is_empty()
+    {
+        return Err(CautError::Config(format!(
+            "No session matches ID '{id}' in the selected period"
+        )));
     }
 
     // Sort by end time (most recent first)
-    sessions.sort_by_key(|b| std::cmp::Reverse(b.ended_at));
+    sessions.sort_by(|a, b| {
+        b.ended_at
+            .cmp(&a.ended_at)
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
 
     // Apply limit for list mode
     if args.list && sessions.len() > args.limit {
@@ -202,20 +310,27 @@ fn collect_sessions(
     }
 
     // Calculate totals if showing multiple sessions
-    let totals = if sessions.len() > 1 || args.list || args.today || args.by_project {
+    let totals = if sessions.len() > 1
+        || args.list
+        || args.today
+        || args.by_project
+        || period.is_bounded()
+    {
         Some(calculate_totals(&sessions))
     } else {
         None
     };
-
-    let projects = args
-        .by_project
-        .then(|| group_projects(std::mem::take(&mut sessions)));
+    let projects = if args.by_project {
+        aggregate_projects(&sessions)
+    } else {
+        Vec::new()
+    };
 
     Ok(SessionOutput {
         schema_version: "caut.v1",
         generated_at: now,
         command: "session",
+        period,
         sessions,
         projects,
         totals,
@@ -223,23 +338,80 @@ fn collect_sessions(
     })
 }
 
-fn group_projects(sessions: Vec<SessionSummary>) -> Vec<ProjectSummary> {
-    let mut groups = BTreeMap::<Option<String>, Vec<SessionSummary>>::new();
+fn collect_provider_sessions(
+    provider: Provider,
+    finder: &SessionLogFinder,
+    errors: &mut Vec<String>,
+) -> Vec<(Provider, SessionUsage)> {
+    // A file's mtime says when it was copied or resumed, not when its tokens
+    // were consumed. Read all fragments before deduplication and filtering.
+    let logs = finder.find_sessions(provider, None, None);
+    let mut usages = Vec::new();
+    for log in logs {
+        match parse_log(&log) {
+            Ok(log_sessions) => usages.extend(log_sessions),
+            Err(error) => errors.push(format!("{}: {error}", log.path.display())),
+        }
+    }
+    merge_session_usages(usages)
+        .into_iter()
+        .map(|usage| (provider, usage))
+        .collect()
+}
+
+fn select_session_id(sessions: &mut Vec<(Provider, SessionUsage)>, id: Option<&str>) -> Result<()> {
+    let Some(id) = id else {
+        return Ok(());
+    };
+    // Resolve against complete histories so date filters cannot substitute
+    // another session or hide an ambiguous partial ID.
+    let has_exact_match = sessions.iter().any(|(_, session)| session.session_id == id);
+    sessions.retain(|(_, session)| {
+        if has_exact_match {
+            session.session_id == id
+        } else {
+            session.session_id.contains(id)
+        }
+    });
+    match sessions.len() {
+        0 => Err(CautError::Config(format!(
+            "No session matches ID '{id}' in the selected period"
+        ))),
+        1 => Ok(()),
+        _ => Err(CautError::Config(format!(
+            "Session ID '{id}' matches multiple sessions; use the full ID and --provider"
+        ))),
+    }
+}
+
+fn aggregate_projects(sessions: &[SessionSummary]) -> Vec<ProjectSummary> {
+    let mut grouped = BTreeMap::<Option<String>, Vec<SessionSummary>>::new();
     for session in sessions {
-        groups
+        grouped
             .entry(session.project_path.clone())
             .or_default()
-            .push(session);
+            .push(session.clone());
     }
-    let mut projects: Vec<_> = groups
+    let mut projects: Vec<_> = grouped
         .into_iter()
-        .map(|(project_path, members)| ProjectSummary {
-            project_path,
-            totals: calculate_totals(&members),
+        .map(|(project_path, sessions)| {
+            let providers: BTreeSet<_> = sessions
+                .iter()
+                .map(|session| session.provider.clone())
+                .collect();
+            ProjectSummary {
+                project_path,
+                providers: providers.into_iter().collect(),
+                totals: calculate_totals(&sessions),
+            }
         })
         .collect();
-    // Equal-cost groups retain deterministic path order.
-    projects.sort_by(|a, b| b.totals.total_cost_usd.total_cmp(&a.totals.total_cost_usd));
+    projects.sort_by(|a, b| {
+        b.totals
+            .total_cost_usd
+            .total_cmp(&a.totals.total_cost_usd)
+            .then_with(|| a.project_path.cmp(&b.project_path))
+    });
     projects
 }
 
@@ -292,9 +464,22 @@ fn parse_log(log: &SessionLogPath) -> Result<Vec<SessionUsage>> {
 /// Calculate aggregate totals.
 fn calculate_totals(sessions: &[SessionSummary]) -> SessionTotals {
     let total_cost_usd: f64 = sessions.iter().map(|s| s.total_cost_usd).sum();
-    let total_input_tokens: i64 = sessions.iter().map(|s| s.input_tokens).sum();
-    let total_output_tokens: i64 = sessions.iter().map(|s| s.output_tokens).sum();
-    let total_duration_minutes: i64 = sessions.iter().filter_map(|s| s.duration_minutes).sum();
+    let total_input_tokens = sessions
+        .iter()
+        .fold(0_i64, |total, s| total.saturating_add(s.input_tokens));
+    let total_output_tokens = sessions
+        .iter()
+        .fold(0_i64, |total, s| total.saturating_add(s.output_tokens));
+    let total_cache_read_tokens = sessions
+        .iter()
+        .fold(0_i64, |total, s| total.saturating_add(s.cache_read_tokens));
+    let total_cache_creation_tokens = sessions.iter().fold(0_i64, |total, s| {
+        total.saturating_add(s.cache_creation_tokens)
+    });
+    let total_duration_minutes = sessions
+        .iter()
+        .filter_map(|s| s.duration_minutes)
+        .fold(0_i64, i64::saturating_add);
 
     let cost_per_hour_usd = if total_duration_minutes > 0 {
         #[allow(clippy::cast_precision_loss)] // duration in minutes fits in f64
@@ -310,8 +495,8 @@ fn calculate_totals(sessions: &[SessionSummary]) -> SessionTotals {
         fallback_cost_usd: sessions.iter().map(|s| s.fallback_cost_usd).sum(),
         total_input_tokens,
         total_output_tokens,
-        total_cache_read_tokens: sessions.iter().map(|s| s.cache_read_tokens).sum(),
-        total_cache_creation_tokens: sessions.iter().map(|s| s.cache_creation_tokens).sum(),
+        total_cache_read_tokens,
+        total_cache_creation_tokens,
         total_duration_minutes,
         cost_per_hour_usd,
     }
@@ -322,14 +507,11 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
     use std::fmt::Write;
     let mut buf = String::new();
 
-    if let Some(projects) = &output.projects {
-        return render_projects(projects, output, false);
-    }
-
     if output.sessions.is_empty() {
         writeln!(buf, "No sessions found in the specified time range.").ok();
         writeln!(buf, "\nTip: Use --today to show all sessions from today,").ok();
         writeln!(buf, "     or --list to show recent sessions.").ok();
+        render_warnings(&mut buf, &output.errors);
         return buf;
     }
 
@@ -346,9 +528,43 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
         writeln!(buf, "\x1b[1;36m=== {title} ===\x1b[0m\n").ok();
     }
 
-    // Individual sessions
-    for session in &output.sessions {
-        render_session(&mut buf, session, no_color);
+    render_period(&mut buf, &output.period);
+
+    if output.projects.is_empty() {
+        for session in &output.sessions {
+            render_session(&mut buf, session, no_color);
+            writeln!(buf).ok();
+        }
+    } else {
+        writeln!(buf, "Cost by Project\n").ok();
+        for project in &output.projects {
+            let qualifier = if project.totals.fallback_cost_usd > 0.0 {
+                " (includes fallback pricing)"
+            } else {
+                ""
+            };
+            writeln!(
+                buf,
+                "{}",
+                project.project_path.as_deref().unwrap_or("Unknown project")
+            )
+            .ok();
+            writeln!(
+                buf,
+                "  {} sessions | ${:.2}{qualifier} | {}",
+                project.totals.session_count,
+                project.totals.total_cost_usd,
+                project.providers.join(", ")
+            )
+            .ok();
+            writeln!(
+                buf,
+                "  Recorded duration: {}h {}m",
+                project.totals.total_duration_minutes / 60,
+                project.totals.total_duration_minutes % 60
+            )
+            .ok();
+        }
         writeln!(buf).ok();
     }
 
@@ -358,76 +574,36 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
     }
 
     // Errors
-    if !output.errors.is_empty() {
-        writeln!(buf, "\nWarnings:").ok();
-        for err in &output.errors {
-            writeln!(buf, "  - {err}").ok();
-        }
-    }
+    render_warnings(&mut buf, &output.errors);
 
     buf
 }
 
-fn render_projects(projects: &[ProjectSummary], output: &SessionOutput, markdown: bool) -> String {
+fn render_period(buf: &mut String, period: &SessionPeriod) {
     use std::fmt::Write;
-    let mut buf = String::new();
-    if markdown {
-        writeln!(buf, "# Session costs by project\n").ok();
-        writeln!(
-            buf,
-            "| Project | Sessions | Duration (min) | Estimated cost |"
-        )
-        .ok();
-        writeln!(buf, "| --- | ---: | ---: | ---: |").ok();
+    if period.is_bounded() {
+        let start = period.start_inclusive.map_or_else(
+            || "earliest recorded usage".to_string(),
+            |date| date.to_rfc3339(),
+        );
+        let end = period.end_exclusive.map_or_else(
+            || "latest recorded usage".to_string(),
+            |date| date.to_rfc3339(),
+        );
+        writeln!(buf, "Usage period: {start} to {end} (end exclusive).\nCosts and durations describe the included responses.\n").ok();
     } else {
-        writeln!(buf, "Session costs by project").ok();
+        writeln!(buf, "Complete sessions across all recorded history.\n").ok();
     }
-    for project in projects {
-        let path = project
-            .project_path
-            .as_deref()
-            .unwrap_or("(unknown project)");
-        let totals = &project.totals;
-        let qualifier = if totals.fallback_cost_usd > 0.0 {
-            " (includes fallback pricing)"
-        } else {
-            ""
-        };
-        let path = path.replace(['\n', '\r'], " ");
-        if markdown {
-            writeln!(
-                buf,
-                "| {} | {} | {} | ${:.2}{qualifier} |",
-                path.replace('|', "\\|"),
-                totals.session_count,
-                totals.total_duration_minutes,
-                totals.total_cost_usd
-            )
-            .ok();
-        } else {
-            writeln!(
-                buf,
-                "${:.2}{qualifier}  {} sessions  {} min  {}",
-                totals.total_cost_usd, totals.session_count, totals.total_duration_minutes, path
-            )
-            .ok();
+}
+
+fn render_warnings(buf: &mut String, errors: &[String]) {
+    use std::fmt::Write;
+    if !errors.is_empty() {
+        writeln!(buf, "\nWarnings:").ok();
+        for error in errors {
+            writeln!(buf, "  - {error}").ok();
         }
     }
-    if projects.is_empty() {
-        writeln!(buf, "\nNo sessions found in the specified time range.").ok();
-    }
-    if let Some(totals) = &output.totals {
-        writeln!(
-            buf,
-            "\nTotal: ${:.2} across {} sessions",
-            totals.total_cost_usd, totals.session_count
-        )
-        .ok();
-    }
-    for warning in &output.errors {
-        writeln!(buf, "\nWarning: {warning}").ok();
-    }
-    buf
 }
 
 fn render_session(buf: &mut String, session: &SessionSummary, no_color: bool) {
@@ -470,8 +646,8 @@ fn render_session(buf: &mut String, session: &SessionSummary, no_color: bool) {
         write!(
             buf,
             "  Time: {} - {}",
-            local_start.format("%H:%M"),
-            local_end.format("%H:%M")
+            local_start.format("%Y-%m-%d %H:%M"),
+            local_end.format("%Y-%m-%d %H:%M")
         )
         .ok();
 
@@ -508,7 +684,11 @@ fn render_session(buf: &mut String, session: &SessionSummary, no_color: bool) {
     }
 
     // Tokens
-    let total_tokens = session.input_tokens + session.output_tokens;
+    let total_tokens = session
+        .input_tokens
+        .saturating_add(session.output_tokens)
+        .saturating_add(session.cache_read_tokens)
+        .saturating_add(session.cache_creation_tokens);
     #[allow(clippy::cast_precision_loss)] // token counts fit in f64
     let total_tokens_k = total_tokens as f64 / 1000.0;
     writeln!(
@@ -557,7 +737,11 @@ fn render_totals(buf: &mut String, totals: &SessionTotals, no_color: bool) {
     writeln!(buf, "  Sessions: {}", totals.session_count).ok();
     writeln!(buf, "  Total Cost: ${:.2}", totals.total_cost_usd).ok();
 
-    let total_tokens = totals.total_input_tokens + totals.total_output_tokens;
+    let total_tokens = totals
+        .total_input_tokens
+        .saturating_add(totals.total_output_tokens)
+        .saturating_add(totals.total_cache_read_tokens)
+        .saturating_add(totals.total_cache_creation_tokens);
     #[allow(clippy::cast_precision_loss)] // token counts fit in f64
     let total_tokens_k = total_tokens as f64 / 1000.0;
     writeln!(buf, "  Total Tokens: {total_tokens_k:.0}K").ok();
@@ -576,9 +760,6 @@ fn render_totals(buf: &mut String, totals: &SessionTotals, no_color: bool) {
 /// Render Markdown output.
 fn render_markdown(output: &SessionOutput) -> String {
     use std::fmt::Write;
-    if let Some(projects) = &output.projects {
-        return render_projects(projects, output, true);
-    }
     let mut buf = String::new();
 
     writeln!(buf, "# Session Summary\n").ok();
@@ -591,18 +772,22 @@ fn render_markdown(output: &SessionOutput) -> String {
 
     if output.sessions.is_empty() {
         writeln!(buf, "No sessions found.\n").ok();
+        render_warnings(&mut buf, &output.errors);
         return buf;
     }
+
+    render_period(&mut buf, &output.period);
+    render_markdown_projects(&mut buf, &output.projects);
 
     // Sessions table
     writeln!(
         buf,
-        "| Provider | Session | Duration | Cost | Tokens | Model |"
+        "| Provider | Session | Started (UTC) | Duration | Cost | Tokens | Model |"
     )
     .ok();
     writeln!(
         buf,
-        "|----------|---------|----------|------|--------|-------|"
+        "|----------|---------|---------------|----------|------|--------|-------|"
     )
     .ok();
 
@@ -610,17 +795,31 @@ fn render_markdown(output: &SessionOutput) -> String {
         let duration = session
             .duration_minutes
             .map_or_else(|| "-".to_string(), |m| format!("{m}m"));
-        let tokens = format!("{}K", (session.input_tokens + session.output_tokens) / 1000);
+        let tokens = format!(
+            "{}K",
+            session
+                .input_tokens
+                .saturating_add(session.output_tokens)
+                .saturating_add(session.cache_read_tokens)
+                .saturating_add(session.cache_creation_tokens)
+                / 1000
+        );
+        let short_id: String = session.session_id.chars().take(12).collect();
+        let started = session.started_at.map_or_else(
+            || "-".to_string(),
+            |date| date.format("%Y-%m-%d %H:%M").to_string(),
+        );
 
         writeln!(
             buf,
-            "| {} | {} | {} | ${:.2} | {} | {} |",
+            "| {} | {} | {} | {} | ${:.2} | {} | {} |",
             session.provider,
-            session.session_id.chars().take(12).collect::<String>(),
+            markdown_cell(&short_id),
+            started,
             duration,
             session.total_cost_usd,
             tokens,
-            session.primary_model
+            markdown_cell(&session.primary_model)
         )
         .ok();
     }
@@ -631,8 +830,12 @@ fn render_markdown(output: &SessionOutput) -> String {
         writeln!(buf, "- **Sessions**: {}", totals.session_count).ok();
         writeln!(buf, "- **Total Cost**: ${:.2}", totals.total_cost_usd).ok();
         #[allow(clippy::cast_precision_loss)] // token counts fit in f64
-        let total_tokens_k =
-            (totals.total_input_tokens + totals.total_output_tokens) as f64 / 1000.0;
+        let total_tokens_k = totals
+            .total_input_tokens
+            .saturating_add(totals.total_output_tokens)
+            .saturating_add(totals.total_cache_read_tokens)
+            .saturating_add(totals.total_cache_creation_tokens) as f64
+            / 1000.0;
         writeln!(buf, "- **Total Tokens**: {total_tokens_k:.0}K").ok();
         if totals.total_duration_minutes > 0 {
             writeln!(
@@ -647,13 +850,530 @@ fn render_markdown(output: &SessionOutput) -> String {
         }
     }
 
+    render_warnings(&mut buf, &output.errors);
+
     buf
+}
+
+fn markdown_cell(value: &str) -> String {
+    value.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
+fn render_markdown_projects(buf: &mut String, projects: &[ProjectSummary]) {
+    use std::fmt::Write;
+    if projects.is_empty() {
+        return;
+    }
+    writeln!(buf, "## Cost by Project\n").ok();
+    writeln!(
+        buf,
+        "| Project | Providers | Sessions | Cost | Input | Output | Cache read | Cache write |"
+    )
+    .ok();
+    writeln!(
+        buf,
+        "|---------|-----------|----------|------|-------|--------|------------|-------------|"
+    )
+    .ok();
+    for project in projects {
+        let qualifier = if project.totals.fallback_cost_usd > 0.0 {
+            " (includes fallback pricing)"
+        } else {
+            ""
+        };
+        writeln!(
+            buf,
+            "| {} | {} | {} | ${:.2}{qualifier} | {} | {} | {} | {} |",
+            markdown_cell(project.project_path.as_deref().unwrap_or("Unknown project")),
+            project.providers.join(", "),
+            project.totals.session_count,
+            project.totals.total_cost_usd,
+            project.totals.total_input_tokens,
+            project.totals.total_output_tokens,
+            project.totals.total_cache_read_tokens,
+            project.totals.total_cache_creation_tokens
+        )
+        .ok();
+    }
+    writeln!(buf).ok();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::collections::HashSet;
+    use std::fs;
+    use std::path::Path;
+
+    fn timestamp(value: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn claude_record(session: &str, id: &str, time: Option<&str>, input: i64) -> String {
+        json!({
+            "type": "assistant", "sessionId": session, "requestId": id,
+            "timestamp": time, "cwd": "/work/project",
+            "message": { "id": id, "model": "claude-sonnet-4-6", "usage": {
+                "input_tokens": input, "output_tokens": 100, "cache_read_input_tokens": 100
+            }}
+        })
+        .to_string()
+    }
+
+    fn write_claude_log(root: &Path, name: &str, records: &[String]) {
+        let project = root.join("projects/project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join(name), records.join("\n")).unwrap();
+    }
+
+    fn fixture_finder(root: &Path) -> SessionLogFinder {
+        SessionLogFinder::with_paths(root.to_path_buf(), root.to_path_buf())
+    }
+
+    #[test]
+    fn exact_session_identity_is_resolved_before_period_filtering() {
+        let temp = tempfile::tempdir().unwrap();
+        write_claude_log(
+            temp.path(),
+            "exact.jsonl",
+            &[claude_record(
+                "abc",
+                "exact-old-response",
+                Some("2026-11-19T12:00:00Z"),
+                1000,
+            )],
+        );
+        write_claude_log(
+            temp.path(),
+            "partial.jsonl",
+            &[claude_record(
+                "abc-extended",
+                "partial-recent-response",
+                Some("2026-11-20T06:00:00Z"),
+                2000,
+            )],
+        );
+        let args = SessionArgs {
+            provider: Some("claude".to_string()),
+            id: Some("abc".to_string()),
+            since: Some("2026-11-20T00:00:00Z".to_string()),
+            ..SessionArgs::default()
+        };
+
+        let error = build_session_output_with(
+            &args,
+            &fixture_finder(temp.path()),
+            timestamp("2026-11-20T12:00:00Z"),
+        )
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("No session matches ID 'abc' in the selected period")
+        );
+    }
+
+    #[test]
+    fn partial_session_identity_remains_ambiguous_across_date_filters() {
+        let temp = tempfile::tempdir().unwrap();
+        write_claude_log(
+            temp.path(),
+            "old.jsonl",
+            &[claude_record(
+                "shared-old",
+                "old-response",
+                Some("2026-11-19T12:00:00Z"),
+                1000,
+            )],
+        );
+        write_claude_log(
+            temp.path(),
+            "recent.jsonl",
+            &[claude_record(
+                "shared-recent",
+                "recent-response",
+                Some("2026-11-20T06:00:00Z"),
+                2000,
+            )],
+        );
+        let args = SessionArgs {
+            provider: Some("claude".to_string()),
+            id: Some("shared".to_string()),
+            since: Some("2026-11-20T00:00:00Z".to_string()),
+            ..SessionArgs::default()
+        };
+
+        let error = build_session_output_with(
+            &args,
+            &fixture_finder(temp.path()),
+            timestamp("2026-11-20T12:00:00Z"),
+        )
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Session ID 'shared' matches multiple sessions")
+        );
+    }
+
+    #[test]
+    fn response_time_filter_deduplicates_before_applying_boundaries() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let records = vec![
+            claude_record("resumed", "old", Some("2026-11-20T09:59:00Z"), 1_000),
+            claude_record("resumed", "start", Some("2026-11-20T10:00:00Z"), 2_000),
+            claude_record("resumed", "middle", Some("2026-11-20T10:30:00Z"), 3_000),
+            claude_record("resumed", "end", Some("2026-11-20T11:00:00Z"), 4_000),
+            claude_record("resumed", "undated", None, 5_000),
+        ];
+        write_claude_log(temp.path(), "active.jsonl", &records);
+        let mut replay = records;
+        replay[0] = claude_record("resumed", "old", Some("2026-11-20T10:15:00Z"), 1_000);
+        write_claude_log(temp.path(), "replay.jsonl", &replay);
+        let args = SessionArgs {
+            provider: Some("claude".to_string()),
+            since: Some("2026-11-20T10:00:00Z".to_string()),
+            until: Some("2026-11-20T11:00:00Z".to_string()),
+            by_project: true,
+            ..SessionArgs::default()
+        };
+        let output = build_session_output_with(
+            &args,
+            &fixture_finder(temp.path()),
+            timestamp("2026-11-20T12:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(output.sessions.len(), 1);
+        let session = &output.sessions[0];
+        assert_eq!(session.input_tokens, 5_000);
+        assert_eq!(session.output_tokens, 200);
+        assert_eq!(session.cache_read_tokens, 200);
+        assert_eq!(session.duration_minutes, Some(30));
+        assert_eq!(session.started_at, Some(timestamp("2026-11-20T10:00:00Z")));
+        assert_eq!(session.ended_at, Some(timestamp("2026-11-20T10:30:00Z")));
+        assert!((session.total_cost_usd - 0.018_06).abs() < 1e-12);
+        assert_eq!(output.projects.len(), 1);
+        assert_eq!(output.projects[0].totals.total_cache_read_tokens, 200);
+        assert_eq!(output.errors.len(), 1);
+        assert!(output.errors[0].contains("omitted 1 response"));
+    }
+
+    #[test]
+    fn historical_id_and_list_ignore_file_mtime_but_default_filters_event_time() {
+        let temp = tempfile::TempDir::new().unwrap();
+        write_claude_log(
+            temp.path(),
+            "old.jsonl",
+            &[
+                claude_record("ancient-session", "a", Some("2020-01-01T10:00:00Z"), 100),
+                claude_record("ancient-session", "b", Some("2020-01-01T11:00:00Z"), 200),
+            ],
+        );
+        let path = temp.path().join("projects/project/old.jsonl");
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let finder = fixture_finder(temp.path());
+        let now = timestamp("2026-11-20T12:00:00Z");
+        let mut args = SessionArgs {
+            provider: Some("claude".to_string()),
+            ..SessionArgs::default()
+        };
+        let output = build_session_output_with(&args, &finder, now).unwrap();
+        assert!(output.sessions.is_empty());
+        args.id = Some("ancient".to_string());
+        let output = build_session_output_with(&args, &finder, now).unwrap();
+        assert_eq!(output.sessions[0].input_tokens, 300);
+        assert_eq!(output.sessions[0].duration_minutes, Some(60));
+        assert!(!output.period.is_bounded());
+        args.id = None;
+        args.list = true;
+        args.limit = 10;
+        assert_eq!(
+            build_session_output_with(&args, &finder, now)
+                .unwrap()
+                .sessions
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn codex_period_preserves_prior_counter_baselines_without_billing_them_again() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let fixture = include_str!("../../tests/fixtures/cost/codex/token_usage.jsonl");
+        for directory in ["sessions", "archived_sessions"] {
+            let path = temp.path().join(directory);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("rollout.jsonl"), fixture).unwrap();
+        }
+        let args = SessionArgs {
+            provider: Some("codex".to_string()),
+            since: Some("2026-11-20T00:00:00Z".to_string()),
+            until: Some("2026-11-21T00:00:00Z".to_string()),
+            ..SessionArgs::default()
+        };
+        let output = build_session_output_with(
+            &args,
+            &fixture_finder(temp.path()),
+            timestamp("2026-11-25T12:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(output.sessions.len(), 2);
+        let totals = output.totals.unwrap();
+        assert_eq!(totals.total_input_tokens, 1_300);
+        assert_eq!(totals.total_output_tokens, 350);
+        assert_eq!(totals.total_cache_read_tokens, 500);
+        assert!((totals.total_cost_usd - 0.002_675).abs() < 1e-12);
+        let resumed = output
+            .sessions
+            .iter()
+            .find(|session| session.session_id == "session-a")
+            .unwrap();
+        assert_eq!(resumed.input_tokens, 600);
+        assert_eq!(resumed.models_used, vec!["gpt-4o-mini"]);
+        assert_eq!(resumed.started_at, Some(timestamp("2026-11-20T10:01:00Z")));
+    }
+
+    #[test]
+    fn today_uses_local_midnight_and_excludes_old_touched_transcripts() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let start = local_midnight(date).unwrap();
+        let before = (start - Duration::seconds(1)).to_rfc3339();
+        let at_start = start.to_rfc3339();
+        let later = (start + Duration::hours(1)).to_rfc3339();
+        write_claude_log(
+            temp.path(),
+            "resumed.jsonl",
+            &[
+                claude_record("resumed", "before", Some(&before), 1_000),
+                claude_record("resumed", "at-start", Some(&at_start), 2_000),
+                claude_record("resumed", "later", Some(&later), 3_000),
+            ],
+        );
+        write_claude_log(
+            temp.path(),
+            "copied-old.jsonl",
+            &[claude_record(
+                "old-only",
+                "old",
+                Some("2020-01-01T10:00:00Z"),
+                100_000,
+            )],
+        );
+        let args = SessionArgs {
+            today: true,
+            provider: Some("claude".to_string()),
+            ..SessionArgs::default()
+        };
+        let output = build_session_output_with(
+            &args,
+            &fixture_finder(temp.path()),
+            start + Duration::hours(12),
+        )
+        .unwrap();
+        assert_eq!(output.sessions.len(), 1);
+        assert_eq!(output.sessions[0].input_tokens, 5_000);
+        assert_eq!(output.period.start_inclusive, Some(start));
+        assert!(output.errors.is_empty());
+    }
+
+    #[test]
+    fn dates_validate_and_date_only_until_includes_the_entire_local_day() {
+        let now = timestamp("2026-11-25T12:00:00Z");
+        let mut args = SessionArgs {
+            since: Some("2026-11-20".to_string()),
+            until: Some("2026-11-20".to_string()),
+            ..SessionArgs::default()
+        };
+        let period = SessionPeriod::from_args(&args, now).unwrap();
+        assert_eq!(
+            period.start_inclusive,
+            Some(local_midnight(NaiveDate::from_ymd_opt(2026, 11, 20).unwrap()).unwrap())
+        );
+        assert_eq!(
+            period.end_exclusive,
+            Some(local_midnight(NaiveDate::from_ymd_opt(2026, 11, 21).unwrap()).unwrap())
+        );
+        args.until = Some("2026-11-19".to_string());
+        assert!(SessionPeriod::from_args(&args, now).is_err());
+        args.until = Some("invalid".to_string());
+        assert!(SessionPeriod::from_args(&args, now).is_err());
+        args.until = Some("2026-11-20".to_string());
+        args.today = true;
+        assert!(SessionPeriod::from_args(&args, now).is_err());
+        assert_eq!(
+            parse_boundary("2026-11-20T10:00:00-05:00", false).unwrap(),
+            timestamp("2026-11-20T15:00:00Z")
+        );
+    }
+
+    #[test]
+    fn partial_id_must_be_unique_and_exact_ids_take_precedence() {
+        let temp = tempfile::TempDir::new().unwrap();
+        write_claude_log(
+            temp.path(),
+            "sessions.jsonl",
+            &[
+                claude_record("abc", "first", Some("2020-01-01T10:00:00Z"), 100),
+                claude_record("abcd", "second", Some("2020-01-02T10:00:00Z"), 200),
+            ],
+        );
+        let finder = fixture_finder(temp.path());
+        let now = timestamp("2026-11-20T12:00:00Z");
+        let mut args = SessionArgs {
+            id: Some("ab".to_string()),
+            provider: Some("claude".to_string()),
+            ..SessionArgs::default()
+        };
+        assert!(
+            build_session_output_with(&args, &finder, now)
+                .unwrap_err()
+                .to_string()
+                .contains("multiple sessions")
+        );
+        args.id = Some("abc".to_string());
+        let output = build_session_output_with(&args, &finder, now).unwrap();
+        assert_eq!(output.sessions.len(), 1);
+        assert_eq!(output.sessions[0].session_id, "abc");
+        args.id = Some("missing".to_string());
+        assert!(build_session_output_with(&args, &finder, now).is_err());
+    }
+
+    #[test]
+    fn projects_combine_providers_keep_unknown_projects_and_sort_by_cost() {
+        let mut expensive = SessionSummary::from_usage(
+            &make_test_usage(),
+            Provider::Claude,
+            &SessionCostCalculator::new(),
+        );
+        expensive.total_cost_usd = 3.0;
+        let mut same_project = expensive.clone();
+        same_project.provider = "codex".to_string();
+        same_project.session_id = "second".to_string();
+        same_project.total_cost_usd = 2.0;
+        let mut unknown = expensive.clone();
+        unknown.project_path = None;
+        unknown.total_cost_usd = 1.0;
+        let projects = aggregate_projects(&[unknown, same_project, expensive]);
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].providers, vec!["claude", "codex"]);
+        assert_eq!(projects[0].totals.session_count, 2);
+        assert!((projects[0].totals.total_cost_usd - 5.0).abs() < 1e-12);
+        assert_eq!(projects[0].totals.total_cache_read_tokens, 20_000);
+        assert_eq!(projects[0].totals.total_cache_creation_tokens, 10_000);
+        assert!(projects[1].project_path.is_none());
+    }
+
+    fn project_history_finder(root: &Path, now: DateTime<Utc>) -> SessionLogFinder {
+        let claude = root.join("claude");
+        let codex = root.join("codex");
+        let project_dir = claude.join("projects/repo");
+        fs::create_dir_all(&project_dir).unwrap();
+        let archive = codex.join("archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        for (id, days, tokens) in [("recent", 2, 1_000), ("old", 60, 8_000)] {
+            let entry = json!({
+                "type": "assistant", "sessionId": id, "cwd": "/work/repo",
+                "timestamp": now - Duration::days(days),
+                "message": {"id": id, "model": "claude-sonnet-4-6", "usage": {
+                    "input_tokens": tokens, "cache_read_input_tokens": 20
+                }}
+            });
+            let path = project_dir.join(format!("{id}.jsonl"));
+            fs::write(&path, entry.to_string()).unwrap();
+            if id == "old" {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified((now - Duration::days(days)).into())
+                    .unwrap();
+            }
+        }
+        // A captured report time is an exclusive upper bound. These events
+        // precede it, while their freshly copied files have unrelated mtimes.
+        let recorded = now - Duration::seconds(1);
+        let response = |cwd, model, input, output| {
+            json!({
+                "cwd": cwd, "timestamp": recorded, "model": model,
+                "usage": {"input_tokens": input, "output_tokens": output}
+            })
+        };
+        let known = response(Some("/work/repo"), "gpt-4o", 100, 50);
+        let mixed = response(Some("/work/repo"), "unpriced-test-model", 0, 100_000);
+        fs::write(archive.join("codex.jsonl"), format!("{known}\n{mixed}")).unwrap();
+        fs::write(
+            archive.join("unknown-project.jsonl"),
+            response(None, "gpt-4o", 1, 0).to_string(),
+        )
+        .unwrap();
+        SessionLogFinder::with_paths(claude, codex)
+    }
+
+    #[test]
+    fn project_and_id_queries_use_activity_instead_of_archive_mtime() {
+        let root = tempfile::tempdir().unwrap();
+        let now = local_midnight(NaiveDate::from_ymd_opt(2026, 11, 25).unwrap()).unwrap()
+            + Duration::hours(12);
+        let finder = project_history_finder(root.path(), now);
+        let mut args = SessionArgs {
+            by_project: true,
+            ..SessionArgs::default()
+        };
+        let report = build_session_output_with(&args, &finder, now).unwrap();
+        let projects = &report.projects;
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].project_path.as_deref(), Some("/work/repo"));
+        assert_eq!(projects[0].totals.session_count, 2);
+        assert_eq!(projects[0].totals.total_input_tokens, 1_100);
+        assert_eq!(projects[0].totals.total_cache_read_tokens, 20);
+        // Unknown-model output uses the $15/M fallback rate; known responses
+        // in the same session contribute only to the total, not this portion.
+        assert!((projects[0].totals.fallback_cost_usd - 1.5).abs() < 1e-9);
+        assert!(projects[0].totals.total_cost_usd > projects[0].totals.fallback_cost_usd);
+        assert!((report.totals.as_ref().unwrap().fallback_cost_usd - 1.5).abs() < 1e-9);
+        assert!(render_human(&report, true).contains("includes fallback pricing"));
+        assert!(render_markdown(&report).contains("includes fallback pricing"));
+        assert_eq!(projects[0].providers, vec!["claude", "codex"]);
+        assert_eq!(projects[1].project_path, None);
+        assert_eq!(report.totals.as_ref().unwrap().session_count, 3);
+        assert!(render_markdown(&report).contains("| /work/repo | claude, codex | 2 |"));
+        assert!(render_human(&report, true).contains("/work/repo"));
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["projects"][0]["totalOutputTokens"],
+            100_050
+        );
+
+        args.by_project = false;
+        args.id = Some("old".to_string());
+        let archived = build_session_output_with(&args, &finder, now).unwrap();
+        assert_eq!(archived.sessions.len(), 1);
+        assert_eq!(archived.sessions[0].input_tokens, 8_000);
+        args.since = Some((now - Duration::days(7)).to_rfc3339());
+        assert!(
+            build_session_output_with(&args, &finder, now)
+                .unwrap_err()
+                .to_string()
+                .contains("No session matches")
+        );
+        args.id = None;
+        args.since = None;
+        args.today = true;
+        assert_eq!(
+            build_session_output_with(&args, &finder, now)
+                .unwrap()
+                .sessions
+                .len(),
+            2
+        );
+    }
 
     fn make_test_usage() -> SessionUsage {
         SessionUsage {
@@ -692,10 +1412,9 @@ mod tests {
     #[test]
     fn calculate_totals_aggregates() {
         let usage = make_test_usage();
-        let summary1 =
-            SessionSummary::from_usage(&usage, Provider::Claude, &SessionCostCalculator::new());
-        let summary2 =
-            SessionSummary::from_usage(&usage, Provider::Codex, &SessionCostCalculator::new());
+        let calculator = SessionCostCalculator::new();
+        let summary1 = SessionSummary::from_usage(&usage, Provider::Claude, &calculator);
+        let summary2 = SessionSummary::from_usage(&usage, Provider::Codex, &calculator);
 
         let totals = calculate_totals(&[summary1, summary2]);
 
@@ -706,110 +1425,14 @@ mod tests {
     }
 
     #[test]
-    fn project_and_id_queries_use_activity_instead_of_archive_mtime() {
-        use std::fs;
-
-        let root = tempfile::tempdir().unwrap();
-        let claude = root.path().join("claude");
-        let codex = root.path().join("codex");
-        let project_dir = claude.join("projects/repo");
-        fs::create_dir_all(&project_dir).unwrap();
-        let archive = codex.join("archived_sessions");
-        fs::create_dir_all(&archive).unwrap();
-        let now = Utc::now();
-        for (id, days, tokens) in [("recent", 2, 1_000), ("old", 60, 8_000)] {
-            let entry = serde_json::json!({
-                "type": "assistant", "sessionId": id, "cwd": "/work/repo",
-                "timestamp": now - Duration::days(days),
-                "message": {"id": id, "model": "claude-sonnet-4-6", "usage": {
-                    "input_tokens": tokens, "cache_read_input_tokens": 20
-                }}
-            });
-            let path = project_dir.join(format!("{id}.jsonl"));
-            fs::write(&path, entry.to_string()).unwrap();
-            if id == "old" {
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .unwrap()
-                    .set_modified((now - Duration::days(days)).into())
-                    .unwrap();
-            }
-        }
-        let response = |cwd, model, input, output| {
-            serde_json::json!({
-                "cwd": cwd, "timestamp": now, "model": model,
-                "usage": {"input_tokens": input, "output_tokens": output}
-            })
-        };
-        let known = response(Some("/work/repo"), "gpt-4o", 100, 50);
-        let mixed = response(Some("/work/repo"), "unpriced-test-model", 0, 100_000);
-        fs::write(archive.join("codex.jsonl"), format!("{known}\n{mixed}")).unwrap();
-        fs::write(
-            archive.join("unknown-project.jsonl"),
-            response(None, "gpt-4o", 1, 0).to_string(),
-        )
-        .unwrap();
-        let finder = SessionLogFinder::with_paths(claude, codex);
-        let mut args = SessionArgs {
-            by_project: true,
-            ..SessionArgs::default()
-        };
-        let report = collect_sessions(&args, &finder, now).unwrap();
-        let projects = report.projects.as_ref().unwrap();
-        assert_eq!(projects.len(), 2);
-        assert_eq!(projects[0].project_path.as_deref(), Some("/work/repo"));
-        assert_eq!(projects[0].totals.session_count, 2);
-        assert_eq!(projects[0].totals.total_input_tokens, 1_100);
-        assert_eq!(projects[0].totals.total_cache_read_tokens, 20);
-        // 100k output tokens at the $15/M fallback rate. Known-model responses in
-        // this same session contribute to the total but not the fallback portion.
-        assert!((projects[0].totals.fallback_cost_usd - 1.5).abs() < 1e-9);
-        assert!(projects[0].totals.total_cost_usd > projects[0].totals.fallback_cost_usd);
-        assert!((report.totals.as_ref().unwrap().fallback_cost_usd - 1.5).abs() < 1e-9);
-        assert!(render_human(&report, true).contains("includes fallback pricing"));
-        assert!(render_markdown(&report).contains("includes fallback pricing"));
-        assert_eq!(projects[1].project_path, None);
-        assert_eq!(report.totals.as_ref().unwrap().session_count, 3);
-        assert!(render_markdown(&report).contains("| /work/repo | 2 |"));
-        assert!(render_human(&report, true).contains("/work/repo"));
-        assert_eq!(
-            serde_json::to_value(&report).unwrap()["projects"][0]["totalOutputTokens"],
-            100_050
-        );
-
-        args.by_project = false;
-        args.id = Some("old".to_string());
-        let archived = collect_sessions(&args, &finder, now).unwrap();
-        assert_eq!(archived.sessions.len(), 1);
-        assert_eq!(archived.sessions[0].input_tokens, 8_000);
-        args.since = Some((now - Duration::days(7)).date_naive());
-        assert!(
-            collect_sessions(&args, &finder, now)
-                .unwrap()
-                .sessions
-                .is_empty()
-        );
-        args.id = None;
-        args.since = None;
-        args.today = true;
-        assert_eq!(
-            collect_sessions(&args, &finder, now)
-                .unwrap()
-                .sessions
-                .len(),
-            2
-        );
-    }
-
-    #[test]
     fn render_human_empty_sessions() {
         let output = SessionOutput {
             schema_version: "caut.v1",
             generated_at: Utc::now(),
             command: "session",
+            period: SessionPeriod::default(),
             sessions: vec![],
-            projects: None,
+            projects: vec![],
             totals: None,
             errors: vec![],
         };
@@ -831,8 +1454,9 @@ mod tests {
             schema_version: "caut.v1",
             generated_at: Utc::now(),
             command: "session",
+            period: SessionPeriod::default(),
             sessions: vec![summary],
-            projects: None,
+            projects: vec![],
             totals: Some(totals),
             errors: vec![],
         };

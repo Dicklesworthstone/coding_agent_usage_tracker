@@ -513,24 +513,28 @@ pub struct DashboardArgs {
 /// Arguments for the `session` command.
 #[derive(Parser, Debug, Clone, Default)]
 pub struct SessionArgs {
-    /// Show specific session by ID (partial match supported)
-    #[arg(long, value_name = "ID")]
+    /// Show a session from any date by ID (unique partial match supported)
+    #[arg(long, value_name = "ID", conflicts_with_all = ["list", "by_project"])]
     pub id: Option<String>,
 
-    /// List recent sessions
-    #[arg(long, short = 'l')]
+    /// List recent sessions across all history, newest first
+    #[arg(long, short = 'l', conflicts_with = "by_project")]
     pub list: bool,
 
-    /// Show sessions whose last activity was today (local time)
-    #[arg(long, conflicts_with = "since")]
+    /// Show usage recorded since local midnight (not entire resumed sessions)
+    #[arg(long, conflicts_with_all = ["since", "until"])]
     pub today: bool,
 
-    /// Include sessions last active on or after this local date
-    #[arg(long, value_name = "YYYY-MM-DD")]
-    pub since: Option<chrono::NaiveDate>,
+    /// Include usage at or after this local date or RFC 3339 timestamp
+    #[arg(long, value_name = "DATE")]
+    pub since: Option<String>,
 
-    /// Group whole-session costs by project (default: last 30 days)
-    #[arg(long, conflicts_with = "list")]
+    /// Include usage before this timestamp, or through this entire local date
+    #[arg(long, value_name = "DATE")]
+    pub until: Option<String>,
+
+    /// Aggregate costs by project (last 30 days unless a date range is given)
+    #[arg(long, visible_alias = "project")]
     pub by_project: bool,
 
     /// Filter by provider (claude, codex)
