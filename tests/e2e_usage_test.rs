@@ -1145,11 +1145,13 @@ fn mcp_stdio_handles_a_complete_session_without_polluting_stdout() {
         .get_output()
         .clone();
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let messages: Vec<serde_json::Value> = stdout
+    let mut messages: Vec<serde_json::Value> = stdout
         .lines()
         .map(|line| serde_json::from_str(line).expect("stdout must contain only JSON-RPC"))
         .collect();
     assert_eq!(messages.len(), 7, "notifications must not receive replies");
+    // Independent tools can finish in either order. Correlate by JSON-RPC ID.
+    messages.sort_by_key(|message| message["id"].as_u64().unwrap_or(u64::MAX));
     for (index, message) in messages.iter().take(6).enumerate() {
         assert_eq!(message["jsonrpc"], "2.0");
         assert_eq!(message["id"].as_u64(), Some(index as u64 + 1));
@@ -1176,4 +1178,80 @@ fn mcp_stdio_handles_a_complete_session_without_polluting_stdout() {
     assert_eq!(messages[5]["result"], serde_json::json!({}));
     assert_eq!(messages[6]["error"]["code"], -32700);
     assert!(messages[6]["id"].is_null());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mcp_can_ping_and_cancel_while_a_provider_request_is_in_flight() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{Duration, timeout};
+    use wiremock::{Mock, ResponseTemplate, matchers::method};
+
+    let (temp, server, codex_home, config_path) = setup_offline_usage().await;
+    let received = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = std::sync::Arc::clone(&received);
+    Mock::given(method("GET"))
+        .respond_with(move |_request: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+        })
+        .mount(&server)
+        .await;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_caut"))
+        .arg("mcp")
+        .env("CAUT_CONFIG", config_path)
+        .env("CODEX_HOME", codex_home)
+        .env("XDG_CONFIG_HOME", temp.path().join("config"))
+        .env("XDG_CACHE_HOME", temp.path().join("cache"))
+        .env("XDG_DATA_HOME", temp.path().join("data"))
+        .env_remove("CAUT_TIMEOUT")
+        .env_remove("CODEX_COOKIE")
+        .env_remove("CHATGPT_COOKIE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let slow = serde_json::json!({
+        "jsonrpc": "2.0", "id": "slow", "method": "tools/call",
+        "params": {"name": "caut_usage_status", "arguments": {"provider": "codex", "source": "oauth"}}
+    });
+    let ping = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    let batch = serde_json::json!([slow, ping]);
+    timeout(Duration::from_secs(10), async {
+        input
+            .write_all(format!("{batch}\n").as_bytes())
+            .await
+            .unwrap();
+        received.notified().await;
+        input
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let response = output.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response).unwrap()["id"],
+            2
+        );
+        let cancel = serde_json::json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "slow"}
+        });
+        input
+            .write_all(format!("{cancel}\n").as_bytes())
+            .await
+            .unwrap();
+        drop(input);
+        let response = output.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response).unwrap(),
+            serde_json::json!([{"jsonrpc": "2.0", "id": 1, "result": {}}])
+        );
+        assert!(output.next_line().await.unwrap().is_none());
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .expect("MCP control messages must not wait for the stalled provider");
 }

@@ -15,15 +15,16 @@
 //! Resources expose provider metadata and stored account observations.
 //! Subscriptions observe local persistence only; they never fetch provider APIs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::Duration;
 
 use crate::cli::args::UsageArgs;
@@ -56,6 +57,7 @@ const CRITICAL_PERCENT: f64 = 90.0;
 
 /// Bound per-client resource subscriptions and unfinished input messages.
 const MAX_SUBSCRIPTIONS: usize = 128;
+const MAX_TOOL_CALLS: usize = 8;
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const RESOURCE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -71,6 +73,7 @@ mod code {
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL_ERROR: i64 = -32603;
+    pub const SERVER_BUSY: i64 = -32000;
     pub const RESOURCE_NOT_FOUND: i64 = -32002;
 }
 
@@ -81,13 +84,13 @@ mod code {
 pub async fn execute() -> Result<()> {
     let server = McpServer::new(AppPaths::new().token_accounts_file());
     tracing::info!("caut MCP server listening on stdio");
-    serve_transport(&server, tokio::io::stdin(), tokio::io::stdout()).await
+    serve_transport(server, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
 /// One writer owns stdout, so notifications cannot interleave with responses.
 /// Fixed-size reads are cancellation-safe even when a client pauses mid-line.
 async fn serve_transport<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    server: &McpServer,
+    server: McpServer,
     mut input: R,
     mut output: W,
 ) -> Result<()> {
@@ -95,23 +98,35 @@ async fn serve_transport<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buffer = MessageBuffer::default();
     let mut chunk = [0_u8; 8192];
-    loop {
+    let server = Arc::new(server);
+    let mut calls = PendingCalls::default();
+    let mut eof = false;
+    while !eof || !calls.tasks.is_empty() {
         tokio::select! {
-            received = input.read(&mut chunk) => {
+            received = input.read(&mut chunk), if !eof => {
                 let received = received?;
                 if received == 0 {
-                    if let Some(line) = buffer.finish() {
-                        respond_to_line(server, &mut output, line).await?;
+                    eof = true;
+                    if let Some(line) = buffer.finish()
+                        && let Some(response) = calls.receive(&server, line).await
+                    {
+                        write_message(&mut output, &response).await?;
                     }
-                    break;
                 }
                 for byte in &chunk[..received] {
-                    if let Some(line) = buffer.push(*byte) {
-                        respond_to_line(server, &mut output, line).await?;
+                    if let Some(line) = buffer.push(*byte)
+                        && let Some(response) = calls.receive(&server, line).await
+                    {
+                        write_message(&mut output, &response).await?;
                     }
                 }
             }
-            _ = ticker.tick() => {
+            Some(result) = calls.tasks.join_next_with_id(), if !calls.tasks.is_empty() => {
+                if let Some(response) = calls.complete(result) {
+                    write_message(&mut output, &response).await?;
+                }
+            }
+            _ = ticker.tick(), if !eof => {
                 for notification in server.resource_updates(Utc::now()) {
                     write_message(&mut output, &notification).await?;
                 }
@@ -157,20 +172,164 @@ impl MessageBuffer {
     }
 }
 
-async fn respond_to_line<W: AsyncWrite + Unpin>(
-    server: &McpServer,
-    output: &mut W,
-    line: std::result::Result<String, &'static str>,
-) -> Result<()> {
-    let response = match line {
-        Ok(line) if line.trim().is_empty() => None,
-        Ok(line) => server.handle_line(&line).await,
-        Err(message) => Some(error_response(&Value::Null, code::PARSE_ERROR, message)),
-    };
-    if let Some(response) = response {
-        write_message(output, &response).await?;
+/// Only the transport owns pending request IDs and writes replies. Short control
+/// operations, including changes to the active account, stay in receive order.
+#[derive(Default)]
+struct PendingCalls {
+    tasks: JoinSet<Option<Value>>,
+    requests: HashMap<Id, PendingRequest>,
+    batches: HashMap<u64, PendingBatch>,
+    next_batch: u64,
+}
+
+struct PendingRequest {
+    id: Value,
+    handle: AbortHandle,
+    cancelled: bool,
+    batch: Option<u64>,
+}
+
+#[derive(Default)]
+struct PendingBatch {
+    responses: Vec<Value>,
+    remaining: usize,
+}
+
+impl PendingCalls {
+    async fn receive(
+        &mut self,
+        server: &Arc<McpServer>,
+        line: std::result::Result<String, &'static str>,
+    ) -> Option<Value> {
+        let message = match line {
+            Ok(line) if line.trim().is_empty() => return None,
+            Ok(line) => serde_json::from_str(&line).map_err(|e| format!("Parse error: {e}")),
+            Err(message) => Err(message.to_owned()),
+        };
+        let message = match message {
+            Ok(message) => message,
+            Err(error) => return Some(error_response(&Value::Null, code::PARSE_ERROR, &error)),
+        };
+        if let Value::Array(messages) = message {
+            let batch_id = self.next_batch;
+            self.next_batch = self.next_batch.wrapping_add(1);
+            let mut batch = PendingBatch::default();
+            for message in messages {
+                if let Some(response) = self.submit(server, message, Some(batch_id)).await {
+                    batch.responses.push(response);
+                }
+            }
+            batch.remaining = self
+                .requests
+                .values()
+                .filter(|request| request.batch == Some(batch_id))
+                .count();
+            if batch.remaining > 0 {
+                self.batches.insert(batch_id, batch);
+                None
+            } else {
+                (!batch.responses.is_empty()).then_some(Value::Array(batch.responses))
+            }
+        } else {
+            self.submit(server, message, None).await
+        }
     }
-    Ok(())
+
+    async fn submit(
+        &mut self,
+        server: &Arc<McpServer>,
+        message: Value,
+        batch: Option<u64>,
+    ) -> Option<Value> {
+        if message.get("id").is_none()
+            && message["jsonrpc"] == "2.0"
+            && message["method"] == "notifications/cancelled"
+        {
+            if let Some(id) = message.pointer("/params/requestId")
+                && let Some(request) = self.requests.values_mut().find(|request| &request.id == id)
+            {
+                request.cancelled = true;
+                request.handle.abort();
+            }
+            return None;
+        }
+        let Some(id) = message.get("id") else {
+            return server.handle_message(message).await;
+        };
+        if self.requests.values().any(|request| request.id == *id) {
+            return Some(error_response(
+                &Value::Null,
+                code::INVALID_REQUEST,
+                "Request ID is already in use",
+            ));
+        }
+        if message["method"] != "tools/call"
+            || !matches!(
+                message.pointer("/params/name").and_then(Value::as_str),
+                Some(
+                    "caut_usage_status" | "caut_recommend_account" | "caut_forecast" | "caut_cost"
+                )
+            )
+        {
+            return server.handle_message(message).await;
+        }
+        if self.tasks.len() >= MAX_TOOL_CALLS {
+            return Some(error_response(
+                id,
+                code::SERVER_BUSY,
+                "Too many concurrent tool calls",
+            ));
+        }
+        let id = id.clone();
+        let server = Arc::clone(server);
+        let handle = self
+            .tasks
+            .spawn(async move { server.handle_message(message).await });
+        self.requests.insert(
+            handle.id(),
+            PendingRequest {
+                id,
+                handle,
+                cancelled: false,
+                batch,
+            },
+        );
+        None
+    }
+
+    fn complete(
+        &mut self,
+        result: std::result::Result<(Id, Option<Value>), JoinError>,
+    ) -> Option<Value> {
+        let task_id = match &result {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        let request = self.requests.remove(&task_id)?;
+        let response = if request.cancelled {
+            None
+        } else {
+            match result {
+                Ok((_, response)) => response,
+                Err(_) => Some(error_response(
+                    &request.id,
+                    code::INTERNAL_ERROR,
+                    "Tool call failed",
+                )),
+            }
+        };
+        let Some(batch_id) = request.batch else {
+            return response;
+        };
+        let batch = self.batches.get_mut(&batch_id)?;
+        batch.responses.extend(response);
+        batch.remaining -= 1;
+        if batch.remaining > 0 {
+            return None;
+        }
+        let responses = self.batches.remove(&batch_id)?.responses;
+        (!responses.is_empty()).then_some(Value::Array(responses))
+    }
 }
 
 async fn write_message<W: AsyncWrite + Unpin>(output: &mut W, message: &Value) -> Result<()> {
@@ -1626,6 +1785,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_tool_calls_release_capacity_after_cancellation() {
+        let (server, _dir) = server();
+        let server = Arc::new(server);
+        let mut calls = PendingCalls::default();
+        let request = |id| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "caut_usage_status", "arguments": { "provider": 42 } }
+            })
+        };
+        for id in 0..MAX_TOOL_CALLS {
+            assert!(calls.submit(&server, request(id), None).await.is_none());
+        }
+        let duplicate = calls.submit(&server, request(0), None).await.unwrap();
+        assert_eq!(duplicate["error"]["code"], code::INVALID_REQUEST);
+        assert!(duplicate["id"].is_null());
+        let busy = calls
+            .submit(&server, request(MAX_TOOL_CALLS), None)
+            .await
+            .unwrap();
+        assert_eq!(busy["error"]["code"], code::SERVER_BUSY);
+        assert_eq!(busy["id"], MAX_TOOL_CALLS);
+        let cancel = json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 0}
+        });
+        assert!(calls.submit(&server, cancel, None).await.is_none());
+        let mut ids = Vec::new();
+        while let Some(result) = calls.tasks.join_next_with_id().await {
+            if let Some(reply) = calls.complete(result) {
+                ids.push(reply["id"].as_u64().unwrap());
+            }
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (1..MAX_TOOL_CALLS as u64).collect::<Vec<_>>());
+        assert!(calls.requests.is_empty());
+        assert!(
+            calls
+                .submit(&server, request(MAX_TOOL_CALLS + 1), None)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn initialize_negotiates_protocol_version() {
         let (server, _dir) = server();
         let response = server
@@ -2606,8 +2809,7 @@ mod tests {
         let history_path = server.history_path.clone();
         let (mut client_write, server_read) = tokio::io::duplex(8192);
         let (server_write, client_read) = tokio::io::duplex(8192);
-        let task =
-            tokio::spawn(async move { serve_transport(&server, server_read, server_write).await });
+        let task = tokio::spawn(serve_transport(server, server_read, server_write));
         let mut responses = BufReader::new(client_read).lines();
         client_write
             .write_all(
