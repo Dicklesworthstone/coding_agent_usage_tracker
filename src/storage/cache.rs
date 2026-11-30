@@ -269,7 +269,7 @@ fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
             .open(&candidate)
         {
             Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     };

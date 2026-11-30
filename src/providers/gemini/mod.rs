@@ -520,6 +520,7 @@ async fn access_token(
         access_token: access_token.clone(),
         expires_at_ms: now_ms.saturating_add(token.expires_in.saturating_mul(1000)),
     });
+    drop(cached);
     Ok(access_token)
 }
 

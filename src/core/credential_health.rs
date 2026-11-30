@@ -678,15 +678,19 @@ fn check_token_triple(
     expiry_date: Option<&serde_json::Value>,
 ) -> CredentialHealth {
     let access_health = match access_or_id {
-        Some(token) => match expiry_date.filter(|value| !value.is_null()) {
-            Some(value) => value.as_i64().map_or_else(
-                || JwtHealth::Invalid {
-                    reason: "OAuth expiry_date must be epoch milliseconds".to_string(),
+        Some(token) => expiry_date
+            .filter(|value| !value.is_null())
+            .map_or_else(
+                || oauth_token_health(token),
+                |value| {
+                    value.as_i64().map_or_else(
+                        || JwtHealth::Invalid {
+                            reason: "OAuth expiry_date must be epoch milliseconds".to_string(),
+                        },
+                        |expiry| oauth_expiry_health(expiry, Utc::now()),
+                    )
                 },
-                |expiry| oauth_expiry_health(expiry, Utc::now()),
             ),
-            None => oauth_token_health(token),
-        },
         None if refresh.is_some() => JwtHealth::Invalid {
             reason: "access token missing; refresh required".to_string(),
         },
@@ -938,14 +942,14 @@ impl AuthHealthAggregator {
         let mut sources = Vec::new();
 
         // Check the primary credentials file if it exists
-        if let Some(full_path) = provider.resolved_credentials_path() {
-            if full_path.exists() {
-                let health = check_oauth_file(&full_path);
-                sources.push(SourceHealth {
-                    source_type: "oauth".to_string(),
-                    health,
-                });
-            }
+        if let Some(full_path) = provider.resolved_credentials_path()
+            && full_path.exists()
+        {
+            let health = check_oauth_file(&full_path);
+            sources.push(SourceHealth {
+                source_type: "oauth".to_string(),
+                health,
+            });
         }
 
         // If no credentials found, mark as missing

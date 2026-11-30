@@ -433,7 +433,7 @@ fn request_name(request: &FetchRequest) -> String {
 
 /// Only transient transport/service failures can use stale fallback. Invalid
 /// credentials, unsupported sources and malformed provider data remain errors.
-fn permits_cache_fallback(error: &CautError) -> bool {
+const fn permits_cache_fallback(error: &CautError) -> bool {
     error.is_retryable()
         || matches!(
             error,

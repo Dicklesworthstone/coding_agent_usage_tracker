@@ -100,14 +100,21 @@ pub fn resolve_secret(
     env_secret(env_names).or_else(|| keyring_secret(provider))
 }
 
-/// Strip a leading `Bearer ` from a pasted token.
+/// Strip a case-insensitive HTTP `Bearer` scheme and surrounding whitespace.
+///
+/// A scheme without a credential returns an empty slice. Opaque token prefixes
+/// such as `BearerXYZ` are preserved because the scheme must be a whole word.
 #[must_use]
 pub fn strip_bearer(token: &str) -> &str {
     let trimmed = token.trim();
-    trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("bearer "))
-        .map_or(trimmed, str::trim)
+    let (scheme, credential) = trimmed
+        .split_once(char::is_whitespace)
+        .unwrap_or((trimmed, ""));
+    if scheme.eq_ignore_ascii_case("bearer") {
+        credential.trim()
+    } else {
+        trimmed
+    }
 }
 
 /// Look up one cookie's value in a `Cookie:` header string.
@@ -344,10 +351,41 @@ mod tests {
 
     #[test]
     fn strip_bearer_handles_prefix_and_whitespace() {
-        assert_eq!(strip_bearer("Bearer abc"), "abc");
+        for token in [
+            "Bearer abc",
+            "bearer abc",
+            "BEARER abc",
+            "  bEaReR \t abc \r\n",
+            "Bearer\tabc",
+            "Bearer\u{00a0}abc",
+        ] {
+            assert_eq!(strip_bearer(token), "abc", "{token:?}");
+        }
         assert_eq!(strip_bearer("  bearer   xyz "), "xyz");
-        assert_eq!(strip_bearer("plain"), "plain");
-        assert_eq!(strip_bearer(""), "");
+    }
+
+    #[test]
+    fn strip_bearer_rejects_a_scheme_without_a_credential() {
+        for token in ["Bearer", "Bearer ", "  BEARER\t\r\n", "bearer\u{00a0}"] {
+            assert_eq!(strip_bearer(token), "", "{token:?}");
+        }
+    }
+
+    #[test]
+    fn strip_bearer_preserves_opaque_tokens_and_other_schemes() {
+        for token in [
+            "",
+            "plain",
+            "BearerXYZ",
+            "bearer-token",
+            "bearer.token.signature",
+            "Bearer/token",
+            "Basic abc",
+            "令牌-token",
+        ] {
+            assert_eq!(strip_bearer(token), token);
+        }
+        assert_eq!(strip_bearer(" \t BearerXYZ \n"), "BearerXYZ");
     }
 
     #[test]

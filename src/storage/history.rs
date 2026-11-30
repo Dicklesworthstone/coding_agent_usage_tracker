@@ -1458,16 +1458,17 @@ mod tests {
     fn velocity_computation() {
         let store = open_temp_store();
         let now = Utc::now();
+        let resets_at = now + Duration::minutes(30);
 
-        store
-            .record_snapshot(
-                &make_snapshot(now - Duration::hours(2), 10.0),
-                &Provider::Codex,
-            )
-            .expect("record old");
-        store
-            .record_snapshot(&make_snapshot(now, 30.0), &Provider::Codex)
-            .expect("record new");
+        // Both observations belong to the same quota window. The generic
+        // fixture otherwise advances the reset with each observation.
+        for (at, used) in [(now - Duration::hours(2), 10.0), (now, 30.0)] {
+            let mut snapshot = make_snapshot(at, used);
+            snapshot.primary.as_mut().expect("primary window").resets_at = Some(resets_at);
+            store
+                .record_snapshot(&snapshot, &Provider::Codex)
+                .expect("record snapshot");
+        }
 
         let velocity = store
             .get_velocity(&Provider::Codex, Duration::hours(3))

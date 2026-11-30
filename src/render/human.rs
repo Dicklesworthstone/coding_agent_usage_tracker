@@ -71,17 +71,8 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
     } else {
         None
     };
-    let mut content_lines: Vec<Vec<Segment>> = Vec::new();
+    let mut content_lines = cache_notice_lines(payload);
     let provider = Provider::from_cli_name(&payload.provider).ok();
-
-    if let Some(cache) = &payload.cache {
-        content_lines.push(vec![Segment::plain(format!("[{}]", cache.label()))]);
-        if cache.fetch_error.is_some() {
-            content_lines.push(vec![Segment::plain(
-                "Live refresh failed; showing saved usage",
-            )]);
-        }
-    }
 
     // Primary window
     if let Some(primary) = &payload.usage.primary {
@@ -208,6 +199,20 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
     }
 
     rendered
+}
+
+/// Keep saved-observation notices together above the provider's quota windows.
+fn cache_notice_lines(payload: &ProviderPayload) -> Vec<Vec<Segment<'_>>> {
+    let mut content_lines = Vec::new();
+    if let Some(cache) = &payload.cache {
+        content_lines.push(vec![Segment::plain(format!("[{}]", cache.label()))]);
+        if cache.fetch_error.is_some() {
+            content_lines.push(vec![Segment::plain(
+                "Live refresh failed; showing saved usage",
+            )]);
+        }
+    }
+    content_lines
 }
 
 /// Format rate window as styled segments with progress bar.
