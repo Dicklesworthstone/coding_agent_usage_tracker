@@ -360,6 +360,11 @@ and `--source local` use the installed login unless an account is explicitly
 selected. Activating an account changes caut's default; the provider's own CLI
 login remains independent.
 
+Claude's OAuth quota endpoint does not identify the account. Usage fetched with
+a selected token account or a standalone caut keyring token therefore leaves
+email and organization unknown instead of borrowing another local login's
+identity. The selected account label is still preserved.
+
 ### `caut serve` and `caut query`
 
 Run a local HTTP server that refreshes usage on a timer and when watched credential

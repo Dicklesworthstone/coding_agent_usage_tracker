@@ -1,13 +1,15 @@
 //! z.ai / GLM Coding Plan quota monitoring.
 //!
 //! The monitor endpoint takes a raw API key (not a Bearer header). Window
-//! classification follows z.ai's ZCode documentation:
+//! classification follows z.ai's `ZCode` documentation:
 //! <https://github.com/zai-org/ZCode/blob/main/docs/coding-plan-quota-remaining-api.md>.
 //! Credit-based plans use `CREDIT_LIMIT` with the same window encoding as
 //! legacy `TOKENS_LIMIT` plans. Monthly MCP calls remain a separate allowance.
 
 use std::time::Duration;
 
+use reqwest::Url;
+use reqwest::header::HeaderValue;
 use serde_json::Value;
 
 use crate::core::fetch_plan::{FetchContext, FetchKind, FetchPlan, FetchStrategy};
@@ -35,14 +37,50 @@ pub fn fetch_plan() -> FetchPlan {
 }
 
 fn resolve_token(ctx: &FetchContext) -> Option<String> {
-    common::resolve_secret(ctx, Provider::Zai, TOKEN_ENV_VARS)
+    // Preserve an explicitly selected empty credential. It must fail
+    // validation instead of silently using a different account's API key.
+    ctx.account_token
+        .clone()
+        .or_else(|| {
+            common::resolve_secret(&FetchContext::default(), Provider::Zai, TOKEN_ENV_VARS)
+        })
         .map(|token| common::strip_bearer(&token).to_string())
-        .filter(|token| !token.is_empty() && !token.eq_ignore_ascii_case("bearer"))
 }
 
-fn quota_url(ctx: &FetchContext) -> String {
-    let base = ctx.api_base.as_deref().unwrap_or(API_BASE);
-    format!("{}{QUOTA_PATH}", base.trim_end_matches('/'))
+fn authorization_header(token: &str) -> Result<HeaderValue> {
+    let invalid_token = || CautError::AuthInvalid {
+        provider: Provider::Zai.cli_name().to_string(),
+        reason: "expected a non-empty z.ai API key without whitespace or control characters"
+            .to_string(),
+    };
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return Err(invalid_token());
+    }
+    let mut header = HeaderValue::from_str(token).map_err(|_| invalid_token())?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn quota_url(ctx: &FetchContext) -> Result<Url> {
+    let base = ctx.api_base.as_deref().unwrap_or(API_BASE).trim();
+    let invalid_base = || {
+        CautError::Config(
+            "z.ai api_base must be an HTTP(S) base URL without credentials, query, or fragment"
+                .to_string(),
+        )
+    };
+    let mut url = Url::parse(base).map_err(|_| invalid_base())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid_base());
+    }
+    url.set_path(&format!("{}{QUOTA_PATH}", url.path().trim_end_matches('/')));
+    Ok(url)
 }
 
 /// Run one strategy from [`fetch_plan`].
@@ -54,15 +92,17 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
     if strategy_id != "zai-api" {
         return Err(super::unknown_strategy(Provider::Zai, strategy_id));
     }
+    let url = quota_url(ctx)?;
     let token = resolve_token(ctx).ok_or_else(|| {
         common::missing_credential(
             Provider::Zai,
             "set ZAI_API_KEY or add a z.ai Coding Plan token account",
         )
     })?;
+    let authorization = authorization_header(&token)?;
     let response = common::http_client()?
-        .get(quota_url(ctx))
-        .header(reqwest::header::AUTHORIZATION, token)
+        .get(url)
+        .header(reqwest::header::AUTHORIZATION, authorization)
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en")
         .send()
@@ -337,6 +377,96 @@ mod tests {
             assert!(matches!(error, CautError::ProviderApiError { .. }));
             assert!(!error.to_string().contains("private error body"));
         }
+    }
+
+    #[test]
+    fn selected_empty_token_never_uses_the_environment_account() {
+        struct RestoreEnvironment(Option<std::ffi::OsString>);
+
+        impl Drop for RestoreEnvironment {
+            fn drop(&mut self) {
+                // SAFETY: this test holds the shared environment lock until
+                // after the guard restores the previous variable value.
+                #[allow(unsafe_code)]
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var("ZAI_API_KEY", value),
+                        None => std::env::remove_var("ZAI_API_KEY"),
+                    }
+                }
+            }
+        }
+
+        let _env = crate::test_utils::lock_env();
+        let _restore = RestoreEnvironment(std::env::var_os("ZAI_API_KEY"));
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("ZAI_API_KEY", "ambient-secret");
+        }
+        let selected = FetchContext::with_account("selected", "  ");
+        let token = resolve_token(&selected).unwrap();
+        assert!(token.is_empty());
+        assert!((fetch_plan().strategies[0].is_available)(&selected));
+        let error = authorization_header(&token).unwrap_err();
+        assert!(matches!(error, CautError::AuthInvalid { .. }));
+        assert!(!error.to_string().contains("ambient-secret"));
+        assert_eq!(
+            resolve_token(&FetchContext::default()).as_deref(),
+            Some("ambient-secret")
+        );
+    }
+
+    #[test]
+    fn authorization_is_sensitive_and_invalid_keys_are_not_echoed() {
+        let header = authorization_header("selected-secret").unwrap();
+        assert!(header.is_sensitive());
+        assert_eq!(header.to_str().unwrap(), "selected-secret");
+        for token in ["", " ", "secret-marker\nkey", "secret-marker\0key"] {
+            let error = authorization_header(token).unwrap_err();
+            assert!(matches!(error, CautError::AuthInvalid { .. }));
+            assert!(!error.to_string().contains("secret-marker"));
+        }
+    }
+
+    #[test]
+    fn quota_endpoint_preserves_prefix_and_rejects_malformed_base_urls() {
+        let mut ctx = FetchContext::default();
+        assert_eq!(
+            quota_url(&ctx).unwrap().as_str(),
+            "https://api.z.ai/api/monitor/usage/quota/limit"
+        );
+        ctx.api_base = Some("https://proxy.example/zai/".to_string());
+        assert_eq!(
+            quota_url(&ctx).unwrap().as_str(),
+            "https://proxy.example/zai/api/monitor/usage/quota/limit"
+        );
+        for base in [
+            "not-a-url",
+            "file:///secret-marker",
+            "https://secret-marker@api.z.ai",
+            "https://api.z.ai?key=secret-marker",
+            "https://api.z.ai#secret-marker",
+        ] {
+            ctx.api_base = Some(base.to_string());
+            let error = quota_url(&ctx).unwrap_err();
+            assert!(matches!(error, CautError::Config(_)));
+            assert!(!error.to_string().contains("secret-marker"));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_selected_credentials_never_make_an_http_request() {
+        let server = MockServer::start().await;
+        for token in ["", "  ", "Bearer ", "BEARER\t", "secret-marker\nkey"] {
+            let ctx = FetchContext {
+                api_base: Some(server.uri()),
+                ..FetchContext::with_account("selected", token)
+            };
+            let error = fetch("zai-api", &ctx).await.unwrap_err();
+            assert!(matches!(error, CautError::AuthInvalid { .. }));
+            assert!(!error.to_string().contains("secret-marker"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

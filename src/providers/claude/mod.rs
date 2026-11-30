@@ -53,7 +53,7 @@ pub fn fetch_plan() -> FetchPlan {
                 kind: FetchKind::OAuth,
                 // OAuth requires a token from the selected token account, the
                 // keyring, Claude Code's credentials file, or the macOS Keychain.
-                is_available: |ctx| oauth_token_for(ctx).is_some(),
+                is_available: |ctx| oauth_credential_for(ctx).is_some(),
                 should_fallback: |_| true,
             },
             FetchStrategy {
@@ -83,14 +83,14 @@ pub fn fetch_plan() -> FetchPlan {
 pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapshot> {
     match strategy_id {
         "claude-oauth" => {
-            let token = oauth_token_for(ctx).ok_or_else(|| {
+            let credential = oauth_credential_for(ctx).ok_or_else(|| {
                 CautError::Config(
                     "No Claude OAuth token found (checked token accounts, keyring, \
                      <claude_dir>/.credentials.json, and macOS Keychain)"
                         .to_string(),
                 )
             })?;
-            fetch_oauth(&token, ctx.api_base.as_deref()).await
+            credential.fetch(ctx.api_base.as_deref()).await
         }
         "claude-web" => {
             let session_key = session_key_for(ctx).ok_or_else(|| {
@@ -120,17 +120,66 @@ fn is_oauth_access_token(token: &str) -> bool {
     common::strip_bearer(token).starts_with("sk-ant-oat")
 }
 
-/// The OAuth token to use for this fetch.
+/// A token and identity obtained from the same credential source.
+///
+/// Selected accounts and the caut keyring contain only a token. Their
+/// identity must remain unknown because the OAuth usage endpoint does not
+/// identify the account, and local Claude Code config may belong to someone
+/// else. Local identity is captured before the HTTP request so a concurrent
+/// account switch cannot relabel the response after it arrives.
+struct OauthCredential {
+    token: String,
+    identity: Option<ProviderIdentity>,
+}
+
+impl OauthCredential {
+    const fn from_token(token: String) -> Self {
+        Self {
+            token,
+            identity: None,
+        }
+    }
+
+    fn from_local_payload(payload: &str) -> Option<Self> {
+        Some(Self {
+            token: token_from_credentials_json(payload)?,
+            identity: Some(local_identity_with_method(SOURCE_OAUTH)),
+        })
+    }
+
+    fn from_keychain_payload(payload: &str) -> Option<Self> {
+        // The native Keychain service is global, even when a different Claude
+        // config directory is selected. Its token cannot establish ownership
+        // of the identity stored in that relocated directory.
+        let relocated = std::env::var("CLAUDE_CONFIG_DIR")
+            .is_ok_and(|dir| !dir.trim().is_empty());
+        Some(Self {
+            token: token_from_credentials_json(payload)?,
+            identity: (!relocated).then(|| local_identity_with_method(SOURCE_OAUTH)),
+        })
+    }
+
+    async fn fetch(self, api_base: Option<&str>) -> Result<UsageSnapshot> {
+        let mut snapshot = fetch_oauth(&self.token, api_base).await?;
+        if let Some(identity) = self.identity {
+            snapshot.identity = Some(identity);
+        }
+        Ok(snapshot)
+    }
+}
+
+/// The OAuth credential to use for this fetch.
 ///
 /// A selected token account wins when it holds an OAuth token; a selected
 /// session-cookie account disables OAuth so the fetch reports that account
 /// rather than the locally logged-in one. Without a selection, only local
 /// credential discovery is used. The pipeline owns active-account selection.
-fn oauth_token_for(ctx: &FetchContext) -> Option<String> {
+fn oauth_credential_for(ctx: &FetchContext) -> Option<OauthCredential> {
     if let Some(token) = ctx.account_token() {
-        return is_oauth_access_token(token).then(|| common::strip_bearer(token).to_string());
+        return is_oauth_access_token(token)
+            .then(|| OauthCredential::from_token(common::strip_bearer(token).to_string()));
     }
-    get_oauth_token()
+    get_oauth_credential()
 }
 
 /// The claude.ai `sessionKey` cookie to use for this fetch.
@@ -154,7 +203,7 @@ fn session_key_from_credential(raw: &str) -> Option<String> {
         .then(|| trimmed.to_string())
 }
 
-/// Get an OAuth access token for the Anthropic API.
+/// Get an OAuth credential for the Anthropic API, preserving its identity source.
 ///
 /// Tries, in order:
 /// 1. The system keyring entry (`caut` / `claude-oauth-token`).
@@ -167,10 +216,17 @@ fn session_key_from_credential(raw: &str) -> Option<String> {
 /// Tokens whose `claudeAiOauth.expiresAt` (epoch milliseconds) is in the past
 /// are skipped; a missing, zero, or negative `expiresAt` is a "no expiry
 /// recorded" sentinel and the token is used. See issues #8 and #10.
-pub(crate) fn get_oauth_token() -> Option<String> {
+fn get_oauth_credential() -> Option<OauthCredential> {
     get_keyring_token()
-        .or_else(get_credentials_file_token)
-        .or_else(get_macos_keychain_token)
+        .map(OauthCredential::from_token)
+        .or_else(|| {
+            read_credentials_file()
+                .and_then(|payload| OauthCredential::from_local_payload(&payload))
+        })
+        .or_else(|| {
+            read_macos_keychain_payload()
+                .and_then(|payload| OauthCredential::from_keychain_payload(&payload))
+        })
 }
 
 /// Get OAuth token from the caut keyring entry.
@@ -179,30 +235,10 @@ fn get_keyring_token() -> Option<String> {
     entry.get_password().ok().filter(|t| !t.is_empty())
 }
 
-/// Get OAuth token from Claude Code's `.credentials.json`.
-fn get_credentials_file_token() -> Option<String> {
-    let content = read_credentials_file()?;
-    token_from_credentials_json(&content)
-}
-
 /// Read the raw contents of `<claude_dir>/.credentials.json`, if present.
 fn read_credentials_file() -> Option<String> {
     let creds_path = get_claude_dir()?.join(".credentials.json");
     fs::read_to_string(creds_path).ok()
-}
-
-/// On macOS, extract an OAuth token from the `Claude Code-credentials`
-/// Keychain entry, which stores the same JSON payload that Linux/Windows
-/// installs write to `.credentials.json`.
-#[cfg(target_os = "macos")]
-fn get_macos_keychain_token() -> Option<String> {
-    let payload = read_macos_keychain_payload()?;
-    token_from_credentials_json(&payload)
-}
-
-#[cfg(not(target_os = "macos"))]
-const fn get_macos_keychain_token() -> Option<String> {
-    None
 }
 
 /// Where a Claude credentials payload was read from.
@@ -463,8 +499,15 @@ fn oauth_account_from_json(content: &str) -> Option<ClaudeOauthAccount> {
 ///
 /// Checks `<claude_dir>/.claude.json` first (where Claude Code writes it when
 /// `CLAUDE_CONFIG_DIR` relocates the config), then the documented default
-/// `~/.claude.json`.
+/// `~/.claude.json`. An explicit `CLAUDE_CONFIG_DIR` is isolated: it must not
+/// fall back to a different account's config in the home directory.
 fn read_oauth_account() -> Option<ClaudeOauthAccount> {
+    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR")
+        && !dir.trim().is_empty()
+    {
+        let content = fs::read_to_string(PathBuf::from(dir.trim()).join(".claude.json")).ok()?;
+        return oauth_account_from_json(&content);
+    }
     let mut candidates = Vec::new();
     if let Some(dir) = get_claude_dir() {
         candidates.push(dir.join(".claude.json"));
@@ -638,8 +681,8 @@ struct ClaudeUsageWindow {
 ///
 /// Sends `GET {API_BASE}/api/oauth/usage` with `Authorization: Bearer <token>`
 /// and the `anthropic-beta: oauth-2025-04-20` header. The token comes from
-/// [`get_oauth_token`] (keyring, Claude Code's credentials file, or the macOS
-/// Keychain).
+/// the caller. This token-only entry point does not attach local account
+/// identity, which may describe a different account.
 ///
 /// # Errors
 /// Returns an error if the HTTP client cannot be built, the request times out,
@@ -772,7 +815,8 @@ pub async fn fetch_cli() -> Result<UsageSnapshot> {
 
     // Try to get rate limit info via JSON output (unlikely to work - Claude CLI doesn't expose this)
     if let Ok(response) = try_json_rate_limit().await {
-        let snapshot = parse_oauth_usage_response(&response);
+        let mut snapshot = parse_oauth_usage_response(&response);
+        snapshot.identity = Some(local_identity_with_method("cli"));
         // Only accept the parsed output if it actually carried quota data;
         // an unrelated-but-valid JSON object deserializes to all-None fields.
         if snapshot.primary.is_some() || snapshot.secondary.is_some() || snapshot.tertiary.is_some()
@@ -866,8 +910,8 @@ fn parse_usage_window(
 ///
 /// Window mapping: primary = `five_hour`, secondary = `seven_day`,
 /// tertiary = `seven_day_opus` (falling back to `seven_day_sonnet`).
-/// Identity comes from the local `oauthAccount` config, since the usage
-/// endpoint does not return account info.
+/// The endpoint does not return account info. Callers may attach identity
+/// only when it was obtained from the credential source used for the fetch.
 fn parse_oauth_usage_response(response: &ClaudeOauthUsageResponse) -> UsageSnapshot {
     let now = Utc::now();
 
@@ -923,7 +967,11 @@ fn parse_oauth_usage_response(response: &ClaudeOauthUsageResponse) -> UsageSnaps
         scoped,
         provider_cost: None,
         updated_at: now,
-        identity: Some(local_identity_with_method("oauth")),
+        identity: Some(ProviderIdentity {
+            account_email: None,
+            account_organization: None,
+            login_method: Some(SOURCE_OAUTH.to_string()),
+        }),
     }
 }
 
@@ -1095,7 +1143,9 @@ mod tests {
         assert!((plan.strategies[0].is_available)(&ctx), "oauth");
         assert!(!(plan.strategies[1].is_available)(&ctx), "web");
         assert!(!(plan.strategies[2].is_available)(&ctx), "cli");
-        assert_eq!(oauth_token_for(&ctx).as_deref(), Some("sk-ant-oat01-xyz"));
+        let credential = oauth_credential_for(&ctx).expect("selected OAuth credential");
+        assert_eq!(credential.token, "sk-ant-oat01-xyz");
+        assert!(credential.identity.is_none());
     }
 
     #[test]
@@ -1837,6 +1887,165 @@ Plan: Pro
 
         let expected = directories::BaseDirs::new().map(|d| d.home_dir().join(".claude"));
         assert_eq!(get_claude_dir(), expected);
+    }
+
+    #[test]
+    fn oauth_parser_does_not_read_local_account_identity() {
+        let _lock = CLAUDE_CONFIG_DIR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"local@example.com","organizationName":"Local Org"}}"#,
+        )
+        .unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CONFIG_DIR", dir.path().to_str().unwrap());
+        let response = serde_json::from_str(sample_usage_json()).unwrap();
+
+        let snapshot = parse_oauth_usage_response(&response);
+
+        assert!(snapshot.primary.is_some());
+        let identity = snapshot.identity.unwrap();
+        assert!(identity.account_email.is_none());
+        assert!(identity.account_organization.is_none());
+        assert_eq!(identity.login_method.as_deref(), Some(SOURCE_OAUTH));
+    }
+
+    #[test]
+    fn oauth_fetch_keeps_selected_keyring_and_local_identities_isolated() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+
+        let _lock = CLAUDE_CONFIG_DIR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let account_path = dir.path().join(".claude.json");
+        fs::write(
+            &account_path,
+            r#"{"oauthAccount":{"emailAddress":"local@example.com","organizationName":"Local Org"}}"#,
+        )
+        .unwrap();
+        let payload = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-local"}}"#;
+        fs::write(dir.path().join(".credentials.json"), payload).unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CONFIG_DIR", dir.path().to_str().unwrap());
+        let local = OauthCredential::from_local_payload(payload).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let server = MockServer::start().await;
+                let response = ResponseTemplate::new(200).set_body_raw(
+                    r#"{"five_hour":{"utilization":37.0}}"#,
+                    "application/json",
+                );
+                for token in ["sk-ant-oat-selected", "sk-ant-oat-keyring", "sk-ant-oat-local"] {
+                    Mock::given(method("GET"))
+                        .and(path("/api/oauth/usage"))
+                        .and(header("authorization", format!("Bearer {token}")))
+                        .and(header("anthropic-beta", "oauth-2025-04-20"))
+                        .respond_with(response.clone())
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                }
+
+                let mut ctx = FetchContext::with_account("selected", "Bearer sk-ant-oat-selected");
+                ctx.api_base = Some(server.uri());
+                let selected = fetch("claude-oauth", &ctx).await.unwrap();
+                let keyring = OauthCredential::from_token("sk-ant-oat-keyring".to_string())
+                    .fetch(Some(&server.uri()))
+                    .await
+                    .unwrap();
+                for snapshot in [selected, keyring] {
+                    assert!((snapshot.primary.unwrap().used_percent - 37.0).abs() < f64::EPSILON);
+                    let identity = snapshot.identity.unwrap();
+                    assert!(identity.account_email.is_none());
+                    assert!(identity.account_organization.is_none());
+                    assert_eq!(identity.login_method.as_deref(), Some(SOURCE_OAUTH));
+                }
+
+                // Switching the local config after credential discovery must
+                // not relabel usage fetched with the previous account's token.
+                fs::write(
+                    &account_path,
+                    r#"{"oauthAccount":{"emailAddress":"switched@example.com","organizationName":"Switched Org"}}"#,
+                )
+                .unwrap();
+                let snapshot = local.fetch(Some(&server.uri())).await.unwrap();
+                assert!((snapshot.primary.unwrap().used_percent - 37.0).abs() < f64::EPSILON);
+                let identity = snapshot.identity.unwrap();
+                assert_eq!(identity.account_email.as_deref(), Some("local@example.com"));
+                assert_eq!(identity.account_organization.as_deref(), Some("Local Org"));
+                assert_eq!(identity.login_method.as_deref(), Some(SOURCE_OAUTH));
+            });
+    }
+
+    #[test]
+    fn relocated_credentials_without_account_config_leave_identity_unknown() {
+        let _lock = CLAUDE_CONFIG_DIR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CONFIG_DIR", dir.path().to_str().unwrap());
+        let credential = OauthCredential::from_local_payload(
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-relocated"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(credential.token, "sk-ant-oat-relocated");
+        let identity = credential.identity.unwrap();
+        assert!(identity.account_email.is_none());
+        assert!(identity.account_organization.is_none());
+    }
+
+    #[test]
+    fn native_keychain_does_not_inherit_relocated_account_identity() {
+        let _lock = CLAUDE_CONFIG_DIR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"relocated@example.com","organizationName":"Relocated Org"}}"#,
+        )
+        .unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CONFIG_DIR", dir.path().to_str().unwrap());
+        let payload = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-native-keychain"}}"#;
+
+        let local = OauthCredential::from_local_payload(payload).unwrap();
+        let local_identity = local.identity.unwrap();
+        assert_eq!(
+            local_identity.account_email.as_deref(),
+            Some("relocated@example.com")
+        );
+
+        let keychain = OauthCredential::from_keychain_payload(payload).unwrap();
+        assert_eq!(keychain.token, "sk-ant-oat-native-keychain");
+        assert!(keychain.identity.is_none());
+    }
+
+    #[test]
+    fn native_keychain_keeps_default_config_identity() {
+        let _lock = CLAUDE_CONFIG_DIR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A blank override selects the default Claude configuration, where
+        // the native Keychain and local identity share the same account.
+        let _env = EnvVarGuard::set("CLAUDE_CONFIG_DIR", "   ");
+        let keychain = OauthCredential::from_keychain_payload(
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-native-default"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(keychain.token, "sk-ant-oat-native-default");
+        let identity = keychain.identity.expect("default local identity");
+        assert_eq!(identity.login_method.as_deref(), Some(SOURCE_OAUTH));
     }
 
     #[tokio::test]
