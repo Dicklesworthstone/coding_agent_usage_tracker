@@ -3,9 +3,8 @@
 //! Supports:
 //! - OAuth API (token from the keyring, Claude Code's `.credentials.json`,
 //!   or the macOS Keychain)
-//! - Web scraping (macOS only)
-//! - CLI local config reading
-//! - CLI PTY
+//! - Web usage API with a session cookie
+//! - Read-only CLI authentication status and local identity fallback
 //!
 //! Source labels: `oauth`, `web`, `claude`, `cli-local`
 
@@ -15,7 +14,7 @@ use std::path::PathBuf;
 use chrono::Utc;
 use serde::Deserialize;
 
-use crate::core::cli_runner::{CLI_TIMEOUT, run_command, run_json_command};
+use crate::core::cli_runner::{CLI_TIMEOUT, CliOutput, run_command};
 use crate::core::fetch_plan::{FetchContext, FetchKind, FetchPlan, FetchStrategy};
 use crate::core::http::{DEFAULT_TIMEOUT, build_client};
 use crate::core::models::{ProviderIdentity, RateWindow, ScopedWindow, UsageSnapshot};
@@ -388,30 +387,6 @@ fn get_claude_dir() -> Option<PathBuf> {
         }
     }
     directories::BaseDirs::new().map(|d| d.home_dir().join(".claude"))
-}
-
-/// Check if Claude is configured locally.
-///
-/// Considers:
-/// - A `.credentials.json` or `settings.json` under the resolved Claude dir.
-/// - On macOS, the system Keychain entry Claude Code writes on OAuth login
-///   (service `Claude Code-credentials`). The Claude Code CLI on macOS
-///   stores OAuth credentials in the Keychain, not in `.credentials.json`,
-///   so a file-only probe reports the user as unauthenticated even when the
-///   CLI itself is fully logged in. See issue #6.
-fn has_local_config() -> bool {
-    if get_claude_dir()
-        .is_some_and(|d| d.join(".credentials.json").exists() || d.join("settings.json").exists())
-    {
-        return true;
-    }
-    macos_keychain_has_claude_credentials()
-}
-
-/// On macOS, look up the Claude Code keychain entry. Returns false on other
-/// platforms and on lookup failure.
-fn macos_keychain_has_claude_credentials() -> bool {
-    read_macos_keychain_payload().is_some()
 }
 
 /// Shape of Claude Code's `.credentials.json` (and the macOS Keychain
@@ -792,88 +767,91 @@ pub async fn fetch_web(session_key: &str) -> Result<UsageSnapshot> {
     Ok(snapshot)
 }
 
-/// Fetch usage via CLI PTY.
+/// Authentication metadata from the documented `claude auth status` command.
+/// `loggedIn` is required so arbitrary JSON cannot be mistaken for a login.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeCliAuthStatus {
+    logged_in: bool,
+    email: Option<String>,
+    org_name: Option<String>,
+}
+
+/// Fetch identity through read-only CLI commands, without starting a session.
 ///
-/// Calls the `claude` CLI to get rate limit information.
-/// Falls back to reading local config files for identity info.
+/// Claude accepts arbitrary positional text as an initial prompt. Commands
+/// such as `claude limits` are therefore unsafe probes: they can consume quota
+/// or execute configured session hooks. Only advertised authentication
+/// subcommands are invoked. Older CLIs fall back to local identity metadata.
+/// Authentication status does not expose usage, so no quota is inferred.
+///
+/// Command contract: <https://code.claude.com/docs/en/cli-reference>.
 ///
 /// # Errors
-/// Returns an error if no rate limit data can be obtained from the CLI
-/// or local config files.
+/// Returns an error for a logged-out CLI, malformed authentication status,
+/// a failed probe, or missing local identity when auth status is unsupported.
 pub async fn fetch_cli() -> Result<UsageSnapshot> {
-    // First check version to confirm CLI is working
-    let version = get_cli_version().await.ok();
-    let now = Utc::now();
-
-    tracing::debug!(
-        ?version,
-        cli_available = is_cli_available(),
-        has_local_config = has_local_config(),
-        "Claude CLI fetch starting"
-    );
-
-    // Try to get rate limit info via JSON output (unlikely to work - Claude CLI doesn't expose this)
-    if let Ok(response) = try_json_rate_limit().await {
-        let mut snapshot = parse_oauth_usage_response(&response);
-        snapshot.identity = Some(local_identity_with_method("cli"));
-        // Only accept the parsed output if it actually carried quota data;
-        // an unrelated-but-valid JSON object deserializes to all-None fields.
-        if snapshot.primary.is_some() || snapshot.secondary.is_some() || snapshot.tertiary.is_some()
-        {
-            return Ok(snapshot);
-        }
+    // Capability discovery also protects older versions that would interpret
+    // `auth status` as a prompt rather than a registered subcommand.
+    let help = run_command(CLI_NAME, &["--help"], CLI_TIMEOUT).await?;
+    if !advertises_subcommand(&help, "auth") {
+        return local_cli_snapshot();
     }
-
-    // Try the /limits subcommand if available
-    if let Ok(output) = run_command(CLI_NAME, &["limits"], CLI_TIMEOUT).await
-        && output.success()
-    {
-        return Ok(parse_cli_limits_output(&output.stdout));
+    let auth_help = run_command(CLI_NAME, &["auth", "--help"], CLI_TIMEOUT).await?;
+    if !advertises_subcommand(&auth_help, "status") {
+        return local_cli_snapshot();
     }
+    let output = run_command(CLI_NAME, &["auth", "status"], CLI_TIMEOUT).await?;
+    snapshot_from_cli_auth_status(&output)
+}
 
-    // Fallback: Read identity from local config files
-    let identity = get_local_identity().or_else(|| {
-        Some(ProviderIdentity {
-            account_email: None,
-            account_organization: None,
-            login_method: if has_local_config() {
-                Some("cli-local".to_string())
-            } else {
-                Some("cli-unauthenticated".to_string())
-            },
-        })
-    });
+/// Only command entries under `Commands:` count as capabilities. Mentions in
+/// prose, examples, or error messages do not authorize a positional invocation.
+fn advertises_subcommand(output: &CliOutput, name: &str) -> bool {
+    output.success()
+        && output
+            .stdout
+            .lines()
+            .skip_while(|line| line.trim() != "Commands:")
+            .skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with(char::is_whitespace))
+            .any(|line| line.split_whitespace().next() == Some(name))
+}
 
-    // Return snapshot with what we know
-    // Note: Claude CLI doesn't expose rate limit info directly via CLI
-    // Rate limit data needs to come from OAuth API or web dashboard
+fn snapshot_from_cli_auth_status(output: &CliOutput) -> Result<UsageSnapshot> {
+    let status: ClaudeCliAuthStatus = serde_json::from_str(&output.stdout).map_err(|_| {
+        // CLI diagnostics can contain credentials or unrelated user data.
+        // Keep stdout/stderr out of errors and structured logs.
+        CautError::ParseResponse("Claude auth status returned invalid JSON".to_string())
+    })?;
+    if !status.logged_in {
+        return Err(CautError::AuthNotConfigured {
+            provider: Provider::Claude.cli_name().to_string(),
+        });
+    }
+    if !output.success() {
+        return Err(common::fetch_failed(
+            Provider::Claude,
+            format!("Claude auth status failed (exit code {})", output.exit_code),
+        ));
+    }
     Ok(UsageSnapshot {
-        updated_at: now,
-        identity,
+        identity: Some(ProviderIdentity {
+            account_email: status.email,
+            account_organization: status.org_name,
+            login_method: Some("cli".to_string()),
+        }),
         ..UsageSnapshot::empty()
     })
 }
 
-/// Try to get rate limit via JSON output.
-async fn try_json_rate_limit() -> Result<ClaudeOauthUsageResponse> {
-    // Try various command patterns that CLI tools commonly use
-    let commands = [
-        &["rate-limit", "--json"][..],
-        &["limits", "--json"][..],
-        &["status", "--json"][..],
-    ];
-
-    for args in commands {
-        if let Ok(response) =
-            run_json_command::<ClaudeOauthUsageResponse>(CLI_NAME, args, CLI_TIMEOUT).await
-        {
-            return Ok(response);
-        }
-    }
-
-    Err(CautError::FetchFailed {
-        provider: "claude".to_string(),
-        reason: "No rate limit command found".to_string(),
+fn local_cli_snapshot() -> Result<UsageSnapshot> {
+    let identity = get_local_identity().ok_or_else(|| CautError::AuthNotConfigured {
+        provider: Provider::Claude.cli_name().to_string(),
+    })?;
+    Ok(UsageSnapshot {
+        identity: Some(identity),
+        ..UsageSnapshot::empty()
     })
 }
 
@@ -971,97 +949,6 @@ fn parse_oauth_usage_response(response: &ClaudeOauthUsageResponse) -> UsageSnaps
             account_organization: None,
             login_method: Some(SOURCE_OAUTH.to_string()),
         }),
-    }
-}
-
-/// Parse CLI limits output (text format).
-fn parse_cli_limits_output(output: &str) -> UsageSnapshot {
-    let now = Utc::now();
-
-    // Parse text output like:
-    // "Requests: 45/100 remaining (55% used)"
-    // "Tokens: 90000/100000 remaining (10% used)"
-    let mut primary = None;
-    let mut secondary = None;
-
-    for line in output.lines() {
-        let line = line.trim().to_lowercase();
-        if line.contains("request") {
-            if let Some(pct) = extract_percent(&line) {
-                primary = Some(RateWindow {
-                    used_percent: pct,
-                    window_minutes: None,
-                    resets_at: None,
-                    reset_description: None,
-                });
-            }
-        } else if line.contains("token")
-            && let Some(pct) = extract_percent(&line)
-        {
-            secondary = Some(RateWindow {
-                used_percent: pct,
-                window_minutes: None,
-                resets_at: None,
-                reset_description: None,
-            });
-        }
-    }
-
-    UsageSnapshot {
-        primary,
-        secondary,
-        tertiary: None,
-        scoped: Vec::new(),
-        provider_cost: None,
-        updated_at: now,
-        identity: Some(ProviderIdentity {
-            account_email: None,
-            account_organization: None,
-            login_method: Some("cli".to_string()),
-        }),
-    }
-}
-
-/// Extract percentage from a line like "55% used" or "(55%)".
-fn extract_percent(line: &str) -> Option<f64> {
-    // Find a number followed by %
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_ascii_digit() {
-            let mut num_str = String::from(c);
-            while let Some(&next) = chars.peek() {
-                if next.is_ascii_digit() || next == '.' {
-                    num_str.push(chars.next().unwrap());
-                } else {
-                    break;
-                }
-            }
-            if chars.peek() == Some(&'%') {
-                return num_str.parse().ok();
-            }
-        }
-    }
-    None
-}
-
-/// Get the CLI version.
-async fn get_cli_version() -> Result<String> {
-    let output = run_command(CLI_NAME, &["--version"], CLI_TIMEOUT).await?;
-
-    if output.success() {
-        // Parse version from output
-        let version = output
-            .stdout
-            .split_whitespace()
-            .last()
-            .unwrap_or("unknown")
-            .to_string();
-        Ok(version)
-    } else {
-        Err(CautError::FetchFailed {
-            provider: "claude".to_string(),
-            reason: "Failed to get version".to_string(),
-        })
     }
 }
 
@@ -1679,132 +1566,100 @@ mod tests {
     }
 
     // =========================================================================
-    // CLI Output Parsing Tests
+    // Read-only CLI Authentication Tests
     // =========================================================================
 
     #[test]
-    fn parse_cli_limits_output_full_format() {
-        let output =
-            "Requests: 45/100 remaining (55% used)\nTokens: 90000/100000 remaining (10% used)";
-
-        let snapshot = parse_cli_limits_output(output);
-
-        let primary = snapshot.primary.expect("primary");
-        assert!((primary.used_percent - 55.0).abs() < f64::EPSILON);
-
-        let secondary = snapshot.secondary.expect("secondary");
-        assert!((secondary.used_percent - 10.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn parse_cli_limits_output_empty() {
-        let output = "";
-
-        let snapshot = parse_cli_limits_output(output);
-        assert!(snapshot.primary.is_none());
-        assert!(snapshot.secondary.is_none());
-    }
-
-    #[test]
-    fn parse_cli_limits_output_only_requests() {
-        let output = "Request limit: 75% used";
-
-        let snapshot = parse_cli_limits_output(output);
-        let primary = snapshot.primary.expect("primary");
-        assert!((primary.used_percent - 75.0).abs() < f64::EPSILON);
-        assert!(snapshot.secondary.is_none());
-    }
-
-    #[test]
-    fn parse_cli_limits_output_only_tokens() {
-        let output = "Token usage: 33.5% consumed";
-
-        let snapshot = parse_cli_limits_output(output);
-        assert!(snapshot.primary.is_none());
-        let secondary = snapshot.secondary.expect("secondary");
-        assert!((secondary.used_percent - 33.5).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn parse_cli_limits_output_case_insensitive() {
-        let output = "REQUEST LIMIT: 25% used\nTOKEN LIMIT: 50% used";
-
-        let snapshot = parse_cli_limits_output(output);
-        let primary = snapshot.primary.expect("primary");
-        let secondary = snapshot.secondary.expect("secondary");
-        assert!((primary.used_percent - 25.0).abs() < f64::EPSILON);
-        assert!((secondary.used_percent - 50.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn parse_cli_limits_output_with_extra_content() {
-        let output = r"
-Claude CLI v1.2.3
-==================
-Status: Active
-Requests used: 20% of limit
-Token usage is at 45%
-Plan: Pro
-";
-
-        let snapshot = parse_cli_limits_output(output);
-        let primary = snapshot.primary.expect("primary");
-        let secondary = snapshot.secondary.expect("secondary");
-        assert!((primary.used_percent - 20.0).abs() < f64::EPSILON);
-        assert!((secondary.used_percent - 45.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn parse_cli_limits_output_sets_identity() {
-        let output = "Requests: 50% used";
-
-        let snapshot = parse_cli_limits_output(output);
-        let identity = snapshot.identity.expect("identity");
+    fn cli_auth_status_keeps_reported_identity_without_inventing_quota() {
+        let output = cli_output(
+            r#"{"loggedIn":true,"authMethod":"claude.ai","email":"cli@example.com","orgName":"CLI Org","subscriptionType":"max","five_hour":{"utilization":12}}"#,
+            0,
+        );
+        let snapshot = snapshot_from_cli_auth_status(&output).unwrap();
+        assert!(!snapshot.has_quota());
+        let identity = snapshot.identity.unwrap();
+        assert_eq!(identity.account_email.as_deref(), Some("cli@example.com"));
+        assert_eq!(identity.account_organization.as_deref(), Some("CLI Org"));
         assert_eq!(identity.login_method.as_deref(), Some("cli"));
-        assert!(identity.account_email.is_none());
-    }
-
-    // =========================================================================
-    // Percent Extraction Tests
-    // =========================================================================
-
-    #[test]
-    fn extract_percent_basic() {
-        assert_eq!(extract_percent("50% used"), Some(50.0));
-        assert_eq!(extract_percent("100%"), Some(100.0));
-        assert_eq!(extract_percent("0%"), Some(0.0));
     }
 
     #[test]
-    fn extract_percent_decimal() {
-        assert_eq!(extract_percent("33.5% used"), Some(33.5));
-        assert_eq!(extract_percent("99.99%"), Some(99.99));
-        assert_eq!(extract_percent("0.1%"), Some(0.1));
+    fn cli_auth_status_accepts_missing_or_null_identity() {
+        for payload in [
+            r#"{"loggedIn":true}"#,
+            r#"{"loggedIn":true,"email":null,"orgName":null}"#,
+        ] {
+            let snapshot = snapshot_from_cli_auth_status(&cli_output(payload, 0)).unwrap();
+            assert!(!snapshot.has_quota());
+            let identity = snapshot.identity.unwrap();
+            assert!(identity.account_email.is_none());
+            assert!(identity.account_organization.is_none());
+        }
     }
 
     #[test]
-    fn extract_percent_with_surrounding_text() {
-        assert_eq!(extract_percent("Usage is at 75% of limit"), Some(75.0));
-        assert_eq!(extract_percent("(45%)"), Some(45.0));
-        assert_eq!(extract_percent("Rate: 12.5% consumed"), Some(12.5));
+    fn cli_logout_is_an_auth_error_even_when_old_identity_is_in_the_response() {
+        for exit_code in [0, 1] {
+            let output = cli_output(
+                r#"{"loggedIn":false,"email":"stale@example.com","authMethod":"none"}"#,
+                exit_code,
+            );
+            assert!(matches!(
+                snapshot_from_cli_auth_status(&output),
+                Err(CautError::AuthNotConfigured { .. })
+            ));
+        }
     }
 
     #[test]
-    fn extract_percent_no_percent_sign() {
-        assert_eq!(extract_percent("50 used"), None);
-        assert_eq!(extract_percent("just text"), None);
-        assert_eq!(extract_percent(""), None);
+    fn cli_auth_status_requires_an_explicit_boolean_login_and_redacts_failures() {
+        for payload in [
+            "",
+            "secret-marker is not json",
+            r#"{"email":"secret-marker"}"#,
+            r#"{"loggedIn":"secret-marker"}"#,
+            r#"{"loggedIn":null}"#,
+            r#"[]"#,
+        ] {
+            let error = snapshot_from_cli_auth_status(&cli_output(payload, 0)).unwrap_err();
+            assert!(matches!(error, CautError::ParseResponse(_)));
+            assert!(!error.to_string().contains("secret-marker"));
+        }
+        let error = snapshot_from_cli_auth_status(&cli_output(
+            r#"{"loggedIn":true,"email":"secret-marker"}"#,
+            2,
+        ))
+        .unwrap_err();
+        assert!(matches!(error, CautError::FetchFailed { .. }));
+        assert!(!error.to_string().contains("secret-marker"));
     }
 
     #[test]
-    fn extract_percent_multiple_numbers() {
-        // Should extract the first number followed by %
-        assert_eq!(extract_percent("123 requests, 45% used"), Some(45.0));
+    fn cli_help_only_advertises_successful_command_entries() {
+        let help = "Usage: claude [options]\n\nCommands:\n  auth [options] [command]  Authentication\n  help [command]  Help\n";
+        assert!(advertises_subcommand(&cli_output(help, 0), "auth"));
+        assert!(!advertises_subcommand(&cli_output(help, 1), "auth"));
+        assert!(!advertises_subcommand(&cli_output(help, 0), "status"));
+        for unadvertised in [
+            "Try auth for details",
+            "Examples:\n  auth status",
+            "Commands:\n  authenticate  Sign in\n",
+            "Commands:\n  help  Help\nExamples:\n  auth status",
+        ] {
+            assert!(!advertises_subcommand(&cli_output(unadvertised, 0), "auth"));
+        }
+        assert!(advertises_subcommand(
+            &cli_output("Commands:\r\n  status [options]  Show status\r\n", 0),
+            "status"
+        ));
     }
 
-    #[test]
-    fn extract_percent_takes_first_match() {
-        assert_eq!(extract_percent("25% then 50%"), Some(25.0));
+    fn cli_output(stdout: &str, exit_code: i32) -> CliOutput {
+        CliOutput {
+            stdout: stdout.to_string(),
+            stderr: "secret-marker in diagnostics".to_string(),
+            exit_code,
+        }
     }
 
     // =========================================================================

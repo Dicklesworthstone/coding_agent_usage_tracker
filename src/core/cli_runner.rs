@@ -65,6 +65,9 @@ pub async fn run_command(
     let mut command = Command::new(program);
     command
         .args(args)
+        // Provider probes are non-interactive. Inheriting stdin could consume
+        // an MCP request or piped user input, or wait for terminal interaction.
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // A probe abandoned by a timeout must not leave the CLI running.

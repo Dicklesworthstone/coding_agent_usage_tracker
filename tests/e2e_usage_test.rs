@@ -743,6 +743,143 @@ fn usage_status_flag_runs() {
 // Provider Tests
 // =============================================================================
 
+/// An isolated Claude executable that records every invocation and rejects
+/// inherited stdin. No real CLI, credentials, or provider endpoints are used.
+#[cfg(target_os = "linux")]
+fn claude_probe_command(script: &str) -> (Command, TempDir) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (mut command, temp) = setup_env();
+    let bin = temp.path().join("bin");
+    let config = temp.path().join("claude");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"local@example.com","organizationName":"Local Org"}}"#,
+    )
+    .unwrap();
+    let caut_config = temp.path().join("caut.toml");
+    fs::write(&caut_config, "").unwrap();
+    let executable = bin.join("claude");
+    let prelude = r#"#!/bin/sh
+printf '%s\n' "$*" >> "${0%/*}/calls"
+if IFS= read -r unexpected_input; then
+    printf '%s\n' 'inherited input' > "${0%/*}/stdin-consumed"
+    exit 97
+fi
+"#;
+    fs::write(&executable, format!("{prelude}{script}")).unwrap();
+    fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+    command
+        .args(["usage", "--provider", "claude", "--source", "cli", "--json"])
+        .env("PATH", bin)
+        .env("CLAUDE_CONFIG_DIR", config)
+        .env("CAUT_CONFIG", caut_config)
+        .env_remove("CLAUDE_SESSION_KEY")
+        .env_remove("CLAUDE_COOKIE")
+        .write_stdin("unrelated upstream request\n");
+    (command, temp)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_cli_probe_uses_only_advertised_read_only_commands_and_no_stdin() {
+    let (mut command, temp) = claude_probe_command(
+        r#"case "$*" in
+    '--help') printf 'Commands:\n  auth [command]  Authentication\n' ;;
+    'auth --help') printf 'Commands:\n  status [options]  Authentication status\n' ;;
+    'auth status') printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"cli@example.com","orgName":"CLI Org"}' ;;
+    *) exit 98 ;;
+esac
+"#,
+    );
+    let output = command.output().unwrap();
+    let response = assert_successful_json(&output);
+    let usage = &response["data"][0]["usage"];
+    assert_eq!(usage["identity"]["accountEmail"], "cli@example.com");
+    assert_eq!(usage["identity"]["accountOrganization"], "CLI Org");
+    assert_eq!(usage["identity"]["loginMethod"], "cli");
+    assert!(usage.get("primary").is_none());
+    assert!(usage.get("secondary").is_none());
+    assert!(usage.get("tertiary").is_none());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("bin/calls")).unwrap(),
+        "--help\nauth --help\nauth status\n"
+    );
+    assert!(!temp.path().join("bin/stdin-consumed").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_cli_probe_does_not_turn_unsupported_subcommands_into_prompts() {
+    for (script, expected_calls) in [
+        (
+            r#"case "$*" in
+    '--help') printf 'Commands:\n  update  Update Claude\nExamples:\n  auth status\n' ;;
+    *) exit 98 ;;
+esac
+"#,
+            "--help\n",
+        ),
+        (
+            r#"case "$*" in
+    '--help') printf 'Commands:\n  auth [command]  Authentication\n' ;;
+    'auth --help') printf 'Commands:\n  login  Log in\n  logout  Log out\n' ;;
+    *) exit 98 ;;
+esac
+"#,
+            "--help\nauth --help\n",
+        ),
+    ] {
+        let (mut command, temp) = claude_probe_command(script);
+        let response = assert_successful_json(&command.output().unwrap());
+        let usage = &response["data"][0]["usage"];
+        assert_eq!(usage["identity"]["accountEmail"], "local@example.com");
+        assert_eq!(usage["identity"]["loginMethod"], "cli-local");
+        assert!(usage.get("primary").is_none());
+        assert_eq!(
+            fs::read_to_string(temp.path().join("bin/calls")).unwrap(),
+            expected_calls
+        );
+        assert!(!temp.path().join("bin/stdin-consumed").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_cli_probe_does_not_hide_logout_or_invalid_status_with_local_identity() {
+    for response in [
+        "printf '%s\\n' '{\"loggedIn\":false,\"authMethod\":\"none\"}'; exit 1",
+        "printf '%s\\n' '{\"email\":\"secret-marker\"}'",
+        "printf '%s\\n' 'secret-marker is not JSON'",
+    ] {
+        let script = format!(
+            r#"case "$*" in
+    '--help') printf 'Commands:\n  auth [command]  Authentication\n' ;;
+    'auth --help') printf 'Commands:\n  status [options]  Authentication status\n' ;;
+    'auth status') {response} ;;
+    *) exit 98 ;;
+esac
+"#
+        );
+        let (mut command, temp) = claude_probe_command(&script);
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(result["data"][0].get("usage").is_none());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stdout.contains("local@example.com"));
+        assert!(!stdout.contains("secret-marker"));
+        assert!(!stderr.contains("secret-marker"));
+        assert_eq!(
+            fs::read_to_string(temp.path().join("bin/calls")).unwrap(),
+            "--help\nauth --help\nauth status\n"
+        );
+    }
+}
+
 #[test]
 fn usage_provider_filter_claude() {
     let log = TestLogger::new("usage_provider_filter_claude");
