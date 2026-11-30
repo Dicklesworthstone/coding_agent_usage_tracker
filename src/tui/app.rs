@@ -514,6 +514,7 @@ mod tests {
         payload.forecasts = Some(UsageForecasts {
             forecast_as_of: Utc::now(),
             primary_forecast: None,
+            secondary_forecast: None,
             scoped_forecasts: Vec::new(),
             provider_cost_forecast: None,
             history_error: None,

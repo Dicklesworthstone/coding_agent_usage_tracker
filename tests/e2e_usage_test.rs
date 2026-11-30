@@ -345,6 +345,12 @@ fn seed_codex_forecast_accounts(temp: &TempDir) -> chrono::DateTime<chrono::Utc>
             reset_description: None,
         }),
         updated_at: now - Duration::hours(1),
+        secondary: Some(RateWindow {
+            used_percent: 10.0,
+            window_minutes: Some(10_080),
+            resets_at: Some(reset + Duration::days(3)),
+            reset_description: None,
+        }),
         ..UsageSnapshot::empty()
     };
     store
@@ -384,6 +390,9 @@ async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_histor
             "rate_limit": {"primary_window": {
                 "used_percent": 80, "limit_window_seconds": 18000,
                 "reset_at": reset.timestamp()
+            }, "secondary_window": {
+                "used_percent": 20, "limit_window_seconds": 604800,
+                "reset_at": (reset + chrono::Duration::days(3)).timestamp()
             }},
             "additional_rate_limits": [{
                 "limit_name": "Codex Spark",
@@ -424,6 +433,10 @@ async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_histor
     let document = assert_successful_json(&output);
     let forecasts = &document["data"][0]["forecasts"];
     assert!(forecasts.get("historyError").is_none());
+    let weekly = &forecasts["secondaryForecast"];
+    assert_eq!(weekly["method"], "recentHistory");
+    assert_eq!(weekly["status"], "exhausting");
+    assert!((9.9..=10.1).contains(&weekly["velocityPercentPerHour"].as_f64().unwrap()));
     assert_eq!(forecasts["primaryForecast"]["method"], "recentHistory");
     assert_eq!(forecasts["primaryForecast"]["status"], "exhausting");
     assert_eq!(forecasts["primaryForecast"]["willLastToReset"], false);

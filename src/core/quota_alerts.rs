@@ -570,9 +570,11 @@ fn readings(payload: &ProviderPayload, now: DateTime<Utc>) -> Vec<Reading> {
                 percent: window.used_percent,
                 reset: window.resets_at,
                 observed_at: payload.usage.updated_at,
-                forecast: (label == "primary")
-                    .then(|| forecast.and_then(|value| value.primary_forecast))
-                    .flatten(),
+                forecast: forecast.and_then(|value| match label {
+                    "primary" => value.primary_forecast,
+                    "secondary" => value.secondary_forecast,
+                    _ => None,
+                }),
             });
         }
     }
@@ -734,6 +736,7 @@ mod tests {
                 time_to_limit_seconds: Some(seconds),
                 will_last_to_reset: Some(false),
             }),
+            secondary_forecast: None,
             scoped_forecasts: Vec::new(),
             provider_cost_forecast: None,
             history_error: None,
@@ -915,6 +918,25 @@ mod tests {
         prediction.history_error = Some("ambiguous account".into());
         current.forecasts = Some(prediction);
         assert!(monitor.observe(&[current], at).is_empty());
+    }
+
+    #[test]
+    fn secondary_depletion_alert_identifies_the_weekly_allowance() {
+        let mut current = payload(5.0, now());
+        current.usage.secondary = Some(RateWindow::new(60.0));
+        let mut prediction = forecast(25.0 * 60.0, ForecastMethod::RecentHistory, now());
+        prediction.secondary_forecast = prediction.primary_forecast.take();
+        current.forecasts = Some(prediction);
+        let alerts = monitor().observe(&[current], now());
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].quota, "secondary");
+        assert!(matches!(
+            alerts[0].condition,
+            AlertCondition::Forecast {
+                within_minutes: 30,
+                ..
+            }
+        ));
     }
 
     #[test]

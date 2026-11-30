@@ -220,6 +220,14 @@ impl<'a> ProviderPanel<'a> {
                     now,
                 ));
             }
+            if let Some(secondary) = &forecasts.secondary_forecast {
+                lines.extend(Self::forecast_lines(
+                    provider.map_or("Weekly", Provider::weekly_label),
+                    secondary,
+                    usage.secondary.as_ref().and_then(|window| window.resets_at),
+                    now,
+                ));
+            }
             for scoped in &forecasts.scoped_forecasts {
                 let label = scoped.scope.kind.as_ref().map_or_else(
                     || scoped.scope.label.clone(),
@@ -462,6 +470,7 @@ mod tests {
                 time_to_limit_seconds: Some(5400.0),
                 will_last_to_reset: Some(false),
             }),
+            secondary_forecast: None,
             scoped_forecasts: Vec::new(),
             provider_cost_forecast: None,
             history_error: None,

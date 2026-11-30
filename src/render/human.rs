@@ -216,6 +216,10 @@ fn provider_forecast_lines(
             let label = provider.map_or("Session", Provider::session_label);
             lines.extend(format_forecast_lines(label, primary, no_color));
         }
+        if let Some(secondary) = &forecasts.secondary_forecast {
+            let label = provider.map_or("Weekly", Provider::weekly_label);
+            lines.extend(format_forecast_lines(label, secondary, no_color));
+        }
         for scoped in &forecasts.scoped_forecasts {
             let label = scoped.scope.kind.as_ref().map_or_else(
                 || scoped.scope.label.clone(),

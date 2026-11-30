@@ -161,6 +161,9 @@ fn write_usage_forecasts(output: &mut String, payload: &ProviderPayload) {
         if let Some(primary) = &forecasts.primary_forecast {
             let _ = writeln!(output, "- forecast_primary: {}", primary.summary());
         }
+        if let Some(secondary) = &forecasts.secondary_forecast {
+            let _ = writeln!(output, "- forecast_secondary: {}", secondary.summary());
+        }
         for scoped in &forecasts.scoped_forecasts {
             let label = scoped.scope.kind.as_ref().map_or_else(
                 || scoped.scope.label.clone(),

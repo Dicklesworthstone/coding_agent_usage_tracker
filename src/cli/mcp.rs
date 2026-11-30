@@ -32,7 +32,7 @@ use crate::cli::usage::{UsageResults, fetch_usage};
 use crate::core::cost_scanner::CostScanner;
 use crate::core::models::{ProviderPayload, RateWindow, UsageSnapshot};
 use crate::core::prediction::{
-    UsageForecasts, UsagePace, forecast_additional_quotas,
+    UsageForecasts, UsagePace, forecast_account_secondary, forecast_additional_quotas,
     forecast_from_store as shared_forecast_from_store, forecast_primary, load_usage_history,
 };
 #[cfg(test)]
@@ -947,6 +947,7 @@ fn forecast_output(
         "primaryVelocityPercentPerHour": velocity.map(round1),
         "primaryHoursToLimit": hours_to_limit,
         "primaryForecast": primary_forecast,
+        "secondaryForecast": forecast.and_then(|value| value.secondary_forecast),
         "scopedForecasts": scoped_forecasts,
         "providerCostForecast": forecast.and_then(|value| value.provider_cost_forecast.as_ref()),
     });
@@ -1516,6 +1517,9 @@ impl<'a> ResourceReader<'a> {
             "primaryUsedPercent": latest.primary_used_pct,
             "primaryResetsAt": latest.primary_resets_at,
             "primaryForecast": forecast,
+            "secondaryForecast": forecast_account_secondary(
+                provider.cli_name(), &summary.usage, &usage_history, chrono::Duration::hours(6), as_of,
+            ),
             "scopedForecasts": additional.scoped_forecasts,
             "providerCostForecast": additional.provider_cost_forecast,
             "usage": summary.usage,

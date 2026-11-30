@@ -288,9 +288,10 @@ The optional JSON `forecasts` object contains `forecastAsOf`, `primaryForecast`,
 `scopedForecasts` for individual model quotas, and `providerCostForecast` for a
 provider spending cap. Each forecast reports whether the limit is reached,
 likely to be reached before reset, or sustainable until reset. Human and Markdown
-output explain the evidence as **recent history** or **window pace**. Secondary
-and tertiary usage windows remain visible, and the human view retains its weekly
-pace line.
+output explain the evidence as **recent history** or **window pace**. Codex and
+Claude also expose `secondaryForecast` for their account-wide weekly allowance.
+It uses that allowance's own observations and reset time. For example, watch
+can warn that weekly quota will run out even when the session limit is healthy.
 
 Recent-history estimates use only the selected account's observations from the
 last six hours. Stable token IDs or the provider's email and organization keep

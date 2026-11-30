@@ -241,6 +241,9 @@
         "primaryForecast": {
           "anyOf": [{ "$ref": "#/$defs/UsageForecast" }, { "type": "null" }]
         },
+        "secondaryForecast": {
+          "$ref": "#/$defs/UsageForecast"
+        },
         "scopedForecasts": {
           "type": "array",
           "items": { "$ref": "#/$defs/ScopedQuotaForecast" }

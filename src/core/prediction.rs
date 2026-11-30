@@ -25,6 +25,9 @@ const FORECAST_LOOKBACK_HOURS: i64 = 6;
 pub struct UsageForecasts {
     pub forecast_as_of: DateTime<Utc>,
     pub primary_forecast: Option<UsageForecast>,
+    /// Independent account-wide secondary limit, when the provider exposes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_forecast: Option<UsageForecast>,
     pub scoped_forecasts: Vec<ScopedQuotaForecast>,
     pub provider_cost_forecast: Option<ProviderCostForecast>,
     /// A history failure must remain visible even if window pace is available.
@@ -134,10 +137,42 @@ pub fn forecast_payload(
                 forecast_primary(primary, history.unwrap_or_default(), lookback, now)
             }
         }),
+        secondary_forecast: forecast_account_secondary(
+            &payload.provider,
+            &payload.usage,
+            usage_history,
+            lookback,
+            now,
+        ),
         scoped_forecasts: additional.scoped_forecasts,
         provider_cost_forecast: additional.provider_cost_forecast,
         history_error: None,
     })
+}
+
+/// Codex and Claude expose a separate account-wide allowance in this slot.
+/// Other providers can use it for a changing model, bonus credits or a gauge.
+pub(crate) fn forecast_account_secondary(
+    provider: &str,
+    usage: &UsageSnapshot,
+    history: &[UsageHistorySample],
+    lookback: Duration,
+    reference_time: DateTime<Utc>,
+) -> Option<UsageForecast> {
+    if !matches!(provider, "claude" | "codex") {
+        return None;
+    }
+    let window = usage.secondary.as_ref()?;
+    if usage.updated_at > reference_time || !valid_window(window) {
+        return Some(insufficient_forecast());
+    }
+    let points = project_history(usage, history, usage.updated_at, lookback, |old| {
+        let previous = old.secondary.as_ref()?;
+        (previous.window_minutes == window.window_minutes
+            && same_reset(previous.resets_at, window.resets_at))
+        .then(|| (previous.clone(), old.updated_at))
+    });
+    Some(forecast_projected(window, points, lookback, usage.updated_at).0)
 }
 
 /// Calculate usage velocity over a time window.
@@ -1508,6 +1543,49 @@ mod tests {
                 complete: true,
             },
         }
+    }
+
+    #[test]
+    fn secondary_history_stops_at_missing_or_changed_allowances() {
+        let now = Utc::now();
+        let lookback = Duration::hours(6);
+        let current = UsageSnapshot {
+            secondary: Some(RateWindow::new(80.0)),
+            updated_at: now,
+            ..UsageSnapshot::empty()
+        };
+        let mut earlier = current.clone();
+        earlier.updated_at -= Duration::hours(2);
+        earlier.secondary = Some(RateWindow::new(40.0));
+        let earlier = additional_sample(earlier, 1);
+        let estimate = |history: &[UsageHistorySample]| {
+            forecast_account_secondary("claude", &current, history, lookback, now).unwrap()
+        };
+        assert_eq!(
+            estimate(std::slice::from_ref(&earlier)).velocity_percent_per_hour,
+            Some(20.0)
+        );
+        for secondary in [
+            None,
+            Some(RateWindow {
+                resets_at: Some(now),
+                ..RateWindow::new(60.0)
+            }),
+        ] {
+            let barrier = additional_sample(
+                UsageSnapshot {
+                    secondary,
+                    updated_at: now - Duration::hours(1),
+                    ..current.clone()
+                },
+                2,
+            );
+            assert_eq!(
+                estimate(&[earlier.clone(), barrier]).status,
+                ForecastStatus::InsufficientData
+            );
+        }
+        assert!(forecast_account_secondary("gemini", &current, &[], lookback, now).is_none());
     }
 
     #[test]
