@@ -3,10 +3,12 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::cli::OutputFormat;
 use crate::cli::usage::{UsageResults, fetch_token_account_usage};
+use crate::core::models::UsageSnapshot;
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::render::safe_text;
@@ -29,25 +31,58 @@ impl Candidate<'_> {
     }
 }
 
+/// Switching requires every measured constraint to still describe its current period.
+/// An absent reset is allowed for providers that only report utilization.
+fn live_used_percent(usage: &UsageSnapshot, now: DateTime<Utc>) -> Option<f64> {
+    let max_age = std::time::Duration::from_secs(crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS);
+    let fresh = |at: DateTime<Utc>| (now - at).to_std().is_ok_and(|age| age <= max_age);
+    if !fresh(usage.updated_at) {
+        return None;
+    }
+    let mut windows = [
+        usage.primary.as_ref(),
+        usage.secondary.as_ref(),
+        usage.tertiary.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(usage.scoped.iter().map(|scope| &scope.window));
+    if windows.any(|window| {
+        !window.used_percent.is_finite()
+            || window.used_percent < 0.0
+            || window.resets_at.is_some_and(|reset| reset <= now)
+    }) {
+        return None;
+    }
+    if let Some(cost) = &usage.provider_cost {
+        if !cost.limit.is_finite() || cost.limit < 0.0 {
+            return None;
+        }
+        if cost.limit > 0.0
+            && (!cost.used.is_finite()
+                || cost.used < 0.0
+                || !fresh(cost.updated_at)
+                || cost.resets_at.is_some_and(|reset| reset <= now))
+        {
+            return None;
+        }
+    }
+    usage.worst_used_percent()
+}
+
 /// Order by available capacity in the tightest window, preserving the current
 /// credential on ties. A cached response can never authorize a switch.
 pub(super) fn ranked_accounts<'a>(
     results: &'a UsageResults,
     active: Option<&str>,
 ) -> Vec<Candidate<'a>> {
-    let now = chrono::Utc::now();
-    let max_age = std::time::Duration::from_secs(crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS);
+    let now = Utc::now();
     let mut candidates: Vec<_> = results
         .payloads
         .iter()
-        .filter(|payload| {
-            payload.cache.is_none()
-                && (now - payload.usage.updated_at)
-                    .to_std()
-                    .is_ok_and(|age| age <= max_age)
-        })
+        .filter(|payload| payload.cache.is_none())
         .filter_map(|payload| {
-            let used_percent = payload.usage.worst_used_percent()?;
+            let used_percent = live_used_percent(&payload.usage, now)?;
             Some(Candidate {
                 account: payload.account.as_deref()?,
                 remaining_percent: (100.0 - used_percent).max(0.0),
@@ -248,6 +283,62 @@ mod tests {
         assert_eq!(plan.selected_account, Some("working"));
         assert_eq!(plan.candidates.len(), 2);
         assert_eq!(plan.candidates[0].account, "spare");
+    }
+
+    #[test]
+    fn expired_standard_or_scoped_period_cannot_authorize_rotation() {
+        use crate::core::models::{RateWindow, ScopedWindow};
+
+        let now = Utc::now();
+        let mut usage = UsageSnapshot::new(RateWindow::new(10.0));
+        usage.updated_at = now;
+        assert_eq!(live_used_percent(&usage, now), Some(10.0));
+        let mut weekly = RateWindow::new(35.0);
+        weekly.resets_at = Some(now);
+        usage.secondary = Some(weekly.clone());
+        assert_eq!(live_used_percent(&usage, now), None);
+        usage.secondary = None;
+        usage.scoped.push(ScopedWindow {
+            label: "team model".into(),
+            kind: None,
+            severity: None,
+            is_active: false,
+            window: weekly,
+        });
+        assert_eq!(live_used_percent(&usage, now), None);
+        usage.scoped[0].window.resets_at = Some(now + chrono::Duration::minutes(5));
+        assert_eq!(live_used_percent(&usage, now), Some(35.0));
+    }
+
+    #[test]
+    fn capped_spend_must_be_current_even_when_rate_windows_are_fresh() {
+        use crate::core::models::{ProviderCostSnapshot, RateWindow};
+
+        let now = Utc::now();
+        let mut usage = UsageSnapshot::new(RateWindow::new(10.0));
+        usage.updated_at = now;
+        let mut cost = ProviderCostSnapshot {
+            used: 8.0,
+            limit: 10.0,
+            currency_code: "USD".into(),
+            period: None,
+            resets_at: None,
+            updated_at: now,
+        };
+        for at in [now - chrono::Duration::hours(2), now + chrono::Duration::seconds(1)] {
+            cost.updated_at = at;
+            usage.provider_cost = Some(cost.clone());
+            assert_eq!(live_used_percent(&usage, now), None);
+        }
+        cost.updated_at = now;
+        usage.provider_cost = Some(cost.clone());
+        assert_eq!(live_used_percent(&usage, now), Some(80.0));
+        cost.resets_at = Some(now);
+        usage.provider_cost = Some(cost.clone());
+        assert_eq!(live_used_percent(&usage, now), None);
+        cost.limit = 0.0;
+        usage.provider_cost = Some(cost);
+        assert_eq!(live_used_percent(&usage, now), Some(10.0));
     }
 
     #[test]
