@@ -413,6 +413,30 @@ can report window pace or insufficient data. Recommendations exclude exhausted
 accounts and accounts without known quota; switching requires a separate tool
 call. The `caut://providers` resource describes provider metadata.
 
+Clients can also read stored state through MCP resources without making provider
+requests. `resources/templates/list` advertises these URI templates:
+
+| Resource URI | Contents |
+|--------------|----------|
+| `caut://status/{provider}` | Latest stored primary, secondary and tertiary windows for each identified account |
+| `caut://accounts/{provider}` | Configured account labels/defaults and observed account IDs; no credentials |
+| `caut://forecast/{provider}/{account}` | Forecast from that account's stored history, evaluated at its last observation |
+
+For example, read `caut://status/codex`, then use an `accountId` or
+`forecastUri` from `caut://accounts/codex`. Forecast selectors also accept an
+unambiguous account label or email; percent-encode the account URI segment.
+
+Stored status and forecasts include observation timestamps, age and staleness.
+They are marked `live: false`; forecasts use `forecastAsOf` rather than treating
+old observations as current samples. A missing history database yields empty
+status/account history and is not created by a resource read. Capture usage with
+the CLI or daemon first to populate history.
+
+Clients may call `resources/subscribe` or `resources/unsubscribe` with a resource
+`uri`. The stdio server emits `notifications/resources/updated` when the
+underlying stored data or its availability changes. Changes in the age counter
+alone do not trigger notifications.
+
 ### Global Options
 
 ```

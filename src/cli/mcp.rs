@@ -12,13 +12,19 @@
 //!
 //! Tools: `caut_usage_status`, `caut_recommend_account`,
 //! `caut_switch_account`, `caut_forecast`, `caut_cost`.
-//! Resources: `caut://providers`.
+//! Resources expose provider metadata and stored account observations.
+//! Subscriptions observe local persistence only; they never fetch provider APIs.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Duration;
 
 use crate::cli::args::UsageArgs;
 use crate::cli::usage::{UsageResults, fetch_usage};
@@ -27,6 +33,9 @@ use crate::core::models::{ProviderPayload, RateWindow};
 use crate::core::prediction::{UsagePace, forecast_primary};
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::error::{CautError, Result};
+use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
+use crate::storage::history::AccountUsageSummary;
+use crate::storage::multi_account::{MultiAccountDb, UsageSnapshotRecord};
 use crate::storage::paths::AppPaths;
 use crate::storage::token_accounts::TokenAccountStore;
 use crate::storage::{HistoryStore, StoredSnapshot};
@@ -43,48 +52,145 @@ const WARNING_PERCENT: f64 = 75.0;
 /// Usage at or above which an account is reported as `critical`.
 const CRITICAL_PERCENT: f64 = 90.0;
 
+/// Bound per-client resource subscriptions and unfinished input messages.
+const MAX_SUBSCRIPTIONS: usize = 128;
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+const RESOURCE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+type ProtocolResult<T> = std::result::Result<T, (i64, String)>;
+
 /// JSON-RPC error codes.
 mod code {
     pub const PARSE_ERROR: i64 = -32700;
     pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL_ERROR: i64 = -32603;
+    pub const RESOURCE_NOT_FOUND: i64 = -32002;
 }
 
 /// Run the MCP server until stdin closes.
 ///
 /// # Errors
-/// Returns an error only if stdout cannot be written.
+/// Returns an error if the transport cannot be read or written.
 pub async fn execute() -> Result<()> {
     let server = McpServer::new(AppPaths::new().token_accounts_file());
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
     tracing::info!("caut MCP server listening on stdio");
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(response) = server.handle_line(&line).await {
-            let mut text = response.to_string();
-            text.push('\n');
-            stdout.write_all(text.as_bytes()).await?;
-            stdout.flush().await?;
+    serve_transport(&server, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+/// One writer owns stdout, so notifications cannot interleave with responses.
+/// Fixed-size reads are cancellation-safe even when a client pauses mid-line.
+async fn serve_transport<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    server: &McpServer,
+    mut input: R,
+    mut output: W,
+) -> Result<()> {
+    let mut ticker = tokio::time::interval(RESOURCE_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut buffer = MessageBuffer::default();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        tokio::select! {
+            received = input.read(&mut chunk) => {
+                let received = received?;
+                if received == 0 {
+                    if let Some(line) = buffer.finish() {
+                        respond_to_line(server, &mut output, line).await?;
+                    }
+                    break;
+                }
+                for byte in &chunk[..received] {
+                    if let Some(line) = buffer.push(*byte) {
+                        respond_to_line(server, &mut output, line).await?;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                for notification in server.resource_updates(Utc::now()) {
+                    write_message(&mut output, &notification).await?;
+                }
+            }
         }
     }
+    Ok(())
+}
+
+#[derive(Default)]
+struct MessageBuffer {
+    bytes: Vec<u8>,
+    discarding: bool,
+}
+
+impl MessageBuffer {
+    fn push(&mut self, byte: u8) -> Option<std::result::Result<String, &'static str>> {
+        if byte == b'\n' {
+            let line = self.finish();
+            self.discarding = false;
+            return line;
+        }
+        if self.discarding {
+            return None;
+        }
+        if self.bytes.len() == MAX_MESSAGE_BYTES {
+            self.bytes.clear();
+            self.discarding = true;
+            return Some(Err("MCP message exceeds the 1 MiB limit"));
+        }
+        self.bytes.push(byte);
+        None
+    }
+
+    fn finish(&mut self) -> Option<std::result::Result<String, &'static str>> {
+        if self.discarding || self.bytes.is_empty() {
+            return None;
+        }
+        Some(
+            String::from_utf8(std::mem::take(&mut self.bytes))
+                .map_err(|_| "MCP messages must contain valid UTF-8"),
+        )
+    }
+}
+
+async fn respond_to_line<W: AsyncWrite + Unpin>(
+    server: &McpServer,
+    output: &mut W,
+    line: std::result::Result<String, &'static str>,
+) -> Result<()> {
+    let response = match line {
+        Ok(line) if line.trim().is_empty() => None,
+        Ok(line) => server.handle_line(&line).await,
+        Err(message) => Some(error_response(&Value::Null, code::PARSE_ERROR, message)),
+    };
+    if let Some(response) = response {
+        write_message(output, &response).await?;
+    }
+    Ok(())
+}
+
+async fn write_message<W: AsyncWrite + Unpin>(output: &mut W, message: &Value) -> Result<()> {
+    let mut text = message.to_string();
+    text.push('\n');
+    output.write_all(text.as_bytes()).await?;
+    output.flush().await?;
     Ok(())
 }
 
 /// The protocol handler, independent of the transport.
 pub struct McpServer {
     token_accounts_path: PathBuf,
+    history_path: PathBuf,
+    subscriptions: Mutex<BTreeMap<String, ResourceSubscription>>,
 }
 
 impl McpServer {
     /// A server that manages token accounts at `token_accounts_path`.
     #[must_use]
-    pub const fn new(token_accounts_path: PathBuf) -> Self {
+    pub fn new(token_accounts_path: PathBuf) -> Self {
         Self {
             token_accounts_path,
+            history_path: AppPaths::new().history_db_file(),
+            subscriptions: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -126,7 +232,12 @@ impl McpServer {
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
             "tools/call" => self.call_tool(&params).await,
             "resources/list" => Ok(json!({ "resources": resource_definitions() })),
-            "resources/read" => read_resource(&params),
+            "resources/templates/list" => {
+                Ok(json!({ "resourceTemplates": resource_templates() }))
+            }
+            "resources/read" => self.read_resource(&params),
+            "resources/subscribe" => self.subscribe_resource(&params),
+            "resources/unsubscribe" => self.unsubscribe_resource(&params),
             "prompts/list" => Ok(json!({ "prompts": [] })),
             _ => Err((
                 code::METHOD_NOT_FOUND,
@@ -249,6 +360,84 @@ impl McpServer {
             .map(|payload| forecast_from_store(payload, history.as_ref(), now))
             .collect();
         Ok(json!({ "forecasts": forecasts, "errors": results.errors }))
+    }
+
+    fn read_resource(&self, params: &Value) -> ProtocolResult<Value> {
+        let uri = resource_uri(params)?;
+        let resource = StoredResource::parse(uri)?;
+        let snapshot = ResourceReader::new(self, Utc::now()).read(&resource)?;
+        Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": snapshot.contents.to_string(),
+            }]
+        }))
+    }
+
+    fn subscribe_resource(&self, params: &Value) -> ProtocolResult<Value> {
+        let uri = resource_uri(params)?;
+        let resource = StoredResource::parse(uri)?;
+        let mut subscriptions = self.subscriptions.lock().map_err(resource_error)?;
+        // Repeated subscriptions are idempotent and preserve pending updates.
+        if subscriptions.contains_key(uri) {
+            return Ok(json!({}));
+        }
+        if subscriptions.len() >= MAX_SUBSCRIPTIONS {
+            return Err((
+                code::INVALID_PARAMS,
+                format!("At most {MAX_SUBSCRIPTIONS} resource subscriptions are allowed"),
+            ));
+        }
+        let snapshot = ResourceReader::new(self, Utc::now()).read(&resource)?;
+        subscriptions.insert(
+            uri.to_string(),
+            ResourceSubscription {
+                resource,
+                revision: Ok(snapshot.revision),
+            },
+        );
+        drop(subscriptions);
+        Ok(json!({}))
+    }
+
+    fn unsubscribe_resource(&self, params: &Value) -> ProtocolResult<Value> {
+        let uri = resource_uri(params)?;
+        StoredResource::parse(uri)?;
+        self.subscriptions
+            .lock()
+            .map_err(resource_error)?
+            .remove(uri);
+        Ok(json!({}))
+    }
+
+    /// Age counters change on reads, but only data/error transitions notify.
+    /// Reuse one read-only database connection for the entire polling pass.
+    fn resource_updates(&self, now: DateTime<Utc>) -> Vec<Value> {
+        let Ok(mut subscriptions) = self.subscriptions.lock() else {
+            tracing::error!("MCP resource subscriptions are unavailable");
+            return Vec::new();
+        };
+        if subscriptions.is_empty() {
+            return Vec::new();
+        }
+        let mut reader = ResourceReader::new(self, now);
+        let mut notifications = Vec::new();
+        for (uri, subscription) in subscriptions.iter_mut() {
+            let revision = reader
+                .read(&subscription.resource)
+                .map(|snapshot| snapshot.revision);
+            if revision != subscription.revision {
+                subscription.revision = revision;
+                notifications.push(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/resources/updated",
+                    "params": { "uri": uri },
+                }));
+            }
+        }
+        drop(subscriptions);
+        notifications
     }
 }
 
@@ -614,7 +803,7 @@ fn initialize_result(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": {
             "tools": { "listChanged": false },
-            "resources": { "listChanged": false, "subscribe": false },
+            "resources": { "listChanged": false, "subscribe": true },
         },
         "serverInfo": { "name": "caut", "version": env!("CARGO_PKG_VERSION") },
         "instructions": "caut reports rate-limit and quota usage for LLM coding providers \
@@ -748,55 +937,542 @@ fn tool_definitions() -> Value {
 }
 
 fn resource_definitions() -> Value {
-    json!([{
+    let mut resources = vec![json!({
         "uri": "caut://providers",
         "name": "providers",
         "title": "Supported providers",
-        "description": "Every provider caut can query, its window labels, token-account support and dashboard.",
-        "mimeType": "application/json"
-    }])
+        "description": "Provider metadata, token-account support and dashboards.",
+        "mimeType": "application/json",
+    })];
+    for provider in Provider::ALL {
+        for (kind, description) in [
+            ("status", "Stored quota observations; no provider requests."),
+            ("accounts", "Configured and observed account metadata; no credentials."),
+        ] {
+            resources.push(json!({
+                "uri": format!("caut://{kind}/{}", provider.cli_name()),
+                "name": format!("{}-{kind}", provider.cli_name()),
+                "description": description,
+                "mimeType": "application/json",
+            }));
+        }
+    }
+    Value::Array(resources)
 }
 
-fn read_resource(params: &Value) -> std::result::Result<Value, (i64, String)> {
-    let uri = params.get("uri").and_then(Value::as_str).ok_or_else(|| {
+fn resource_templates() -> Value {
+    json!([
+        {
+            "uriTemplate": "caut://status/{provider}",
+            "name": "stored-status",
+            "description": "Latest persisted observations, with observation times and staleness.",
+            "mimeType": "application/json",
+        },
+        {
+            "uriTemplate": "caut://accounts/{provider}",
+            "name": "account-metadata",
+            "description": "Non-secret token-account metadata and observed account IDs.",
+            "mimeType": "application/json",
+        },
+        {
+            "uriTemplate": "caut://forecast/{provider}/{account}",
+            "name": "stored-forecast",
+            "description": "Forecast as of the last observation, using only that account's history. Prefer accountId; unique labels/emails also work. Percent-encode the account URI segment.",
+            "mimeType": "application/json",
+        }
+    ])
+}
+
+fn resource_uri(params: &Value) -> ProtocolResult<&str> {
+    params.get("uri").and_then(Value::as_str).ok_or_else(|| {
         (
             code::INVALID_PARAMS,
-            "resources/read needs a uri".to_string(),
+            "Resource requests need a string uri".to_string(),
+        )
+    })
+}
+
+fn provider_resource() -> Value {
+    Value::Array(
+        Provider::ALL
+            .iter()
+            .map(|p| {
+                json!({
+                    "name": p.cli_name(),
+                    "displayName": p.display_name(),
+                    "windows": [p.session_label(), p.weekly_label()],
+                    "tertiaryWindow": p.tertiary_label(),
+                    "tokenAccounts": p.supports_token_accounts(),
+                    "localCostScan": p.supports_cost_scan(),
+                    "dashboard": p.dashboard_url(),
+                    "statusPage": p.status_page_url(),
+                })
+            })
+            .collect(),
+    )
+}
+
+#[derive(Debug, Clone)]
+enum StoredResource {
+    Providers,
+    Status(Provider),
+    Accounts(Provider),
+    Forecast(Provider, String),
+}
+
+impl StoredResource {
+    fn parse(uri: &str) -> ProtocolResult<Self> {
+        if uri == "caut://providers" {
+            return Ok(Self::Providers);
+        }
+        let unknown = || (code::RESOURCE_NOT_FOUND, format!("Unknown resource: {uri}"));
+        let path = uri.strip_prefix("caut://").ok_or_else(unknown)?;
+        if path.contains(['?', '#']) {
+            return Err(unknown());
+        }
+        let parts: Vec<_> = path.split('/').collect();
+        match parts.as_slice() {
+            ["status", provider] => Provider::from_cli_name(provider)
+                .map(Self::Status)
+                .map_err(|_| unknown()),
+            ["accounts", provider] => Provider::from_cli_name(provider)
+                .map(Self::Accounts)
+                .map_err(|_| unknown()),
+            ["forecast", provider, account] => {
+                let provider = Provider::from_cli_name(provider).map_err(|_| unknown())?;
+                Ok(Self::Forecast(provider, decode_account_segment(account)?))
+            }
+            _ => Err(unknown()),
+        }
+    }
+}
+
+fn decode_account_segment(segment: &str) -> ProtocolResult<String> {
+    let invalid = || (code::INVALID_PARAMS, "Invalid account URI segment".to_string());
+    let mut bytes = Vec::with_capacity(segment.len());
+    let mut input = segment.bytes();
+    while let Some(byte) = input.next() {
+        if byte == b'%' {
+            let high = input.next().and_then(|v| char::from(v).to_digit(16));
+            let low = input.next().and_then(|v| char::from(v).to_digit(16));
+            let (Some(high), Some(low)) = (high, low) else {
+                return Err(invalid());
+            };
+            bytes.push(u8::try_from(high * 16 + low).map_err(|_| invalid())?);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    let account = String::from_utf8(bytes).map_err(|_| invalid())?;
+    if account.trim().is_empty() || account.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    Ok(account)
+}
+
+fn account_uri(provider: &str, account_id: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut uri = format!("caut://forecast/{provider}/");
+    for byte in account_id.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push('%');
+            uri.push(char::from(HEX[usize::from(byte >> 4)]));
+            uri.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    uri
+}
+
+struct ResourceSubscription {
+    resource: StoredResource,
+    revision: ProtocolResult<String>,
+}
+
+struct ResourceSnapshot {
+    contents: Value,
+    revision: String,
+}
+
+impl ResourceSnapshot {
+    /// Fingerprint persisted data and derived results, before adding volatile
+    /// read timestamps and age counters.
+    fn new(contents: Value) -> Self {
+        let revision = hex::encode(Sha256::digest(contents.to_string().as_bytes()));
+        Self { contents, revision }
+    }
+}
+
+fn resource_error(error: impl std::fmt::Display) -> (i64, String) {
+    (
+        code::INTERNAL_ERROR,
+        format!("Stored resource unavailable: {error}"),
+    )
+}
+
+/// Lazily read local sources once per request/poll. A missing database is empty
+/// history; an unreadable/corrupt database is an error, never a false empty list.
+struct ResourceReader<'a> {
+    server: &'a McpServer,
+    now: DateTime<Utc>,
+    history: Option<ProtocolResult<Option<Connection>>>,
+    summaries: Option<ProtocolResult<Vec<AccountUsageSummary>>>,
+    tokens: Option<ProtocolResult<TokenAccountStore>>,
+}
+
+impl<'a> ResourceReader<'a> {
+    const fn new(server: &'a McpServer, now: DateTime<Utc>) -> Self {
+        Self {
+            server,
+            now,
+            history: None,
+            summaries: None,
+            tokens: None,
+        }
+    }
+
+    fn history(&mut self) -> ProtocolResult<Option<&Connection>> {
+        self.history
+            .get_or_insert_with(|| {
+                let path = &self.server.history_path;
+                if !path.try_exists().map_err(resource_error)? {
+                    return Ok(None);
+                }
+                // Reading a resource must not create files, migrate schemas,
+                // record observations, or renew a provider cache's freshness.
+                Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map(Some)
+                    .map_err(resource_error)
+            })
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
+    }
+
+    fn summaries(&mut self) -> ProtocolResult<&[AccountUsageSummary]> {
+        if self.summaries.is_none() {
+            self.summaries = Some(self.history().and_then(|connection| {
+                let Some(connection) = connection else {
+                    return Ok(Vec::new());
+                };
+                let db = MultiAccountDb::new(connection);
+                let mut summaries = Vec::new();
+                for account in db.list_all_accounts(None).map_err(resource_error)? {
+                    if let Some(latest) =
+                        db.get_latest_snapshot(&account.id).map_err(resource_error)?
+                    {
+                        summaries.push(AccountUsageSummary {
+                            label: account.label,
+                            latest,
+                        });
+                    }
+                }
+                Ok(summaries)
+            }));
+        }
+        self.summaries
+            .as_ref()
+            .expect("summaries were loaded")
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    fn tokens(&mut self) -> ProtocolResult<&TokenAccountStore> {
+        self.tokens
+            .get_or_insert_with(|| {
+                self.server
+                    .token_accounts_path
+                    .try_exists()
+                    .map_err(resource_error)?;
+                TokenAccountStore::load(&self.server.token_accounts_path).map_err(resource_error)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn read(&mut self, resource: &StoredResource) -> ProtocolResult<ResourceSnapshot> {
+        match resource {
+            StoredResource::Providers => Ok(ResourceSnapshot::new(provider_resource())),
+            StoredResource::Status(provider) => self.status(*provider),
+            StoredResource::Accounts(provider) => self.accounts(*provider),
+            StoredResource::Forecast(provider, account) => self.forecast(*provider, account),
+        }
+    }
+
+    fn status(&mut self, provider: Provider) -> ProtocolResult<ResourceSnapshot> {
+        let now = self.now;
+        let accounts: Vec<_> = self
+            .summaries()?
+            .iter()
+            .filter(|summary| summary.latest.provider == provider.cli_name())
+            .map(stored_observation)
+            .collect();
+        let mut snapshot = ResourceSnapshot::new(json!({
+            "provider": provider.cli_name(),
+            "dataSource": "history",
+            "live": false,
+            "quotaCoverage": ["primary", "secondary", "tertiary"],
+            "accounts": accounts,
+        }));
+        snapshot.contents["readAt"] = json!(now);
+        for account in snapshot.contents["accounts"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            add_observation_age(account, now);
+        }
+        Ok(snapshot)
+    }
+
+    fn accounts(&mut self, provider: Provider) -> ProtocolResult<ResourceSnapshot> {
+        let tokens = self.tokens()?;
+        let active = tokens.get_active(provider).map(|account| account.id.as_str());
+        let configured: Vec<_> = tokens
+            .get_all(provider)
+            .iter()
+            .map(|account| {
+                json!({
+                    "tokenAccountId": account.id,
+                    "label": account.label,
+                    "addedAt": account.added_at,
+                    "lastUsedAt": account.last_used,
+                    "isDefault": Some(account.id.as_str()) == active,
+                })
+            })
+            .collect();
+        let observed: Vec<_> = self
+            .summaries()?
+            .iter()
+            .filter(|summary| summary.latest.provider == provider.cli_name())
+            .map(|summary| {
+                let latest = &summary.latest;
+                json!({
+                    "accountId": latest.account_id,
+                    "label": summary.label,
+                    "email": latest.account_email,
+                    "organization": latest.account_org,
+                    "lastObservedAt": latest.fetched_at,
+                    "forecastUri": latest.account_id.as_deref()
+                        .map(|id| account_uri(provider.cli_name(), id)),
+                })
+            })
+            .collect();
+        Ok(ResourceSnapshot::new(json!({
+            "provider": provider.cli_name(),
+            "configuredAccounts": configured,
+            "observedAccounts": observed,
+            "note": "Configured accounts select caut's default token; observed accounts are historical identities, not active provider logins.",
+        })))
+    }
+
+    fn forecast(&mut self, provider: Provider, account: &str) -> ProtocolResult<ResourceSnapshot> {
+        let summary = select_observed_account(self.summaries()?, provider, account)?.clone();
+        let latest = &summary.latest;
+        let as_of = latest.fetched_at;
+        let id = latest.account_id.as_deref().ok_or_else(|| {
+            (
+                code::RESOURCE_NOT_FOUND,
+                "Observation has no account ID".to_string(),
+            )
+        })?;
+        let connection = self.history()?.ok_or_else(|| {
+            (
+                code::RESOURCE_NOT_FOUND,
+                "No stored account history".to_string(),
+            )
+        })?;
+        // Query only this registry ID. Evaluate at its observation time, never
+        // synthesize a current sample for an inactive or stale account.
+        let history: Vec<_> = MultiAccountDb::new(connection)
+            .get_snapshots_in_range(id, as_of - chrono::Duration::hours(6), as_of)
+            .map_err(resource_error)?
+            .into_iter()
+            .filter(|record| record.provider == provider.cli_name())
+            .map(|record| forecast_sample(record, provider))
+            .collect();
+        let primary = latest.primary_used_pct.map(|used_percent| RateWindow {
+            used_percent,
+            window_minutes: latest.primary_window_minutes,
+            resets_at: latest.primary_resets_at,
+            reset_description: None,
+        });
+        let forecast = primary.as_ref().map(|primary| {
+            forecast_primary(primary, &history, chrono::Duration::hours(6), as_of)
+        });
+        let mut snapshot = ResourceSnapshot::new(json!({
+            "provider": provider.cli_name(),
+            "accountId": latest.account_id,
+            "label": summary.label,
+            "email": latest.account_email,
+            "organization": latest.account_org,
+            "dataSource": "history",
+            "live": false,
+            "observedAt": as_of,
+            "forecastAsOf": as_of,
+            "primaryUsedPercent": latest.primary_used_pct,
+            "primaryResetsAt": latest.primary_resets_at,
+            "primaryForecast": forecast,
+            "historySamples": history.len(),
+        }));
+        add_observation_age(&mut snapshot.contents, self.now);
+        snapshot.contents["readAt"] = json!(self.now);
+        Ok(snapshot)
+    }
+}
+
+/// Adapt persisted account rows to the existing account-aware forecast engine.
+fn forecast_sample(record: UsageSnapshotRecord, provider: Provider) -> StoredSnapshot {
+    StoredSnapshot {
+        id: record.id,
+        provider,
+        fetched_at: record.fetched_at,
+        source: record.source,
+        primary_used_pct: record.primary_used_pct,
+        primary_window_minutes: record.primary_window_minutes,
+        primary_resets_at: record.primary_resets_at,
+        secondary_used_pct: record.secondary_used_pct,
+        secondary_window_minutes: record.secondary_window_minutes,
+        secondary_resets_at: record.secondary_resets_at,
+        tertiary_used_pct: record.tertiary_used_pct,
+        tertiary_window_minutes: record.tertiary_window_minutes,
+        tertiary_resets_at: record.tertiary_resets_at,
+        cost_today_usd: record.cost_today_usd,
+        cost_mtd_usd: record.cost_mtd_usd,
+        credits_remaining: record.credits_remaining,
+        account_email: record.account_email,
+        account_org: record.account_org,
+        fetch_duration_ms: record.fetch_duration_ms,
+        created_at: record.created_at,
+    }
+}
+
+fn select_observed_account<'a>(
+    summaries: &'a [AccountUsageSummary],
+    provider: Provider,
+    selector: &str,
+) -> ProtocolResult<&'a AccountUsageSummary> {
+    let matches_provider =
+        |summary: &&AccountUsageSummary| summary.latest.provider == provider.cli_name();
+    // Prefer IDs so every ambiguous display name has an unambiguous escape.
+    if let Some(summary) = summaries
+        .iter()
+        .filter(matches_provider)
+        .find(|summary| summary.latest.account_id.as_deref() == Some(selector))
+    {
+        return Ok(summary);
+    }
+    let mut matches = summaries.iter().filter(matches_provider).filter(|summary| {
+        summary.label.as_deref() == Some(selector)
+            || summary.latest.account_email.as_deref() == Some(selector)
+    });
+    let summary = matches.next().ok_or_else(|| {
+        (
+            code::RESOURCE_NOT_FOUND,
+            format!(
+                "No stored observation for {} account '{selector}'",
+                provider.cli_name()
+            ),
         )
     })?;
-    if uri != "caut://providers" {
-        return Err((code::INVALID_PARAMS, format!("Unknown resource: {uri}")));
+    if matches.next().is_some() {
+        return Err((
+            code::INVALID_PARAMS,
+            format!(
+                "Account '{selector}' is ambiguous; use accountId from caut://accounts/{}",
+                provider.cli_name(),
+            ),
+        ));
     }
-    let providers: Vec<Value> = Provider::ALL
-        .iter()
-        .map(|p| {
-            json!({
-                "name": p.cli_name(),
-                "displayName": p.display_name(),
-                "windows": [p.session_label(), p.weekly_label()],
-                "tertiaryWindow": p.tertiary_label(),
-                "tokenAccounts": p.supports_token_accounts(),
-                "localCostScan": p.supports_cost_scan(),
-                "dashboard": p.dashboard_url(),
-                "statusPage": p.status_page_url(),
+    Ok(summary)
+}
+
+fn stored_observation(summary: &AccountUsageSummary) -> Value {
+    let latest = &summary.latest;
+    let windows: Vec<_> = [
+        (
+            "primary",
+            latest.primary_used_pct,
+            latest.primary_window_minutes,
+            latest.primary_resets_at,
+        ),
+        (
+            "secondary",
+            latest.secondary_used_pct,
+            latest.secondary_window_minutes,
+            latest.secondary_resets_at,
+        ),
+        (
+            "tertiary",
+            latest.tertiary_used_pct,
+            latest.tertiary_window_minutes,
+            latest.tertiary_resets_at,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, used, minutes, resets)| {
+        used.filter(|value| value.is_finite() && *value >= 0.0)
+            .map(|used| {
+                json!({
+                    "kind": kind,
+                    "usedPercent": used,
+                    "remainingPercent": (100.0 - used).max(0.0),
+                    "windowMinutes": minutes,
+                    "resetsAt": resets,
+                })
             })
-        })
-        .collect();
-    let text = serde_json::to_string_pretty(&providers).unwrap_or_default();
-    Ok(json!({
-        "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
-    }))
+    })
+    .collect();
+    let worst = windows
+        .iter()
+        .filter_map(|window| window["usedPercent"].as_f64())
+        .reduce(f64::max);
+    json!({
+        "accountId": latest.account_id,
+        "label": summary.label,
+        "email": latest.account_email,
+        "organization": latest.account_org,
+        "snapshotId": latest.id,
+        "source": latest.source,
+        "observedAt": latest.fetched_at,
+        "windows": windows,
+        "healthAtObservation": health(worst),
+        "creditsRemaining": latest.credits_remaining,
+        "forecastUri": latest.account_id.as_deref()
+            .map(|id| account_uri(&latest.provider, id)),
+    })
+}
+
+fn add_observation_age(value: &mut Value, now: DateTime<Utc>) {
+    let observed = value["observedAt"]
+        .as_str()
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc));
+    if let Some(observed) = observed {
+        let age = (now - observed).num_seconds().max(0);
+        value["ageSeconds"] = json!(age);
+        value["stale"] = json!(
+            observed > now
+                || u64::try_from(age).unwrap_or(u64::MAX) > DEFAULT_OFFLINE_TTL_SECS
+        );
+        value["staleAfterSeconds"] = json!(DEFAULT_OFFLINE_TTL_SECS);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::models::{ProviderCostSnapshot, ScopedWindow, UsageSnapshot};
+    use crate::storage::SnapshotTrigger;
     use crate::storage::token_accounts::TokenAccount;
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
     fn server() -> (McpServer, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        (McpServer::new(dir.path().join("token-accounts.json")), dir)
+        let mut server = McpServer::new(dir.path().join("token-accounts.json"));
+        server.history_path = dir.path().join("history.db");
+        (server, dir)
     }
 
     fn window(used: f64) -> RateWindow {
@@ -934,7 +1610,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(bad["error"]["code"], code::INVALID_PARAMS);
+        assert_eq!(bad["error"]["code"], code::RESOURCE_NOT_FOUND);
     }
 
     #[tokio::test]
@@ -1255,5 +1931,483 @@ mod tests {
             assert!(value["primaryHoursToLimit"].is_null());
             assert_eq!(value["primaryForecast"]["status"], "insufficientData");
         }
+    }
+
+    fn read_stored_resource(server: &McpServer, uri: &str) -> Value {
+        let response = server.read_resource(&json!({ "uri": uri })).unwrap();
+        serde_json::from_str(response["contents"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn persist_observation(
+        store: &HistoryStore,
+        provider: &str,
+        label: &str,
+        token_id: &str,
+        used: f64,
+        at: DateTime<Utc>,
+    ) {
+        let mut observation = payload(provider, Some(label), used, 0.0);
+        observation.usage.updated_at = at;
+        store
+            .record_fetch(&observation, SnapshotTrigger::Manual, Some(token_id), None)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stored_resources_are_discoverable_without_creating_storage() {
+        let (server, _dir) = server();
+        let initialized = server
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" },
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            initialized["result"]["capabilities"]["resources"]["subscribe"],
+            true
+        );
+        let listed = server
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "resources/list",
+            }))
+            .await
+            .unwrap();
+        let resources = listed["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), Provider::ALL.len() * 2 + 1);
+        assert!(resources.iter().any(|r| r["uri"] == "caut://status/codex"));
+        let templates = server
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "resources/templates/list",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            templates["result"]["resourceTemplates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let status = read_stored_resource(&server, "caut://status/codex");
+        assert_eq!(status["accounts"], json!([]));
+        assert_eq!(status["live"], false);
+        let accounts = read_stored_resource(&server, "caut://accounts/codex");
+        assert_eq!(accounts["configuredAccounts"], json!([]));
+        assert_eq!(accounts["observedAccounts"], json!([]));
+        assert!(!server.history_path.exists());
+        assert!(!server.token_accounts_path.exists());
+    }
+
+    #[test]
+    fn resource_observations_are_account_scoped_and_show_age() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        persist_observation(&store, "codex", "personal", "a", 95.0, now);
+        persist_observation(
+            &store,
+            "codex",
+            "team",
+            "b",
+            20.0,
+            now - chrono::Duration::hours(2),
+        );
+        persist_observation(&store, "claude", "elsewhere", "c", 5.0, now);
+        let status = ResourceReader::new(&server, now)
+            .read(&StoredResource::Status(Provider::Codex))
+            .unwrap()
+            .contents;
+        let accounts = status["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2);
+        let personal = accounts.iter().find(|a| a["label"] == "personal").unwrap();
+        let team = accounts.iter().find(|a| a["label"] == "team").unwrap();
+        assert_ne!(personal["accountId"], team["accountId"]);
+        assert_eq!(personal["healthAtObservation"], "critical");
+        assert_eq!(personal["stale"], false);
+        assert_eq!(team["stale"], true);
+        assert_eq!(team["ageSeconds"], 7200);
+        assert_eq!(
+            status["quotaCoverage"],
+            json!(["primary", "secondary", "tertiary"])
+        );
+        assert_eq!(store.count_rows("usage_snapshots").unwrap(), 3);
+    }
+
+    #[test]
+    fn account_resources_never_expose_token_or_extra_fields() {
+        let (server, _dir) = server();
+        let mut tokens = TokenAccountStore::load(&server.token_accounts_path).unwrap();
+        let mut personal = TokenAccount::new("personal", "secret-personal-credential");
+        personal
+            .extra
+            .insert("refreshToken".into(), json!("secret-refresh-credential"));
+        tokens.add(Provider::Codex, personal).unwrap();
+        tokens
+            .add(
+                Provider::Codex,
+                TokenAccount::new("team", "secret-team-credential"),
+            )
+            .unwrap();
+        tokens.set_active(Provider::Codex, "team").unwrap();
+        tokens.save().unwrap();
+        let accounts = read_stored_resource(&server, "caut://accounts/codex");
+        let configured = accounts["configuredAccounts"].as_array().unwrap();
+        assert_eq!(configured.len(), 2);
+        assert_eq!(configured[0]["label"], "personal");
+        assert_eq!(configured[0]["isDefault"], false);
+        assert_eq!(configured[1]["isDefault"], true);
+        assert!(!accounts.to_string().contains("secret-"));
+        assert!(!accounts.to_string().contains("refreshToken"));
+        assert!(
+            configured
+                .iter()
+                .all(|account| account.get("token").is_none())
+        );
+        assert!(!server.history_path.exists());
+    }
+
+    #[test]
+    fn stored_forecasts_use_stable_identity_and_the_actual_observation_time() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        let observed = now - chrono::Duration::hours(2);
+        for (label, token, samples) in [
+            ("personal", "a", [20.0, 30.0, 40.0]),
+            ("team", "b", [10.0, 40.0, 70.0]),
+        ] {
+            for (index, used) in samples.into_iter().enumerate() {
+                persist_observation(
+                    &store,
+                    "codex",
+                    label,
+                    token,
+                    used,
+                    observed - chrono::Duration::hours(2 - i64::try_from(index).unwrap()),
+                );
+            }
+        }
+        let accounts = read_stored_resource(&server, "caut://accounts/codex");
+        let observed_accounts = accounts["observedAccounts"].as_array().unwrap();
+        for (label, velocity, eta) in [("personal", 10.0, 21_600.0), ("team", 30.0, 3_600.0)] {
+            let account = observed_accounts
+                .iter()
+                .find(|a| a["label"] == label)
+                .unwrap();
+            let uri = account["forecastUri"].as_str().unwrap();
+            let resource = StoredResource::parse(uri).unwrap();
+            let first = ResourceReader::new(&server, now).read(&resource).unwrap();
+            let later = ResourceReader::new(&server, now + chrono::Duration::hours(30))
+                .read(&resource)
+                .unwrap();
+            assert_eq!(first.contents["accountId"], account["accountId"]);
+            assert_eq!(first.contents["forecastAsOf"], json!(observed));
+            assert_eq!(first.contents["stale"], true);
+            assert_eq!(first.contents["live"], false);
+            assert_eq!(first.contents["historySamples"], 3);
+            assert_eq!(
+                first.contents["primaryForecast"]["velocityPercentPerHour"],
+                velocity
+            );
+            assert_eq!(first.contents["primaryForecast"]["timeToLimitSeconds"], eta);
+            assert_eq!(first.revision, later.revision);
+            assert_eq!(
+                first.contents["primaryForecast"],
+                later.contents["primaryForecast"]
+            );
+        }
+        assert_eq!(store.count_rows("usage_snapshots").unwrap(), 6);
+    }
+
+    #[test]
+    fn forecast_resource_rejects_ambiguous_and_unknown_accounts() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        persist_observation(&store, "codex", "shared", "a", 10.0, now);
+        persist_observation(&store, "codex", "shared", "b", 95.0, now);
+        let ambiguous = server
+            .read_resource(&json!({ "uri": "caut://forecast/codex/shared" }))
+            .unwrap_err();
+        assert_eq!(ambiguous.0, code::INVALID_PARAMS);
+        assert!(ambiguous.1.contains("accountId"));
+        let missing = server
+            .read_resource(&json!({ "uri": "caut://forecast/codex/missing" }))
+            .unwrap_err();
+        assert_eq!(missing.0, code::RESOURCE_NOT_FOUND);
+        for account in store.get_account_summaries().unwrap() {
+            let id = account.latest.account_id.as_deref().unwrap();
+            let forecast = read_stored_resource(&server, &account_uri("codex", id));
+            assert_eq!(forecast["accountId"], id);
+            assert_eq!(
+                forecast["primaryUsedPercent"],
+                json!(account.latest.primary_used_pct)
+            );
+            assert_eq!(
+                server
+                    .read_resource(&json!({ "uri": account_uri("claude", id) }))
+                    .unwrap_err()
+                    .0,
+                code::RESOURCE_NOT_FOUND
+            );
+        }
+    }
+
+    #[test]
+    fn forecast_resource_uri_handles_encoded_labels_and_rejects_invalid_paths() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let label = "team / café + %";
+        persist_observation(&store, "codex", label, "a", 30.0, Utc::now());
+        let uri = account_uri("codex", label);
+        assert!(uri.contains("%2F"));
+        assert!(uri.contains("%25"));
+        assert_eq!(read_stored_resource(&server, &uri)["label"], label);
+        for uri in [
+            "file:///etc/passwd",
+            "caut://status/unknown",
+            "caut://status/codex/extra",
+            "caut://status/codex?all=true",
+            "caut://forecast/codex/%",
+            "caut://forecast/codex/%GG",
+            "caut://forecast/codex/%FF",
+            "caut://forecast/codex/%00",
+            "caut://forecast/codex/",
+        ] {
+            assert!(server.read_resource(&json!({ "uri": uri })).is_err(), "{uri}");
+        }
+        assert_eq!(
+            server.read_resource(&json!({ "uri": 42 })).unwrap_err().0,
+            code::INVALID_PARAMS
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_subscription_lifecycle_only_notifies_relevant_changes() {
+        let (server, _dir) = server();
+        let uri = "caut://status/codex";
+        let subscribe = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "resources/subscribe",
+            "params": { "uri": uri },
+        });
+        assert_eq!(
+            server
+                .handle_message(subscribe.clone())
+                .await
+                .unwrap()["result"],
+            json!({})
+        );
+        assert!(server.resource_updates(Utc::now()).is_empty());
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        persist_observation(&store, "codex", "team", "a", 30.0, now);
+        // A duplicate subscribe must not swallow the pending change.
+        server.handle_message(subscribe).await.unwrap();
+        let changed = server.resource_updates(now);
+        assert_eq!(
+            changed,
+            vec![json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/resources/updated",
+                "params": { "uri": uri },
+            })]
+        );
+        assert!(server.resource_updates(now).is_empty());
+        assert!(
+            server
+                .resource_updates(now + chrono::Duration::hours(30))
+                .is_empty()
+        );
+        persist_observation(&store, "claude", "other", "b", 80.0, now);
+        assert!(server.resource_updates(now).is_empty());
+        let unsubscribe = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "resources/unsubscribe",
+            "params": { "uri": uri },
+        });
+        assert_eq!(
+            server
+                .handle_message(unsubscribe.clone())
+                .await
+                .unwrap()["result"],
+            json!({})
+        );
+        assert_eq!(
+            server.handle_message(unsubscribe).await.unwrap()["result"],
+            json!({})
+        );
+        persist_observation(&store, "codex", "team", "a", 90.0, now);
+        assert!(server.resource_updates(now).is_empty());
+        assert_eq!(
+            read_stored_resource(&server, uri)["accounts"][0]["healthAtObservation"],
+            "critical"
+        );
+    }
+
+    #[test]
+    fn account_subscriptions_report_default_changes_without_exposing_credentials() {
+        let (server, _dir) = server();
+        let mut tokens = TokenAccountStore::load(&server.token_accounts_path).unwrap();
+        tokens
+            .add(Provider::Codex, TokenAccount::new("one", "secret-one"))
+            .unwrap();
+        tokens
+            .add(Provider::Codex, TokenAccount::new("two", "secret-two"))
+            .unwrap();
+        tokens.save().unwrap();
+        let uri = "caut://accounts/codex";
+        server.subscribe_resource(&json!({ "uri": uri })).unwrap();
+        tokens.set_active(Provider::Codex, "two").unwrap();
+        tokens.save().unwrap();
+        let changes = server.resource_updates(Utc::now());
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["params"]["uri"], uri);
+        assert!(!changes[0].to_string().contains("secret"));
+        assert!(server.resource_updates(Utc::now()).is_empty());
+    }
+
+    #[test]
+    fn unreadable_resource_transitions_notify_once_and_do_not_hide_errors() {
+        let (mut server, dir) = server();
+        let uri = "caut://status/codex";
+        server.subscribe_resource(&json!({ "uri": uri })).unwrap();
+        let original = server.history_path.clone();
+        let corrupt = dir.path().join("corrupt.db");
+        std::fs::write(&corrupt, b"not a sqlite database").unwrap();
+        server.history_path = corrupt;
+        assert_eq!(server.resource_updates(Utc::now()).len(), 1);
+        assert!(server.resource_updates(Utc::now()).is_empty());
+        assert_eq!(
+            server.read_resource(&json!({ "uri": uri })).unwrap_err().0,
+            code::INTERNAL_ERROR
+        );
+        // Unrelated static metadata remains available.
+        assert!(
+            server
+                .read_resource(&json!({ "uri": "caut://providers" }))
+                .is_ok()
+        );
+        server.history_path = original;
+        assert_eq!(server.resource_updates(Utc::now()).len(), 1);
+        assert!(server.resource_updates(Utc::now()).is_empty());
+        assert_eq!(read_stored_resource(&server, uri)["accounts"], json!([]));
+        assert!(!server.history_path.exists());
+    }
+
+    #[test]
+    fn resource_subscriptions_are_bounded_and_unsubscribe_frees_capacity() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        persist_observation(&store, "codex", "accountname", "a", 30.0, Utc::now());
+        let uri_for = |mask: usize| {
+            let mut uri = String::from("caut://forecast/codex/");
+            for (index, byte) in b"accountname".iter().enumerate() {
+                if mask & (1 << index) == 0 {
+                    uri.push(char::from(*byte));
+                } else {
+                    use std::fmt::Write;
+                    write!(uri, "%{byte:02X}").unwrap();
+                }
+            }
+            uri
+        };
+        for index in 0..MAX_SUBSCRIPTIONS {
+            server
+                .subscribe_resource(&json!({ "uri": uri_for(index) }))
+                .unwrap();
+        }
+        let next = json!({ "uri": uri_for(MAX_SUBSCRIPTIONS) });
+        assert_eq!(
+            server.subscribe_resource(&next).unwrap_err().0,
+            code::INVALID_PARAMS
+        );
+        let first = json!({ "uri": uri_for(0) });
+        server.subscribe_resource(&first).unwrap();
+        server.unsubscribe_resource(&first).unwrap();
+        server.subscribe_resource(&next).unwrap();
+        assert_eq!(server.subscriptions.lock().unwrap().len(), MAX_SUBSCRIPTIONS);
+    }
+
+    #[test]
+    fn message_framing_bounds_oversized_lines_and_recovers_at_newline() {
+        let mut buffer = MessageBuffer::default();
+        for _ in 0..MAX_MESSAGE_BYTES {
+            assert!(buffer.push(b'x').is_none());
+        }
+        assert!(buffer.push(b'x').unwrap().is_err());
+        for _ in 0..100 {
+            assert!(buffer.push(b'x').is_none());
+        }
+        assert!(buffer.bytes.is_empty());
+        assert!(buffer.push(b'\n').is_none());
+        for byte in b"{\"method\":\"ping\"}" {
+            assert!(buffer.push(*byte).is_none());
+        }
+        assert_eq!(buffer.push(b'\n').unwrap().unwrap(), r#"{"method":"ping"}"#);
+        assert!(buffer.push(0xff).is_none());
+        assert!(buffer.push(b'\n').unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn stdio_pushes_updates_between_partial_client_messages() {
+        let (server, _dir) = server();
+        let history_path = server.history_path.clone();
+        let (mut client_write, server_read) = tokio::io::duplex(8192);
+        let (server_write, client_read) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move {
+            serve_transport(&server, server_read, server_write).await
+        });
+        let mut responses = BufReader::new(client_read).lines();
+        client_write
+            .write_all(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/subscribe\",",
+                    "\"params\":{\"uri\":\"caut://status/codex\"}}\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let subscribed = tokio::time::timeout(Duration::from_secs(5), responses.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&subscribed).unwrap()["result"],
+            json!({})
+        );
+        // Leave a request unfinished across a timer tick. Notifications must
+        // still arrive, and canceling the next read must not lose this prefix.
+        client_write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,")
+            .await
+            .unwrap();
+        let store = HistoryStore::open(&history_path).unwrap();
+        persist_observation(&store, "codex", "team", "a", 50.0, Utc::now());
+        let update = tokio::time::timeout(Duration::from_secs(5), responses.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let update: Value = serde_json::from_str(&update).unwrap();
+        assert_eq!(update["method"], "notifications/resources/updated");
+        assert_eq!(update["params"]["uri"], "caut://status/codex");
+        client_write
+            .write_all(b"\"method\":\"ping\"}\n")
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(5), responses.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&pong).unwrap()["id"], 2);
+        drop(client_write);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }
