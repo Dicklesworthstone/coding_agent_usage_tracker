@@ -57,13 +57,12 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
         return Err(super::unknown_strategy(Provider::Copilot, strategy_id));
     }
     let endpoint = usage_endpoint(ctx)?;
-    let token = match direct_token(ctx) {
-        Some(token) => token,
-        None => {
-            validate_github_cli_host(&endpoint)?;
-            let program = which::which("gh").map_err(|_| missing_credential())?;
-            github_cli_token(&program).await?
-        }
+    let token = if let Some(token) = direct_token(ctx) {
+        token
+    } else {
+        validate_github_cli_host(&endpoint)?;
+        let program = which::which("gh").map_err(|_| missing_credential())?;
+        github_cli_token(&program).await?
     };
     let client = common::http_client()?;
     fetch_usage(&client, normalize_token(&token)?, endpoint).await
@@ -356,11 +355,13 @@ fn normalize_usage(data: CopilotUsageResponse) -> Result<UsageSnapshot> {
             ("completions", monthly.completions, remaining.completions),
         ] {
             if let (Some(limit), Some(left)) = (limit, left) {
-                quotas.entry(name.to_owned()).or_insert(QuotaSnapshot {
-                    entitlement: Some(limit),
-                    remaining: Some(left),
-                    ..QuotaSnapshot::default()
-                });
+                quotas
+                    .entry(name.to_owned())
+                    .or_insert_with(|| QuotaSnapshot {
+                        entitlement: Some(limit),
+                        remaining: Some(left),
+                        ..QuotaSnapshot::default()
+                    });
             }
         }
     }
@@ -536,7 +537,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!snapshot.has_quota());
-        assert!(snapshot.scoped.is_empty());
+        assert_eq!(snapshot.scoped, Vec::<ScopedWindow>::new());
         assert_eq!(snapshot.identity.unwrap().plan(), Some("enterprise"));
     }
 

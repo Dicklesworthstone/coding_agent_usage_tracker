@@ -405,7 +405,7 @@ mod tests {
         }
         let selected = FetchContext::with_account("selected", "  ");
         let token = resolve_token(&selected).unwrap();
-        assert!(token.is_empty());
+        assert_eq!(token, "");
         assert!((fetch_plan().strategies[0].is_available)(&selected));
         let error = authorization_header(&token).unwrap_err();
         assert!(matches!(error, CautError::AuthInvalid { .. }));

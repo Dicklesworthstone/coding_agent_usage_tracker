@@ -275,10 +275,10 @@ mod tests {
             .expect("initial fetch must complete")
             .expect("initial result");
         assert!(result.payloads.is_empty());
-        assert!(!result.errors.is_empty());
+        assert_ne!(result.errors, Vec::<String>::new());
         app.update_from_results(result);
         assert!(!app.refresh_pending);
-        assert!(!app.errors.is_empty());
+        assert_ne!(app.errors, Vec::<String>::new());
 
         app.handle_action(KeyAction::Refresh, tx);
         assert!(app.refresh_pending);

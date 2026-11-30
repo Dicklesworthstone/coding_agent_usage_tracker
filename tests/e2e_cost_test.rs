@@ -745,13 +745,13 @@ fn codex_local_cost_and_session_agree_with_archived_replays() {
     .unwrap();
 
     let cost = isolated_local_json("cost", "codex", temp.path());
-    assert!(cost["errors"].as_array().unwrap().is_empty());
+    assert_eq!(cost["errors"], serde_json::json!([]));
     assert_eq!(cost["data"].as_array().unwrap().len(), 1);
     let data = &cost["data"][0];
     assert_eq!(data["last30DaysTokens"], 3_350);
     assert_eq!(data["sessionTokens"], 2_150);
-    assert_json_cost(&data["last30DaysCostUsd"], 0.006925);
-    assert_json_cost(&data["sessionCostUsd"], 0.002675);
+    assert_json_cost(&data["last30DaysCostUsd"], 0.006_925);
+    assert_json_cost(&data["sessionCostUsd"], 0.002_675);
 
     let session = isolated_local_json("session", "codex", temp.path());
     let rows = session["sessions"].as_array().unwrap();
@@ -759,7 +759,7 @@ fn codex_local_cost_and_session_agree_with_archived_replays() {
     assert_eq!(session["totals"]["sessionCount"], 2);
     assert_eq!(session["totals"]["totalInputTokens"], 2_100);
     assert_eq!(session["totals"]["totalOutputTokens"], 550);
-    assert_json_cost(&session["totals"]["totalCostUsd"], 0.006925);
+    assert_json_cost(&session["totals"]["totalCostUsd"], 0.006_925);
     let first = rows
         .iter()
         .find(|s| s["session_id"] == "session-a")
@@ -809,7 +809,7 @@ fn modern_claude_local_cost_and_session_merge_complete_usage() {
     .unwrap();
 
     let cost = isolated_local_json("cost", "claude", temp.path());
-    assert!(cost["errors"].as_array().unwrap().is_empty());
+    assert_eq!(cost["errors"], serde_json::json!([]));
     assert_eq!(cost["data"][0]["last30DaysTokens"], 2_800);
     assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], 0.016);
     let session = isolated_local_json("session", "claude", temp.path());
@@ -831,7 +831,7 @@ fn codex_missing_local_usage_is_reported_without_fake_zero_tokens() {
     )
     .unwrap();
     let json = isolated_local_json("cost", "codex", temp.path());
-    assert!(json["data"].as_array().unwrap().is_empty());
+    assert_eq!(json["data"], serde_json::json!([]));
     assert!(json["errors"].as_array().unwrap().iter().any(|error| {
         error
             .as_str()
@@ -868,7 +868,7 @@ fn cost_reuses_cache_and_honors_refresh_across_cli_invocations() {
         let output = command.output().unwrap();
         assert!(output.status.success());
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(json["errors"].as_array().unwrap().is_empty());
+        assert_eq!(json["errors"], serde_json::json!([]));
         json["data"][0].clone()
     };
     let first = scan(false);

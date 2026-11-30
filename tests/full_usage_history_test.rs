@@ -265,7 +265,7 @@ fn normalized_only_insert_is_honestly_marked_partial() {
     assert_eq!(primary.window_minutes, Some(180));
     assert_eq!(primary.resets_at, Some(observed_at()));
     assert!(primary.reset_description.is_none());
-    assert!(stored.usage.scoped.is_empty());
+    assert_eq!(stored.usage.scoped, Vec::<ScopedWindow>::new());
     assert!(stored.usage.provider_cost.is_none());
     assert!(stored.usage.identity.unwrap().login_method.is_none());
     let summaries = store.get_account_summaries().unwrap();
@@ -353,7 +353,7 @@ fn schema_three_read_only_fallback_and_migration_preserve_existing_history() {
         assert_eq!(store.count_rows("usage_snapshots").unwrap(), 1);
         let legacy = store.get_usage_snapshot(legacy_id).unwrap().unwrap();
         assert!(!legacy.complete);
-        assert!(legacy.usage.scoped.is_empty());
+        assert_eq!(legacy.usage.scoped, Vec::<ScopedWindow>::new());
         store
             .record_snapshot(&complete_usage(), &Provider::Claude)
             .expect("record after migration")

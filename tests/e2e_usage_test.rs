@@ -142,17 +142,10 @@ fn caut_cmd() -> Command {
     cmd
 }
 
-/// Exercise the real command and persistence boundary: saved observations are
-/// visible during outages, but never become new history or prompt samples.
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
-    };
+async fn setup_offline_usage() -> (TempDir, wiremock::MockServer, PathBuf, PathBuf) {
     let temp = TempDir::new().unwrap();
-    let server = MockServer::start().await;
+    let server = wiremock::MockServer::start().await;
     let codex_home = temp.path().join("codex");
     fs::create_dir_all(&codex_home).unwrap();
     fs::write(
@@ -174,29 +167,50 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
         ),
     )
     .unwrap();
-    let command = |offline| {
-        let mut command = caut_cmd();
-        command
-            .args([
-                "usage",
-                "--provider",
-                "codex",
-                "--source",
-                "oauth",
-                "--json",
-            ])
-            .env("CAUT_CONFIG", &config_path)
-            .env("CODEX_HOME", &codex_home)
-            .env("XDG_CONFIG_HOME", temp.path().join("config"))
-            .env("XDG_CACHE_HOME", temp.path().join("cache"))
-            .env("XDG_DATA_HOME", temp.path().join("data"))
-            .env_remove("CODEX_COOKIE")
-            .env_remove("CHATGPT_COOKIE");
-        if offline {
-            command.arg("--offline");
-        }
-        command
+    (temp, server, codex_home, config_path)
+}
+
+#[cfg(target_os = "linux")]
+fn offline_usage_command(
+    temp: &TempDir,
+    config_path: &std::path::Path,
+    codex_home: &std::path::Path,
+    offline: bool,
+) -> Command {
+    let mut command = caut_cmd();
+    command
+        .args([
+            "usage",
+            "--provider",
+            "codex",
+            "--source",
+            "oauth",
+            "--json",
+        ])
+        .env("CAUT_CONFIG", config_path)
+        .env("CODEX_HOME", codex_home)
+        .env("XDG_CONFIG_HOME", temp.path().join("config"))
+        .env("XDG_CACHE_HOME", temp.path().join("cache"))
+        .env("XDG_DATA_HOME", temp.path().join("data"))
+        .env_remove("CODEX_COOKIE")
+        .env_remove("CHATGPT_COOKIE");
+    if offline {
+        command.arg("--offline");
+    }
+    command
+}
+
+/// Exercise the real command and persistence boundary: saved observations are
+/// visible during outages, but never become new history or prompt samples.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
     };
+    let (temp, server, codex_home, config_path) = setup_offline_usage().await;
+    let command = |offline| offline_usage_command(&temp, &config_path, &codex_home, offline);
     Mock::given(method("GET"))
         .and(path("/api/codex/usage"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -241,7 +255,10 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     let fallback: serde_json::Value = serde_json::from_slice(&fallback.stdout).unwrap();
     assert_eq!(fallback["data"][0]["cache"]["reason"], "fallback");
     assert_eq!(fallback["data"][0]["usage"]["updatedAt"], observed_at);
-    assert!(!fallback["errors"].as_array().unwrap().is_empty());
+    assert_ne!(
+        fallback["errors"].as_array().unwrap().as_slice(),
+        &[] as &[serde_json::Value]
+    );
     assert_eq!(count(), 1);
     assert_eq!(fs::read(&prompt_path).unwrap(), prompt_before);
     let requests_before = server.received_requests().await.unwrap().len();
@@ -273,7 +290,10 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     assert!(!changed_account.status.success());
     let changed_account: serde_json::Value =
         serde_json::from_slice(&changed_account.stdout).unwrap();
-    assert!(changed_account["data"].as_array().unwrap().is_empty());
+    assert_eq!(
+        changed_account["data"].as_array().unwrap().as_slice(),
+        &[] as &[serde_json::Value]
+    );
     fs::write(
         codex_home.join("auth.json"),
         r#"{"tokens":{"access_token":"account-a-token","account_id":"account-a"}}"#,
@@ -288,7 +308,10 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     assert!(!changed_endpoint.status.success());
     let changed_endpoint: serde_json::Value =
         serde_json::from_slice(&changed_endpoint.stdout).unwrap();
-    assert!(changed_endpoint["data"].as_array().unwrap().is_empty());
+    assert_eq!(
+        changed_endpoint["data"].as_array().unwrap().as_slice(),
+        &[] as &[serde_json::Value]
+    );
     assert_eq!(count(), 1);
 }
 

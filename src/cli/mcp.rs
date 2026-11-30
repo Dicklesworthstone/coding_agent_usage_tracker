@@ -2244,7 +2244,7 @@ mod tests {
             server.handle_message(subscribe.clone()).await.unwrap()["result"],
             json!({})
         );
-        assert!(server.resource_updates(Utc::now()).is_empty());
+        assert_eq!(server.resource_updates(Utc::now()), Vec::<Value>::new());
         let store = HistoryStore::open(&server.history_path).unwrap();
         let now = Utc::now();
         persist_observation(&store, "codex", "team", "a", 30.0, now);
@@ -2259,14 +2259,13 @@ mod tests {
                 "params": { "uri": uri },
             })]
         );
-        assert!(server.resource_updates(now).is_empty());
-        assert!(
-            server
-                .resource_updates(now + chrono::Duration::hours(30))
-                .is_empty()
+        assert_eq!(server.resource_updates(now), Vec::<Value>::new());
+        assert_eq!(
+            server.resource_updates(now + chrono::Duration::hours(30)),
+            Vec::<Value>::new()
         );
         persist_observation(&store, "claude", "other", "b", 80.0, now);
-        assert!(server.resource_updates(now).is_empty());
+        assert_eq!(server.resource_updates(now), Vec::<Value>::new());
         let unsubscribe = json!({
             "jsonrpc": "2.0", "id": 2, "method": "resources/unsubscribe",
             "params": { "uri": uri },
@@ -2280,7 +2279,7 @@ mod tests {
             json!({})
         );
         persist_observation(&store, "codex", "team", "a", 90.0, now);
-        assert!(server.resource_updates(now).is_empty());
+        assert_eq!(server.resource_updates(now), Vec::<Value>::new());
         assert_eq!(
             read_stored_resource(&server, uri)["accounts"][0]["healthAtObservation"],
             "critical"
@@ -2306,7 +2305,7 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0]["params"]["uri"], uri);
         assert!(!changes[0].to_string().contains("secret"));
-        assert!(server.resource_updates(Utc::now()).is_empty());
+        assert_eq!(server.resource_updates(Utc::now()), Vec::<Value>::new());
     }
 
     #[test]
@@ -2319,7 +2318,7 @@ mod tests {
         std::fs::write(&corrupt, b"not a sqlite database").unwrap();
         server.history_path = corrupt;
         assert_eq!(server.resource_updates(Utc::now()).len(), 1);
-        assert!(server.resource_updates(Utc::now()).is_empty());
+        assert_eq!(server.resource_updates(Utc::now()), Vec::<Value>::new());
         assert_eq!(
             server.read_resource(&json!({ "uri": uri })).unwrap_err().0,
             code::INTERNAL_ERROR
@@ -2332,7 +2331,7 @@ mod tests {
         );
         server.history_path = original;
         assert_eq!(server.resource_updates(Utc::now()).len(), 1);
-        assert!(server.resource_updates(Utc::now()).is_empty());
+        assert_eq!(server.resource_updates(Utc::now()), Vec::<Value>::new());
         assert_eq!(read_stored_resource(&server, uri)["accounts"], json!([]));
         assert!(!server.history_path.exists());
     }
@@ -2384,7 +2383,7 @@ mod tests {
         for _ in 0..100 {
             assert!(buffer.push(b'x').is_none());
         }
-        assert!(buffer.bytes.is_empty());
+        assert_eq!(buffer.bytes, Vec::<u8>::new());
         assert!(buffer.push(b'\n').is_none());
         for byte in b"{\"method\":\"ping\"}" {
             assert!(buffer.push(*byte).is_none());

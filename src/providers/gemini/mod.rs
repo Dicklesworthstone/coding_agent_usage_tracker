@@ -759,7 +759,7 @@ mod tests {
         common::http_client().unwrap()
     }
 
-    fn credentials(value: Value) -> Credentials {
+    fn credentials(value: &Value) -> Credentials {
         Credentials::parse(&value.to_string()).unwrap()
     }
 
@@ -839,7 +839,7 @@ mod tests {
     fn parses_cli_credentials_and_id_token_identity() {
         let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(br#"{"email":"person@example.com"}"#);
-        let creds = credentials(json!({
+        let creds = credentials(&json!({
             "access_token": " access ",
             "refresh_token": " refresh ",
             "expiry_date": 1_900_000_000_000_i64,
@@ -853,7 +853,7 @@ mod tests {
 
     #[test]
     fn parses_refresh_only_authorized_user_adc() {
-        let creds = credentials(json!({
+        let creds = credentials(&json!({
             "type": "authorized_user",
             "client_id": "user-client",
             "client_secret": "public-client-secret",
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn honors_expiry_and_refresh_margin() {
-        let mut creds = credentials(json!({"access_token": "access"}));
+        let mut creds = credentials(&json!({"access_token": "access"}));
         assert!(creds.has_fresh_access_token(100_000));
         for expiry in [-1, 0, 99_999, 100_000, 160_000] {
             creds.expiry_date = Some(expiry);
@@ -941,7 +941,7 @@ mod tests {
         let _env = isolate_env(dir.path());
         let _id = EnvGuard::set("GEMINI_OAUTH_CLIENT_ID", Some("configured-client"));
         let _secret = EnvGuard::set("GEMINI_OAUTH_CLIENT_SECRET", Some("configured-secret"));
-        let mut configured = credentials(json!({"refresh_token": "refresh"}));
+        let mut configured = credentials(&json!({"refresh_token": "refresh"}));
         resolve_client_metadata(&mut configured);
         assert_eq!(configured.client_id.as_deref(), Some("configured-client"));
         assert_eq!(
@@ -949,7 +949,7 @@ mod tests {
             Some("configured-secret")
         );
 
-        let mut stored = credentials(json!({
+        let mut stored = credentials(&json!({
             "refresh_token": "refresh", "client_id": "stored-client", "client_secret": "stored-secret"
         }));
         resolve_client_metadata(&mut stored);
@@ -1262,7 +1262,7 @@ mod tests {
             .mount(&server)
             .await;
         mount_quota(&server, "fresh-token").await;
-        let creds = credentials(json!({
+        let creds = credentials(&json!({
             "access_token": "expired-token",
             "refresh_token": "refresh+&token",
             "client_id": "custom-client",
@@ -1304,9 +1304,9 @@ mod tests {
         }
         let client = test_client();
         let first =
-            credentials(json!({"refresh_token": "first-refresh", "client_id": "fixture-client"}));
+            credentials(&json!({"refresh_token": "first-refresh", "client_id": "fixture-client"}));
         let second =
-            credentials(json!({"refresh_token": "second-refresh", "client_id": "fixture-client"}));
+            credentials(&json!({"refresh_token": "second-refresh", "client_id": "fixture-client"}));
         let url = format!("{}/token", server.uri());
         let (a, b, c) = tokio::join!(
             access_token(&client, &first, &url, None),
@@ -1330,7 +1330,7 @@ mod tests {
             .mount(&server)
             .await;
         let creds = credentials(
-            json!({"refresh_token": "sensitive-refresh-marker", "client_id": "fixture-client"}),
+            &json!({"refresh_token": "sensitive-refresh-marker", "client_id": "fixture-client"}),
         );
         let error = access_token(
             &test_client(),
@@ -1347,7 +1347,7 @@ mod tests {
     #[tokio::test]
     async fn expired_access_token_without_refresh_never_calls_usage_api() {
         let server = MockServer::start().await;
-        let creds = credentials(json!({"access_token": "expired", "expiry_date": 1}));
+        let creds = credentials(&json!({"access_token": "expired", "expiry_date": 1}));
         let error = fetch_with_credentials(
             &test_client(),
             &creds,
@@ -1363,7 +1363,7 @@ mod tests {
     #[tokio::test]
     async fn missing_refresh_client_preserves_valid_tokens_and_fails_actionably_after_expiry() {
         let server = MockServer::start().await;
-        let mut creds = credentials(json!({
+        let mut creds = credentials(&json!({
             "access_token": "valid-token", "refresh_token": "refresh",
             "expiry_date": Utc::now().timestamp_millis() + 30_000
         }));
@@ -1403,7 +1403,7 @@ mod tests {
             .await;
         mount_quota(&server, "new-token").await;
         let creds = credentials(
-            json!({"access_token": "old-token", "refresh_token": "refresh", "client_id": "fixture-client"}),
+            &json!({"access_token": "old-token", "refresh_token": "refresh", "client_id": "fixture-client"}),
         );
         assert!(
             fetch_with_credentials(
@@ -1427,7 +1427,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let creds = credentials(json!({"access_token": "access", "refresh_token": "refresh"}));
+        let creds = credentials(&json!({"access_token": "access", "refresh_token": "refresh"}));
         let error = fetch_with_credentials(
             &test_client(),
             &creds,
@@ -1449,7 +1449,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let creds = credentials(json!({"access_token": "access"}));
+        let creds = credentials(&json!({"access_token": "access"}));
         let error = fetch_with_credentials(
             &test_client(),
             &creds,

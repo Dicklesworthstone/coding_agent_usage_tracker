@@ -499,7 +499,12 @@ const fn permits_cache_fallback(error: &CautError) -> bool {
 /// than reusing another login's provider-wide observation.
 fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
     let mut material = Vec::new();
-    if let Some(token) = request.ctx.account_token() {
+    if request.provider == Provider::Cursor {
+        material.push((
+            "cookie".to_string(),
+            crate::providers::cursor::credential_fingerprint(&request.ctx)?,
+        ));
+    } else if let Some(token) = request.ctx.account_token() {
         material.push(("selected-token".to_string(), token.to_string()));
     } else {
         match request.provider {
@@ -917,6 +922,98 @@ mod tests {
         request.ctx.account_id = Some("stable-id".to_string());
         request.ctx.account_token = Some("rotated-token".to_string());
         assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), initial);
+    }
+
+    struct CursorEnvGuard {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl CursorEnvGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            assert!(crate::test_utils::env_lock_held());
+            let previous = std::env::var_os(name);
+            // SAFETY: the shared environment lock remains held until Drop
+            // restores the previous value.
+            #[allow(unsafe_code)]
+            unsafe {
+                std::env::set_var(name, value);
+            }
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for CursorEnvGuard {
+        fn drop(&mut self) {
+            #[allow(unsafe_code)]
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(self.name, value),
+                    None => std::env::remove_var(self.name),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_cache_tracks_cookie_precedence_rotation_and_endpoint() {
+        let _env = crate::test_utils::lock_env();
+        let _header = CursorEnvGuard::set("CURSOR_COOKIE_HEADER", "header-cookie");
+        let _cookie = CursorEnvGuard::set("CURSOR_COOKIE", "fallback-cookie");
+        let mut request = FetchRequest::new(Provider::Cursor);
+        let header_scope = cache_scope(&request, SourceMode::Web).unwrap();
+        assert_eq!(header_scope.len(), 64);
+        assert!(!header_scope.contains("header-cookie"));
+        assert_eq!(
+            cache_scope(&request, SourceMode::Web).unwrap(),
+            header_scope
+        );
+        {
+            let _other_fallback = CursorEnvGuard::set("CURSOR_COOKIE", "other-cookie");
+            assert_eq!(
+                cache_scope(&request, SourceMode::Web).unwrap(),
+                header_scope
+            );
+        }
+        {
+            let _rotated_header = CursorEnvGuard::set("CURSOR_COOKIE_HEADER", "rotated-header");
+            assert_ne!(
+                cache_scope(&request, SourceMode::Web).unwrap(),
+                header_scope
+            );
+        }
+        {
+            let _empty_header = CursorEnvGuard::set("CURSOR_COOKIE_HEADER", " ");
+            let fallback_scope = cache_scope(&request, SourceMode::Web).unwrap();
+            assert_ne!(fallback_scope, header_scope);
+            let _rotated_cookie = CursorEnvGuard::set("CURSOR_COOKIE", "rotated-fallback");
+            assert_ne!(
+                cache_scope(&request, SourceMode::Web).unwrap(),
+                fallback_scope
+            );
+        }
+        request.ctx.api_base = Some("http://localhost:8123/cursor".to_string());
+        assert_ne!(
+            cache_scope(&request, SourceMode::Web).unwrap(),
+            header_scope
+        );
+        request.ctx.api_base = None;
+        request.ctx = FetchContext::with_account("selected", "selected-cookie");
+        let selected_scope = cache_scope(&request, SourceMode::Web).unwrap();
+        assert_ne!(selected_scope, header_scope);
+        let _changed_header = CursorEnvGuard::set("CURSOR_COOKIE_HEADER", "changed-header");
+        assert_eq!(
+            cache_scope(&request, SourceMode::Web).unwrap(),
+            selected_scope
+        );
+        assert_ne!(
+            cache_scope(&request, SourceMode::Auto).unwrap(),
+            selected_scope
+        );
+        request.ctx.account_token = Some(" ".to_string());
+        assert!(cache_scope(&request, SourceMode::Web).is_none());
+        request.ctx.account_token = Some("Cookie: WorkosCursorSessionToken=".to_string());
+        assert!(cache_scope(&request, SourceMode::Web).is_none());
     }
 
     #[test]

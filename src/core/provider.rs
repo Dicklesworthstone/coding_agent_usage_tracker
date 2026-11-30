@@ -325,7 +325,9 @@ impl Provider {
             Self::Codex => "Run: codex auth login",
             Self::Claude => "Run: claude auth login",
             Self::Gemini => "Run: gemini and sign in with Google",
-            Self::Cursor => "Open Cursor and sign in",
+            Self::Cursor => {
+                "Sign in at cursor.com and set CURSOR_COOKIE_HEADER or add a Cursor cookie token account"
+            }
             Self::Copilot => "Sign in with your GitHub account",
             Self::VertexAI => "Run: gcloud auth application-default login",
             Self::JetBrainsAI => "Configure in IDE Settings > AI Assistant",

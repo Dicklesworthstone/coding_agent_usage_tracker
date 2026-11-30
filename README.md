@@ -338,6 +338,34 @@ invented percentages. GitHub's internal quota endpoint can change independently
 of its public API; rejected credentials and malformed quota responses remain
 explicit errors.
 
+### Cursor usage and spending
+
+Supply a session cookie from your signed-in `cursor.com` account. Saved accounts
+accept either the cookie value or a complete Cookie header through stdin:
+
+```bash
+caut token-accounts add --provider cursor --label work --activate
+caut usage --provider cursor --source web --json
+caut usage --provider cursor --all-accounts --json
+```
+
+Cursor also accepts `CURSOR_COOKIE_HEADER` or `CURSOR_COOKIE`, followed by the
+caut keyring entry. An explicitly selected account takes precedence. A configured
+`providers.cursor.api_base` can point to a compatible proxy or test server.
+
+Usage comes from the dashboard's usage summary. Legacy request quotas and
+explicitly confirmed shared weekly allowances are supported, as are monthly
+Total, Cursor and Third Party percentages. Fractional percentages retain their
+original scale. On-demand spending appears in `providerCost` in USD, with the
+reported cap when available; uncapped spending remains visible without an
+invented utilization percentage. Separate finite team pools remain visible as
+scoped allowances.
+
+Optional identity and supplemental quota requests share a bounded time budget.
+Slow or unavailable supplemental endpoints therefore do not discard a valid
+usage summary. The dashboard endpoints are internal and can change independently
+of Cursor's public API.
+
 ### `caut history export`
 
 Export recorded observations for analysis or backups:
@@ -508,7 +536,7 @@ alone do not trigger notifications.
 | **Codex** | `codex` | oauth, web, cli | Session, weekly, credits |
 | **Claude** | `claude` | oauth, web, cli | Chat, weekly, opus tier |
 | **Gemini** | `gemini` | oauth | Pro, Flash, Flash Lite and model-specific quotas |
-| **Cursor** | `cursor` | web | Session limits |
+| **Cursor** | `cursor` | web | Monthly and weekly allowances, legacy request quotas, on-demand spending |
 | **Copilot** | `copilot` | api | Premium requests/credits, chat and completions |
 | **z.ai** | `zai` | api | Five-hour, weekly and monthly MCP allowances |
 | **MiniMax** | `minimax` | api, web | Usage tracking |
@@ -522,8 +550,8 @@ alone do not trigger notifications.
 | **Factory** | `factory` | web | Cookie auth |
 | **Amp** | `amp` | web | Cookie auth |
 
-Working fetchers currently cover Codex, Claude, Gemini, Copilot, z.ai, Kiro and
-JetBrains AI. The other entries have registry metadata but their fetch implementations remain
+Working fetchers currently cover Codex, Claude, Gemini, Cursor, Copilot, z.ai,
+Kiro and JetBrains AI. The other entries have registry metadata but their fetch implementations remain
 pending; selecting one reports that no fetch strategy is available.
 
 ---
@@ -535,12 +563,13 @@ caut uses multiple strategies to fetch usage data:
 | Source | How it works | Platform |
 |--------|--------------|----------|
 | **CLI** | Invokes provider CLI via PTY | All |
-| **Web** | Reads browser cookies | macOS |
+| **Web** | Uses supplied session cookies; discovery varies by provider | All |
 | **OAuth** | Uses stored tokens | All |
 | **API** | Direct API calls | All |
 | **Local** | Scans local JSONL logs | All |
 
-Priority order: CLI → Web → OAuth → API → Local (configurable via `--source`)
+Strategy order depends on the provider. `--source auto` follows its fetch plan;
+use `--source` to select a specific supported source.
 
 ---
 

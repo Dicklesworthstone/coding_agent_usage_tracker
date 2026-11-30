@@ -762,7 +762,7 @@ mod tests {
         fs::write(&path, r#"{"tokens":{"account_id":"new-account"}}"#).unwrap();
         match watcher.recv_timeout(Duration::from_secs(8)).unwrap() {
             WatchEvent::AccountSwitch { identity, .. } => {
-                assert_eq!(identity.user_id.as_deref(), Some("new-account"))
+                assert_eq!(identity.user_id.as_deref(), Some("new-account"));
             }
             event => panic!("unexpected credential event: {event:?}"),
         }

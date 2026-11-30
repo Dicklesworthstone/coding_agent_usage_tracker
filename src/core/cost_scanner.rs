@@ -1060,9 +1060,9 @@ mod tests {
         assert_eq!(payload.daily[0].output_tokens, Some(350));
         assert_eq!(payload.daily[0].cache_read_tokens, Some(500));
         assert_eq!(payload.daily[0].total_tokens, Some(2_150));
-        assert_cost(payload.daily[0].total_cost, 0.002675);
+        assert_cost(payload.daily[0].total_cost, 0.002_675);
         assert_eq!(payload.last_30_days_tokens, Some(3_350));
-        assert_cost(payload.last_30_days_cost_usd, 0.006925);
+        assert_cost(payload.last_30_days_cost_usd, 0.006_925);
         let usage = CodexSessionParser.parse(&session).unwrap();
         let cost = crate::core::pricing::SessionCostCalculator::new().calculate(&usage);
         assert_cost(payload.last_30_days_cost_usd, cost.total_usd);
@@ -1087,7 +1087,7 @@ mod tests {
             .scan_codex_dir(dir.path(), claude_scan_now())
             .unwrap();
         assert_eq!(payload.last_30_days_tokens, Some(3_350));
-        assert_cost(payload.last_30_days_cost_usd, 0.006925);
+        assert_cost(payload.last_30_days_cost_usd, 0.006_925);
     }
 
     #[test]
@@ -1101,7 +1101,7 @@ mod tests {
             .unwrap();
         assert_eq!(payload.daily.len(), 1);
         assert_eq!(payload.last_30_days_tokens, Some(2_150));
-        assert_cost(payload.last_30_days_cost_usd, 0.002675);
+        assert_cost(payload.last_30_days_cost_usd, 0.002_675);
     }
 
     #[test]
@@ -1164,7 +1164,7 @@ mod tests {
         );
         for roots in [
             vec![partial.clone(), complete.clone()],
-            vec![complete.clone(), partial.clone()],
+            vec![complete, partial],
         ] {
             let payload = CostScanner::new()
                 .scan_claude_dirs(&roots, claude_scan_now())
