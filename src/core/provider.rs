@@ -215,9 +215,7 @@ impl Provider {
         }
     }
 
-    /// Get the Statuspage (`<url>/api/v2/status.json`) base URL for this
-    /// provider. Google's providers publish no Statuspage feed, so they have
-    /// none.
+    /// Public health dashboard. The status fetcher selects the matching feed format.
     #[must_use]
     pub const fn status_page_url(self) -> Option<&'static str> {
         match self {
@@ -226,6 +224,8 @@ impl Provider {
             Self::Cursor => Some("https://status.cursor.com"),
             Self::Copilot => Some("https://www.githubstatus.com"),
             Self::Factory => Some("https://status.factory.ai"),
+            Self::Gemini => Some(super::status::GEMINI_STATUS_PAGE),
+            Self::VertexAI => Some(super::status::VERTEX_STATUS_PAGE),
             _ => None,
         }
     }
@@ -594,13 +594,19 @@ mod tests {
     }
 
     #[test]
-    fn status_pages_are_statuspage_feeds_only() {
+    fn status_pages_include_google_service_health() {
         assert_eq!(
             Provider::Claude.status_page_url(),
             Some("https://status.claude.com")
         );
-        assert_eq!(Provider::Gemini.status_page_url(), None);
-        assert_eq!(Provider::VertexAI.status_page_url(), None);
+        assert_eq!(
+            Provider::Gemini.status_page_url(),
+            Some(crate::core::status::GEMINI_STATUS_PAGE)
+        );
+        assert_eq!(
+            Provider::VertexAI.status_page_url(),
+            Some(crate::core::status::VERTEX_STATUS_PAGE)
+        );
     }
 
     #[test]

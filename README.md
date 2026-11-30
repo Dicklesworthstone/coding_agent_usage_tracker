@@ -234,6 +234,11 @@ caut usage --format md
 caut usage --status
 ```
 
+Gemini reports Google Cloud Service Health incidents for Gemini Code Assist.
+Vertex AI reports incidents for Gemini on Agent Platform and online inference.
+Both use the same cached feed. The displayed incident is the most severe active
+one affecting the selected service, with its latest update time.
+
 ---
 
 ## Commands

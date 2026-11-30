@@ -1,6 +1,6 @@
 //! Status page fetching.
 //!
-//! Fetches provider status from statuspage.io endpoints.
+//! Fetches provider status from Statuspage and Google Cloud Service Health.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -18,7 +18,146 @@ use crate::error::{CautError, Result};
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const STATUS_TTL: Duration = Duration::from_secs(60);
 
-type PageCache = Arc<Mutex<Option<(Instant, StatusPayload)>>>;
+pub(crate) const GEMINI_STATUS_PAGE: &str =
+    "https://status.cloud.google.com/products/deUeOEPYanfJ9w8cpyBJ/history";
+pub(crate) const VERTEX_STATUS_PAGE: &str = "https://status.cloud.google.com";
+const GOOGLE_INCIDENTS: &str = "https://status.cloud.google.com/incidents.json";
+
+// Stable product IDs from https://status.cloud.google.com/products.json.
+const CODE_ASSIST: &str = "deUeOEPYanfJ9w8cpyBJ";
+const VERTEX_GEMINI: &str = "Z0FZJAMvEB4j3NbCJs6B";
+const VERTEX_INFERENCE: &str = "sdXM79fz1FS6ekNpu37K";
+
+type PageCache = Arc<Mutex<Option<(Instant, FeedStatus)>>>;
+
+enum FeedStatus {
+    Page(StatusPayload),
+    Google {
+        gemini: StatusPayload,
+        vertex: StatusPayload,
+    },
+    Unavailable(String),
+}
+
+impl FeedStatus {
+    fn for_page(&self, page: &str) -> StatusPayload {
+        match self {
+            Self::Page(status) => status.clone(),
+            Self::Google { gemini, vertex } => {
+                if page == GEMINI_STATUS_PAGE {
+                    gemini.clone()
+                } else {
+                    vertex.clone()
+                }
+            }
+            Self::Unavailable(reason) => StatusPayload {
+                indicator: StatusIndicator::Unknown,
+                description: Some(reason.clone()),
+                updated_at: None,
+                url: page.to_string(),
+            },
+        }
+    }
+}
+
+fn feed_key(page: &str) -> &str {
+    match page {
+        GEMINI_STATUS_PAGE | VERTEX_STATUS_PAGE => GOOGLE_INCIDENTS,
+        _ => page,
+    }
+}
+
+#[derive(Deserialize)]
+struct GoogleIncident {
+    external_desc: String,
+    modified: DateTime<Utc>,
+    end: Option<DateTime<Utc>>,
+    most_recent_update: Option<GoogleUpdate>,
+    status_impact: Option<String>,
+    severity: Option<String>,
+    #[serde(default)]
+    affected_products: Vec<GoogleProduct>,
+    service_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GoogleProduct {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct GoogleUpdate {
+    status: Option<String>,
+}
+
+impl GoogleIncident {
+    fn affects(&self, products: &[&str]) -> bool {
+        if self.affected_products.is_empty() {
+            return self
+                .service_key
+                .as_deref()
+                .is_some_and(|id| products.contains(&id));
+        }
+        self.affected_products
+            .iter()
+            .any(|p| products.contains(&p.id.as_str()))
+    }
+
+    fn impact(&self) -> Option<(u8, StatusIndicator)> {
+        if self.end.is_some() {
+            return None;
+        }
+        let current = self
+            .most_recent_update
+            .as_ref()
+            .and_then(|update| update.status.as_deref());
+        match current.or(self.status_impact.as_deref()) {
+            Some("AVAILABLE") => None,
+            Some("SERVICE_OUTAGE") => Some((3, StatusIndicator::Major)),
+            Some("SERVICE_DISRUPTION") => Some((2, StatusIndicator::Minor)),
+            Some("SERVICE_INFORMATION") => Some((0, StatusIndicator::None)),
+            _ => Some(match self.severity.as_deref() {
+                Some("high") => (3, StatusIndicator::Major),
+                Some("medium") => (2, StatusIndicator::Minor),
+                _ => (1, StatusIndicator::Unknown),
+            }),
+        }
+    }
+}
+
+fn google_status(incidents: &[GoogleIncident], products: &[&str], page: &str) -> StatusPayload {
+    let incident = incidents
+        .iter()
+        .filter(|incident| incident.affects(products))
+        .filter_map(|incident| {
+            incident
+                .impact()
+                .map(|(rank, status)| (rank, status, incident))
+        })
+        .max_by_key(|(rank, _, incident)| (*rank, incident.modified));
+    let (indicator, description, updated_at) = incident.map_or_else(
+        || {
+            (
+                StatusIndicator::None,
+                "No active incidents reported".to_string(),
+                None,
+            )
+        },
+        |(_, indicator, incident)| {
+            (
+                indicator,
+                incident.external_desc.clone(),
+                Some(incident.modified),
+            )
+        },
+    );
+    StatusPayload {
+        indicator,
+        description: Some(description),
+        updated_at,
+        url: page.to_string(),
+    }
+}
 
 /// Response from statuspage.io API.
 #[derive(Debug, Deserialize)]
@@ -68,26 +207,26 @@ impl StatusFetcher {
         urls: HashSet<&'a str>,
     ) -> HashMap<&'a str, StatusPayload> {
         futures::future::join_all(urls.into_iter().map(|url| async move {
+            let key = feed_key(url);
             let page = self
                 .pages
                 .lock()
                 .await
-                .entry(url.to_owned())
+                .entry(key.to_owned())
                 .or_default()
                 .clone();
             let mut cached = page.lock().await;
             if let Some((fetched_at, status)) = &*cached
                 && fetched_at.elapsed() < STATUS_TTL
             {
-                return (url, status.clone());
+                return (url, status.for_page(url));
             }
-            let status = self.fetch(url).await.unwrap_or_else(|error| StatusPayload {
-                indicator: StatusIndicator::Unknown,
-                description: Some(error.to_string()),
-                updated_at: None,
-                url: url.to_owned(),
-            });
-            *cached = Some((Instant::now(), status.clone()));
+            let feed = self
+                .fetch_feed(key)
+                .await
+                .unwrap_or_else(|error| FeedStatus::Unavailable(error.to_string()));
+            let status = feed.for_page(url);
+            *cached = Some((Instant::now(), feed));
             (url, status)
         }))
         .await
@@ -95,12 +234,20 @@ impl StatusFetcher {
         .collect()
     }
 
-    /// Fetch status from a statuspage.io-compatible URL.
+    /// Fetch status from a provider's registered status page.
     ///
     /// # Errors
     /// Returns an error if the HTTP request fails due to network issues or timeout.
     pub async fn fetch(&self, base_url: &str) -> Result<StatusPayload> {
-        let api_url = format!("{}/api/v2/status.json", base_url.trim_end_matches('/'));
+        Ok(self.fetch_feed(feed_key(base_url)).await?.for_page(base_url))
+    }
+
+    async fn fetch_feed(&self, key: &str) -> Result<FeedStatus> {
+        let api_url = if key == GOOGLE_INCIDENTS {
+            key.to_string()
+        } else {
+            format!("{}/api/v2/status.json", key.trim_end_matches('/'))
+        };
 
         let response = self.client.get(&api_url).send().await.map_err(|e| {
             if e.is_timeout() {
@@ -111,11 +258,24 @@ impl StatusFetcher {
         })?;
 
         if !response.status().is_success() {
-            return Ok(StatusPayload {
-                indicator: StatusIndicator::Unknown,
-                description: Some(format!("HTTP {}", response.status())),
-                updated_at: None,
-                url: base_url.to_string(),
+            return Ok(FeedStatus::Unavailable(format!(
+                "HTTP {}",
+                response.status()
+            )));
+        }
+
+        if key == GOOGLE_INCIDENTS {
+            let incidents: Vec<GoogleIncident> = response
+                .json()
+                .await
+                .map_err(|e| CautError::ParseResponse(e.to_string()))?;
+            return Ok(FeedStatus::Google {
+                gemini: google_status(&incidents, &[CODE_ASSIST], GEMINI_STATUS_PAGE),
+                vertex: google_status(
+                    &incidents,
+                    &[VERTEX_GEMINI, VERTEX_INFERENCE],
+                    VERTEX_STATUS_PAGE,
+                ),
             });
         }
 
@@ -124,12 +284,12 @@ impl StatusFetcher {
             .await
             .map_err(|e| CautError::ParseResponse(e.to_string()))?;
 
-        Ok(StatusPayload {
+        Ok(FeedStatus::Page(StatusPayload {
             indicator: StatusIndicator::from_statuspage(&data.status.indicator),
             description: Some(data.status.description),
             updated_at: data.page.updated_at,
             url: data.page.url,
-        })
+        }))
     }
 }
 
@@ -173,6 +333,62 @@ mod tests {
         assert_eq!(
             fetcher.fetch_many(urls).await[url.as_str()].indicator,
             StatusIndicator::Major
+        );
+    }
+
+    #[test]
+    fn google_incidents_use_product_ids_latest_status_and_worst_current_impact() {
+        let incident = |id: &str, status: &str, modified: &str| {
+            serde_json::json!({
+                "external_desc": status,
+                "affected_products": [{"id": id, "title": "Renamed product"}],
+                "most_recent_update": {"status": status},
+                "status_impact": "SERVICE_OUTAGE",
+                "modified": modified,
+            })
+        };
+        let early = "2026-11-21T01:00:00Z";
+        let late = "2026-11-21T02:00:00Z";
+        let mut resolved = incident(CODE_ASSIST, "SERVICE_OUTAGE", late);
+        resolved["end"] = serde_json::json!(late);
+        let records: Vec<GoogleIncident> = serde_json::from_value(serde_json::json!([
+            incident(CODE_ASSIST, "SERVICE_DISRUPTION", early),
+            resolved,
+            incident(CODE_ASSIST, "AVAILABLE", late),
+            incident(VERTEX_GEMINI, "SERVICE_OUTAGE", early),
+            incident(VERTEX_INFERENCE, "SERVICE_DISRUPTION", late),
+            incident("another-product", "SERVICE_OUTAGE", late),
+        ]))
+        .unwrap();
+        let gemini = google_status(&records, &[CODE_ASSIST], GEMINI_STATUS_PAGE);
+        assert_eq!(gemini.indicator, StatusIndicator::Minor);
+        assert_eq!(gemini.description.as_deref(), Some("SERVICE_DISRUPTION"));
+        let vertex = google_status(
+            &records,
+            &[VERTEX_GEMINI, VERTEX_INFERENCE],
+            VERTEX_STATUS_PAGE,
+        );
+        assert_eq!(vertex.indicator, StatusIndicator::Major);
+        assert_eq!(vertex.updated_at, Some(early.parse().unwrap()));
+        assert_eq!(feed_key(GEMINI_STATUS_PAGE), feed_key(VERTEX_STATUS_PAGE));
+    }
+
+    #[test]
+    fn google_no_incident_differs_from_unrecognized_active_impact() {
+        let cleared = google_status(&[], &[CODE_ASSIST], GEMINI_STATUS_PAGE);
+        assert_eq!(cleared.indicator, StatusIndicator::None);
+        let record: GoogleIncident = serde_json::from_value(serde_json::json!({
+            "external_desc": "Provider is investigating",
+            "modified": "2026-11-22T01:00:00Z",
+            "service_key": CODE_ASSIST,
+            "status_impact": "NEW_IMPACT"
+        }))
+        .unwrap();
+        let status = google_status(&[record], &[CODE_ASSIST], GEMINI_STATUS_PAGE);
+        assert_eq!(status.indicator, StatusIndicator::Unknown);
+        assert_eq!(
+            status.description.as_deref(),
+            Some("Provider is investigating")
         );
     }
 
