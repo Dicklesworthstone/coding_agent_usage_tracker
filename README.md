@@ -1190,6 +1190,14 @@ It runs independently of the HTTP server. The client can discover these tools:
 | `caut_recommend_account` | `{"provider":"zai","min_remaining_percent":20}` | Find the saved account with the most headroom in its tightest window |
 | `caut_switch_account` | `{"provider":"zai","account":"team"}` | Set caut's active token account |
 | `caut_cost` | `{"provider":"both"}` | Scan local Claude and Codex costs |
+| `caut_budget` | `{"provider":"claude"}` | Check calendar spending limits and each account’s daily or weekly quota thresholds |
+
+Call `caut_budget` with `{}` to inspect the default budget selection. It reads
+the same `CAUT_BUDGETS` or configuration-directory `budgets.toml` as
+`caut budget`. Its structured result includes `checkPasses`, the decision from
+`caut budget --check`, plus reconciled costs, per-account quota observations
+and coverage. An exceeded threshold, missing evidence or an unconfigured
+budget returns a report with `checkPasses: false`.
 
 Usage and forecast tools accept either `account` or `all_accounts` for a single
 provider. Forecasts use that account's recent history within the current quota

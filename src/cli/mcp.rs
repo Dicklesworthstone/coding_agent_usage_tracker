@@ -11,7 +11,7 @@
 //! stderr, so stdout carries protocol messages only.
 //!
 //! Tools: `caut_usage_status`, `caut_recommend_account`,
-//! `caut_switch_account`, `caut_forecast`, `caut_cost`.
+//! `caut_switch_account`, `caut_forecast`, `caut_cost`, `caut_budget`.
 //! Resources expose provider metadata and stored account observations.
 //! Subscriptions observe local persistence only; they never fetch provider APIs.
 
@@ -60,6 +60,8 @@ const CRITICAL_PERCENT: f64 = 90.0;
 /// Bound per-client resource subscriptions and unfinished input messages.
 const MAX_SUBSCRIPTIONS: usize = 128;
 const MAX_TOOL_CALLS: usize = 8;
+// A cancelled RPC can release its transport slot before its blocking scan finishes.
+static BUDGET_SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_TOOL_CALLS);
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const RESOURCE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -266,7 +268,11 @@ impl PendingCalls {
             || !matches!(
                 message.pointer("/params/name").and_then(Value::as_str),
                 Some(
-                    "caut_usage_status" | "caut_recommend_account" | "caut_forecast" | "caut_cost"
+                    "caut_usage_status"
+                        | "caut_recommend_account"
+                        | "caut_forecast"
+                        | "caut_cost"
+                        | "caut_budget"
                 )
             )
         {
@@ -436,6 +442,7 @@ impl McpServer {
             "caut_switch_account" => self.switch_account(&args),
             "caut_forecast" => self.forecast(&args).await,
             "caut_cost" => cost(&args).await,
+            "caut_budget" => budget(&args).await,
             _ => return Err((code::INVALID_PARAMS, format!("Unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -585,6 +592,38 @@ impl McpServer {
         drop(subscriptions);
         notifications
     }
+}
+
+/// Evaluate the same local report as `caut budget --check`. An over-budget or
+/// incomplete report is a successful tool response with `checkPasses: false`.
+async fn budget(args: &Value) -> Result<Value> {
+    use crate::cli::budget::{default_config_path, status};
+
+    if args
+        .as_object()
+        .is_some_and(|args| args.keys().any(|key| key != "provider"))
+    {
+        return Err(CautError::Config(
+            "caut_budget accepts only the optional provider argument".into(),
+        ));
+    }
+    let provider = str_arg(args, "provider")?;
+    // Scanning local logs may outlive a cancelled RPC. Keep the permit in
+    // the worker so cancelled scans still count towards the concurrency cap.
+    let permit = BUDGET_SCANS
+        .acquire()
+        .await
+        .map_err(|err| CautError::Other(err.into()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let report = status(&default_config_path(), provider.as_deref())?;
+        let check_passes = report.check_passes();
+        let mut value = serde_json::to_value(report)?;
+        value["checkPasses"] = Value::Bool(check_passes);
+        Ok(value)
+    })
+    .await
+    .map_err(|err| CautError::Other(err.into()))?
 }
 
 /// `caut_cost`: local cost scan (Claude + Codex logs).
@@ -1022,6 +1061,40 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "provider": { "type": "string", "enum": ["claude", "codex", "both"] }
+                }
+            }
+        },
+        {
+            "name": "caut_budget",
+            "title": "Budget status",
+            "description": "Check configured calendar spending limits and per-account daily or weekly quota thresholds against local evidence. Returns the same report as caut budget, plus checkPasses.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "provider": { "type": "string", "enum": selection,
+                        "description": "One provider, 'both' (Codex and Claude), or 'all'. Omit to use the budget command's configured provider selection." }
+                }
+            },
+            "outputSchema": {
+                "type": "object",
+                "required": ["checkPasses", "configurationPresent", "health", "providers"],
+                "properties": {
+                    "checkPasses": { "type": "boolean", "description": "True if at least one budget is configured and every evaluated limit has complete, current evidence below its thresholds." },
+                    "configurationPresent": { "type": "boolean" },
+                    "health": { "enum": ["ok", "warning", "exceeded", "unknown", "unconfigured"] },
+                    "providers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object", "required": ["provider", "budgets"],
+                            "properties": {
+                                "provider": { "type": "string" },
+                                "budgets": { "type": "array", "description": "Reconciled calendar cost budgets with coverage and remaining dollars." },
+                                "quotaBudgets": { "type": "array", "description": "Daily and weekly quota thresholds with observed usage, account, scope and evidence." }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1783,7 +1856,8 @@ mod tests {
                 "caut_recommend_account",
                 "caut_switch_account",
                 "caut_forecast",
-                "caut_cost"
+                "caut_cost",
+                "caut_budget"
             ]
         );
         for tool in tools {
@@ -2036,6 +2110,10 @@ mod tests {
             ("caut_forecast", json!({"all_accounts": "yes"})),
             ("caut_usage_status", json!({"source": ""})),
             ("caut_cost", json!({"provider": false})),
+            ("caut_budget", json!({"provider": false})),
+            ("caut_budget", json!({"provider": "unknown-service"})),
+            ("caut_budget", json!({"config": "/other/budgets.toml"})),
+            ("caut_budget", json!({"action": "init"})),
         ] {
             let response = server
                 .handle_message(json!({

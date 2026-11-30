@@ -41,6 +41,52 @@ impl BudgetHome {
             .unwrap()
     }
 
+    fn mcp_budget(&self, provider: Option<&str>, configured_path: bool) -> Value {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_caut"));
+        command
+            .arg("mcp")
+            .env("CAUT_CONFIG_DIR", self.root.path())
+            .env("CAUT_DATA_DIR", self.root.path().join("data"))
+            .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
+            .env("CODEX_HOME", self.root.path().join("codex"))
+            .env_remove("CAUT_BUDGETS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if configured_path {
+            command
+                .env("CAUT_CONFIG_DIR", self.root.path().join("other-config"))
+                .env("CAUT_BUDGETS", self.config());
+        }
+        let mut child = command.spawn().unwrap();
+        let arguments = provider.map_or_else(
+            || serde_json::json!({}),
+            |name| serde_json::json!({ "provider": name }),
+        );
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "caut_budget", "arguments": arguments }
+        });
+        let batch = serde_json::json!([
+            {"jsonrpc": "2.0", "id": 0, "method": "tools/list"}, request
+        ]);
+        writeln!(child.stdin.take().unwrap(), "{batch}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let batch = json(&output);
+        let messages = batch.as_array().unwrap();
+        let definitions = &messages.iter().find(|r| r["id"] == 0).unwrap()["result"]["tools"];
+        let tool = definitions.as_array().unwrap().iter().find(|t| t["name"] == "caut_budget").unwrap();
+        let response = &messages.iter().find(|r| r["id"] == 1).unwrap()["result"];
+        assert_eq!(response["isError"], false, "{response}");
+        let report = &response["structuredContent"];
+        assert!(jsonschema::validator_for(&tool["outputSchema"]).unwrap().is_valid(report));
+        report.clone()
+    }
+
     fn observe(&self, label: &str, at: chrono::DateTime<Utc>, windows: Value) {
         use caut::core::models::ProviderPayload;
         use caut::storage::{HistoryStore, SnapshotTrigger};
@@ -167,6 +213,53 @@ fn budget_check_fails_for_exceeded_unknown_and_missing_data_without_inventing_to
     let report = json(&unavailable);
     assert_eq!(report["health"], "unknown");
     assert!(report["providers"][0]["budgets"][0]["spentUsd"].is_null());
+}
+
+#[test]
+fn mcp_budget_uses_cli_costs_quota_evidence_and_check_decision() {
+    let home = BudgetHome::new();
+    let config = "[settings]\ntimezone=\"utc\"\n[claude]\ndaily_cost_usd=0.01\ndaily_usage_percent=80\nweekly_usage_percent=80\nalert_at_percent=[75]\n";
+    fs::write(home.config(), config).unwrap();
+    home.write_responses(false);
+    let at = Utc::now() - chrono::Duration::seconds(5);
+    let meters = |daily, weekly| serde_json::json!({
+        "primary": {"windowMinutes":1440, "usedPercent":daily},
+        "secondary": {"windowMinutes":10080, "usedPercent":weekly}
+    });
+    home.observe("work", at, meters(15, 20));
+    home.observe("personal", at, meters(10, 50));
+
+    let assert_report = |passes| {
+        let cli = home.run(&["--provider", "claude", "--check", "--json"]);
+        assert_eq!(cli.status.success(), passes);
+        let cli = json(&cli);
+        let mcp = home.mcp_budget(Some("claude"), true);
+        assert_eq!(mcp["checkPasses"], passes);
+        assert_eq!(mcp["health"], cli["health"]);
+        let providers = mcp["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["provider"], "claude");
+        let costs = &providers[0]["budgets"][0];
+        assert_eq!(costs["pricedResponses"], 1);
+        assert_eq!(costs["spentUsd"], cli["providers"][0]["budgets"][0]["spentUsd"]);
+        let quotas = &providers[0]["quotaBudgets"];
+        assert_eq!(quotas, &cli["providers"][0]["quotaBudgets"]);
+        assert_eq!(quotas.as_array().unwrap().len(), 4);
+    };
+    assert_report(true);
+    home.observe("work", at + chrono::Duration::seconds(1), meters(15, 90));
+    assert_report(false);
+    assert_eq!(fs::read_to_string(home.config()).unwrap(), config);
+
+    let default_report = home.mcp_budget(None, false);
+    assert_eq!(default_report["configurationPresent"], true);
+    assert_eq!(default_report["checkPasses"], false);
+    let missing = BudgetHome::new();
+    let empty_report = missing.mcp_budget(None, false);
+    assert_eq!(empty_report["configurationPresent"], false);
+    assert_eq!(empty_report["checkPasses"], false);
+    assert!(!missing.config().exists());
+    assert!(!missing.root.path().join("data/usage-history.sqlite").exists());
 }
 
 #[test]

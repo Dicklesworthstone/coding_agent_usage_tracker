@@ -22,7 +22,7 @@ use crate::storage::AppPaths;
 /// Returns an error for invalid configuration, initialization failures, or an
 /// unsuccessful --check. Reports are printed before a check failure is returned.
 pub fn execute(args: &BudgetArgs, format: OutputFormat, pretty: bool) -> Result<()> {
-    let path = config_path(args);
+    let path = args.config.clone().unwrap_or_else(default_config_path);
     if matches!(args.action, Some(BudgetAction::Init)) {
         if args.check || args.provider.is_some() {
             return Err(CautError::Config(
@@ -51,19 +51,13 @@ pub fn execute(args: &BudgetArgs, format: OutputFormat, pretty: bool) -> Result<
         return Ok(());
     }
 
-    let selected = args
-        .provider
-        .as_deref()
-        .map(ProviderSelection::from_arg)
-        .transpose()?
-        .map(|selection| selection.providers());
     if args.config.is_some() && !path.try_exists()? {
         return Err(CautError::Config(format!(
             "Budget configuration {} does not exist; create it with caut budget init --config PATH",
             path.display()
         )));
     }
-    let report = build_budget_report(&path, selected.as_deref(), Utc::now())?;
+    let report = status(&path, args.provider.as_deref())?;
     match format {
         OutputFormat::Json => print_json(&report, pretty)?,
         OutputFormat::Human | OutputFormat::Md => {
@@ -78,15 +72,18 @@ pub fn execute(args: &BudgetArgs, format: OutputFormat, pretty: bool) -> Result<
     Ok(())
 }
 
-fn config_path(args: &BudgetArgs) -> PathBuf {
-    args.config
-        .clone()
-        .or_else(|| {
-            std::env::var_os("CAUT_BUDGETS")
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| AppPaths::new().config.join("budgets.toml"))
+pub(super) fn default_config_path() -> PathBuf {
+    std::env::var_os("CAUT_BUDGETS")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| AppPaths::new().config.join("budgets.toml"), PathBuf::from)
+}
+
+pub(super) fn status(path: &Path, provider: Option<&str>) -> Result<BudgetReport> {
+    let selected = provider
+        .map(ProviderSelection::from_arg)
+        .transpose()?
+        .map(|selection| selection.providers());
+    build_budget_report(path, selected.as_deref(), Utc::now())
 }
 
 fn initialize(path: &Path) -> Result<()> {
