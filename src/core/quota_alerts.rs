@@ -1212,9 +1212,18 @@ mod tests {
                 "{unavailable}"
             );
         }
+        // The shared cache policy includes the TTL boundary and expires data
+        // only after it. Check both sides without assuming a shorter alert TTL.
+        let boundary = now() + Duration::seconds(i64::try_from(DEFAULT_OFFLINE_TTL_SECS).unwrap());
+        assert_eq!(
+            monitor()
+                .observe(std::slice::from_ref(&current), boundary)
+                .len(),
+            2
+        );
         assert!(
             monitor()
-                .observe(&[current], now() + Duration::hours(1))
+                .observe(&[current], boundary + Duration::seconds(1))
                 .is_empty()
         );
     }
