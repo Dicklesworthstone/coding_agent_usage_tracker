@@ -678,19 +678,17 @@ fn check_token_triple(
     expiry_date: Option<&serde_json::Value>,
 ) -> CredentialHealth {
     let access_health = match access_or_id {
-        Some(token) => expiry_date
-            .filter(|value| !value.is_null())
-            .map_or_else(
-                || oauth_token_health(token),
-                |value| {
-                    value.as_i64().map_or_else(
-                        || JwtHealth::Invalid {
-                            reason: "OAuth expiry_date must be epoch milliseconds".to_string(),
-                        },
-                        |expiry| oauth_expiry_health(expiry, Utc::now()),
-                    )
-                },
-            ),
+        Some(token) => expiry_date.filter(|value| !value.is_null()).map_or_else(
+            || oauth_token_health(token),
+            |value| {
+                value.as_i64().map_or_else(
+                    || JwtHealth::Invalid {
+                        reason: "OAuth expiry_date must be epoch milliseconds".to_string(),
+                    },
+                    |expiry| oauth_expiry_health(expiry, Utc::now()),
+                )
+            },
+        ),
         None if refresh.is_some() => JwtHealth::Invalid {
             reason: "access token missing; refresh required".to_string(),
         },

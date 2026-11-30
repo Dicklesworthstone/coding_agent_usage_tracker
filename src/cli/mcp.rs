@@ -29,7 +29,7 @@ use tokio::time::Duration;
 use crate::cli::args::UsageArgs;
 use crate::cli::usage::{UsageResults, fetch_usage};
 use crate::core::cost_scanner::CostScanner;
-use crate::core::models::{ProviderPayload, RateWindow};
+use crate::core::models::{ProviderPayload, RateWindow, UsageSnapshot};
 use crate::core::prediction::{UsagePace, forecast_primary};
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::error::{CautError, Result};
@@ -232,9 +232,7 @@ impl McpServer {
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
             "tools/call" => self.call_tool(&params).await,
             "resources/list" => Ok(json!({ "resources": resource_definitions() })),
-            "resources/templates/list" => {
-                Ok(json!({ "resourceTemplates": resource_templates() }))
-            }
+            "resources/templates/list" => Ok(json!({ "resourceTemplates": resource_templates() })),
             "resources/read" => self.read_resource(&params),
             "resources/subscribe" => self.subscribe_resource(&params),
             "resources/unsubscribe" => self.unsubscribe_resource(&params),
@@ -569,20 +567,28 @@ fn named_windows(payload: &ProviderPayload) -> Vec<(String, &RateWindow)> {
 
 /// The highest usage percent across every window and the spend budget.
 fn worst_used_percent(payload: &ProviderPayload) -> Option<f64> {
-    named_windows(payload)
-        .iter()
-        .map(|(_, w)| w.used_percent)
-        .chain(
-            payload
-                .usage
-                .provider_cost
-                .as_ref()
-                .and_then(crate::core::models::ProviderCostSnapshot::used_percent),
-        )
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .fold(None, |acc: Option<f64>, v| {
-            Some(acc.map_or(v, |a| a.max(v)))
-        })
+    worst_usage_percent(&payload.usage)
+}
+
+/// Apply the same quota and budget grading to live and persisted snapshots.
+fn worst_usage_percent(usage: &UsageSnapshot) -> Option<f64> {
+    [
+        usage.primary.as_ref(),
+        usage.secondary.as_ref(),
+        usage.tertiary.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(usage.scoped.iter().map(|scoped| &scoped.window))
+    .map(|window| window.used_percent)
+    .chain(
+        usage
+            .provider_cost
+            .as_ref()
+            .and_then(crate::core::models::ProviderCostSnapshot::used_percent),
+    )
+    .filter(|value| value.is_finite() && *value >= 0.0)
+    .reduce(f64::max)
 }
 
 /// `ok` / `warning` / `critical` / `exhausted` / `unknown` from the worst window.
@@ -947,7 +953,10 @@ fn resource_definitions() -> Value {
     for provider in Provider::ALL {
         for (kind, description) in [
             ("status", "Stored quota observations; no provider requests."),
-            ("accounts", "Configured and observed account metadata; no credentials."),
+            (
+                "accounts",
+                "Configured and observed account metadata; no credentials.",
+            ),
         ] {
             resources.push(json!({
                 "uri": format!("caut://{kind}/{}", provider.cli_name()),
@@ -1048,7 +1057,12 @@ impl StoredResource {
 }
 
 fn decode_account_segment(segment: &str) -> ProtocolResult<String> {
-    let invalid = || (code::INVALID_PARAMS, "Invalid account URI segment".to_string());
+    let invalid = || {
+        (
+            code::INVALID_PARAMS,
+            "Invalid account URI segment".to_string(),
+        )
+    };
     let mut bytes = Vec::with_capacity(segment.len());
     let mut input = segment.bytes();
     while let Some(byte) = input.next() {
@@ -1141,9 +1155,15 @@ impl<'a> ResourceReader<'a> {
                 }
                 // Reading a resource must not create files, migrate schemas,
                 // record observations, or renew a provider cache's freshness.
-                Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .map(Some)
-                    .map_err(resource_error)
+                let connection =
+                    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(resource_error)?;
+                // Account rows and their full usage documents must come from
+                // one SQLite read snapshot, even during concurrent pruning.
+                connection
+                    .execute_batch("BEGIN DEFERRED")
+                    .map_err(resource_error)?;
+                Ok(Some(connection))
             })
             .as_ref()
             .map(Option::as_ref)
@@ -1159,12 +1179,19 @@ impl<'a> ResourceReader<'a> {
                 let db = MultiAccountDb::new(connection);
                 let mut summaries = Vec::new();
                 for account in db.list_all_accounts(None).map_err(resource_error)? {
-                    if let Some(latest) =
-                        db.get_latest_snapshot(&account.id).map_err(resource_error)?
+                    if let Some(latest) = db
+                        .get_latest_snapshot(&account.id)
+                        .map_err(resource_error)?
                     {
+                        let stored = db
+                            .get_usage_snapshot(latest.id)
+                            .map_err(resource_error)?
+                            .ok_or_else(|| resource_error("Stored usage observation is missing"))?;
                         summaries.push(AccountUsageSummary {
                             label: account.label,
                             latest,
+                            usage: stored.usage,
+                            usage_complete: stored.complete,
                         });
                     }
                 }
@@ -1208,11 +1235,15 @@ impl<'a> ResourceReader<'a> {
             .filter(|summary| summary.latest.provider == provider.cli_name())
             .map(stored_observation)
             .collect();
+        let complete = accounts
+            .iter()
+            .all(|account| account["usageComplete"] == true);
         let mut snapshot = ResourceSnapshot::new(json!({
             "provider": provider.cli_name(),
             "dataSource": "history",
             "live": false,
-            "quotaCoverage": ["primary", "secondary", "tertiary"],
+            "quotaCoverage": quota_coverage(complete),
+            "allObservationsComplete": complete,
             "accounts": accounts,
         }));
         snapshot.contents["readAt"] = json!(now);
@@ -1228,7 +1259,9 @@ impl<'a> ResourceReader<'a> {
 
     fn accounts(&mut self, provider: Provider) -> ProtocolResult<ResourceSnapshot> {
         let tokens = self.tokens()?;
-        let active = tokens.get_active(provider).map(|account| account.id.as_str());
+        let active = tokens
+            .get_active(provider)
+            .map(|account| account.id.as_str());
         let configured: Vec<_> = tokens
             .get_all(provider)
             .iter()
@@ -1254,6 +1287,7 @@ impl<'a> ResourceReader<'a> {
                     "email": latest.account_email,
                     "organization": latest.account_org,
                     "lastObservedAt": latest.fetched_at,
+                    "usageComplete": summary.usage_complete,
                     "forecastUri": latest.account_id.as_deref()
                         .map(|id| account_uri(provider.cli_name(), id)),
                 })
@@ -1292,15 +1326,10 @@ impl<'a> ResourceReader<'a> {
             .filter(|record| record.provider == provider.cli_name())
             .map(|record| forecast_sample(record, provider))
             .collect();
-        let primary = latest.primary_used_pct.map(|used_percent| RateWindow {
-            used_percent,
-            window_minutes: latest.primary_window_minutes,
-            resets_at: latest.primary_resets_at,
-            reset_description: None,
-        });
-        let forecast = primary.as_ref().map(|primary| {
-            forecast_primary(primary, &history, chrono::Duration::hours(6), as_of)
-        });
+        let forecast =
+            summary.usage.primary.as_ref().map(|primary| {
+                forecast_primary(primary, &history, chrono::Duration::hours(6), as_of)
+            });
         let mut snapshot = ResourceSnapshot::new(json!({
             "provider": provider.cli_name(),
             "accountId": latest.account_id,
@@ -1314,6 +1343,10 @@ impl<'a> ResourceReader<'a> {
             "primaryUsedPercent": latest.primary_used_pct,
             "primaryResetsAt": latest.primary_resets_at,
             "primaryForecast": forecast,
+            "usage": summary.usage,
+            "usageComplete": summary.usage_complete,
+            "quotaCoverage": quota_coverage(summary.usage_complete),
+            "healthAtObservation": stored_health(&summary),
             "historySamples": history.len(),
         }));
         add_observation_age(&mut snapshot.contents, self.now);
@@ -1390,44 +1423,23 @@ fn select_observed_account<'a>(
 
 fn stored_observation(summary: &AccountUsageSummary) -> Value {
     let latest = &summary.latest;
-    let windows: Vec<_> = [
-        (
-            "primary",
-            latest.primary_used_pct,
-            latest.primary_window_minutes,
-            latest.primary_resets_at,
-        ),
-        (
-            "secondary",
-            latest.secondary_used_pct,
-            latest.secondary_window_minutes,
-            latest.secondary_resets_at,
-        ),
-        (
-            "tertiary",
-            latest.tertiary_used_pct,
-            latest.tertiary_window_minutes,
-            latest.tertiary_resets_at,
-        ),
+    let usage = &summary.usage;
+    let mut windows: Vec<_> = [
+        ("primary", usage.primary.as_ref()),
+        ("secondary", usage.secondary.as_ref()),
+        ("tertiary", usage.tertiary.as_ref()),
     ]
     .into_iter()
-    .filter_map(|(kind, used, minutes, resets)| {
-        used.filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|used| {
-                json!({
-                    "kind": kind,
-                    "usedPercent": used,
-                    "remainingPercent": (100.0 - used).max(0.0),
-                    "windowMinutes": minutes,
-                    "resetsAt": resets,
-                })
-            })
-    })
+    .filter_map(|(kind, window)| window.map(|window| stored_window(kind, window)))
     .collect();
-    let worst = windows
-        .iter()
-        .filter_map(|window| window["usedPercent"].as_f64())
-        .reduce(f64::max);
+    for scoped in &usage.scoped {
+        let mut window = stored_window("scoped", &scoped.window);
+        window["label"] = json!(scoped.label);
+        window["scopeKind"] = json!(scoped.kind);
+        window["severity"] = json!(scoped.severity);
+        window["isActive"] = json!(scoped.is_active);
+        windows.push(window);
+    }
     json!({
         "accountId": latest.account_id,
         "label": summary.label,
@@ -1437,11 +1449,46 @@ fn stored_observation(summary: &AccountUsageSummary) -> Value {
         "source": latest.source,
         "observedAt": latest.fetched_at,
         "windows": windows,
-        "healthAtObservation": health(worst),
+        "providerCost": usage.provider_cost,
+        "usage": usage,
+        "usageComplete": summary.usage_complete,
+        "quotaCoverage": quota_coverage(summary.usage_complete),
+        "healthAtObservation": stored_health(summary),
         "creditsRemaining": latest.credits_remaining,
         "forecastUri": latest.account_id.as_deref()
             .map(|id| account_uri(&latest.provider, id)),
     })
+}
+
+/// Preserve provider metadata without adding volatile countdowns to revisions.
+fn stored_window(kind: &str, window: &RateWindow) -> Value {
+    json!({
+        "kind": kind,
+        "usedPercent": window.used_percent,
+        "remainingPercent": window.remaining_percent(),
+        "windowMinutes": window.window_minutes,
+        "resetsAt": window.resets_at,
+        "resetDescription": window.reset_description,
+    })
+}
+
+const fn quota_coverage(complete: bool) -> &'static [&'static str] {
+    if complete {
+        &["primary", "secondary", "tertiary", "scoped", "providerCost"]
+    } else {
+        &["primary", "secondary", "tertiary"]
+    }
+}
+
+fn stored_health(summary: &AccountUsageSummary) -> &'static str {
+    let worst = worst_usage_percent(&summary.usage);
+    // Legacy rows never captured scoped allowances or spend budgets. They
+    // can prove exhaustion, but cannot establish that an account is healthy.
+    if summary.usage_complete || worst.is_some_and(|used| used >= 100.0) {
+        health(worst)
+    } else {
+        "unknown"
+    }
 }
 
 fn add_observation_age(value: &mut Value, now: DateTime<Utc>) {
@@ -1453,8 +1500,7 @@ fn add_observation_age(value: &mut Value, now: DateTime<Utc>) {
         let age = (now - observed).num_seconds().max(0);
         value["ageSeconds"] = json!(age);
         value["stale"] = json!(
-            observed > now
-                || u64::try_from(age).unwrap_or(u64::MAX) > DEFAULT_OFFLINE_TTL_SECS
+            observed > now || u64::try_from(age).unwrap_or(u64::MAX) > DEFAULT_OFFLINE_TTL_SECS
         );
         value["staleAfterSeconds"] = json!(DEFAULT_OFFLINE_TTL_SECS);
     }
@@ -2029,7 +2075,7 @@ mod tests {
         assert_eq!(team["ageSeconds"], 7200);
         assert_eq!(
             status["quotaCoverage"],
-            json!(["primary", "secondary", "tertiary"])
+            json!(["primary", "secondary", "tertiary", "scoped", "providerCost"])
         );
         assert_eq!(store.count_rows("usage_snapshots").unwrap(), 3);
     }
@@ -2175,7 +2221,10 @@ mod tests {
             "caut://forecast/codex/%00",
             "caut://forecast/codex/",
         ] {
-            assert!(server.read_resource(&json!({ "uri": uri })).is_err(), "{uri}");
+            assert!(
+                server.read_resource(&json!({ "uri": uri })).is_err(),
+                "{uri}"
+            );
         }
         assert_eq!(
             server.read_resource(&json!({ "uri": 42 })).unwrap_err().0,
@@ -2192,10 +2241,7 @@ mod tests {
             "params": { "uri": uri },
         });
         assert_eq!(
-            server
-                .handle_message(subscribe.clone())
-                .await
-                .unwrap()["result"],
+            server.handle_message(subscribe.clone()).await.unwrap()["result"],
             json!({})
         );
         assert!(server.resource_updates(Utc::now()).is_empty());
@@ -2226,10 +2272,7 @@ mod tests {
             "params": { "uri": uri },
         });
         assert_eq!(
-            server
-                .handle_message(unsubscribe.clone())
-                .await
-                .unwrap()["result"],
+            server.handle_message(unsubscribe.clone()).await.unwrap()["result"],
             json!({})
         );
         assert_eq!(
@@ -2325,7 +2368,10 @@ mod tests {
         server.subscribe_resource(&first).unwrap();
         server.unsubscribe_resource(&first).unwrap();
         server.subscribe_resource(&next).unwrap();
-        assert_eq!(server.subscriptions.lock().unwrap().len(), MAX_SUBSCRIPTIONS);
+        assert_eq!(
+            server.subscriptions.lock().unwrap().len(),
+            MAX_SUBSCRIPTIONS
+        );
     }
 
     #[test]
@@ -2348,15 +2394,151 @@ mod tests {
         assert!(buffer.push(b'\n').unwrap().is_err());
     }
 
+    #[test]
+    fn stored_status_preserves_scoped_quotas_budgets_and_reset_metadata() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let observed = Utc::now() - chrono::Duration::hours(2);
+        let reset = observed + chrono::Duration::hours(5);
+        let mut observation = payload("claude", Some("work"), 10.0, 20.0);
+        observation.usage.updated_at = observed;
+        observation
+            .usage
+            .primary
+            .as_mut()
+            .unwrap()
+            .reset_description = Some("at the session boundary".to_string());
+        observation.usage.scoped.push(ScopedWindow {
+            label: "Opus".to_string(),
+            kind: Some("weekly_scoped".to_string()),
+            severity: Some("critical".to_string()),
+            is_active: false,
+            window: RateWindow {
+                used_percent: 100.0,
+                window_minutes: Some(10_080),
+                resets_at: Some(reset),
+                reset_description: Some("at the weekly boundary".to_string()),
+            },
+        });
+        observation.usage.provider_cost = Some(ProviderCostSnapshot {
+            used: 14.5,
+            limit: 15.0,
+            currency_code: "USD".to_string(),
+            period: Some("Monthly".to_string()),
+            resets_at: Some(reset),
+            updated_at: observed,
+        });
+        store
+            .record_fetch(&observation, SnapshotTrigger::Manual, Some("work-id"), None)
+            .unwrap();
+
+        let status = read_stored_resource(&server, "caut://status/claude");
+        let account = &status["accounts"][0];
+        assert_eq!(account["usageComplete"], true);
+        assert_eq!(status["allObservationsComplete"], true);
+        assert_eq!(account["healthAtObservation"], "exhausted");
+        assert_eq!(account["stale"], true);
+        assert_eq!(
+            account["usage"],
+            serde_json::to_value(&observation.usage).unwrap()
+        );
+        assert_eq!(account["windows"].as_array().unwrap().len(), 3);
+        let scoped = &account["windows"][2];
+        assert_eq!(scoped["kind"], "scoped");
+        assert_eq!(scoped["label"], "Opus");
+        assert_eq!(scoped["scopeKind"], "weekly_scoped");
+        assert_eq!(scoped["isActive"], false);
+        assert_eq!(scoped["resetsAt"], json!(reset));
+        assert_eq!(scoped["resetDescription"], "at the weekly boundary");
+        assert_eq!(account["providerCost"]["currencyCode"], "USD");
+        assert_eq!(account["providerCost"]["used"], 14.5);
+        assert_eq!(
+            account["windows"][0]["resetDescription"],
+            "at the session boundary"
+        );
+        let forecast = read_stored_resource(&server, account["forecastUri"].as_str().unwrap());
+        assert_eq!(forecast["usageComplete"], true);
+        assert_eq!(forecast["usage"], account["usage"]);
+        assert_eq!(forecast["forecastAsOf"], json!(observed));
+        assert_eq!(forecast["healthAtObservation"], "exhausted");
+    }
+
+    #[test]
+    fn stored_budget_only_accounts_report_exhaustion_without_fake_rate_windows() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let mut observation = payload("copilot", Some("budget"), 0.0, 0.0);
+        observation.usage.primary = None;
+        observation.usage.secondary = None;
+        observation.usage.provider_cost = Some(ProviderCostSnapshot {
+            used: 25.0,
+            limit: 25.0,
+            currency_code: "credits".to_string(),
+            period: Some("Monthly".to_string()),
+            resets_at: None,
+            updated_at: observation.usage.updated_at,
+        });
+        store
+            .record_fetch(
+                &observation,
+                SnapshotTrigger::Manual,
+                Some("budget-id"),
+                None,
+            )
+            .unwrap();
+        let status = read_stored_resource(&server, "caut://status/copilot");
+        let account = &status["accounts"][0];
+        assert_eq!(account["usageComplete"], true);
+        assert_eq!(account["windows"], json!([]));
+        assert_eq!(account["healthAtObservation"], "exhausted");
+        assert_eq!(account["providerCost"]["limit"], 25.0);
+        let forecast = read_stored_resource(&server, account["forecastUri"].as_str().unwrap());
+        assert!(forecast["primaryForecast"].is_null());
+        assert_eq!(forecast["healthAtObservation"], "exhausted");
+        assert_eq!(forecast["usage"]["providerCost"]["used"], 25.0);
+    }
+
+    #[test]
+    fn legacy_history_does_not_claim_complete_or_healthy_quota_coverage() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        persist_observation(&store, "claude", "legacy", "legacy-id", 10.0, Utc::now());
+        let connection = Connection::open(&server.history_path).unwrap();
+        connection
+            .execute("UPDATE usage_snapshots SET usage_json = NULL", [])
+            .unwrap();
+
+        let status = read_stored_resource(&server, "caut://status/claude");
+        let account = &status["accounts"][0];
+        assert_eq!(account["usageComplete"], false);
+        assert_eq!(status["allObservationsComplete"], false);
+        assert_eq!(account["healthAtObservation"], "unknown");
+        assert_eq!(account["windows"][0]["usedPercent"], 10.0);
+        assert_eq!(
+            account["quotaCoverage"],
+            json!(["primary", "secondary", "tertiary"])
+        );
+        let forecast = read_stored_resource(&server, account["forecastUri"].as_str().unwrap());
+        assert_eq!(forecast["usageComplete"], false);
+        assert_eq!(forecast["healthAtObservation"], "unknown");
+
+        persist_observation(&store, "claude", "legacy", "legacy-id", 100.0, Utc::now());
+        connection
+            .execute("UPDATE usage_snapshots SET usage_json = NULL", [])
+            .unwrap();
+        let exhausted = read_stored_resource(&server, "caut://status/claude");
+        assert_eq!(exhausted["accounts"][0]["usageComplete"], false);
+        assert_eq!(exhausted["accounts"][0]["healthAtObservation"], "exhausted");
+    }
+
     #[tokio::test]
     async fn stdio_pushes_updates_between_partial_client_messages() {
         let (server, _dir) = server();
         let history_path = server.history_path.clone();
         let (mut client_write, server_read) = tokio::io::duplex(8192);
         let (server_write, client_read) = tokio::io::duplex(8192);
-        let task = tokio::spawn(async move {
-            serve_transport(&server, server_read, server_write).await
-        });
+        let task =
+            tokio::spawn(async move { serve_transport(&server, server_read, server_write).await });
         let mut responses = BufReader::new(client_read).lines();
         client_write
             .write_all(

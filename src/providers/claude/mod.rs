@@ -151,8 +151,7 @@ impl OauthCredential {
         // The native Keychain service is global, even when a different Claude
         // config directory is selected. Its token cannot establish ownership
         // of the identity stored in that relocated directory.
-        let relocated = std::env::var("CLAUDE_CONFIG_DIR")
-            .is_ok_and(|dir| !dir.trim().is_empty());
+        let relocated = std::env::var("CLAUDE_CONFIG_DIR").is_ok_and(|dir| !dir.trim().is_empty());
         Some(Self {
             token: token_from_credentials_json(payload)?,
             identity: (!relocated).then(|| local_identity_with_method(SOURCE_OAUTH)),

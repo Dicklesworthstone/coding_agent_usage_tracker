@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::core::models::ProviderPayload;
+use crate::core::models::{ProviderIdentity, ProviderPayload, RateWindow, UsageSnapshot};
 use crate::error::{CautError, Result};
 
 /// A registered account in the multi-account system.
@@ -241,6 +241,25 @@ pub struct UsageSnapshotRecord {
     pub created_at: Option<DateTime<Utc>>,
 }
 
+/// The complete provider observation, or an explicitly partial legacy reconstruction.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredUsageSnapshot {
+    /// Usage fields captured by the provider, without credentials or registry metadata.
+    pub usage: UsageSnapshot,
+    /// False when the row predates complete snapshot storage.
+    pub complete: bool,
+}
+
+const USAGE_DOCUMENT_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageDocument {
+    version: u32,
+    usage: UsageSnapshot,
+}
+
 /// Builder for creating new usage snapshots.
 #[derive(Debug, Clone, Default)]
 pub struct NewUsageSnapshot {
@@ -277,30 +296,35 @@ impl NewUsageSnapshot {
     /// balance in the normalized history representation.
     #[must_use]
     pub fn from_payload(payload: &ProviderPayload, trigger: SnapshotTrigger) -> Self {
-        let usage = &payload.usage;
+        Self {
+            provider: payload.provider.clone(),
+            trigger_type: trigger,
+            source: payload.source.clone(),
+            credits_remaining: payload.credits.as_ref().map(|c| c.remaining),
+            ..Self::default()
+        }
+        .with_usage(&payload.usage)
+    }
+
+    /// Derive the indexed columns from the same observation as the JSON document.
+    fn with_usage(mut self, usage: &UsageSnapshot) -> Self {
         let primary = usage.primary.as_ref();
         let secondary = usage.secondary.as_ref();
         let tertiary = usage.tertiary.as_ref();
         let identity = usage.identity.as_ref();
-        Self {
-            provider: payload.provider.clone(),
-            fetched_at: usage.updated_at,
-            trigger_type: trigger,
-            source: payload.source.clone(),
-            primary_used_pct: primary.map(|w| w.used_percent),
-            primary_window_minutes: primary.and_then(|w| w.window_minutes),
-            primary_resets_at: primary.and_then(|w| w.resets_at),
-            secondary_used_pct: secondary.map(|w| w.used_percent),
-            secondary_window_minutes: secondary.and_then(|w| w.window_minutes),
-            secondary_resets_at: secondary.and_then(|w| w.resets_at),
-            tertiary_used_pct: tertiary.map(|w| w.used_percent),
-            tertiary_window_minutes: tertiary.and_then(|w| w.window_minutes),
-            tertiary_resets_at: tertiary.and_then(|w| w.resets_at),
-            credits_remaining: payload.credits.as_ref().map(|c| c.remaining),
-            account_email: identity.and_then(|i| i.account_email.clone()),
-            account_org: identity.and_then(|i| i.account_organization.clone()),
-            ..Self::default()
-        }
+        self.fetched_at = usage.updated_at;
+        self.primary_used_pct = primary.map(|window| window.used_percent);
+        self.primary_window_minutes = primary.and_then(|window| window.window_minutes);
+        self.primary_resets_at = primary.and_then(|window| window.resets_at);
+        self.secondary_used_pct = secondary.map(|window| window.used_percent);
+        self.secondary_window_minutes = secondary.and_then(|window| window.window_minutes);
+        self.secondary_resets_at = secondary.and_then(|window| window.resets_at);
+        self.tertiary_used_pct = tertiary.map(|window| window.used_percent);
+        self.tertiary_window_minutes = tertiary.and_then(|window| window.window_minutes);
+        self.tertiary_resets_at = tertiary.and_then(|window| window.resets_at);
+        self.account_email = identity.and_then(|identity| identity.account_email.clone());
+        self.account_org = identity.and_then(|identity| identity.account_organization.clone());
+        self
     }
 
     /// Create a new snapshot builder for a provider.
@@ -934,6 +958,38 @@ impl<'a> MultiAccountDb<'a> {
     /// # Errors
     /// Returns an error if the database INSERT fails.
     pub fn insert_snapshot(&self, snapshot: &NewUsageSnapshot) -> Result<i64> {
+        self.insert_snapshot_data(snapshot, None)
+    }
+
+    /// Insert a complete observation and its indexed fields in one database row.
+    ///
+    /// The observation supplies all indexed windows, timestamps and identity,
+    /// so callers cannot accidentally store a document that disagrees with them.
+    /// Provider, account linkage, source and fetch metadata come from `snapshot`.
+    ///
+    /// # Errors
+    /// Returns an error for non-finite usage values, serialization or INSERT failure.
+    pub fn insert_snapshot_with_usage(
+        &self,
+        snapshot: &NewUsageSnapshot,
+        usage: &UsageSnapshot,
+    ) -> Result<i64> {
+        validate_usage_snapshot(usage)?;
+        let document = UsageDocument {
+            version: USAGE_DOCUMENT_VERSION,
+            usage: usage.clone(),
+        };
+        let json = serde_json::to_string(&document)
+            .map_err(|err| CautError::Other(anyhow::anyhow!("serialize usage snapshot: {err}")))?;
+        let indexed = snapshot.clone().with_usage(usage);
+        self.insert_snapshot_data(&indexed, Some(&json))
+    }
+
+    fn insert_snapshot_data(
+        &self,
+        snapshot: &NewUsageSnapshot,
+        usage_json: Option<&str>,
+    ) -> Result<i64> {
         self.conn
             .execute(
                 r"INSERT INTO usage_snapshots (
@@ -942,8 +998,8 @@ impl<'a> MultiAccountDb<'a> {
                     secondary_used_pct, secondary_window_minutes, secondary_resets_at,
                     tertiary_used_pct, tertiary_window_minutes, tertiary_resets_at,
                     cost_today_usd, cost_mtd_usd, credits_remaining,
-                    account_email, account_org, fetch_duration_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                    account_email, account_org, fetch_duration_ms, usage_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     snapshot.account_id,
                     snapshot.provider,
@@ -952,24 +1008,109 @@ impl<'a> MultiAccountDb<'a> {
                     snapshot.source,
                     snapshot.primary_used_pct,
                     snapshot.primary_window_minutes,
-                    snapshot.primary_resets_at.map(|t| t.to_rfc3339()),
+                    snapshot.primary_resets_at.map(|time| time.to_rfc3339()),
                     snapshot.secondary_used_pct,
                     snapshot.secondary_window_minutes,
-                    snapshot.secondary_resets_at.map(|t| t.to_rfc3339()),
+                    snapshot.secondary_resets_at.map(|time| time.to_rfc3339()),
                     snapshot.tertiary_used_pct,
                     snapshot.tertiary_window_minutes,
-                    snapshot.tertiary_resets_at.map(|t| t.to_rfc3339()),
+                    snapshot.tertiary_resets_at.map(|time| time.to_rfc3339()),
                     snapshot.cost_today_usd,
                     snapshot.cost_mtd_usd,
                     snapshot.credits_remaining,
                     snapshot.account_email,
                     snapshot.account_org,
                     snapshot.fetch_duration_ms,
+                    usage_json,
                 ],
             )
-            .map_err(|e| CautError::Other(anyhow::anyhow!("insert snapshot: {e}")))?;
+            .map_err(|error| CautError::Other(anyhow::anyhow!("insert snapshot: {error}")))?;
 
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Read a complete provider observation by its existing history row ID.
+    ///
+    /// Legacy rows and databases opened read-only before migration reconstruct
+    /// only the fields present in indexed columns and return `complete: false`.
+    /// Missing rows return `None`; invalid documents never fall back to legacy data.
+    /// This method performs no migrations, provider fetches or database writes.
+    ///
+    /// # Errors
+    /// Returns an error for invalid timestamps, malformed or unsupported documents,
+    /// non-finite values, inconsistent timestamps, or a database query failure.
+    pub fn get_usage_snapshot(&self, snapshot_id: i64) -> Result<Option<StoredUsageSnapshot>> {
+        let document_column = if self.has_usage_document_column()? {
+            "usage_json"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT fetched_at,
+                primary_used_pct, primary_window_minutes, primary_resets_at,
+                secondary_used_pct, secondary_window_minutes, secondary_resets_at,
+                tertiary_used_pct, tertiary_window_minutes, tertiary_resets_at,
+                account_email, account_org, {document_column}
+             FROM usage_snapshots WHERE id = ?1"
+        );
+        let row = self
+            .conn
+            .query_row(&sql, [snapshot_id], |row| {
+                Ok((
+                    map_legacy_usage_row(row)?,
+                    row.get::<_, Option<String>>(12)?,
+                ))
+            })
+            .optional()
+            .map_err(|error| CautError::Other(anyhow::anyhow!("read usage snapshot: {error}")))?;
+        let Some((legacy, document)) = row else {
+            return Ok(None);
+        };
+        let Some(document) = document else {
+            validate_usage_snapshot(&legacy)?;
+            return Ok(Some(StoredUsageSnapshot {
+                usage: legacy,
+                complete: false,
+            }));
+        };
+        let document: UsageDocument = serde_json::from_str(&document)
+            .map_err(|error| CautError::Other(anyhow::anyhow!("decode usage snapshot: {error}")))?;
+        if document.version != USAGE_DOCUMENT_VERSION {
+            return Err(CautError::Other(anyhow::anyhow!(
+                "unsupported usage snapshot document version {}",
+                document.version
+            )));
+        }
+        validate_usage_snapshot(&document.usage)?;
+        if document.usage.updated_at != legacy.updated_at {
+            return Err(CautError::Other(anyhow::anyhow!(
+                "usage snapshot document timestamp disagrees with indexed history"
+            )));
+        }
+        Ok(Some(StoredUsageSnapshot {
+            usage: document.usage,
+            complete: true,
+        }))
+    }
+
+    fn has_usage_document_column(&self) -> Result<bool> {
+        let mut statement = self
+            .conn
+            .prepare("PRAGMA table_info(usage_snapshots)")
+            .map_err(|error| {
+                CautError::Other(anyhow::anyhow!("inspect history schema: {error}"))
+            })?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|error| CautError::Other(anyhow::anyhow!("read history schema: {error}")))?;
+        for column in columns {
+            let column = column
+                .map_err(|err| CautError::Other(anyhow::anyhow!("read history column: {err}")))?;
+            if column == "usage_json" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Get the latest snapshot for an account.
@@ -1199,6 +1340,86 @@ impl<'a> MultiAccountDb<'a> {
 
         Ok(count)
     }
+}
+
+/// Reject values JSON cannot represent instead of silently serializing them as null.
+fn validate_usage_snapshot(usage: &UsageSnapshot) -> Result<()> {
+    for window in [
+        usage.primary.as_ref(),
+        usage.secondary.as_ref(),
+        usage.tertiary.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(usage.scoped.iter().map(|scope| &scope.window))
+    {
+        if !window.used_percent.is_finite() {
+            return Err(CautError::Other(anyhow::anyhow!(
+                "usage snapshot contains a non-finite window percentage"
+            )));
+        }
+    }
+    if let Some(cost) = &usage.provider_cost
+        && (!cost.used.is_finite() || !cost.limit.is_finite())
+    {
+        return Err(CautError::Other(anyhow::anyhow!(
+            "usage snapshot contains a non-finite provider cost"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_usage_timestamp(value: &str, column: usize) -> rusqlite::Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
+
+fn map_legacy_usage_window(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<Option<RateWindow>> {
+    let used_percent: Option<f64> = row.get(offset)?;
+    let window_minutes = row.get(offset + 1)?;
+    let resets_at = row
+        .get::<_, Option<String>>(offset + 2)?
+        .map(|value| parse_usage_timestamp(&value, offset + 2))
+        .transpose()?;
+    Ok(used_percent.map(|used_percent| RateWindow {
+        used_percent,
+        window_minutes,
+        resets_at,
+        reset_description: None,
+    }))
+}
+
+fn map_legacy_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageSnapshot> {
+    let account_email: Option<String> = row.get(10)?;
+    let account_organization: Option<String> = row.get(11)?;
+    let identity = if account_email.is_some() || account_organization.is_some() {
+        Some(ProviderIdentity {
+            account_email,
+            account_organization,
+            login_method: None,
+        })
+    } else {
+        None
+    };
+    Ok(UsageSnapshot {
+        primary: map_legacy_usage_window(row, 1)?,
+        secondary: map_legacy_usage_window(row, 4)?,
+        tertiary: map_legacy_usage_window(row, 7)?,
+        scoped: Vec::new(),
+        provider_cost: None,
+        updated_at: parse_usage_timestamp(&row.get::<_, String>(0)?, 0)?,
+        identity,
+    })
 }
 
 /// Map a database row to a `UsageSnapshotRecord`.

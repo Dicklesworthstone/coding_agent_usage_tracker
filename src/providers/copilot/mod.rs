@@ -153,12 +153,11 @@ fn usage_endpoint(ctx: &FetchContext) -> Result<Url> {
 }
 
 async fn fetch_usage(client: &Client, token: &str, endpoint: Url) -> Result<UsageSnapshot> {
-    let mut authorization = HeaderValue::from_str(&format!("token {token}")).map_err(|_| {
-        CautError::AuthInvalid {
+    let mut authorization =
+        HeaderValue::from_str(&format!("token {token}")).map_err(|_| CautError::AuthInvalid {
             provider: Provider::Copilot.cli_name().to_owned(),
             reason: "GitHub token contains invalid header characters".to_owned(),
-        }
-    })?;
+        })?;
     authorization.set_sensitive(true);
     let response = client
         .get(endpoint)
@@ -488,7 +487,10 @@ mod tests {
         assert_eq!(snapshot.scoped[0].label, "Premium requests");
         let identity = snapshot.identity.unwrap();
         assert_eq!(identity.account_email.as_deref(), Some("fixture-user"));
-        assert_eq!(identity.account_organization.as_deref(), Some("fixture-org"));
+        assert_eq!(
+            identity.account_organization.as_deref(),
+            Some("fixture-org")
+        );
         assert_eq!(identity.plan(), Some("individual_pro"));
     }
 

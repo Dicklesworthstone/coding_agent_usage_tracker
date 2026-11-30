@@ -41,9 +41,7 @@ fn resolve_token(ctx: &FetchContext) -> Option<String> {
     // validation instead of silently using a different account's API key.
     ctx.account_token
         .clone()
-        .or_else(|| {
-            common::resolve_secret(&FetchContext::default(), Provider::Zai, TOKEN_ENV_VARS)
-        })
+        .or_else(|| common::resolve_secret(&FetchContext::default(), Provider::Zai, TOKEN_ENV_VARS))
         .map(|token| common::strip_bearer(&token).to_string())
 }
 
@@ -144,7 +142,9 @@ fn parse_usage_response(body: &Value) -> Result<UsageSnapshot> {
             return Err(api_failure());
         }
     }
-    if body.get("success").is_some_and(|value| value != &Value::Bool(true))
+    if body
+        .get("success")
+        .is_some_and(|value| value != &Value::Bool(true))
         || body.get("error").is_some_and(|value| !value.is_null())
     {
         return Err(api_failure());

@@ -515,7 +515,7 @@ fn test_migration_idempotence() {
         let count = store
             .count_rows("schema_migrations")
             .expect("count migrations");
-        assert_eq!(count, 3, "Should have exactly 3 migrations after run {i}");
+        assert_eq!(count, 4, "Should have exactly 4 migrations after run {i}");
     }
 }
 
@@ -704,16 +704,15 @@ fn test_velocity_computation() {
     let store = HistoryStore::open_in_memory().expect("open store");
     let now = Utc::now();
 
-    // 10% used 2 hours ago, 30% now = 10 pct/hour velocity
-    store
-        .record_snapshot(
-            &make_snapshot(now - Duration::hours(2), 10.0),
-            &Provider::Codex,
-        )
-        .expect("record old");
-    store
-        .record_snapshot(&make_snapshot(now, 30.0), &Provider::Codex)
-        .expect("record new");
+    // Both observations belong to the same quota cycle: 20 pct over 2 hours.
+    let resets_at = now + Duration::minutes(30);
+    for (at, used_percent) in [(now - Duration::hours(2), 10.0), (now, 30.0)] {
+        let mut snapshot = make_snapshot(at, used_percent);
+        snapshot.primary.as_mut().expect("primary window").resets_at = Some(resets_at);
+        store
+            .record_snapshot(&snapshot, &Provider::Codex)
+            .expect("record same-cycle snapshot");
+    }
 
     let velocity = store
         .get_velocity(&Provider::Codex, Duration::hours(3))

@@ -25,7 +25,8 @@ use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::storage::history_schema::{cleanup_old_snapshots, run_migrations};
 use crate::storage::multi_account::{
-    Account, MultiAccountDb, NewUsageSnapshot, SnapshotTrigger, UsageSnapshotRecord,
+    Account, MultiAccountDb, NewUsageSnapshot, SnapshotTrigger, StoredUsageSnapshot,
+    UsageSnapshotRecord,
 };
 
 /// Default retention for detailed snapshots: unlimited.
@@ -172,6 +173,10 @@ pub struct AccountUsageSummary {
     pub label: Option<String>,
     #[serde(flatten)]
     pub latest: UsageSnapshotRecord,
+    /// Complete provider usage, or the available fields from a legacy row.
+    pub usage: UsageSnapshot,
+    /// False when the stored row lacks a complete usage document.
+    pub usage_complete: bool,
 }
 
 impl HistoryStore {
@@ -214,58 +219,17 @@ impl HistoryStore {
         Ok(Self { conn })
     }
 
-    /// Record a usage snapshot for a provider.
+    /// Record a complete usage snapshot for a provider.
     ///
     /// # Errors
-    /// Returns an error if the INSERT statement cannot be prepared or executed.
+    /// Returns an error if the snapshot cannot be serialized or inserted.
     pub fn record_snapshot(&self, snapshot: &UsageSnapshot, provider: &Provider) -> Result<i64> {
-        let primary = snapshot.primary.as_ref();
-        let secondary = snapshot.secondary.as_ref();
-        let tertiary = snapshot.tertiary.as_ref();
-
-        let identity = snapshot.identity.as_ref();
-
-        let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO usage_snapshots ( \
-                provider, fetched_at, source, \
-                primary_used_pct, primary_window_minutes, primary_resets_at, \
-                secondary_used_pct, secondary_window_minutes, secondary_resets_at, \
-                tertiary_used_pct, tertiary_window_minutes, tertiary_resets_at, \
-                cost_today_usd, cost_mtd_usd, credits_remaining, \
-                account_email, account_org, fetch_duration_ms \
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
-        )
-        .map_err(|e| CautError::Other(anyhow::anyhow!("prepare insert: {e}")))?;
-
-        stmt.execute(params![
-            provider.cli_name(),
-            snapshot.updated_at.to_rfc3339(),
-            "unknown",
-            primary.map(|p| p.used_percent),
-            primary.and_then(|p| p.window_minutes),
-            primary
-                .and_then(|p| p.resets_at.as_ref())
-                .map(chrono::DateTime::to_rfc3339),
-            secondary.map(|p| p.used_percent),
-            secondary.and_then(|p| p.window_minutes),
-            secondary
-                .and_then(|p| p.resets_at.as_ref())
-                .map(chrono::DateTime::to_rfc3339),
-            tertiary.map(|p| p.used_percent),
-            tertiary.and_then(|p| p.window_minutes),
-            tertiary
-                .and_then(|p| p.resets_at.as_ref())
-                .map(chrono::DateTime::to_rfc3339),
-            Option::<f64>::None,
-            Option::<f64>::None,
-            Option::<f64>::None,
-            identity.and_then(|i| i.account_email.clone()),
-            identity.and_then(|i| i.account_organization.clone()),
-            Option::<i64>::None,
-        ])
-        .map_err(|e| CautError::Other(anyhow::anyhow!("insert snapshot: {e}")))?;
-
-        Ok(self.conn.last_insert_rowid())
+        let indexed = NewUsageSnapshot {
+            provider: provider.cli_name().to_string(),
+            source: "unknown".to_string(),
+            ..NewUsageSnapshot::default()
+        };
+        MultiAccountDb::new(&self.conn).insert_snapshot_with_usage(&indexed, snapshot)
     }
 
     /// Record a provider payload and its account in one transaction.
@@ -312,11 +276,22 @@ impl HistoryStore {
             snapshot.account_id = Some(db.upsert_account(&account)?);
         }
         snapshot.fetch_duration_ms = duration_ms;
-        let id = db.insert_snapshot(&snapshot)?;
+        let id = db.insert_snapshot_with_usage(&snapshot, &payload.usage)?;
         transaction
             .commit()
             .map_err(|e| CautError::Other(anyhow::anyhow!("commit snapshot: {e}")))?;
         Ok(id)
+    }
+
+    /// Read the complete usage associated with an existing history row.
+    ///
+    /// Legacy rows return only their available indexed fields and explicitly
+    /// report `complete: false`. An unknown row ID returns `None`.
+    ///
+    /// # Errors
+    /// Returns an error for a malformed document, invalid timestamp or database query.
+    pub fn get_usage_snapshot(&self, snapshot_id: i64) -> Result<Option<StoredUsageSnapshot>> {
+        MultiAccountDb::new(&self.conn).get_usage_snapshot(snapshot_id)
     }
 
     /// Latest observation for each registered account, ordered by provider
@@ -330,9 +305,15 @@ impl HistoryStore {
         let mut summaries = Vec::new();
         for account in db.list_all_accounts(None)? {
             if let Some(snapshot) = db.get_latest_snapshot(&account.id)? {
+                let Some(stored) = db.get_usage_snapshot(snapshot.id)? else {
+                    // A concurrent retention pass may remove the row between reads.
+                    continue;
+                };
                 summaries.push(AccountUsageSummary {
                     label: account.label,
                     latest: snapshot,
+                    usage: stored.usage,
+                    usage_complete: stored.complete,
                 });
             }
         }
