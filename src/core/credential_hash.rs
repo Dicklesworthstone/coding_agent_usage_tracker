@@ -48,6 +48,15 @@ pub struct CredentialHashes {
     pub identity_fields: IdentityFields,
 }
 
+impl CredentialHashes {
+    /// Overlay the installed CLI's login metadata without changing the token fingerprint.
+    pub(crate) fn overlay_identity(&mut self, mut identity: IdentityFields) {
+        identity.fill_missing(std::mem::take(&mut self.identity_fields));
+        self.identity_hash = CredentialHasher::compute_identity_hash(&identity);
+        self.identity_fields = identity;
+    }
+}
+
 /// Identity fields extracted from credentials.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityFields {
@@ -176,7 +185,7 @@ impl CredentialHasher {
         let identity_fields = self.extract_identity(&json);
 
         // Compute identity hash (stable fields only)
-        let identity_hash = self.compute_identity_hash(&identity_fields);
+        let identity_hash = Self::compute_identity_hash(&identity_fields);
 
         // Compute content hash (normalized JSON, excludes timestamps)
         let content_hash = self.compute_content_hash(&json);
@@ -347,8 +356,7 @@ impl CredentialHasher {
     }
 
     /// Compute a hash based on identity fields.
-    #[allow(clippy::unused_self)]
-    fn compute_identity_hash(&self, fields: &IdentityFields) -> String {
+    fn compute_identity_hash(fields: &IdentityFields) -> String {
         let mut hasher = Sha256::new();
 
         // Hash identity fields in deterministic order

@@ -98,6 +98,95 @@ struct WatchedFile {
     last_hash: Option<CredentialHashes>,
     /// Directory registered with notify (shared by sibling credential files).
     watch_root: PathBuf,
+    inputs: LoginFiles,
+}
+
+/// Keep one baseline for the selected login, including any companion metadata.
+#[derive(Debug)]
+enum LoginFiles {
+    Single,
+    Claude {
+        account_files: Vec<PathBuf>,
+    },
+    Gemini {
+        credentials: Vec<PathBuf>,
+        cli: Option<PathBuf>,
+    },
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl LoginFiles {
+    fn read_hash(
+        &self,
+        hasher: &CredentialHasher,
+        path: &Path,
+    ) -> Result<Option<CredentialHashes>> {
+        match self {
+            Self::Single => read_optional(path)?
+                .map(|content| hasher.hash_content(&content))
+                .transpose(),
+            Self::Claude { account_files } => {
+                let content = read_optional(path)?;
+                let mut identity = IdentityFields::default();
+                for config in account_files {
+                    if let Some(config) = read_optional(config)?
+                        && let Some(account) = crate::providers::claude::parse_oauth_account(
+                            &config,
+                        )
+                        .map_err(|_| CautError::Config("Invalid Claude account metadata".into()))?
+                    {
+                        identity = IdentityFields {
+                            email: account.email_address,
+                            user_id: account.account_uuid,
+                            organization: account.organization_uuid.or(account.organization_name),
+                            account_name: None,
+                        };
+                        break;
+                    }
+                }
+                if content.is_none() && !identity.has_identity() {
+                    return Ok(None);
+                }
+                // Keychain-backed logins may have metadata without a token file.
+                let mut hash = hasher.hash_content(content.as_deref().unwrap_or("null"))?;
+                hash.overlay_identity(identity);
+                Ok(Some(hash))
+            }
+            Self::Gemini { credentials, cli } => {
+                for candidate in credentials {
+                    let Some(content) = read_optional(candidate)? else {
+                        continue;
+                    };
+                    let mut hash = hasher.hash_content(&content)?;
+                    let mut email = crate::providers::gemini::credential_email(&content)?;
+                    // Only CLI credentials lacking an explicit email or ID token
+                    // claim borrow identity from the active-account cache.
+                    if cli.as_ref() == Some(candidate)
+                        && email.is_none()
+                        && let Some(config) =
+                            read_optional(&candidate.with_file_name("google_accounts.json"))?
+                    {
+                        email = crate::providers::gemini::cached_email_from_json(&config)?;
+                    }
+                    if let Some(email) = email {
+                        hash.overlay_identity(IdentityFields {
+                            email: Some(email),
+                            ..Default::default()
+                        });
+                    }
+                    return Ok(Some(hash));
+                }
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// Shared state between the main thread and the event processing thread.
@@ -178,10 +267,26 @@ impl CredentialWatcher {
     ///
     /// Returns an error if registering the path with the filesystem watcher fails.
     pub fn watch_provider(&mut self, provider: Provider) -> Result<Option<PathBuf>> {
-        let Some(full_path) = provider.resolved_credentials_path() else {
+        let mut primary = provider.resolved_credentials_path();
+        let inputs = match provider {
+            Provider::Claude => LoginFiles::Claude {
+                account_files: crate::providers::claude::oauth_account_paths(),
+            },
+            Provider::Gemini => {
+                if crate::providers::gemini::uses_environment_token() {
+                    return Ok(None);
+                }
+                let cli = primary;
+                let credentials = crate::providers::gemini::credential_paths();
+                primary = credentials.first().cloned();
+                LoginFiles::Gemini { credentials, cli }
+            }
+            _ => LoginFiles::Single,
+        };
+        let Some(full_path) = primary else {
             return Ok(None);
         };
-        self.watch_path(&full_path, provider)?;
+        self.watch_login(&full_path, provider, inputs)?;
         Ok(Some(full_path))
     }
 
@@ -196,13 +301,19 @@ impl CredentialWatcher {
     /// Returns an error if the shared state mutex is poisoned or the
     /// underlying `notify` watcher fails to register the path.
     pub fn watch_path(&mut self, path: &Path, provider: Provider) -> Result<()> {
+        self.watch_login(path, provider, LoginFiles::Single)
+    }
+
+    fn watch_login(&mut self, path: &Path, provider: Provider, inputs: LoginFiles) -> Result<()> {
         let path = std::path::absolute(path)?;
-        let last_hash = read_hash(&self.hasher, &path).unwrap_or_else(|error| {
-            // Keep watching a partially written file so its next valid write
-            // can recover without restarting caut.
-            tracing::warn!(path = %path.display(), "Cannot read initial credentials: {error}");
-            None
-        });
+        let last_hash = inputs
+            .read_hash(&self.hasher, &path)
+            .unwrap_or_else(|error| {
+                // Keep watching a partially written file so its next valid write
+                // can recover without restarting caut.
+                tracing::warn!(path = %path.display(), "Cannot read initial credentials: {error}");
+                None
+            });
         // Watching the file inode loses the watch on the first atomic rename.
         // Use the nearest existing parent and reconcile missing descendants
         // periodically, without recursively watching the user's home directory.
@@ -236,6 +347,7 @@ impl CredentialWatcher {
                 provider,
                 last_hash,
                 watch_root,
+                inputs,
             },
         );
         drop(shared);
@@ -353,7 +465,7 @@ impl CredentialWatcher {
 
         // An unreadable or partially written file is not a credential deletion.
         // Keep the baseline so the next valid write can be compared correctly.
-        let new_hash = read_hash(&self.hasher, &path)?;
+        let new_hash = watched_file.inputs.read_hash(&self.hasher, &path)?;
 
         let change = self.hasher.detect_change(old_hash, new_hash.as_ref());
 
@@ -364,14 +476,6 @@ impl CredentialWatcher {
 
         let event = change_to_event(change, provider, &path, new_hash);
         Ok(event)
-    }
-}
-
-fn read_hash(hasher: &CredentialHasher, path: &Path) -> Result<Option<CredentialHashes>> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => hasher.hash_content(&content).map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -480,7 +584,7 @@ fn event_processing_loop(
             let provider = watched_file.provider;
             let old_hash = watched_file.last_hash.as_ref();
 
-            let new_hash = match read_hash(&hasher, path) {
+            let new_hash = match watched_file.inputs.read_hash(&hasher, path) {
                 Ok(hash) => hash,
                 Err(error) => {
                     let _ = event_tx.send(WatchEvent::Error {
@@ -552,6 +656,85 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn claude_sidecar_changes_only_when_the_login_changes() {
+        let dir = TempDir::new().unwrap();
+        let token = dir.path().join(".credentials.json");
+        let settings = dir.path().join(".claude.json");
+        fs::write(&token, r#"{"claudeAiOauth":{"accessToken":"opaque"}}"#).unwrap();
+        let config = |account: &str, launches: u8| {
+            serde_json::json!({"numStartups": launches, "oauthAccount": {
+                "accountUuid": account, "emailAddress": "shared@example.test"
+            }})
+            .to_string()
+        };
+        let files = LoginFiles::Claude {
+            account_files: vec![settings.clone()],
+        };
+        let hasher = CredentialHasher::new();
+        let read = || files.read_hash(&hasher, &token).unwrap().unwrap();
+        fs::write(&settings, config("first", 1)).unwrap();
+        let first = read();
+        fs::write(&settings, config("first", 2)).unwrap();
+        assert_eq!(read(), first);
+        fs::write(&settings, "{unfinished").unwrap();
+        assert!(files.read_hash(&hasher, &token).is_err());
+        fs::write(&settings, config("second", 3)).unwrap();
+        let second = read();
+        assert_eq!(
+            hasher.detect_change(Some(&first), Some(&second)),
+            ChangeType::AccountSwitch
+        );
+        assert_eq!(second.identity_fields.user_id.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn gemini_tracks_only_the_selected_login_and_its_own_identity() {
+        let dir = TempDir::new().unwrap();
+        let cli = dir.path().join("oauth_creds.json");
+        let account = dir.path().join("google_accounts.json");
+        let adc = dir.path().join("adc.json");
+        let files = LoginFiles::Gemini {
+            credentials: vec![cli.clone(), adc.clone()],
+            cli: Some(cli.clone()),
+        };
+        let hasher = CredentialHasher::new();
+        let read = || files.read_hash(&hasher, &cli).unwrap().unwrap();
+        fs::write(&adc, r#"{"access_token":"adc","email":"adc@example.test"}"#).unwrap();
+        fs::write(&account, r#"{"active":"first@example.test"}"#).unwrap();
+        assert_eq!(
+            read().identity_fields.email.as_deref(),
+            Some("adc@example.test")
+        );
+        fs::write(&cli, r#"{"access_token":"gemini"}"#).unwrap();
+        let first = read();
+        assert_eq!(
+            first.identity_fields.email.as_deref(),
+            Some("first@example.test")
+        );
+        fs::write(&adc, "{unfinished shadowed file").unwrap();
+        assert_eq!(read(), first);
+        fs::write(&account, r#"{"active":"second@example.test"}"#).unwrap();
+        let second = read();
+        assert_eq!(
+            hasher.detect_change(Some(&first), Some(&second)),
+            ChangeType::AccountSwitch
+        );
+        fs::write(
+            &cli,
+            r#"{"access_token":"new","email":"explicit@example.test"}"#,
+        )
+        .unwrap();
+        fs::write(&account, "{unfinished unused file").unwrap();
+        assert_eq!(
+            read().identity_fields.email.as_deref(),
+            Some("explicit@example.test")
+        );
+        fs::remove_file(&cli).unwrap();
+        fs::write(&adc, r#"{"refresh_token":"adc-without-email"}"#).unwrap();
+        assert!(read().identity_fields.email.is_none());
+    }
 
     #[test]
     fn test_watcher_creation() {

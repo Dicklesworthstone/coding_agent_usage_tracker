@@ -455,32 +455,33 @@ struct ClaudeMainConfig {
 /// The `oauthAccount` object inside Claude Code's main config.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ClaudeOauthAccount {
+pub(crate) struct ClaudeOauthAccount {
     #[serde(default)]
-    email_address: Option<String>,
+    pub(crate) email_address: Option<String>,
     #[serde(default)]
-    organization_name: Option<String>,
+    pub(crate) organization_name: Option<String>,
+    #[serde(default)]
+    pub(crate) account_uuid: Option<String>,
+    #[serde(default)]
+    pub(crate) organization_uuid: Option<String>,
 }
 
 /// Parse the `oauthAccount` identity object out of main-config JSON.
-fn oauth_account_from_json(content: &str) -> Option<ClaudeOauthAccount> {
-    serde_json::from_str::<ClaudeMainConfig>(content)
-        .ok()?
-        .oauth_account
+pub(crate) fn parse_oauth_account(content: &str) -> serde_json::Result<Option<ClaudeOauthAccount>> {
+    Ok(serde_json::from_str::<ClaudeMainConfig>(content)?.oauth_account)
 }
 
-/// Read the `oauthAccount` identity from Claude Code's main config.
+/// Resolve Claude Code's account metadata in login precedence order.
 ///
 /// Checks `<claude_dir>/.claude.json` first (where Claude Code writes it when
 /// `CLAUDE_CONFIG_DIR` relocates the config), then the documented default
 /// `~/.claude.json`. An explicit `CLAUDE_CONFIG_DIR` is isolated: it must not
 /// fall back to a different account's config in the home directory.
-fn read_oauth_account() -> Option<ClaudeOauthAccount> {
+pub(crate) fn oauth_account_paths() -> Vec<PathBuf> {
     if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR")
         && !dir.trim().is_empty()
     {
-        let content = fs::read_to_string(PathBuf::from(dir.trim()).join(".claude.json")).ok()?;
-        return oauth_account_from_json(&content);
+        return vec![PathBuf::from(dir.trim()).join(".claude.json")];
     }
     let mut candidates = Vec::new();
     if let Some(dir) = get_claude_dir() {
@@ -489,14 +490,32 @@ fn read_oauth_account() -> Option<ClaudeOauthAccount> {
     if let Some(base) = directories::BaseDirs::new() {
         candidates.push(base.home_dir().join(".claude.json"));
     }
-    for path in candidates {
+    candidates
+}
+
+fn read_oauth_account() -> Option<ClaudeOauthAccount> {
+    for path in oauth_account_paths() {
         if let Ok(content) = fs::read_to_string(&path)
-            && let Some(account) = oauth_account_from_json(&content)
+            && let Ok(Some(account)) = parse_oauth_account(&content)
         {
             return Some(account);
         }
     }
     None
+}
+
+/// Include the installed login identity in the local offline cache scope.
+pub(crate) fn local_account_scope() -> Option<String> {
+    let account = read_oauth_account()?;
+    Some(
+        serde_json::json!([
+            account.account_uuid,
+            account.email_address,
+            account.organization_uuid,
+            account.organization_name
+        ])
+        .to_string(),
+    )
 }
 
 /// Build a [`ProviderIdentity`] from the local `oauthAccount` config with the
@@ -1551,7 +1570,7 @@ mod tests {
             "numStartups": 42
         }"#;
 
-        let account = oauth_account_from_json(content).expect("account");
+        let account = parse_oauth_account(content).unwrap().expect("account");
         assert_eq!(account.email_address.as_deref(), Some("user@example.com"));
         assert_eq!(
             account.organization_name.as_deref(),
@@ -1561,8 +1580,8 @@ mod tests {
 
     #[test]
     fn oauth_account_from_json_missing_account() {
-        assert!(oauth_account_from_json("{}").is_none());
-        assert!(oauth_account_from_json("not json").is_none());
+        assert!(parse_oauth_account("{}").unwrap().is_none());
+        assert!(parse_oauth_account("not json").is_err());
     }
 
     // =========================================================================

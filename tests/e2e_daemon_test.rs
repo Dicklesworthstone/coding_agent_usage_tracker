@@ -394,3 +394,101 @@ fn manage_background_monitor_through_cli() {
     assert_eq!(json(&after_stop)["status"], "stopped");
     assert!(!discovery.exists());
 }
+
+#[tokio::test]
+async fn daemon_captures_a_claude_identity_only_switch_before_the_next_poll() {
+    use serde_json::{Value, json};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/oauth/usage"))
+        .and(header("Authorization", "Bearer fixture-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "five_hour": { "utilization": 35.0 }
+        })))
+        .mount(&api)
+        .await;
+    let temp = tempfile::tempdir().unwrap();
+    let claude = temp.path().join("claude");
+    let config = temp.path().join("config.toml");
+    let discovery = temp.path().join("monitor.json");
+    std::fs::create_dir(&claude).unwrap();
+    std::fs::write(
+        claude.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fixture-token"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &config,
+        format!("[providers.claude]\napi_base = {:?}\n", api.uri()),
+    )
+    .unwrap();
+    let set_identity = |email: &str| {
+        std::fs::write(
+            claude.join(".claude.json"),
+            json!({"oauthAccount": {"emailAddress": email}}).to_string(),
+        )
+        .unwrap();
+    };
+    set_identity("first@example.test");
+    let mut command = isolated_command(temp.path());
+    command
+        .env("CAUT_CONFIG", &config)
+        .env("CLAUDE_CONFIG_DIR", &claude)
+        .args([
+            "serve",
+            "--provider",
+            "claude",
+            "--source",
+            "oauth",
+            "--interval",
+            "3600",
+            "--port",
+            "0",
+            "--pid-file",
+        ])
+        .arg(&discovery);
+    let mut daemon = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let read_accounts = |expected: usize| {
+        let discovery = &discovery;
+        async move {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if let Ok(contents) = std::fs::read(discovery)
+                        && let Ok(info) = serde_json::from_slice::<Value>(&contents)
+                        && let Some(port) = info["port"].as_u64()
+                    {
+                        let url = format!("http://127.0.0.1:{port}/accounts");
+                        let response: Value =
+                            reqwest::get(url).await.unwrap().json().await.unwrap();
+                        if let Some(accounts) = response["accounts"].as_array()
+                            && accounts.len() == expected
+                        {
+                            break accounts.clone();
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+            })
+            .await
+            .expect("account observation before periodic poll")
+        }
+    };
+    let first = read_accounts(1).await;
+    assert_eq!(first[0]["account_email"], "first@example.test");
+    set_identity("second@example.test");
+    let accounts = read_accounts(2).await;
+    assert!(
+        accounts
+            .iter()
+            .any(|account| account["account_email"] == "second@example.test"
+                && account["trigger_type"] == "switch")
+    );
+    daemon.kill().await.unwrap();
+    daemon.wait().await.unwrap();
+}

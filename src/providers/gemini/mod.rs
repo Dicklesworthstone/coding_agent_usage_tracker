@@ -144,7 +144,7 @@ pub(crate) fn credential_path() -> Option<PathBuf> {
         .map(|home| home.join(".gemini").join("oauth_creds.json"))
 }
 
-fn credential_paths() -> Vec<PathBuf> {
+pub(crate) fn credential_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = credential_path().into_iter().collect();
     if let Some(path) = common::env_secret(&["GOOGLE_APPLICATION_CREDENTIALS"]) {
         paths.push(PathBuf::from(path));
@@ -337,8 +337,27 @@ fn load_credentials(ctx: &FetchContext) -> Result<Credentials> {
 
 fn read_cached_email(credentials_path: &std::path::Path) -> Option<String> {
     let path = credentials_path.parent()?.join("google_accounts.json");
-    let accounts: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
-    nonempty(accounts.get("active")?.as_str().map(str::to_owned))
+    cached_email_from_json(&fs::read_to_string(path).ok()?)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn cached_email_from_json(content: &str) -> serde_json::Result<Option<String>> {
+    let accounts: Value = serde_json::from_str(content)?;
+    Ok(nonempty(
+        accounts
+            .get("active")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    ))
+}
+
+pub(crate) fn credential_email(content: &str) -> Result<Option<String>> {
+    Ok(Credentials::parse(content)?.email)
+}
+
+pub(crate) fn uses_environment_token() -> bool {
+    common::env_secret(TOKEN_ENV_VARS).is_some()
 }
 
 /// Validate discovered OAuth credentials without making a network request.

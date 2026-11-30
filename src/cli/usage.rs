@@ -630,6 +630,11 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
                         material.push((name.to_string(), value));
                     }
                 }
+                if !material.is_empty()
+                    && let Some(scope) = crate::providers::claude::local_account_scope()
+                {
+                    material.push(("local-account".to_string(), scope));
+                }
             }
             Provider::Codex => {
                 if let Some(path) = request.provider.resolved_credentials_path()
