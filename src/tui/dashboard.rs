@@ -4,12 +4,24 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Widget},
+    widgets::{Block, Borders, Clear, Paragraph, Widget},
 };
 
 use crate::core::models::ProviderPayload;
 
 use super::provider_panel::ProviderPanel;
+
+const MIN_PANEL_HEIGHT: u16 = 14;
+
+/// Keep keyboard navigation and the rendered grid on the same column count.
+pub(super) const fn grid_columns(width: u16) -> usize {
+    match width {
+        160.. => 4,
+        120.. => 3,
+        80.. => 2,
+        _ => 1,
+    }
+}
 
 /// The main dashboard layout.
 pub struct Dashboard<'a> {
@@ -23,6 +35,8 @@ pub struct Dashboard<'a> {
     last_update: Option<chrono::DateTime<chrono::Utc>>,
     /// Show help overlay.
     show_help: bool,
+    /// Give the selected account the full content area.
+    show_details: bool,
 }
 
 impl<'a> Dashboard<'a> {
@@ -41,35 +55,39 @@ impl<'a> Dashboard<'a> {
             selected,
             last_update,
             show_help,
+            show_details: false,
         }
     }
 
-    /// Calculate grid layout based on terminal width.
+    /// Expand the selected account while preserving its position in the grid.
+    #[must_use]
+    pub const fn with_details(mut self, show_details: bool) -> Self {
+        self.show_details = show_details;
+        self
+    }
+
+    /// Return the first visible account and its page's panel areas. Paging
+    /// keeps accounts readable instead of shrinking every panel to a few rows.
     fn calculate_grid(&self, area: Rect) -> (usize, Vec<Rect>) {
         let num_providers = self.payloads.len();
         if num_providers == 0 {
             return (0, Vec::new());
         }
 
-        // Determine number of columns based on width
-        let cols = if area.width >= 160 {
-            4
-        } else if area.width >= 120 {
-            3
-        } else if area.width >= 80 {
-            2
-        } else {
-            1
-        };
-
-        // Calculate rows needed
-        let rows = num_providers.div_ceil(cols);
+        let selected = self.selected.min(num_providers - 1);
+        if self.show_details {
+            return (selected, vec![area]);
+        }
+        let cols = grid_columns(area.width).min(num_providers);
+        let rows = usize::from(area.height / MIN_PANEL_HEIGHT)
+            .max(1)
+            .min(num_providers.div_ceil(cols));
+        let page_size = rows * cols;
+        let first = selected / page_size * page_size;
+        let end = first.saturating_add(page_size).min(num_providers);
 
         // Create row constraints
-        #[allow(clippy::cast_possible_truncation)] // row count is small
-        let row_constraints: Vec<Constraint> = (0..rows)
-            .map(|_| Constraint::Ratio(1, rows as u32))
-            .collect();
+        let row_constraints: Vec<Constraint> = (0..rows).map(|_| Constraint::Fill(1)).collect();
 
         let row_chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -77,30 +95,31 @@ impl<'a> Dashboard<'a> {
             .split(area);
 
         // Create column constraints for each row
-        let mut panel_areas = Vec::with_capacity(num_providers);
+        let mut panel_areas = Vec::with_capacity(end - first);
         for (row_idx, row_area) in row_chunks.iter().enumerate() {
-            let start_idx = row_idx * cols;
-            let end_idx = (start_idx + cols).min(num_providers);
+            let start_idx = first + row_idx * cols;
+            if start_idx >= end {
+                break;
+            }
+            let end_idx = (start_idx + cols).min(end);
             let items_in_row = end_idx - start_idx;
 
             if items_in_row == 0 {
                 break;
             }
 
-            #[allow(clippy::cast_possible_truncation)] // column count is small
-            let col_constraints: Vec<Constraint> = (0..items_in_row)
-                .map(|_| Constraint::Ratio(1, items_in_row as u32))
-                .collect();
+            // Keep the last row aligned with the columns used for navigation.
+            let col_constraints: Vec<Constraint> = (0..cols).map(|_| Constraint::Fill(1)).collect();
 
             let col_chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints(col_constraints)
                 .split(*row_area);
 
-            panel_areas.extend(col_chunks.iter().copied());
+            panel_areas.extend(col_chunks.iter().take(items_in_row).copied());
         }
 
-        (cols, panel_areas)
+        (first, panel_areas)
     }
 
     /// Render the header.
@@ -129,17 +148,23 @@ impl<'a> Dashboard<'a> {
             || "Fetching...".to_string(),
             |ts| {
                 let now = chrono::Utc::now();
-                let secs_ago = (now - ts).num_seconds();
+                let secs_ago = (now - ts).num_seconds().max(0);
                 format!("Last updated: {secs_ago}s ago")
             },
         );
 
+        let selection = if self.payloads.is_empty() {
+            "No accounts".to_string()
+        } else {
+            format!("Account {}/{}", self.selected + 1, self.payloads.len())
+        };
+        let action = if self.show_details { "grid" } else { "details" };
         let footer = Line::from(vec![
-            Span::raw(" "),
+            Span::raw(format!(" {selection} | ")),
             Span::styled(update_text, Style::default().fg(Color::DarkGray)),
-            Span::raw("    "),
+            Span::raw(" | "),
             Span::styled(
-                "Press 'r' to refresh now",
+                format!("Enter: {action}  r: refresh"),
                 Style::default().fg(Color::DarkGray),
             ),
         ]);
@@ -192,6 +217,7 @@ impl<'a> Dashboard<'a> {
             Line::from(""),
             Line::from("  Actions:"),
             Line::from("    r, F5         Refresh data now"),
+            Line::from("    Enter, Space  Toggle account details"),
             Line::from("    ?, F1         Toggle this help"),
             Line::from("    q, Esc        Quit"),
             Line::from(""),
@@ -202,8 +228,8 @@ impl<'a> Dashboard<'a> {
         ];
 
         // Center the help box
-        let help_width = 50;
-        let help_height = 15;
+        let help_width = 50.min(area.width);
+        let help_height = 16.min(area.height);
         let x = area.x + (area.width.saturating_sub(help_width)) / 2;
         let y = area.y + (area.height.saturating_sub(help_height)) / 2;
         let help_area = Rect::new(x, y, help_width, help_height);
@@ -214,6 +240,7 @@ impl<'a> Dashboard<'a> {
             .border_style(Style::default().fg(Color::Cyan))
             .style(Style::default().bg(Color::Black));
 
+        Clear.render(help_area, buf);
         let paragraph = Paragraph::new(help_text).block(block);
         paragraph.render(help_area, buf);
     }
@@ -255,10 +282,16 @@ impl Widget for Dashboard<'_> {
 
         // Render provider panels
         let content_area = chunks[1];
-        let (_, panel_areas) = self.calculate_grid(content_area);
+        let (first, panel_areas) = self.calculate_grid(content_area);
 
-        for (i, (payload, panel_area)) in self.payloads.iter().zip(panel_areas.iter()).enumerate() {
-            let is_selected = i == self.selected;
+        for (i, (payload, panel_area)) in self
+            .payloads
+            .iter()
+            .skip(first)
+            .zip(panel_areas.iter())
+            .enumerate()
+        {
+            let is_selected = first + i == self.selected;
             let panel = ProviderPanel::new(payload, is_selected);
             panel.render(*panel_area, buf);
         }
@@ -274,6 +307,78 @@ impl Widget for Dashboard<'_> {
         // Render help overlay if active
         if self.show_help {
             self.render_help(area, buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::make_test_provider_payload_minimal;
+    use ratatui::buffer::Buffer;
+
+    fn accounts(count: usize) -> Vec<ProviderPayload> {
+        (0..count)
+            .map(|index| {
+                let mut payload = make_test_provider_payload_minimal("claude", "oauth");
+                payload.account = Some(format!("account-{index}"));
+                payload
+            })
+            .collect()
+    }
+
+    #[test]
+    fn account_pages_keep_selected_panel_readable_and_last_row_aligned() {
+        let payloads = accounts(9);
+        let area = Rect::new(0, 0, 120, 28);
+        let dashboard = Dashboard::new(&payloads, &[], 7, None, false);
+        let (first, panels) = dashboard.calculate_grid(area);
+        assert_eq!(first, 6);
+        assert_eq!(panels.len(), 3);
+        assert!(panels.iter().all(|panel| panel.height >= MIN_PANEL_HEIGHT));
+        assert_eq!(panels[0].x, 0);
+        assert_eq!(panels[1].x, 40);
+        assert_eq!(panels[2].x, 80);
+
+        let payloads = accounts(8);
+        let dashboard = Dashboard::new(&payloads, &[], 7, None, false);
+        let (first, panels) = dashboard.calculate_grid(area);
+        assert_eq!(first, 6);
+        assert_eq!(panels.len(), 2);
+        assert_eq!(panels[0].width, 40);
+        assert_eq!(panels[1].x, 40);
+    }
+
+    #[test]
+    fn details_expand_only_the_selected_account() {
+        let payloads = accounts(6);
+        let area = Rect::new(0, 0, 80, 24);
+        let dashboard = Dashboard::new(&payloads, &[], 4, None, false).with_details(true);
+        assert_eq!(dashboard.calculate_grid(area), (4, vec![area]));
+        let mut buffer = Buffer::empty(area);
+        dashboard.render(area, &mut buffer);
+        let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("account-4"));
+        assert!(!text.contains("account-0"));
+    }
+
+    #[test]
+    fn narrow_and_tiny_dashboards_keep_the_selected_account_in_range() {
+        let payloads = accounts(6);
+        for width in [0, 1, 20, 79, 80, 119, 120, 159, 160] {
+            for height in [0, 1, 3, 14, 30] {
+                let area = Rect::new(0, 0, width, height);
+                let dashboard = Dashboard::new(&payloads, &[], 5, None, true);
+                let (first, panels) = dashboard.calculate_grid(area);
+                assert!(first <= 5 && first + panels.len() > 5);
+                assert!(
+                    panels
+                        .iter()
+                        .all(|panel| area.contains((panel.x, panel.y).into()) || panel.is_empty())
+                );
+                let mut buffer = Buffer::empty(area);
+                dashboard.render(area, &mut buffer);
+            }
         }
     }
 }
