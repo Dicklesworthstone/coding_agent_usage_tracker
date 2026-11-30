@@ -67,6 +67,9 @@ pub enum Commands {
     /// Show usage for providers (default command)
     Usage(UsageArgs),
 
+    /// Capture a quota observation from Antigravity CLI's status line on stdin
+    AntigravityStatusline,
+
     /// Show local cost usage
     Cost(CostArgs),
 

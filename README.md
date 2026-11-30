@@ -689,6 +689,38 @@ Slow or unavailable supplemental endpoints therefore do not discard a valid
 usage summary. The dashboard endpoints are internal and can change independently
 of Cursor's public API.
 
+### Antigravity CLI quota observations
+
+Antigravity CLI delivers its model-group quotas to the configured status line
+command. To let caut receive those observations, add the following block to
+`~/.gemini/antigravity-cli/settings.json` and start the CLI. The command must be
+on the CLI's PATH. If you already use a custom status line, pass the same JSON
+input to both commands in your existing script.
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "caut antigravity-statusline",
+    "stack_with_default": true
+  }
+}
+```
+
+Open `/usage` inside Antigravity to refresh its quota view. Run
+`caut usage --provider antigravity --source local --json` to read the most
+recently delivered observation. The hook runs silently and stores the reported
+identity, observation time and quota windows in caut's cache. Workspace paths,
+conversation titles, and transcripts are excluded. The hook and reader must
+use the same cache directory. With several CLI sessions sharing that directory,
+the last published frame supplies the account.
+
+Each enabled bucket with a remaining fraction becomes a named scoped window.
+Absolute or relative resets are anchored to the capture time. Elapsed windows
+are omitted and captures an hour old or from the future are rejected. Buckets
+reporting only an amount lack the capacity required to calculate a percentage.
+`updatedAt` is the time caut received the frame. [Antigravity status line documentation](https://antigravity.google/docs/cli/statusline/)
+
 ### Kimi Code subscription quotas
 
 Kimi supports saved token accounts, `--all-accounts`, `KIMI_CODE_API_KEY`,
@@ -1064,7 +1096,7 @@ alone do not trigger notifications.
 | **Kiro** | `kiro` | cli | Session limits |
 | **Vertex AI** | `vertexai` | oauth | Measured project allocation and rate-v2 quotas |
 | **JetBrains AI** | `jetbrains` | local | Local file |
-| **Antigravity** | `antigravity` | local | Local probe |
+| **Antigravity** | `antigravity` | local | Per-bucket quotas and resets from the CLI status line hook |
 | **OpenCode Go** | `opencode` | api | Five-hour, weekly, and monthly Go usage with reset times. Set `OPENCODE_GO_API_KEY` or select a Go API key from token accounts. |
 | **Factory** | `factory` | web | Cookie auth |
 | **Amp** | `amp` | web | Cookie auth |

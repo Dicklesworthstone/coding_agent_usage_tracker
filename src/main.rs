@@ -94,6 +94,8 @@ async fn run(cli: Cli) -> caut::Result<()> {
             caut::cli::usage::execute(args, resolved.format, resolved.pretty, no_color).await
         }
 
+        Some(Commands::AntigravityStatusline) => caut::providers::antigravity::capture_stdin(),
+
         Some(Commands::Cost(args)) => {
             caut::cli::cost::execute(&args, format, pretty, no_color).await
         }

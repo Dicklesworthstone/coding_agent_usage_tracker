@@ -1674,3 +1674,51 @@ async fn mcp_can_ping_and_cancel_while_a_provider_request_is_in_flight() {
     .await
     .expect("MCP control messages must not wait for the stalled provider");
 }
+
+#[test]
+fn antigravity_statusline_reaches_local_usage_without_a_provider_process() {
+    let temp = tempfile::tempdir().unwrap();
+    let command = || {
+        let mut cmd = caut_cmd();
+        cmd.env("CAUT_CACHE_DIR", temp.path().join("cache"))
+            .env("CAUT_DATA_DIR", temp.path().join("data"))
+            .env("CAUT_CONFIG_DIR", temp.path().join("config"));
+        cmd
+    };
+    let frame = serde_json::json!({
+        "product": "antigravity",
+        "email": "local@example.test",
+        "quota": {"gemini-weekly": {"remaining_fraction": 0.25, "reset_in_seconds": 120}}
+    });
+    command()
+        .arg("antigravity-statusline")
+        .write_stdin(frame.to_string())
+        .assert()
+        .success()
+        .stdout("");
+    let output = command()
+        .args([
+            "usage",
+            "--provider",
+            "antigravity",
+            "--source",
+            "local",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let data = &report["data"][0];
+    assert_eq!(data["source"], "local");
+    assert_eq!(
+        data["usage"]["identity"]["accountEmail"],
+        "local@example.test"
+    );
+    assert_eq!(data["usage"]["scoped"][0]["label"], "gemini-weekly");
+    assert_eq!(data["usage"]["scoped"][0]["window"]["usedPercent"], 75.0);
+}
