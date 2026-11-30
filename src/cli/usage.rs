@@ -4,7 +4,7 @@ use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::prompt::{ProviderPromptData, update_cache as update_prompt_cache};
 use crate::cli::watch;
 use crate::core::credential_health::{AuthHealthAggregator, OverallHealth};
-use crate::core::fetch_plan::{FetchContext, SourceMode};
+use crate::core::fetch_plan::{FetchAttempt, FetchContext, SourceMode};
 use crate::core::models::{CreditsSnapshot, ProviderPayload, RobotOutput, UsageSnapshot};
 use crate::core::pipeline::{FetchRequest, fetch_requests};
 use crate::core::provider::{Provider, ProviderSelection};
@@ -177,6 +177,20 @@ pub(crate) struct UsageResults {
     pub errors: Vec<String>,
 }
 
+/// Typed outcomes for the daemon's polling policy. Cached fallback payloads
+/// still carry the failed live outcome, so they cannot close a circuit.
+#[derive(Debug)]
+pub(crate) struct ProviderFetchResult {
+    pub provider: Provider,
+    pub error: Option<CautError>,
+}
+
+#[derive(Debug)]
+pub(crate) struct UsageFetchReport {
+    pub results: UsageResults,
+    pub outcomes: Vec<ProviderFetchResult>,
+}
+
 /// Execute the usage command.
 ///
 /// # Errors
@@ -234,27 +248,43 @@ pub(crate) async fn fetch_usage_with_trigger(
     args: &UsageArgs,
     trigger: SnapshotTrigger,
 ) -> Result<UsageResults> {
-    fetch_usage_context(args, trigger, true).await
+    fetch_usage_context(args, trigger, true, None)
+        .await
+        .map(|report| report.results)
 }
 
-/// Observe the currently installed provider login. The credential daemon
-/// uses this path so saved token accounts cannot mask a local login switch.
-/// Explicit account selectors, if supplied, keep their ordinary meaning.
+/// Observe the currently installed provider login. The daemon supplies only
+/// providers whose circuit permits a request; filtering happens before any
+/// network or credential work. Explicit account selectors retain their meaning.
 pub(crate) async fn fetch_local_usage_with_trigger(
     args: &UsageArgs,
     trigger: SnapshotTrigger,
-) -> Result<UsageResults> {
-    fetch_usage_context(args, trigger, false).await
+    permitted_providers: &[Provider],
+) -> Result<UsageFetchReport> {
+    fetch_usage_context(args, trigger, false, Some(permitted_providers)).await
 }
 
 async fn fetch_usage_context(
     args: &UsageArgs,
     trigger: SnapshotTrigger,
     use_active_account: bool,
-) -> Result<UsageResults> {
+    permitted_providers: Option<&[Provider]>,
+) -> Result<UsageFetchReport> {
     let config = load_config()?;
     let source_mode = args.effective_source();
-    let requests = prepare_usage_requests(args, &config, source_mode, use_active_account)?;
+    let mut requests = prepare_usage_requests(args, &config, source_mode, use_active_account)?;
+    if let Some(permitted) = permitted_providers {
+        requests.retain(|request| permitted.contains(&request.provider));
+    }
+    if requests.is_empty() {
+        return Ok(UsageFetchReport {
+            results: UsageResults {
+                payloads: Vec::new(),
+                errors: Vec::new(),
+            },
+            outcomes: Vec::new(),
+        });
+    }
     let cache = OfflineCache::new();
     let cache_scopes: Vec<_> = requests
         .iter()
@@ -262,26 +292,25 @@ async fn fetch_usage_context(
         .collect();
     if args.offline {
         // Offline reads must not create history samples or renew prompt TTLs.
-        return Ok(cached_usage_results(&cache, &requests, &cache_scopes));
+        return Ok(UsageFetchReport {
+            results: cached_usage_results(&cache, &requests, &cache_scopes),
+            outcomes: Vec::new(),
+        });
     }
 
-    // Fetch usage data from providers (CLI --timeout beats configured ones)
-    let timeout_override = args.effective_timeout_override().map(Duration::from_secs);
-    let outcomes = fetch_requests(&requests, source_mode, timeout_override).await;
-    let status_fetcher = (args.status || config.general.include_status).then(StatusFetcher::new);
+    // Validate storage before fetching, so a storage error cannot hide provider
+    // outcomes after a request was made.
     let history = maintained_usage_history(&config)?;
+    let timeout_override = args.effective_timeout_override().map(Duration::from_secs);
+    let fetched = fetch_requests(&requests, source_mode, timeout_override).await;
+    let status_fetcher = (args.status || config.general.include_status).then(StatusFetcher::new);
     let auth_checker = AuthHealthAggregator::new();
     let mut payloads = Vec::new();
     let mut errors = Vec::new();
+    let mut outcomes = Vec::new();
 
-    for ((request, outcome), scope) in requests.iter().zip(outcomes).zip(&cache_scopes) {
-        let duration_ms = outcome
-            .attempts
-            .iter()
-            .try_fold(0_u64, |total, attempt| {
-                total.checked_add(attempt.duration_ms)
-            })
-            .and_then(|total| i64::try_from(total).ok());
+    for ((request, outcome), scope) in requests.iter().zip(fetched).zip(&cache_scopes) {
+        let duration_ms = total_fetch_duration_ms(&outcome.attempts);
         match outcome.result {
             Ok(snapshot) => {
                 let payload = build_payload(
@@ -312,30 +341,51 @@ async fn fetch_usage_context(
                     tracing::warn!("Failed to record snapshot: {}", e);
                 }
                 payloads.push(payload);
+                outcomes.push(ProviderFetchResult {
+                    provider: request.provider,
+                    error: None,
+                });
             }
-            Err(e) => {
+            Err(error) => {
                 // Preserve the original failure even when a saved observation
                 // is available, so automation can distinguish degraded data.
-                if permits_cache_fallback(&e)
+                if permits_cache_fallback(&error)
                     && let Some(scope) = scope.as_deref()
                     && cache_scope(request, source_mode).as_deref() == Some(scope)
                     && let Some(payload) = cache.get_scoped(
                         request.provider.cli_name(),
                         scope,
                         "fallback",
-                        Some(e.to_string()),
+                        Some(error.to_string()),
                     )
                 {
                     payloads.push(payload);
                 }
                 let name = request_name(request);
-                errors.push(format!("{name}: {e}"));
+                errors.push(format!("{name}: {error}"));
+                outcomes.push(ProviderFetchResult {
+                    provider: request.provider,
+                    error: Some(error),
+                });
             }
         }
     }
 
     refresh_prompt_cache(&payloads);
-    Ok(UsageResults { payloads, errors })
+    Ok(UsageFetchReport {
+        results: UsageResults { payloads, errors },
+        outcomes,
+    })
+}
+
+/// Total attempt duration representable in history's signed integer column.
+fn total_fetch_duration_ms(attempts: &[FetchAttempt]) -> Option<i64> {
+    attempts
+        .iter()
+        .try_fold(0_u64, |total, attempt| {
+            total.checked_add(attempt.duration_ms)
+        })
+        .and_then(|total| i64::try_from(total).ok())
 }
 
 fn prepare_usage_requests(
@@ -580,6 +630,7 @@ fn refresh_prompt_cache(payloads: &[ProviderPayload]) {
         .filter(|payload| payload.cache.is_none())
         .map(|p| ProviderPromptData {
             provider: p.provider.clone(),
+            observed_at: Some(p.usage.updated_at),
             primary_pct: p.usage.primary.as_ref().map(|w| w.used_percent),
             secondary_pct: p.usage.secondary.as_ref().map(|w| w.used_percent),
             credits_remaining: p.credits.as_ref().map(|c| c.remaining),

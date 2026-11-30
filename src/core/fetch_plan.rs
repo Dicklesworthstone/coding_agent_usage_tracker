@@ -74,6 +74,9 @@ pub struct FetchContext {
     pub account_id: Option<String>,
     /// API base URL override from the config file (`providers.<name>.api_base`).
     pub api_base: Option<String>,
+    /// Overall fetch deadline, supplied by the pipeline. Providers can stop
+    /// optional enrichment before it would discard an already usable response.
+    pub deadline: Option<tokio::time::Instant>,
 }
 
 impl FetchContext {
@@ -85,6 +88,7 @@ impl FetchContext {
             account_label: Some(label.into()),
             account_id: None,
             api_base: None,
+            deadline: None,
         }
     }
 

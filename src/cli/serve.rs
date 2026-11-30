@@ -3,8 +3,11 @@
 //! The server monitors installed provider logins, captures account-aware
 //! history on both a timer and credential changes, and exposes cached data.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -18,10 +21,15 @@ use tokio::sync::RwLock;
 use tokio::time::{Duration, interval};
 
 use crate::cli::args::ServeArgs;
-use crate::cli::usage::{fetch_local_usage_with_trigger, resolve_usage_providers};
+use crate::cli::usage::{
+    UsageFetchReport, fetch_local_usage_with_trigger, resolve_usage_providers,
+};
+use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
 use crate::core::credential_watcher::{CredentialWatcher, WatchEvent};
-use crate::core::models::ProviderPayload;
+use crate::core::models::{ProviderPayload, UsageCacheInfo};
+use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
+use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 use crate::storage::history::AccountUsageSummary;
 use crate::storage::multi_account::SnapshotTrigger;
 use crate::storage::{AppPaths, HistoryStore};
@@ -36,6 +44,9 @@ struct ServerState {
     accounts: Vec<AccountUsageSummary>,
     credential_watches: usize,
     last_credential_change: Option<chrono::DateTime<chrono::Utc>>,
+    circuits: Vec<CircuitHealth>,
+    provider_errors: HashMap<Provider, String>,
+    refresh_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,6 +61,7 @@ struct HealthResponse {
     cached_errors: usize,
     credential_watches: usize,
     last_credential_change: Option<chrono::DateTime<chrono::Utc>>,
+    circuits: Vec<CircuitHealth>,
 }
 
 #[derive(Debug, Serialize)]
@@ -169,6 +181,22 @@ fn health_response(state: &ServerState, started_at: std::time::Instant) -> Healt
         cached_errors: state.errors.len(),
         credential_watches: state.credential_watches,
         last_credential_change: state.last_credential_change,
+        circuits: state
+            .circuits
+            .iter()
+            .cloned()
+            .map(|mut circuit| {
+                if let Some(next) = circuit.next_retry_at {
+                    let milliseconds = (next - chrono::Utc::now()).num_milliseconds().max(0);
+                    circuit.retry_after_seconds = Some(
+                        u64::try_from(milliseconds)
+                            .unwrap_or(u64::MAX)
+                            .div_ceil(1000),
+                    );
+                }
+                circuit
+            })
+            .collect(),
     }
 }
 
@@ -224,48 +252,223 @@ async fn fetch_session_data() -> Result<String> {
 async fn refresh_state(
     usage_args: &crate::cli::args::UsageArgs,
     state: &Arc<RwLock<ServerState>>,
+    circuits: &mut HashMap<Provider, CircuitBreaker>,
     trigger: SnapshotTrigger,
+    changed_providers: Option<&[Provider]>,
 ) {
-    match fetch_local_usage_with_trigger(usage_args, trigger).await {
-        Ok(results) => {
-            let accounts = HistoryStore::open(&AppPaths::new().history_db_file())
-                .and_then(|store| store.get_account_summaries());
-            let mut state = state.write().await;
-            state.payloads = results.payloads;
-            state.errors = results.errors;
-            state.last_refresh = Some(chrono::Utc::now());
-            state.refresh_count += 1;
-            match accounts {
-                Ok(accounts) => state.accounts = accounts,
-                Err(error) => tracing::warn!("Account history unavailable: {error}"),
-            }
-        }
+    let mut providers = match resolve_usage_providers(usage_args) {
+        Ok(providers) => providers,
         Err(error) => {
-            tracing::warn!("Usage refresh failed: {error}");
-            state.write().await.errors = vec![error.to_string()];
+            let mut state = state.write().await;
+            state.refresh_error = Some(error.to_string());
+            update_polling_state(&mut state, circuits, Instant::now(), chrono::Utc::now());
+            drop(state);
+            return;
+        }
+    };
+    circuits.retain(|provider, _| providers.contains(provider));
+    {
+        let mut state = state.write().await;
+        state.payloads.retain(|payload| {
+            providers
+                .iter()
+                .any(|provider| provider.cli_name() == payload.provider)
+        });
+        state
+            .provider_errors
+            .retain(|provider, _| providers.contains(provider));
+    }
+    if let Some(changed) = changed_providers {
+        providers.retain(|provider| changed.contains(provider));
+    }
+    let refreshed = poll_providers(&providers, state, circuits, |permitted| async move {
+        fetch_local_usage_with_trigger(usage_args, trigger, &permitted).await
+    })
+    .await;
+    if refreshed {
+        match HistoryStore::open(&AppPaths::new().history_db_file())
+            .and_then(|store| store.get_account_summaries())
+        {
+            Ok(accounts) => state.write().await.accounts = accounts,
+            Err(error) => tracing::warn!("Account history unavailable: {error}"),
         }
     }
 }
 
-/// Token rotations also need a fetch because opaque credentials omit identity.
-fn credential_refresh(watcher: &CredentialWatcher) -> Option<SnapshotTrigger> {
-    let mut trigger = None;
-    while let Ok(event) = watcher.try_recv() {
+/// Admit providers before invoking the fetcher. This boundary lets tests verify
+/// that an open circuit makes no request and leaves other providers available.
+async fn poll_providers<F, Fut>(
+    providers: &[Provider],
+    state: &Arc<RwLock<ServerState>>,
+    circuits: &mut HashMap<Provider, CircuitBreaker>,
+    fetch: F,
+) -> bool
+where
+    F: FnOnce(Vec<Provider>) -> Fut,
+    Fut: Future<Output = Result<UsageFetchReport>>,
+{
+    let now = Instant::now();
+    let permitted: Vec<_> = providers
+        .iter()
+        .copied()
+        .filter(|provider| circuits.entry(*provider).or_default().try_acquire(now))
+        .collect();
+    {
+        let mut state = state.write().await;
+        update_polling_state(&mut state, circuits, now, chrono::Utc::now());
+    }
+    if permitted.is_empty() {
+        return false;
+    }
+
+    let report = fetch(permitted.clone()).await;
+    let now = Instant::now();
+    let wall_now = chrono::Utc::now();
+    let mut state = state.write().await;
+    let refreshed = match report {
+        Ok(report) => {
+            for provider in &permitted {
+                let circuit = circuits.entry(*provider).or_default();
+                let Some(outcome) = report
+                    .outcomes
+                    .iter()
+                    .find(|entry| entry.provider == *provider)
+                else {
+                    // Configuration may have changed between selection and
+                    // preparation. No outcome means no evidence of recovery.
+                    circuit.cancel_probe();
+                    continue;
+                };
+                if let Some(error) = &outcome.error {
+                    circuit.record_failure(error, now, wall_now);
+                    state
+                        .provider_errors
+                        .insert(*provider, format!("{}: {error}", provider.cli_name()));
+                } else {
+                    circuit.record_success(wall_now);
+                    state.provider_errors.remove(provider);
+                }
+            }
+            // Merge partial refreshes. Failed/blocked providers retain their
+            // observations with cache provenance rather than disappearing.
+            state.payloads.retain(|old| {
+                !report
+                    .results
+                    .payloads
+                    .iter()
+                    .any(|new| old.provider == new.provider)
+            });
+            state.payloads.extend(report.results.payloads);
+            state.last_refresh = Some(wall_now);
+            state.refresh_count = state.refresh_count.saturating_add(1);
+            state.refresh_error = None;
+            true
+        }
+        Err(error) => {
+            tracing::warn!("Usage refresh failed: {error}");
+            for provider in &permitted {
+                if let Some(circuit) = circuits.get_mut(provider) {
+                    circuit.cancel_probe();
+                }
+            }
+            state.refresh_error = Some(error.to_string());
+            false
+        }
+    };
+    update_polling_state(&mut state, circuits, now, wall_now);
+    drop(state);
+    refreshed
+}
+
+fn update_polling_state(
+    state: &mut ServerState,
+    circuits: &HashMap<Provider, CircuitBreaker>,
+    now: Instant,
+    wall_now: chrono::DateTime<chrono::Utc>,
+) {
+    state.circuits = Provider::ALL
+        .iter()
+        .filter_map(|provider| {
+            circuits
+                .get(provider)
+                .map(|circuit| circuit.health(provider.cli_name(), now, wall_now))
+        })
+        .collect();
+    state.errors = Provider::ALL
+        .iter()
+        .filter_map(|provider| state.provider_errors.get(provider).cloned())
+        .chain(state.refresh_error.iter().cloned())
+        .collect();
+    let errors = &state.provider_errors;
+    let refresh_error = state.refresh_error.as_ref();
+    for payload in &mut state.payloads {
+        let error = Provider::from_cli_name(&payload.provider)
+            .ok()
+            .and_then(|provider| errors.get(&provider))
+            .or(refresh_error);
+        if let Some(error) = error {
+            let cached_at = payload
+                .cache
+                .as_ref()
+                .map_or(payload.usage.updated_at, |cache| cache.cached_at);
+            let age =
+                u64::try_from((wall_now - cached_at).num_seconds().max(0)).unwrap_or(u64::MAX);
+            payload.cache = Some(UsageCacheInfo {
+                cached_at,
+                age_seconds: age,
+                stale: cached_at > wall_now || age > DEFAULT_OFFLINE_TTL_SECS,
+                reason: "fallback".to_string(),
+                fetch_error: Some(error.clone()),
+            });
+        }
+    }
+}
+
+/// Coalesce credential events per provider. A switch outranks a token refresh,
+/// and unrelated providers must not be polled because another login changed.
+fn credential_events(
+    events: impl IntoIterator<Item = WatchEvent>,
+) -> HashMap<Provider, SnapshotTrigger> {
+    let mut changes = HashMap::new();
+    for event in events {
         match event {
             WatchEvent::AccountSwitch { provider, .. } => {
-                tracing::info!(
-                    provider = provider.cli_name(),
-                    "Refreshing switched account"
-                );
-                trigger = Some(SnapshotTrigger::Switch);
+                changes.insert(provider, SnapshotTrigger::Switch);
             }
-            WatchEvent::TokenRefresh { .. } | WatchEvent::CredentialsRemoved { .. } => {
-                trigger.get_or_insert(SnapshotTrigger::Periodic);
+            WatchEvent::TokenRefresh { provider, .. }
+            | WatchEvent::CredentialsRemoved { provider, .. } => {
+                changes.entry(provider).or_insert(SnapshotTrigger::Periodic);
             }
             WatchEvent::Error { message, .. } => tracing::warn!("Credential watcher: {message}"),
         }
     }
-    trigger
+    changes
+}
+
+fn invalidate_credentials(
+    state: &mut ServerState,
+    circuits: &mut HashMap<Provider, CircuitBreaker>,
+    changes: &HashMap<Provider, SnapshotTrigger>,
+    now: Instant,
+    wall_now: chrono::DateTime<chrono::Utc>,
+) {
+    for provider in changes.keys() {
+        let circuit = circuits.entry(*provider).or_default();
+        circuit.credentials_changed(now);
+        if circuit.health(provider.cli_name(), now, wall_now).state
+            == crate::storage::CircuitState::Closed
+        {
+            state.provider_errors.remove(provider);
+        }
+    }
+    // An old login's data cannot be reused as the newly selected account.
+    state.payloads.retain(|payload| {
+        !changes
+            .keys()
+            .any(|provider| provider.cli_name() == payload.provider)
+    });
+    state.last_credential_change = Some(wall_now);
+    update_polling_state(state, circuits, now, wall_now);
 }
 
 /// Serialize timer and credential refreshes to avoid out-of-order cache writes.
@@ -279,20 +482,65 @@ fn spawn_refresh_task(
     tokio::spawn(async move {
         let mut ticker = interval(refresh_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut changes = interval(Duration::from_millis(200));
-        changes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut credential_timer = interval(Duration::from_millis(200));
+        credential_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut circuits = HashMap::new();
         loop {
-            let trigger = tokio::select! {
-                _ = ticker.tick() => SnapshotTrigger::Periodic,
-                _ = changes.tick() => {
-                    let Some(trigger) = watcher.as_ref().and_then(credential_refresh) else {
+            let changed = tokio::select! {
+                _ = ticker.tick() => None,
+                _ = credential_timer.tick() => {
+                    let Some(watcher) = watcher.as_ref() else {
                         continue;
                     };
-                    state.write().await.last_credential_change = Some(chrono::Utc::now());
-                    trigger
+                    let changed = credential_events(std::iter::from_fn(|| watcher.try_recv().ok()));
+                    if changed.is_empty() {
+                        continue;
+                    }
+                    Some(changed)
                 }
             };
-            refresh_state(&usage_args, &state, trigger).await;
+            if let Some(changed) = changed {
+                let providers: Vec<_> = changed.keys().copied().collect();
+                if let Err(error) = crate::cli::prompt::invalidate_cache(&providers) {
+                    tracing::warn!("Cannot invalidate old login prompt data: {error}");
+                }
+                {
+                    let mut state = state.write().await;
+                    invalidate_credentials(
+                        &mut state,
+                        &mut circuits,
+                        &changed,
+                        Instant::now(),
+                        chrono::Utc::now(),
+                    );
+                }
+                for trigger in [SnapshotTrigger::Switch, SnapshotTrigger::Periodic] {
+                    let providers: Vec<_> = Provider::ALL
+                        .iter()
+                        .copied()
+                        .filter(|provider| changed.get(provider) == Some(&trigger))
+                        .collect();
+                    if !providers.is_empty() {
+                        refresh_state(
+                            &usage_args,
+                            &state,
+                            &mut circuits,
+                            trigger,
+                            Some(&providers),
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                refresh_state(
+                    &usage_args,
+                    &state,
+                    &mut circuits,
+                    SnapshotTrigger::Periodic,
+                    None,
+                )
+                .await;
+            }
         }
     })
 }
@@ -491,5 +739,314 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["status"], "starting");
         assert_eq!(body["credentialWatches"], 0);
+    }
+
+    fn observation(provider: Provider, at: chrono::DateTime<chrono::Utc>) -> ProviderPayload {
+        ProviderPayload {
+            provider: provider.cli_name().to_string(),
+            account: Some("observed-account".to_string()),
+            version: None,
+            source: "api".to_string(),
+            cache: None,
+            status: None,
+            usage: crate::core::models::UsageSnapshot {
+                updated_at: at,
+                primary: Some(crate::core::models::RateWindow {
+                    used_percent: 40.0,
+                    window_minutes: Some(300),
+                    resets_at: None,
+                    reset_description: None,
+                }),
+                ..crate::core::models::UsageSnapshot::empty()
+            },
+            credits: None,
+            antigravity_plan_info: None,
+            openai_dashboard: None,
+            auth_warning: None,
+        }
+    }
+
+    fn fetch_report(
+        outcomes: Vec<crate::cli::usage::ProviderFetchResult>,
+        payloads: Vec<ProviderPayload>,
+    ) -> UsageFetchReport {
+        UsageFetchReport {
+            results: crate::cli::usage::UsageResults {
+                payloads,
+                errors: outcomes
+                    .iter()
+                    .filter_map(|outcome| {
+                        outcome
+                            .error
+                            .as_ref()
+                            .map(|error| format!("{}: {error}", outcome.provider.cli_name()))
+                    })
+                    .collect(),
+            },
+            outcomes,
+        }
+    }
+
+    #[tokio::test]
+    async fn open_circuit_skips_failed_provider_and_retains_marked_observations() {
+        use crate::cli::usage::ProviderFetchResult;
+        use crate::storage::CircuitState;
+
+        let observed = chrono::Utc::now() - chrono::Duration::hours(2);
+        let state = Arc::new(RwLock::new(ServerState {
+            payloads: vec![observation(Provider::Codex, observed)],
+            ..ServerState::default()
+        }));
+        let mut circuits = HashMap::new();
+        let mut requests = Vec::new();
+        for _ in 0..4 {
+            poll_providers(
+                &[Provider::Codex, Provider::Claude],
+                &state,
+                &mut circuits,
+                |permitted| {
+                    requests.push(permitted.clone());
+                    let outcomes = permitted
+                        .iter()
+                        .map(|provider| ProviderFetchResult {
+                            provider: *provider,
+                            error: (*provider == Provider::Codex).then(|| {
+                                CautError::ProviderUnavailable {
+                                    provider: "codex".into(),
+                                    message: "temporarily unavailable".into(),
+                                }
+                            }),
+                        })
+                        .collect();
+                    std::future::ready(Ok(fetch_report(
+                        outcomes,
+                        vec![observation(Provider::Claude, chrono::Utc::now())],
+                    )))
+                },
+            )
+            .await;
+        }
+        assert_eq!(requests[3], vec![Provider::Claude]);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|providers| providers.contains(&Provider::Codex))
+                .count(),
+            3
+        );
+        let state = state.read().await;
+        assert_eq!(state.refresh_count, 4);
+        assert_eq!(state.payloads.len(), 2);
+        let retained = state
+            .payloads
+            .iter()
+            .find(|payload| payload.provider == "codex")
+            .unwrap();
+        assert_eq!(retained.usage.updated_at, observed);
+        assert_eq!(retained.source, "api");
+        let cache = retained.cache.as_ref().unwrap();
+        assert_eq!(cache.cached_at, observed);
+        assert!(cache.age_seconds >= 7200);
+        assert!(cache.stale);
+        assert!(cache.fetch_error.as_ref().unwrap().contains("unavailable"));
+        let codex = state
+            .circuits
+            .iter()
+            .find(|circuit| circuit.provider == "codex")
+            .unwrap();
+        assert_eq!(codex.state, CircuitState::Open);
+        assert_eq!(codex.consecutive_failures, 3);
+        assert!(codex.next_retry_at.is_some());
+        let claude = state
+            .circuits
+            .iter()
+            .find(|circuit| circuit.provider == "claude")
+            .unwrap();
+        assert_eq!(claude.state, CircuitState::Closed);
+        assert_eq!(state.errors.len(), 1);
+        assert_eq!(health_response(&state, Instant::now()).status, "degraded");
+    }
+
+    #[tokio::test]
+    async fn cached_fallback_does_not_close_rate_limit_circuit_or_trigger_more_fetches() {
+        use crate::cli::usage::ProviderFetchResult;
+
+        let state = Arc::new(RwLock::new(ServerState::default()));
+        let mut circuits = HashMap::new();
+        let observed = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let fallback = observation(Provider::Codex, observed);
+        poll_providers(&[Provider::Codex], &state, &mut circuits, |_| {
+            std::future::ready(Ok(fetch_report(
+                vec![ProviderFetchResult {
+                    provider: Provider::Codex,
+                    error: Some(CautError::RateLimited {
+                        provider: "codex".into(),
+                        retry_after: Some(Duration::from_secs(3600)),
+                        message: "retry later".into(),
+                    }),
+                }],
+                vec![fallback],
+            )))
+        })
+        .await;
+        let mut called = false;
+        let refreshed = poll_providers(&[Provider::Codex], &state, &mut circuits, |_| {
+            called = true;
+            std::future::ready(Ok(fetch_report(Vec::new(), Vec::new())))
+        })
+        .await;
+        assert!(!called);
+        assert!(!refreshed);
+        let response = handle_request(
+            Request::builder().uri("/health").body(()).unwrap(),
+            Arc::clone(&state),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let health: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(health["status"], "degraded");
+        assert_eq!(health["circuits"][0]["state"], "open");
+        assert_eq!(health["circuits"][0]["lastFailureKind"], "rateLimited");
+        assert_eq!(health["circuits"][0]["consecutiveFailures"], 1);
+        assert!(health["circuits"][0]["retryAfterSeconds"].as_u64().unwrap() > 3500);
+        let state = state.read().await;
+        assert_eq!(state.refresh_count, 1);
+        assert_eq!(state.payloads[0].usage.updated_at, observed);
+        assert_eq!(
+            state.payloads[0].cache.as_ref().unwrap().cached_at,
+            observed
+        );
+    }
+
+    #[test]
+    fn credential_events_coalesce_by_provider_with_switch_priority() {
+        let changes = credential_events([
+            WatchEvent::TokenRefresh {
+                provider: Provider::Codex,
+                path: "codex.json".into(),
+            },
+            WatchEvent::AccountSwitch {
+                provider: Provider::Codex,
+                identity: crate::core::credential_hash::IdentityFields::default(),
+                path: "codex.json".into(),
+            },
+            WatchEvent::TokenRefresh {
+                provider: Provider::Codex,
+                path: "codex.json".into(),
+            },
+            WatchEvent::CredentialsRemoved {
+                provider: Provider::Gemini,
+                path: "gemini.json".into(),
+            },
+            WatchEvent::Error {
+                message: "watch error".into(),
+                path: None,
+            },
+        ]);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[&Provider::Codex], SnapshotTrigger::Switch);
+        assert_eq!(changes[&Provider::Gemini], SnapshotTrigger::Periodic);
+        assert!(!changes.contains_key(&Provider::Claude));
+    }
+
+    #[test]
+    fn credential_changes_clear_old_login_data_and_only_reset_affected_circuits() {
+        let now = Instant::now();
+        let wall = chrono::Utc::now();
+        let mut state = ServerState::default();
+        let mut circuits = HashMap::new();
+        for provider in [Provider::Codex, Provider::Claude] {
+            let error = CautError::AuthExpired {
+                provider: provider.cli_name().to_string(),
+            };
+            let mut circuit = CircuitBreaker::default();
+            circuit.record_failure(&error, now, wall);
+            circuits.insert(provider, circuit);
+            state.provider_errors.insert(provider, error.to_string());
+            state.payloads.push(observation(provider, wall));
+        }
+        let changed = HashMap::from([(Provider::Codex, SnapshotTrigger::Switch)]);
+        invalidate_credentials(&mut state, &mut circuits, &changed, now, wall);
+        assert!(circuits.get_mut(&Provider::Codex).unwrap().try_acquire(now));
+        assert!(
+            !circuits
+                .get_mut(&Provider::Claude)
+                .unwrap()
+                .try_acquire(now)
+        );
+        assert!(!state.provider_errors.contains_key(&Provider::Codex));
+        assert!(state.provider_errors.contains_key(&Provider::Claude));
+        assert_eq!(state.payloads.len(), 1);
+        assert_eq!(state.payloads[0].provider, "claude");
+
+        let error = CautError::RateLimited {
+            provider: "codex".into(),
+            retry_after: Some(Duration::from_secs(120)),
+            message: "throttled".into(),
+        };
+        circuits
+            .get_mut(&Provider::Codex)
+            .unwrap()
+            .record_failure(&error, now, wall);
+        state
+            .provider_errors
+            .insert(Provider::Codex, error.to_string());
+        invalidate_credentials(&mut state, &mut circuits, &changed, now, wall);
+        assert!(!circuits.get_mut(&Provider::Codex).unwrap().try_acquire(now));
+        assert!(state.provider_errors.contains_key(&Provider::Codex));
+        assert_eq!(health_response(&state, now).status, "degraded");
+    }
+
+    #[tokio::test]
+    async fn preparation_failure_releases_probe_and_marks_retained_data_as_cached() {
+        use crate::cli::usage::ProviderFetchResult;
+
+        let now = Instant::now();
+        let wall = chrono::Utc::now();
+        let mut circuit = CircuitBreaker::default();
+        circuit.record_failure(
+            &CautError::AuthExpired {
+                provider: "codex".into(),
+            },
+            now.checked_sub(Duration::from_secs(61))
+                .expect("clock supports the prior cooldown"),
+            wall - chrono::Duration::seconds(61),
+        );
+        let mut circuits = HashMap::from([(Provider::Codex, circuit)]);
+        let state = Arc::new(RwLock::new(ServerState {
+            payloads: vec![observation(Provider::Codex, wall)],
+            ..ServerState::default()
+        }));
+        poll_providers(&[Provider::Codex], &state, &mut circuits, |_| {
+            std::future::ready(Err(CautError::Config("invalid configuration".into())))
+        })
+        .await;
+        {
+            let state = state.read().await;
+            assert!(state.payloads[0].cache.is_some());
+            assert!(state.errors[0].contains("configuration"));
+            drop(state);
+        }
+        let mut retried = false;
+        poll_providers(&[Provider::Codex], &state, &mut circuits, |permitted| {
+            retried = true;
+            assert_eq!(permitted, vec![Provider::Codex]);
+            std::future::ready(Ok(fetch_report(
+                vec![ProviderFetchResult {
+                    provider: Provider::Codex,
+                    error: None,
+                }],
+                vec![observation(Provider::Codex, chrono::Utc::now())],
+            )))
+        })
+        .await;
+        assert!(retried);
+        let state = state.read().await;
+        assert_eq!(state.errors, Vec::<String>::new());
+        assert!(state.payloads[0].cache.is_none());
+        assert_eq!(health_response(&state, now).status, "ok");
+        drop(state);
     }
 }

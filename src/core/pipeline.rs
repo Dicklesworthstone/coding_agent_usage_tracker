@@ -2,12 +2,15 @@
 //!
 //! Orchestrates the execution of fetch strategies for providers.
 
+use std::future::Future;
 use std::time::Instant;
 
 use chrono::Utc;
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, timeout_at};
 
-use super::fetch_plan::{FetchAttempt, FetchContext, FetchOutcome, ProviderFetch, SourceMode};
+use super::fetch_plan::{
+    FetchAttempt, FetchContext, FetchOutcome, FetchPlan, ProviderFetch, SourceMode,
+};
 use super::provider::Provider;
 use crate::error::CautError;
 use crate::providers;
@@ -47,6 +50,24 @@ pub async fn fetch_provider_with_context(
     ctx: &FetchContext,
 ) -> FetchOutcome {
     let plan = providers::fetch_plan(provider);
+    execute_fetch_plan(&plan, mode, ctx, |strategy_id| {
+        providers::execute(provider, strategy_id, ctx)
+    })
+    .await
+}
+
+/// Execute the shared strategy loop with an injectable transport boundary.
+async fn execute_fetch_plan<F, Fut>(
+    plan: &FetchPlan,
+    mode: SourceMode,
+    ctx: &FetchContext,
+    mut execute: F,
+) -> FetchOutcome
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: Future<Output = crate::error::Result<ProviderFetch>>,
+{
+    let provider = plan.provider;
     let strategies = plan.for_mode(mode);
 
     if strategies.is_empty() {
@@ -85,7 +106,7 @@ pub async fn fetch_provider_with_context(
         let start = Instant::now();
 
         // Execute the fetch
-        let result = providers::execute(provider, strategy.id, ctx).await;
+        let result = execute(strategy.id).await;
         #[allow(clippy::cast_possible_truncation)] // fetch durations won't exceed u64::MAX ms
         let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -138,12 +159,13 @@ pub async fn fetch_provider_with_context(
                     "Fetch failed"
                 );
 
-                // Check if we should fallback
-                if !(strategy.should_fallback)(&e) {
+                // Preserve a provider's cooldown even if another strategy could
+                // return identity-only data or replace the throttling error.
+                if is_rate_limited(&e) || !(strategy.should_fallback)(&e) {
                     tracing::debug!(
                         provider = %provider.cli_name(),
                         strategy = strategy.id,
-                        "Strategy does not allow fallback, stopping"
+                        "Stopping fetch without fallback"
                     );
                     return FetchOutcome::failure(provider, e, attempts);
                 }
@@ -157,6 +179,17 @@ pub async fn fetch_provider_with_context(
     let error = last_error
         .unwrap_or_else(|| CautError::NoAvailableStrategy(provider.cli_name().to_string()));
     FetchOutcome::failure(provider, error, attempts)
+}
+
+const fn is_rate_limited(error: &CautError) -> bool {
+    matches!(
+        error,
+        CautError::RateLimited { .. }
+            | CautError::ProviderApiError {
+                status_code: Some(429),
+                ..
+            }
+    )
 }
 
 /// Fetch multiple providers in parallel.
@@ -201,12 +234,18 @@ async fn fetch_provider_with_timeout(
     ctx: &FetchContext,
     timeout_duration: Duration,
 ) -> FetchOutcome {
-    timeout(
-        timeout_duration,
-        fetch_provider_with_context(provider, mode, ctx),
-    )
-    .await
-    .unwrap_or_else(|_| {
+    let now = tokio::time::Instant::now();
+    let deadline = request_deadline(now, timeout_duration, ctx.deadline);
+    let mut ctx = ctx.clone();
+    ctx.deadline = deadline;
+    let fetch = fetch_provider_with_context(provider, mode, &ctx);
+    let outcome = match deadline {
+        Some(deadline) => timeout_at(deadline, fetch).await,
+        // A duration beyond the clock's range is effectively unbounded. An
+        // existing deadline is still honored, and provider timeouts still apply.
+        None => Ok(fetch.await),
+    };
+    outcome.unwrap_or_else(|_| {
         FetchOutcome::failure(
             provider,
             CautError::TimeoutWithProvider {
@@ -218,9 +257,146 @@ async fn fetch_provider_with_timeout(
     })
 }
 
+fn request_deadline(
+    now: tokio::time::Instant,
+    timeout_duration: Duration,
+    existing: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (now.checked_add(timeout_duration), existing) {
+        (Some(configured), Some(existing)) => Some(configured.min(existing)),
+        (configured, existing) => configured.or(existing),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::fetch_plan::{FetchKind, FetchStrategy};
+    use crate::core::models::UsageSnapshot;
+
+    fn fallback_test_plan() -> FetchPlan {
+        FetchPlan::new(
+            Provider::Claude,
+            vec![
+                FetchStrategy {
+                    id: "primary-api",
+                    kind: FetchKind::OAuth,
+                    is_available: |_| true,
+                    should_fallback: |_| true,
+                },
+                FetchStrategy {
+                    id: "identity-fallback",
+                    kind: FetchKind::Cli,
+                    is_available: |_| true,
+                    should_fallback: |_| false,
+                },
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn throttling_stops_before_successful_fallback_and_preserves_original_error() {
+        for error in [
+            CautError::RateLimited {
+                provider: "claude".to_string(),
+                retry_after: Some(Duration::from_secs(900)),
+                message: "provider cooldown".to_string(),
+            },
+            CautError::ProviderApiError {
+                provider: "claude".to_string(),
+                status_code: Some(429),
+                message: "HTTP throttling".to_string(),
+            },
+        ] {
+            let expected_code = error.error_code();
+            let expected_retry = error.retry_after();
+            let expected_message = error.to_string();
+            let mut failure = Some(error);
+            let mut executed = Vec::new();
+            let outcome = execute_fetch_plan(
+                &fallback_test_plan(),
+                SourceMode::Auto,
+                &FetchContext::default(),
+                |strategy| {
+                    executed.push(strategy);
+                    std::future::ready(if strategy == "primary-api" {
+                        Err(failure.take().expect("one primary request"))
+                    } else {
+                        Ok(ProviderFetch {
+                            usage: UsageSnapshot::empty(),
+                            credits: None,
+                        })
+                    })
+                },
+            )
+            .await;
+            assert_eq!(executed, ["primary-api"]);
+            assert_eq!(outcome.attempts.len(), 1);
+            assert_eq!(outcome.attempts[0].strategy_id, "primary-api");
+            assert!(!outcome.attempts[0].success);
+            let error = outcome
+                .result
+                .expect_err("throttling must reach the caller");
+            assert_eq!(error.error_code(), expected_code);
+            assert_eq!(error.retry_after(), expected_retry);
+            assert_eq!(error.to_string(), expected_message);
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_provider_failure_still_executes_available_fallback() {
+        let mut executed = Vec::new();
+        let outcome = execute_fetch_plan(
+            &fallback_test_plan(),
+            SourceMode::Auto,
+            &FetchContext::default(),
+            |strategy| {
+                executed.push(strategy);
+                std::future::ready(if strategy == "primary-api" {
+                    Err(CautError::ProviderUnavailable {
+                        provider: "claude".to_string(),
+                        message: "temporarily unavailable".to_string(),
+                    })
+                } else {
+                    Ok(ProviderFetch {
+                        usage: UsageSnapshot::empty(),
+                        credits: None,
+                    })
+                })
+            },
+        )
+        .await;
+        assert_eq!(executed, ["primary-api", "identity-fallback"]);
+        assert!(outcome.result.is_ok());
+        assert_eq!(outcome.attempts.len(), 2);
+        assert!(!outcome.attempts[0].success);
+        assert!(outcome.attempts[1].success);
+        assert_eq!(outcome.source_label, "cli");
+    }
+
+    #[test]
+    fn request_deadline_preserves_the_shorter_budget_without_overflow() {
+        let now = tokio::time::Instant::now();
+        let short = now + Duration::from_secs(5);
+        let long = now + Duration::from_secs(30);
+        assert_eq!(
+            request_deadline(now, Duration::from_secs(30), Some(short)),
+            Some(short)
+        );
+        assert_eq!(
+            request_deadline(now, Duration::from_secs(5), Some(long)),
+            Some(short)
+        );
+        assert_eq!(
+            request_deadline(now, Duration::from_secs(5), None),
+            Some(short)
+        );
+        assert_eq!(
+            request_deadline(now, Duration::MAX, Some(short)),
+            Some(short)
+        );
+        assert!(request_deadline(now, Duration::MAX, None).is_none());
+    }
 
     #[test]
     fn test_get_fetch_plan_codex() {

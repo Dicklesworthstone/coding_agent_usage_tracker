@@ -11,22 +11,27 @@
 //! - **Very stale** (30+ min): Display with "?" prefix
 //! - **Missing**: Display nothing (graceful degradation)
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::args::{PromptArgs, PromptFormat, ShellType};
-use crate::error::Result;
+use crate::core::provider::Provider;
+use crate::error::{CautError, Result};
 use crate::storage::AppPaths;
-use crate::storage::cache::{
-    Staleness, is_fresh, read_if_fresh, read_with_staleness, write, write_async,
-};
+use crate::storage::cache::{Staleness, write};
+
+/// Serialize read/merge/write updates, including background writes in this process.
+static PROMPT_CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Cached prompt data for a provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptCache {
-    /// Timestamp when the cache was written.
+    /// Last file update, also the observation timestamp for legacy entries.
     pub cached_at: DateTime<Utc>,
     /// Provider entries with usage data.
     pub providers: Vec<ProviderPromptData>,
@@ -37,6 +42,9 @@ pub struct PromptCache {
 pub struct ProviderPromptData {
     /// Provider name (`cli_name`).
     pub provider: String,
+    /// Provider observation time; old caches use the enclosing cache timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
     /// Primary usage percentage (session window).
     pub primary_pct: Option<f64>,
     /// Secondary usage percentage (weekly window).
@@ -62,42 +70,9 @@ pub fn execute(args: &PromptArgs) -> Result<()> {
     let paths = AppPaths::new();
     let cache_path = paths.prompt_cache_file();
 
-    // Read cache with staleness tracking
-    // We use read_with_staleness for graceful degradation - showing stale data
-    // with a prefix is better than showing nothing
-    let cache_result: Option<(PromptCache, Staleness)> =
-        read_with_staleness(&cache_path).unwrap_or(None);
-
-    // For strict mode (legacy behavior), check max_age
-    let (cache, staleness) = if args.strict_freshness {
-        // Legacy behavior: use max_age for strict freshness check
-        let max_age = Duration::from_secs(args.cache_max_age);
-        match read_if_fresh(&cache_path, max_age).unwrap_or(None) {
-            Some(cache) => (cache, Staleness::Fresh),
-            None => return Ok(()), // Strict mode: no output if stale
-        }
-    } else {
-        // Graceful degradation: show stale data with indicator
-        match cache_result {
-            Some((cache, staleness)) => (cache, staleness),
-            None => return Ok(()), // No cache at all
-        }
-    };
-
-    // Filter providers if specified
-    let providers: Vec<_> = if let Some(ref provider_name) = args.provider {
-        cache
-            .providers
-            .iter()
-            .filter(|p| p.provider == *provider_name)
-            .collect()
-    } else {
-        cache.providers.iter().collect()
-    };
-
-    if providers.is_empty() {
+    let Some(cache) = read_prompt_cache(&cache_path).unwrap_or(None) else {
         return Ok(());
-    }
+    };
 
     // Determine if we should use color
     let use_color = if args.no_color {
@@ -109,11 +84,75 @@ pub fn execute(args: &PromptArgs) -> Result<()> {
         atty::is(atty::Stream::Stdout) && std::env::var("NO_COLOR").is_err()
     };
 
-    // Format output with staleness prefix
-    let output = format_prompt_with_staleness(&providers, args.prompt_format, use_color, staleness);
+    let output = render_prompt_cache(&cache, args, Utc::now(), use_color);
     print!("{output}");
 
     Ok(())
+}
+
+fn read_prompt_cache(path: &Path) -> Result<Option<PromptCache>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(serde_json::from_str(&content)?))
+}
+
+fn observation_age(
+    entry: &ProviderPromptData,
+    legacy_timestamp: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<Duration> {
+    now.signed_duration_since(entry.observed_at.unwrap_or(legacy_timestamp))
+        .to_std()
+        .ok()
+}
+
+fn render_prompt_cache(
+    cache: &PromptCache,
+    args: &PromptArgs,
+    now: DateTime<Utc>,
+    use_color: bool,
+) -> String {
+    let mut parts = Vec::new();
+    for entry in &cache.providers {
+        if args
+            .provider
+            .as_ref()
+            .is_some_and(|name| *name != entry.provider)
+        {
+            continue;
+        }
+        let Some(age) = observation_age(entry, cache.cached_at, now) else {
+            // Future timestamps cannot establish a fresh observation.
+            continue;
+        };
+        let staleness = if args.strict_freshness {
+            if age >= Duration::from_secs(args.cache_max_age) {
+                continue;
+            }
+            Staleness::Fresh
+        } else {
+            Staleness::from_age_secs(age.as_secs())
+        };
+        if !staleness.is_usable() {
+            continue;
+        }
+        let rendered =
+            format_prompt_with_staleness(&[entry], args.prompt_format, use_color, staleness);
+        if rendered.is_empty() {
+            continue;
+        }
+        if matches!(
+            args.prompt_format,
+            PromptFormat::Minimal | PromptFormat::Icon
+        ) {
+            return rendered;
+        }
+        parts.push(rendered);
+    }
+    parts.join(" ")
 }
 
 /// Format prompt output according to the requested format.
@@ -150,11 +189,9 @@ fn format_prompt_with_staleness(
 
 /// Minimal format: "45%"
 fn format_minimal(providers: &[&ProviderPromptData], use_color: bool) -> String {
-    let Some(primary) = providers.first() else {
+    let Some(pct) = providers.iter().find_map(|provider| provider.primary_pct) else {
         return String::new();
     };
-
-    let pct = primary.primary_pct.unwrap_or(0.0);
     let pct_str = format!("{pct:.0}%");
 
     if use_color {
@@ -188,11 +225,9 @@ fn format_full(providers: &[&ProviderPromptData], use_color: bool) -> String {
 
 /// Icon format: "⚡45%"
 fn format_icon(providers: &[&ProviderPromptData], use_color: bool) -> String {
-    let Some(primary) = providers.first() else {
+    let Some(pct) = providers.iter().find_map(|provider| provider.primary_pct) else {
         return String::new();
     };
-
-    let pct = primary.primary_pct.unwrap_or(0.0);
     let icon = if pct >= 90.0 {
         "⚠️"
     } else if pct >= 70.0 {
@@ -436,38 +471,135 @@ end
 /// # Errors
 /// Returns an error if the cache file cannot be written to disk.
 pub fn update_cache(providers: &[ProviderPromptData]) -> Result<()> {
-    let paths = AppPaths::new();
-    let cache_path = paths.prompt_cache_file();
+    update_cache_at(&AppPaths::new().prompt_cache_file(), providers, Utc::now())
+}
 
-    let cache = PromptCache {
-        cached_at: Utc::now(),
-        providers: providers.to_vec(),
+fn update_cache_at(
+    path: &Path,
+    providers: &[ProviderPromptData],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    if providers.is_empty() {
+        return Ok(());
+    }
+    let _guard = PROMPT_CACHE_WRITE_LOCK
+        .lock()
+        .map_err(|error| CautError::Other(anyhow::anyhow!("lock prompt cache: {error}")))?;
+    let existing = match read_prompt_cache(path) {
+        Ok(existing) => existing,
+        Err(CautError::Json(error)) => {
+            tracing::warn!("Replacing unreadable prompt cache: {error}");
+            None
+        }
+        Err(error) => return Err(error),
     };
+    let mut cache = existing.unwrap_or_else(|| PromptCache {
+        cached_at: now,
+        providers: Vec::new(),
+    });
+    preserve_legacy_observation_times(&mut cache);
+    let mut updated = HashSet::new();
+    for incoming in providers {
+        if !updated.insert(incoming.provider.as_str()) {
+            continue;
+        }
+        let position = cache
+            .providers
+            .iter()
+            .position(|entry| entry.provider == incoming.provider)
+            .unwrap_or(cache.providers.len());
+        cache
+            .providers
+            .retain(|entry| entry.provider != incoming.provider);
+        let replacements = providers
+            .iter()
+            .filter(|entry| entry.provider == incoming.provider)
+            .cloned()
+            .map(|mut entry| {
+                entry.observed_at.get_or_insert(now);
+                entry
+            });
+        drop(cache.providers.splice(position..position, replacements));
+    }
+    cache.cached_at = now;
+    write(path, &cache)
+}
 
-    write(&cache_path, &cache)
+fn preserve_legacy_observation_times(cache: &mut PromptCache) {
+    for entry in &mut cache.providers {
+        entry.observed_at.get_or_insert(cache.cached_at);
+    }
+}
+
+/// Remove old login observations before a daemon credential refresh is attempted.
+pub(crate) fn invalidate_cache(providers: &[Provider]) -> Result<()> {
+    invalidate_cache_at(&AppPaths::new().prompt_cache_file(), providers, Utc::now())
+}
+
+fn invalidate_cache_at(path: &Path, providers: &[Provider], now: DateTime<Utc>) -> Result<()> {
+    if providers.is_empty() {
+        return Ok(());
+    }
+    let _guard = PROMPT_CACHE_WRITE_LOCK
+        .lock()
+        .map_err(|error| CautError::Other(anyhow::anyhow!("lock prompt cache: {error}")))?;
+    let Some(mut cache) = read_prompt_cache(path)? else {
+        return Ok(());
+    };
+    let previous_count = cache.providers.len();
+    preserve_legacy_observation_times(&mut cache);
+    cache.providers.retain(|entry| {
+        !providers
+            .iter()
+            .any(|provider| provider.cli_name() == entry.provider)
+    });
+    if cache.providers.len() == previous_count {
+        return Ok(());
+    }
+    cache.cached_at = now;
+    write(path, &cache)
 }
 
 /// Update the prompt cache asynchronously (non-blocking).
 /// Called by the usage command after successful fetches.
 /// Returns immediately without waiting for write to complete.
 pub fn update_cache_async(providers: Vec<ProviderPromptData>) {
-    let paths = AppPaths::new();
-    let cache_path = paths.prompt_cache_file();
-
-    let cache = PromptCache {
-        cached_at: Utc::now(),
+    drop(spawn_cache_update(
+        AppPaths::new().prompt_cache_file(),
         providers,
-    };
+        Utc::now(),
+    ));
+}
 
-    write_async(cache_path, cache);
+fn spawn_cache_update(
+    path: PathBuf,
+    providers: Vec<ProviderPromptData>,
+    now: DateTime<Utc>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        if let Err(error) = update_cache_at(&path, &providers, now) {
+            tracing::warn!("Failed to update prompt cache: {error}");
+        }
+    })
 }
 
 /// Check if the prompt cache exists and is fresh.
 #[must_use]
 pub fn cache_is_fresh(max_age_secs: u64) -> bool {
-    let paths = AppPaths::new();
-    let cache_path = paths.prompt_cache_file();
-    is_fresh(&cache_path, Duration::from_secs(max_age_secs))
+    cache_is_fresh_at(
+        &AppPaths::new().prompt_cache_file(),
+        Duration::from_secs(max_age_secs),
+        Utc::now(),
+    )
+}
+
+fn cache_is_fresh_at(path: &Path, max_age: Duration, now: DateTime<Utc>) -> bool {
+    read_prompt_cache(path).ok().flatten().is_some_and(|cache| {
+        !cache.providers.is_empty()
+            && cache.providers.iter().all(|entry| {
+                observation_age(entry, cache.cached_at, now).is_some_and(|age| age < max_age)
+            })
+    })
 }
 
 #[cfg(test)]
@@ -477,6 +609,7 @@ mod tests {
     fn make_test_data() -> ProviderPromptData {
         ProviderPromptData {
             provider: "claude".to_string(),
+            observed_at: None,
             primary_pct: Some(45.5),
             secondary_pct: Some(32.0),
             credits_remaining: None,
@@ -513,6 +646,7 @@ mod tests {
     fn format_icon_shows_icon_based_on_usage() {
         let low_usage = ProviderPromptData {
             provider: "claude".to_string(),
+            observed_at: None,
             primary_pct: Some(30.0),
             secondary_pct: None,
             credits_remaining: None,
@@ -607,5 +741,280 @@ mod tests {
             Staleness::Stale,
         );
         assert_eq!(output, ""); // Empty output should not have prefix
+    }
+
+    fn cache_time() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn cache_entry(
+        provider: &str,
+        primary_pct: Option<f64>,
+        observed_at: Option<DateTime<Utc>>,
+    ) -> ProviderPromptData {
+        ProviderPromptData {
+            provider: provider.to_string(),
+            observed_at,
+            primary_pct,
+            secondary_pct: None,
+            credits_remaining: None,
+            cost_today_usd: None,
+        }
+    }
+
+    fn prompt_args(format: PromptFormat) -> PromptArgs {
+        PromptArgs {
+            provider: None,
+            prompt_format: format,
+            color: false,
+            no_color: true,
+            cache_max_age: 60,
+            strict_freshness: false,
+            install: None,
+        }
+    }
+
+    #[test]
+    fn partial_disk_updates_preserve_other_providers_and_their_actual_ages() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("prompt.json");
+        let old = cache_time();
+        let now = old + chrono::Duration::minutes(10);
+        update_cache_at(&path, &[cache_entry("claude", Some(25.0), Some(old))], old).unwrap();
+        update_cache_at(&path, &[cache_entry("codex", Some(75.0), Some(now))], now).unwrap();
+        let cache = read_prompt_cache(&path).unwrap().unwrap();
+        assert_eq!(cache.providers.len(), 2);
+        assert_eq!(cache.providers[0].provider, "claude");
+        assert_eq!(cache.providers[0].observed_at, Some(old));
+        assert_eq!(cache.providers[1].observed_at, Some(now));
+        assert_eq!(cache.cached_at, now);
+        assert!(!cache_is_fresh_at(&path, Duration::from_secs(60), now));
+
+        let mut args = prompt_args(PromptFormat::Compact);
+        assert_eq!(
+            render_prompt_cache(&cache, &args, now, false),
+            "~cl:25% cx:75%"
+        );
+        args.strict_freshness = true;
+        assert_eq!(render_prompt_cache(&cache, &args, now, false), "cx:75%");
+        args.provider = Some("claude".to_string());
+        assert_eq!(render_prompt_cache(&cache, &args, now, false), "");
+
+        let refreshed = cache_entry("claude", Some(30.0), Some(now));
+        update_cache_at(&path, &[refreshed], now).unwrap();
+        let cache = read_prompt_cache(&path).unwrap().unwrap();
+        assert_eq!(cache.providers[0].provider, "claude");
+        assert_eq!(cache.providers[1].provider, "codex");
+        assert!(cache_is_fresh_at(&path, Duration::from_secs(60), now));
+    }
+
+    #[test]
+    fn legacy_disk_entries_keep_their_original_timestamp_after_merge_and_invalidation() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("prompt.json");
+        let old = cache_time();
+        let now = old + chrono::Duration::minutes(31);
+        let legacy = PromptCache {
+            cached_at: old,
+            providers: vec![cache_entry("claude", Some(25.0), None)],
+        };
+        write(&path, &legacy).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("observed_at")
+        );
+        let legacy = read_prompt_cache(&path).unwrap().unwrap();
+        let args = prompt_args(PromptFormat::Compact);
+        assert_eq!(render_prompt_cache(&legacy, &args, now, false), "?cl:25%");
+
+        update_cache_at(&path, &[cache_entry("codex", Some(75.0), Some(now))], now).unwrap();
+        let cache = read_prompt_cache(&path).unwrap().unwrap();
+        assert_eq!(cache.providers[0].observed_at, Some(old));
+        assert_eq!(
+            render_prompt_cache(&cache, &args, now, false),
+            "?cl:25% cx:75%"
+        );
+
+        invalidate_cache_at(&path, &[Provider::Codex], now).unwrap();
+        let retained = read_prompt_cache(&path).unwrap().unwrap();
+        assert_eq!(retained.providers.len(), 1);
+        assert_eq!(retained.providers[0].observed_at, Some(old));
+        assert_eq!(render_prompt_cache(&retained, &args, now, false), "?cl:25%");
+        assert!(!cache_is_fresh_at(&path, Duration::from_secs(60), now));
+    }
+
+    #[test]
+    fn entry_ages_control_expiry_future_timestamps_and_strict_boundaries() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("prompt.json");
+        let now = cache_time();
+        let entries = [
+            cache_entry("claude", Some(10.0), Some(now - chrono::Duration::hours(1))),
+            cache_entry(
+                "codex",
+                Some(90.0),
+                Some(now + chrono::Duration::seconds(1)),
+            ),
+            cache_entry(
+                "gemini",
+                Some(60.0),
+                Some(now - chrono::Duration::minutes(31)),
+            ),
+            cache_entry(
+                "cursor",
+                Some(20.0),
+                Some(now - chrono::Duration::seconds(59)),
+            ),
+        ];
+        update_cache_at(&path, &entries, now).unwrap();
+        let cache = read_prompt_cache(&path).unwrap().unwrap();
+        let mut args = prompt_args(PromptFormat::Compact);
+        assert_eq!(
+            render_prompt_cache(&cache, &args, now, false),
+            "?gm:60% cu:20%"
+        );
+        args.strict_freshness = true;
+        assert_eq!(render_prompt_cache(&cache, &args, now, false), "cu:20%");
+        args.provider = Some("cursor".to_string());
+        assert_eq!(
+            render_prompt_cache(&cache, &args, now + chrono::Duration::seconds(1), false),
+            ""
+        );
+        args.cache_max_age = 0;
+        assert_eq!(render_prompt_cache(&cache, &args, now, false), "");
+    }
+
+    #[test]
+    fn invalidated_login_stays_absent_when_the_replacement_fetch_fails() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("prompt.json");
+        let old = cache_time();
+        let now = old + chrono::Duration::minutes(10);
+        update_cache_at(
+            &path,
+            &[
+                cache_entry("claude", Some(10.0), Some(old)),
+                cache_entry("codex", Some(70.0), Some(old)),
+            ],
+            old,
+        )
+        .unwrap();
+        invalidate_cache_at(&path, &[Provider::Claude], now).unwrap();
+        let after_invalidation = std::fs::read(&path).unwrap();
+        // A failed live fetch has no fresh observations to insert.
+        update_cache_at(&path, &[], now + chrono::Duration::minutes(5)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), after_invalidation);
+        let cache = read_prompt_cache(&path).unwrap().unwrap();
+        assert_eq!(cache.providers.len(), 1);
+        assert_eq!(cache.providers[0].provider, "codex");
+        assert_eq!(cache.providers[0].observed_at, Some(old));
+        let args = prompt_args(PromptFormat::Compact);
+        assert_eq!(render_prompt_cache(&cache, &args, now, false), "~cx:70%");
+
+        invalidate_cache_at(&path, &[Provider::Codex], now).unwrap();
+        let cache = read_prompt_cache(&path).unwrap().unwrap();
+        assert!(cache.providers.is_empty());
+        assert_eq!(render_prompt_cache(&cache, &args, now, false), "");
+        assert!(!cache_is_fresh_at(&path, Duration::from_secs(60), now));
+    }
+
+    #[test]
+    fn background_partial_updates_use_the_same_observation_age_semantics() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("prompt.json");
+        let old = cache_time();
+        let now = old + chrono::Duration::minutes(10);
+        update_cache_at(&path, &[cache_entry("claude", Some(25.0), Some(old))], old).unwrap();
+        spawn_cache_update(
+            path.clone(),
+            vec![cache_entry("codex", Some(75.0), Some(now))],
+            now,
+        )
+        .join()
+        .unwrap();
+        let cache = read_prompt_cache(&path).unwrap().unwrap();
+        assert_eq!(cache.providers[0].observed_at, Some(old));
+        let args = prompt_args(PromptFormat::Compact);
+        assert_eq!(
+            render_prompt_cache(&cache, &args, now, false),
+            "~cl:25% cx:75%"
+        );
+    }
+
+    #[test]
+    fn concurrent_partial_disk_writers_do_not_lose_other_provider_updates() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("prompt.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let now = cache_time();
+        let threads: Vec<_> = ["claude", "codex", "gemini", "cursor"]
+            .into_iter()
+            .map(|provider| {
+                let path = path.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    update_cache_at(&path, &[cache_entry(provider, Some(50.0), Some(now))], now)
+                        .unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let cache = read_prompt_cache(&path).unwrap().unwrap();
+        let mut providers: Vec<_> = cache
+            .providers
+            .iter()
+            .map(|entry| entry.provider.as_str())
+            .collect();
+        providers.sort_unstable();
+        assert_eq!(providers, ["claude", "codex", "cursor", "gemini"]);
+        assert!(
+            cache
+                .providers
+                .iter()
+                .all(|entry| entry.observed_at == Some(now))
+        );
+    }
+
+    #[test]
+    fn minimal_and_icon_formats_never_invent_zero_usage_for_missing_quota() {
+        let missing = cache_entry("claude", None, Some(cache_time()));
+        assert_eq!(format_minimal(&[&missing], false), "");
+        assert_eq!(format_icon(&[&missing], false), "");
+        let available = cache_entry("codex", Some(25.0), Some(cache_time()));
+        assert_eq!(format_minimal(&[&missing, &available], false), "25%");
+        assert_eq!(format_icon(&[&missing, &available], false), "✓25%");
+
+        let cache = PromptCache {
+            cached_at: cache_time(),
+            providers: vec![missing, available],
+        };
+        for format in [PromptFormat::Minimal, PromptFormat::Icon] {
+            let mut args = prompt_args(format);
+            assert_ne!(render_prompt_cache(&cache, &args, cache_time(), false), "");
+            args.provider = Some("claude".to_string());
+            assert_eq!(render_prompt_cache(&cache, &args, cache_time(), false), "");
+        }
+    }
+
+    #[test]
+    fn empty_updates_do_not_create_cache_and_new_data_can_replace_corrupt_cache() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("prompt.json");
+        let now = cache_time();
+        update_cache_at(&path, &[], now).unwrap();
+        invalidate_cache_at(&path, &[Provider::Claude], now).unwrap();
+        assert!(!path.exists());
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(read_prompt_cache(&path).is_err());
+        update_cache_at(&path, &[cache_entry("claude", Some(20.0), None)], now).unwrap();
+        let cache = read_prompt_cache(&path).unwrap().unwrap();
+        assert_eq!(cache.providers[0].observed_at, Some(now));
+        assert!(cache_is_fresh_at(&path, Duration::from_secs(60), now));
     }
 }

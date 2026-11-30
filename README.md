@@ -409,6 +409,22 @@ reports startup/degraded status, refresh times, error counts, and credential wat
 `/cost` and `/session` expose local cost scans. Use `--port` on both commands for a
 different port.
 
+Each provider has an independent circuit breaker. Three consecutive failures open
+the circuit; authentication failures and HTTP 429 responses open it immediately.
+After a 60-second cooldown, one recovery request is allowed. Failed recovery
+requests double the wait, up to 15 minutes, while a provider's `Retry-After` can
+extend it further. Healthy providers keep updating, and failed providers retain
+cached observations with their original timestamps.
+
+Credential changes clear observations from the previous login and retry the
+affected provider, while preserving any active rate-limit cooldown. `/health`
+reports each circuit's state, failures and next retry time. Circuit state lasts
+for the current daemon process and resets on restart.
+
+The shell prompt cache also drops the affected provider when credentials change.
+Refreshing one provider retains the others with their original observation times,
+so a successful refresh cannot make another provider's old quota appear fresh.
+
 ### `caut mcp`
 
 Connect an MCP client to caut as a subprocess:
