@@ -256,7 +256,7 @@ fn apply_mutation(command: &AccountsCommand, db: &MultiAccountDb<'_>, id: &str) 
     }
 }
 
-fn resolve_account<'a>(
+pub(super) fn resolve_account<'a>(
     db: &MultiAccountDb<'_>,
     accounts: &'a [Account],
     selector: &str,
@@ -406,7 +406,7 @@ fn observation_health(usage: &UsageSnapshot, complete: bool) -> &'static str {
     }
 }
 
-fn display_text(value: &str, markdown: bool) -> String {
+pub(super) fn display_text(value: &str, markdown: bool) -> String {
     let mut clean = String::new();
     for character in value.chars() {
         if character.is_control() {

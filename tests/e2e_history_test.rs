@@ -231,3 +231,138 @@ fn history_show_ascii_mode() {
         .assert()
         .success();
 }
+
+#[test]
+fn patterns_separates_accounts_and_sources_and_counts_distinct_observations() {
+    use chrono::{Datelike, Duration, Utc};
+    use rusqlite::params;
+
+    let (mut cmd, dir) = setup_env();
+    let path = dir.path().join("history data").join("usage-history.sqlite");
+    drop(caut::storage::HistoryStore::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let day = (Utc::now() - Duration::days(3)).date_naive();
+    let first = day.and_hms_opt(10, 5, 0).unwrap().and_utc();
+    for (id, label) in [("first-id", "work"), ("second-id", "other")] {
+        conn.execute(
+            "INSERT INTO accounts (id,provider,email,label,added_at) VALUES (?1,'claude',?1,?2,?3)",
+            params![id, label, first.to_rfc3339()],
+        )
+        .unwrap();
+    }
+    let insert = |id: &str, source: &str, minutes: i64, pct: Option<f64>| {
+        let at = first + Duration::minutes(minutes);
+        conn.execute(
+            "INSERT INTO usage_snapshots (provider,account_id,source,fetched_at,
+             primary_used_pct,primary_window_minutes,secondary_used_pct)
+             VALUES ('claude',?1,?2,?3,?4,300,99)",
+            params![id, source, at.to_rfc3339(), pct],
+        )
+        .unwrap();
+    };
+    insert("first-id", "oauth", 0, Some(10.0));
+    insert("first-id", "oauth", 0, Some(25.0));
+    insert("first-id", "oauth", 10, Some(75.0));
+    insert("first-id", "oauth", 20, None);
+    insert("first-id", "cli", 0, Some(90.0));
+    insert("second-id", "oauth", 0, Some(100.0));
+    drop(conn);
+    let args = [
+        "history",
+        "patterns",
+        "--provider",
+        "claude",
+        "--account",
+        "work",
+        "--json",
+    ];
+    let output = cmd.args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["by"], "hour");
+    assert_eq!(report["timezone"], "UTC");
+    let buckets = report["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 2);
+    assert_eq!(buckets[0]["source"], "cli");
+    assert_eq!(buckets[1]["accountId"], "first-id");
+    assert_eq!(buckets[1]["bucket"], "10:00");
+    assert_eq!(buckets[1]["samples"], 2);
+    assert_eq!(buckets[1]["averageUsedPercent"], 50.0);
+    assert_eq!(buckets[1]["maxUsedPercent"], 75.0);
+
+    let output = caut_cmd()
+        .env("CAUT_DATA_DIR", path.parent().unwrap())
+        .args(args)
+        .args(["--by", "weekday", "--window", "secondary"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["buckets"][1]["bucket"], day.weekday().to_string());
+    assert_eq!(report["buckets"][1]["samples"], 3);
+    assert_eq!(report["buckets"][1]["averageUsedPercent"], 99.0);
+}
+
+#[test]
+fn patterns_keeps_scoped_quota_kinds_separate_and_skips_unmeasured_scopes() {
+    let (mut cmd, dir) = setup_env();
+    let path = dir.path().join("history data").join("usage-history.sqlite");
+    drop(caut::storage::HistoryStore::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let at = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    conn.execute(
+        "INSERT INTO accounts (id,provider,email,added_at) VALUES ('one','claude','test',?1)",
+        [&at],
+    )
+    .unwrap();
+    let document = serde_json::json!({
+        "version": 1, "usage": { "updatedAt": at, "scoped": [
+            {"label":"Fable","kind":"daily","window":{"usedPercent":30.0}},
+            {"label":"Fable","kind":"weekly","window":{"usedPercent":85.0}}
+        ] }
+    });
+    conn.execute(
+        "INSERT INTO usage_snapshots (provider,account_id,source,fetched_at,usage_json)
+         VALUES ('claude','one','oauth',?1,?2)",
+        rusqlite::params![at, document.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let args = [
+        "history",
+        "patterns",
+        "--account",
+        "one",
+        "--json",
+        "--scope",
+    ];
+    let output = cmd.args(args).arg("Fable").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["window"].is_null());
+    assert_eq!(report["scope"], "Fable");
+    let rows = report["buckets"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["kind"], "daily");
+    assert_eq!(rows[0]["averageUsedPercent"], 30.0);
+    assert_eq!(rows[1]["kind"], "weekly");
+    assert_eq!(rows[1]["samples"], 1);
+    assert_eq!(rows[1]["averageUsedPercent"], 85.0);
+    let output = caut_cmd()
+        .env("CAUT_DATA_DIR", path.parent().unwrap())
+        .args(args)
+        .arg("unmeasured")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["buckets"], serde_json::json!([]));
+}

@@ -1109,22 +1109,9 @@ impl<'a> MultiAccountDb<'a> {
                 complete: false,
             }));
         };
-        let document: UsageDocument = serde_json::from_str(&document)
-            .map_err(|error| CautError::Other(anyhow::anyhow!("decode usage snapshot: {error}")))?;
-        if document.version != USAGE_DOCUMENT_VERSION {
-            return Err(CautError::Other(anyhow::anyhow!(
-                "unsupported usage snapshot document version {}",
-                document.version
-            )));
-        }
-        validate_usage_snapshot(&document.usage)?;
-        if document.usage.updated_at != legacy.updated_at {
-            return Err(CautError::Other(anyhow::anyhow!(
-                "usage snapshot document timestamp disagrees with indexed history"
-            )));
-        }
+        let usage = decode_usage_document(&document, legacy.updated_at)?;
         Ok(Some(StoredUsageSnapshot {
-            usage: document.usage,
+            usage,
             complete: true,
         }))
     }
@@ -1376,6 +1363,28 @@ impl<'a> MultiAccountDb<'a> {
 
         Ok(count)
     }
+}
+
+/// Decode the full observation against its indexed time and supported schema.
+pub(crate) fn decode_usage_document(
+    document: &str,
+    indexed_at: DateTime<Utc>,
+) -> Result<UsageSnapshot> {
+    let document: UsageDocument = serde_json::from_str(document)
+        .map_err(|error| CautError::Other(anyhow::anyhow!("decode usage snapshot: {error}")))?;
+    if document.version != USAGE_DOCUMENT_VERSION {
+        return Err(CautError::Other(anyhow::anyhow!(
+            "unsupported usage snapshot document version {}",
+            document.version
+        )));
+    }
+    validate_usage_snapshot(&document.usage)?;
+    if document.usage.updated_at != indexed_at {
+        return Err(CautError::Other(anyhow::anyhow!(
+            "usage snapshot document timestamp disagrees with indexed history"
+        )));
+    }
+    Ok(document.usage)
 }
 
 /// Reject values JSON cannot represent instead of silently serializing them as null.

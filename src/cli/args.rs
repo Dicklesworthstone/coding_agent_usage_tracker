@@ -211,6 +211,8 @@ pub enum ConfigCommand {
 pub enum HistoryCommand {
     /// Display usage history with trend visualization
     Show(HistoryShowArgs),
+    /// Analyze account quota observations by UTC hour, weekday, week of month, or month
+    Patterns(crate::cli::history::patterns::PatternArgs),
     /// Prune old history data according to retention policy
     Prune(HistoryPruneArgs),
     /// Show history database statistics

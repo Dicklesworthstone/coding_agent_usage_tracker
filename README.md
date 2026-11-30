@@ -859,6 +859,33 @@ while retaining its history; a new successful observation makes it active again.
 Viewing, labeling and reactivating accounts never make old usage appear freshly
 observed. Use `token-accounts` to configure authentication credentials.
 
+### `caut history patterns`
+
+Inspect when an account tends to have the highest observed quota utilization.
+
+```bash
+caut history patterns --provider claude --account work --days 30 --by hour
+caut history patterns --provider codex --window secondary --by weekday --json
+caut history patterns --provider claude --scope Fable --by weekday --json
+```
+
+`--by` accepts `hour`, `weekday`, `week-of-month` (days 1–7 through 29–31), and
+`month` (January through December). All buckets use UTC. `--window` selects
+`primary` (default), `secondary`, or `tertiary`. Use `--scope` for an exact
+model-quota label. Scopes with the same label and different quota kinds have
+separate series. Older observations lacking full model detail contribute no
+scoped samples. Select an account by its registry ID, exact label, or exact
+observed email. Omitting the selector shows each identified account separately,
+including deactivated accounts.
+
+The report gives the number of observations, arithmetic mean and maximum
+percentage used within each bucket. Sources and window lengths remain separate.
+Repeated reads of the same stored observation count once. Buckets without a
+usable measurement are omitted. Results cover the retained detailed history for
+the requested number of days. Frequent polling contributes more samples. For
+example, a 75% hourly average means the selected quota was three-quarters used
+on average when sampled during that UTC hour.
+
 ### `caut history export`
 
 Export recorded observations for analysis or backups:
