@@ -427,6 +427,21 @@ identity. The selected account label is still preserved.
 Run a local HTTP server that refreshes usage on a timer and when watched credential
 files change. It runs in the foreground and listens on `127.0.0.1:19485` by default.
 
+Use `caut daemon` to keep the same collector running after the launching command
+returns. Startup waits for the listener and reports the assigned port.
+
+```bash
+caut daemon start --provider both --interval 60
+caut daemon status --json
+caut daemon logs --lines 20
+caut daemon stop
+```
+
+The default monitor uses `caut-server.json` in caut's data directory. Supply the
+same `--pid-file PATH` to each command to manage a separate instance. Logs from
+background starts append to `PATH.log`. Stop requests are local to the discovery
+file and target one running instance, including a foreground `caut serve`.
+
 ```bash
 # Refresh Codex and Claude every 30 seconds; interval must be greater than zero
 caut serve --provider both --interval 30

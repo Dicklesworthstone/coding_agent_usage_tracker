@@ -76,6 +76,7 @@ base64 = "0.23"
 
 # Filesystem watching for credential daemon
 notify = "8.0"
+fs2 = "0.4.3"
 
 # Test utilities (optional)
 tempfile = { version = "3.25", optional = true }

@@ -118,6 +118,7 @@ async fn run(cli: Cli) -> caut::Result<()> {
         }
 
         Some(Commands::Serve(args)) => caut::cli::serve::execute(&args).await,
+        Some(Commands::Daemon(cmd)) => caut::cli::daemon::execute(&cmd, format, pretty).await,
 
         Some(Commands::Query(args)) => caut::cli::query::execute(&args, pretty).await,
 

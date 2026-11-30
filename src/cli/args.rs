@@ -93,6 +93,10 @@ pub enum Commands {
     /// Start a background HTTP server for programmatic queries
     Serve(ServeArgs),
 
+    /// Manage the usage monitor as a background process
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
+
     /// Query a running caut server and print JSON to stdout
     Query(QueryArgs),
 
@@ -494,13 +498,41 @@ pub struct ServeArgs {
     #[arg(long, value_name = "SOURCE")]
     pub source: Option<String>,
 
-    /// Write PID file to this path (default: <data_dir>/caut-server.pid)
+    /// Server discovery file (default: <data_dir>/caut-server.json)
     #[arg(long, value_name = "PATH")]
     pub pid_file: Option<std::path::PathBuf>,
 
     /// Run in foreground (don't daemonize, default behavior)
     #[arg(long)]
     pub foreground: bool,
+}
+
+/// Lifecycle commands for the local usage monitor.
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommand {
+    /// Start the monitor in the background and wait for its listener
+    Start(ServeArgs),
+    /// Show whether the monitor is running
+    Status {
+        /// Server discovery file used at startup
+        #[arg(long)]
+        pid_file: Option<std::path::PathBuf>,
+    },
+    /// Gracefully stop the running monitor
+    Stop {
+        /// Server discovery file used at startup
+        #[arg(long)]
+        pid_file: Option<std::path::PathBuf>,
+    },
+    /// Show recent output from the background monitor
+    Logs {
+        /// Server discovery file used at startup
+        #[arg(long)]
+        pid_file: Option<std::path::PathBuf>,
+        /// Number of recent lines to display
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+    },
 }
 
 impl ServeArgs {

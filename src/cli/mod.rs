@@ -3,6 +3,7 @@
 pub mod args;
 pub mod config;
 pub mod cost;
+pub mod daemon;
 pub mod doctor;
 pub mod history;
 pub mod mcp;

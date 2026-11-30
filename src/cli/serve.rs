@@ -21,6 +21,7 @@ use tokio::sync::RwLock;
 use tokio::time::{Duration, interval};
 
 use crate::cli::args::ServeArgs;
+use crate::cli::daemon::Registration;
 use crate::cli::usage::{
     UsageFetchReport, fetch_local_usage_with_trigger, resolve_usage_providers,
 };
@@ -62,35 +63,6 @@ struct HealthResponse {
     credential_watches: usize,
     last_credential_change: Option<chrono::DateTime<chrono::Utc>>,
     circuits: Vec<CircuitHealth>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ServerInfo {
-    pid: u32,
-    bind: String,
-    port: u16,
-    started_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// Record the actual listener address, including an OS-assigned port.
-fn write_server_info(args: &ServeArgs, paths: &AppPaths, addr: SocketAddr) -> Result<()> {
-    let info = ServerInfo {
-        pid: std::process::id(),
-        bind: addr.ip().to_string(),
-        port: addr.port(),
-        started_at: chrono::Utc::now(),
-    };
-    let info_path = args
-        .pid_file
-        .clone()
-        .unwrap_or_else(|| paths.data.join("caut-server.json"));
-    if let Some(parent) = info_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::storage::cache::write(&info_path, &info)?;
-    tracing::info!(path = %info_path.display(), "Server info written");
-    Ok(())
 }
 
 async fn handle_request<B: Send>(
@@ -559,34 +531,16 @@ async fn wait_for_shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn spawn_shutdown_handler(
-    pid_file: Option<std::path::PathBuf>,
-    paths: AppPaths,
-) -> tokio::sync::oneshot::Receiver<()> {
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        wait_for_shutdown().await;
-        let info_path = pid_file.unwrap_or_else(|| paths.data.join("caut-server.json"));
-        // An older instance must not remove a newer server's discovery file.
-        let owned = std::fs::read_to_string(&info_path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .and_then(|info| info.get("pid").and_then(serde_json::Value::as_u64))
-            == Some(u64::from(std::process::id()));
-        if owned {
-            let _ = std::fs::remove_file(&info_path);
-        }
-        let _ = shutdown_tx.send(());
-    });
-    shutdown_rx
-}
-
 async fn accept_loop(
     listener: TcpListener,
     state: Arc<RwLock<ServerState>>,
     started_at: std::time::Instant,
-    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+    registration: &Registration,
 ) {
+    let shutdown = wait_for_shutdown();
+    tokio::pin!(shutdown);
+    let stop_requested = registration.shutdown_requested();
+    tokio::pin!(stop_requested);
     loop {
         tokio::select! {
             result = listener.accept() => {
@@ -609,7 +563,8 @@ async fn accept_loop(
                     Err(error) => tracing::warn!(%error, "Accept error"),
                 }
             }
-            _ = &mut shutdown_rx => break,
+            () = &mut shutdown => break,
+            () = &mut stop_requested => break,
         }
     }
 }
@@ -639,7 +594,6 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
         .await
         .map_err(|error| CautError::Config(format!("Failed to bind to {addr}: {error}")))?;
     let addr = listener.local_addr()?;
-    write_server_info(args, &paths, addr)?;
 
     let watcher = match CredentialWatcher::new() {
         Ok(mut watcher) => {
@@ -666,6 +620,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
         ..Default::default()
     }));
     let started_at = std::time::Instant::now();
+    let registration = Registration::publish(args.pid_file.as_deref(), addr)?;
     eprintln!("caut server listening on http://{addr}");
     eprintln!("Endpoints: /usage /accounts /cost /session /health");
     let refresh_task = spawn_refresh_task(
@@ -674,8 +629,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
         usage_args,
         watcher,
     );
-    let shutdown_rx = spawn_shutdown_handler(args.pid_file.clone(), paths);
-    accept_loop(listener, state, started_at, shutdown_rx).await;
+    accept_loop(listener, state, started_at, &registration).await;
     refresh_task.abort();
     let _ = refresh_task.await;
     Ok(())
@@ -711,7 +665,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut args = ServeArgs::parse_from(["serve", "--port", "0"]);
         args.pid_file = Some(temp.path().join("server.json"));
-        write_server_info(&args, &AppPaths::new(), addr).unwrap();
+        let _registration = Registration::publish(args.pid_file.as_deref(), addr).unwrap();
         let info: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(args.pid_file.unwrap()).unwrap())
                 .unwrap();
