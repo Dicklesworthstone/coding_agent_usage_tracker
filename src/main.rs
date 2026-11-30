@@ -100,6 +100,8 @@ async fn run(cli: Cli) -> caut::Result<()> {
 
         Some(Commands::TokenAccounts(cmd)) => caut::cli::token_accounts::execute(cmd),
 
+        Some(Commands::Accounts(cmd)) => caut::cli::accounts::execute(&cmd, format, pretty),
+
         Some(Commands::Doctor(args)) => {
             caut::cli::doctor::execute(&args, format, pretty, no_color).await
         }
@@ -118,6 +120,7 @@ async fn run(cli: Cli) -> caut::Result<()> {
         }
 
         Some(Commands::Serve(args)) => caut::cli::serve::execute(&args).await,
+
         Some(Commands::Daemon(cmd)) => caut::cli::daemon::execute(&cmd, format, pretty).await,
 
         Some(Commands::Query(args)) => caut::cli::query::execute(&args, pretty).await,
@@ -147,6 +150,7 @@ COMMANDS:
     query           Query a running caut server (prints JSON to stdout)
     history         Manage usage history and retention
     token-accounts  Manage token accounts
+    accounts        Inspect observed accounts and saved quota history
     doctor          Diagnose caut setup and provider health
     prompt          Output usage for shell prompt integration
 

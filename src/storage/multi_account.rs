@@ -593,24 +593,46 @@ impl<'a> MultiAccountDb<'a> {
     /// Returns an error if the database UPDATE fails.
     pub fn reactivate_account(&self, id: &str) -> Result<()> {
         self.conn
-            .execute(
-                "UPDATE accounts SET is_active = 1, last_seen_at = ?1 WHERE id = ?2",
-                params![Utc::now().to_rfc3339(), id],
-            )
+            .execute("UPDATE accounts SET is_active = 1 WHERE id = ?1", [id])
             .map_err(|e| CautError::Other(anyhow::anyhow!("reactivate account: {e}")))?;
         Ok(())
     }
 
-    /// Update an account's label.
+    /// Set a persistent user label, or restore the latest observed label.
+    ///
+    /// User labels survive subsequent usage captures. Clearing the override
+    /// restores the provider's latest label. Neither operation changes the
+    /// last observation time or a provider's credentials.
     ///
     /// # Errors
     /// Returns an error if the database UPDATE fails.
     pub fn update_label(&self, id: &str, label: Option<&str>) -> Result<()> {
+        let sql = if label.is_some() {
+            r"UPDATE accounts SET
+                metadata = json_set(
+                    CASE WHEN json_valid(metadata) THEN
+                        CASE WHEN json_type(metadata) = 'object' THEN metadata ELSE '{}' END
+                    ELSE '{}' END,
+                    '$.observedLabel',
+                    CASE WHEN json_valid(metadata) THEN
+                        CASE WHEN json_extract(metadata, '$.labelOverride') = 1
+                            THEN json_extract(metadata, '$.observedLabel') ELSE label END
+                    ELSE label END,
+                    '$.labelOverride', json('true')),
+                label = ?2
+              WHERE id = ?1"
+        } else {
+            r"UPDATE accounts SET
+                label = CASE WHEN json_valid(metadata) THEN
+                    CASE WHEN json_extract(metadata, '$.labelOverride') = 1
+                        THEN json_extract(metadata, '$.observedLabel') ELSE label END
+                    ELSE label END,
+                metadata = CASE WHEN json_valid(metadata)
+                    THEN json_remove(metadata, '$.labelOverride', '$.observedLabel') ELSE metadata END
+              WHERE id = ?1 AND ?2 IS NULL"
+        };
         self.conn
-            .execute(
-                "UPDATE accounts SET label = ?1, last_seen_at = ?2 WHERE id = ?3",
-                params![label, Utc::now().to_rfc3339(), id],
-            )
+            .execute(sql, params![id, label])
             .map_err(|e| CautError::Other(anyhow::anyhow!("update label: {e}")))?;
         Ok(())
     }
@@ -632,7 +654,7 @@ impl<'a> MultiAccountDb<'a> {
     /// Upsert an account: creates if not exists, updates if exists.
     ///
     /// Uses (provider, email) as the unique key. On conflict, updates:
-    /// - label (if provided in the new account)
+    /// - label (if provided in the new account and not overridden by the user)
     /// - `credential_hash` (if provided)
     /// - `last_seen_at` (always updated)
     /// - `is_active` (set to true)
@@ -651,11 +673,25 @@ impl<'a> MultiAccountDb<'a> {
                     (id, provider, email, label, credential_hash, added_at, last_seen_at, is_active, metadata)
                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
                   ON CONFLICT(provider, email) DO UPDATE SET
-                    label = COALESCE(excluded.label, accounts.label),
+                    label = CASE WHEN json_valid(accounts.metadata) THEN
+                        CASE WHEN json_extract(accounts.metadata, '$.labelOverride') = 1
+                            THEN accounts.label ELSE COALESCE(excluded.label, accounts.label) END
+                        ELSE COALESCE(excluded.label, accounts.label) END,
                     credential_hash = COALESCE(excluded.credential_hash, accounts.credential_hash),
                     last_seen_at = excluded.last_seen_at,
                     is_active = 1,
-                    metadata = COALESCE(excluded.metadata, accounts.metadata)
+                    metadata = CASE WHEN json_valid(accounts.metadata) THEN
+                        CASE WHEN json_extract(accounts.metadata, '$.labelOverride') = 1 THEN
+                            json_set(
+                                CASE WHEN json_valid(excluded.metadata) THEN
+                                    CASE WHEN json_type(excluded.metadata) = 'object'
+                                        THEN excluded.metadata ELSE accounts.metadata END
+                                    ELSE accounts.metadata END,
+                                '$.labelOverride', json('true'),
+                                '$.observedLabel', COALESCE(excluded.label,
+                                    json_extract(accounts.metadata, '$.observedLabel')))
+                        ELSE COALESCE(excluded.metadata, accounts.metadata) END
+                        ELSE COALESCE(excluded.metadata, accounts.metadata) END
                   RETURNING id",
                 params![
                     account.id,
@@ -1259,7 +1295,7 @@ impl<'a> MultiAccountDb<'a> {
                     account_email, account_org, fetch_duration_ms, created_at
                 FROM usage_snapshots
                 WHERE account_id = ?1
-                ORDER BY fetched_at DESC
+                ORDER BY fetched_at DESC, id DESC
                 LIMIT ?2",
             )
             .map_err(|e| CautError::Other(anyhow::anyhow!("prepare account snapshots: {e}")))?;
@@ -1621,6 +1657,91 @@ mod tests {
         db.update_label(&account.id, None).expect("clear label");
         let fetched = db.get_account(&account.id).expect("get after clear");
         assert_eq!(fetched.unwrap().label, None);
+    }
+
+    #[test]
+    fn user_label_override_preserves_metadata_and_observation_time() {
+        let conn = open_test_db();
+        let db = MultiAccountDb::new(&conn);
+        let mut initial = Account::new("claude", "person@example.com").with_label("observed");
+        initial.last_seen_at = Some(Utc::now() - Duration::hours(1));
+        initial.metadata = Some(r#"{"organization":"old"}"#.into());
+        db.insert_account(&initial).unwrap();
+        db.update_label(&initial.id, Some("Personal label"))
+            .unwrap();
+        db.update_label(&initial.id, Some("Second label")).unwrap();
+        let labeled = db.get_account(&initial.id).unwrap().unwrap();
+        assert_eq!(labeled.last_seen_at, initial.last_seen_at);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(labeled.metadata.as_deref().unwrap())
+                .unwrap()["observedLabel"],
+            "observed"
+        );
+
+        let mut observed =
+            Account::new("claude", "person@example.com").with_label("new provider label");
+        observed.metadata = Some(r#"{"organization":"new","tier":"pro"}"#.into());
+        db.upsert_account(&observed).unwrap();
+        let updated = db.get_account(&initial.id).unwrap().unwrap();
+        assert_eq!(updated.label.as_deref(), Some("Second label"));
+        let metadata: serde_json::Value =
+            serde_json::from_str(updated.metadata.as_deref().unwrap()).unwrap();
+        assert_eq!(metadata["organization"], "new");
+        assert_eq!(metadata["tier"], "pro");
+        assert_eq!(metadata["observedLabel"], "new provider label");
+        assert_eq!(metadata["labelOverride"], true);
+        db.update_label(&initial.id, None).unwrap();
+        let cleared = db.get_account(&initial.id).unwrap().unwrap();
+        assert_eq!(cleared.label.as_deref(), Some("new provider label"));
+        let metadata: serde_json::Value =
+            serde_json::from_str(cleared.metadata.as_deref().unwrap()).unwrap();
+        assert!(metadata.get("labelOverride").is_none());
+        assert_eq!(metadata["tier"], "pro");
+        db.update_label(&initial.id, None).unwrap();
+        assert_eq!(
+            db.get_account(&initial.id)
+                .unwrap()
+                .unwrap()
+                .label
+                .as_deref(),
+            Some("new provider label")
+        );
+    }
+
+    #[test]
+    fn user_labels_tolerate_legacy_nonobject_metadata() {
+        let conn = open_test_db();
+        let db = MultiAccountDb::new(&conn);
+        for (index, metadata) in [None, Some("not-json"), Some("[]"), Some("null")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut account =
+                Account::new("claude", &format!("account-{index}")).with_label("original");
+            account.metadata = metadata.map(str::to_string);
+            db.insert_account(&account).unwrap();
+            db.update_label(&account.id, Some("Chosen label")).unwrap();
+            let mut update = account.clone();
+            update.label = Some("latest".into());
+            db.upsert_account(&update).unwrap();
+            assert_eq!(
+                db.get_account(&account.id)
+                    .unwrap()
+                    .unwrap()
+                    .label
+                    .as_deref(),
+                Some("Chosen label")
+            );
+            db.update_label(&account.id, None).unwrap();
+            assert_eq!(
+                db.get_account(&account.id)
+                    .unwrap()
+                    .unwrap()
+                    .label
+                    .as_deref(),
+                Some("latest")
+            );
+        }
     }
 
     #[test]

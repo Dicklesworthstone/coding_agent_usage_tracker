@@ -402,6 +402,29 @@ region, set `KIMI_CODE_BASE_URL=https://api.kimi.ai/coding/v1` or configure
 `providers.kimi.api_base` with that base URL. The config setting takes precedence.
 Offline observations are scoped to the exact credential and effective endpoint.
 
+### `caut accounts`
+
+Inspect and manage accounts recorded by successful usage fetches and the monitor:
+
+```bash
+caut accounts list --provider claude
+caut accounts list --all --json
+caut accounts show ACCOUNT_ID --limit 20 --format md
+caut accounts label ACCOUNT_ID work
+caut accounts label ACCOUNT_ID --clear
+caut accounts deactivate ACCOUNT_ID
+caut accounts reactivate ACCOUNT_ID
+```
+
+Listings include the latest saved quotas, credits, spending, source and freshness;
+`show` also includes bounded observation history. Select an account by registry
+ID, exact email or exact label. Ambiguous names require an ID or provider filter.
+Custom labels survive later observations, and clearing a label restores the most
+recent provider label. Deactivation hides an account from the default listing
+while retaining its history; a new successful observation makes it active again.
+Viewing, labeling and reactivating accounts never make old usage appear freshly
+observed. Use `token-accounts` to configure authentication credentials.
+
 ### `caut history export`
 
 Export recorded observations for analysis or backups:

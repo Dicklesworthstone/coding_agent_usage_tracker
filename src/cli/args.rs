@@ -81,6 +81,10 @@ pub enum Commands {
     #[command(subcommand)]
     TokenAccounts(TokenAccountsCommand),
 
+    /// Inspect and manage accounts discovered in saved usage history
+    #[command(subcommand)]
+    Accounts(AccountsCommand),
+
     /// Diagnose caut setup and provider health
     Doctor(DoctorArgs),
 
@@ -107,6 +111,70 @@ pub enum Commands {
     /// Run a Model Context Protocol server on stdio for AI agents
     /// (e.g. `claude mcp add caut -- caut mcp`)
     Mcp,
+}
+
+/// Manage the historical account registry, independently of provider logins.
+#[derive(Subcommand, Debug)]
+pub enum AccountsCommand {
+    /// List observed accounts and their latest saved usage
+    List {
+        /// Filter by provider
+        #[arg(short, long, value_name = "PROVIDER")]
+        provider: Option<String>,
+
+        /// Include deactivated accounts
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show an account's complete latest observation and recent history
+    Show {
+        /// Exact account ID, email, or label (ambiguous names are rejected)
+        account: String,
+
+        /// Restrict account selection to a provider
+        #[arg(short, long, value_name = "PROVIDER")]
+        provider: Option<String>,
+
+        /// Number of recent observations to include (1-1000)
+        #[arg(short, long, default_value = "10", value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
+    },
+    /// Set a persistent display label; --clear restores the observed label
+    Label {
+        /// Exact account ID, email, or current label
+        account: String,
+
+        /// New display label
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        label: Option<String>,
+
+        /// Remove the user label and restore the latest observed label
+        #[arg(long)]
+        clear: bool,
+
+        /// Restrict account selection to a provider
+        #[arg(short, long, value_name = "PROVIDER")]
+        provider: Option<String>,
+    },
+    /// Hide an account from the default list without removing history
+    /// (the next successful observation reactivates it)
+    Deactivate {
+        /// Exact account ID, email, or label
+        account: String,
+
+        /// Restrict account selection to a provider
+        #[arg(short, long, value_name = "PROVIDER")]
+        provider: Option<String>,
+    },
+    /// Show a deactivated account in the default list again
+    Reactivate {
+        /// Exact account ID, email, or label
+        account: String,
+
+        /// Restrict account selection to a provider
+        #[arg(short, long, value_name = "PROVIDER")]
+        provider: Option<String>,
+    },
 }
 
 /// Config subcommands.
