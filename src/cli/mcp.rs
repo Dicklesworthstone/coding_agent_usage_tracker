@@ -497,11 +497,14 @@ impl McpServer {
         let label = str_arg(args, "account")?.ok_or_else(|| {
             CautError::Config("`account` (a token account label) is required".into())
         })?;
-        let mut store = TokenAccountStore::load(&self.token_accounts_path)?;
-        let previous = store.get_active(provider).map(|a| a.label.clone());
-        store.set_active(provider, &label)?;
-        let active = store.get_active(provider).map(|a| a.label.clone());
-        store.save()?;
+        let (previous, active) = TokenAccountStore::update(&self.token_accounts_path, |store| {
+            let previous = store.get_active(provider).map(|a| a.label.clone());
+            store.set_active(provider, &label)?;
+            Ok((
+                previous,
+                store.get_active(provider).map(|a| a.label.clone()),
+            ))
+        })?;
         Ok(json!({
             "provider": provider.cli_name(),
             "previousAccount": previous,

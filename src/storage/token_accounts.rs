@@ -150,15 +150,16 @@ impl TokenAccountStore {
     /// # Errors
     /// Returns an error if the file exists but cannot be read or contains invalid JSON.
     pub fn load(path: &Path) -> Result<Self> {
-        let data = if path.exists() {
-            let content = std::fs::read_to_string(path)?;
-            serde_json::from_str(&content).map_err(|e| CautError::ConfigParse {
+        let data = match std::fs::read_to_string(path) {
+            Ok(content) => serde_json::from_str(&content).map_err(|e| CautError::ConfigParse {
                 path: path.display().to_string(),
                 line: Some(e.line()),
                 message: e.to_string(),
-            })?
-        } else {
-            TokenAccountsFile::default()
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                TokenAccountsFile::default()
+            }
+            Err(error) => return Err(error.into()),
         };
         Ok(Self {
             data,
@@ -349,16 +350,29 @@ impl TokenAccountStore {
         Ok(())
     }
 
-    /// Save to file, readable only by the owner on Unix (it holds secrets).
+    /// Update the latest account file while holding its cross-process writer lock.
+    /// A failed edit leaves all credentials and selections intact.
+    ///
+    /// # Errors
+    /// Returns storage errors or the error from the requested edit.
+    pub fn update<T>(path: &Path, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        with_writer_lock(path, |target| {
+            let mut store = Self::load(target)?;
+            let result = edit(&mut store)?;
+            let content = serde_json::to_vec_pretty(&store.data)?;
+            super::cache::write_atomic(target, &content)?;
+            Ok(result)
+        })
+    }
+
+    /// Save the entire in-memory file, readable only by the owner on Unix.
+    /// Use `update` for edits to an existing store shared with other processes.
     ///
     /// # Errors
     /// Returns an error if the parent directory cannot be created, serialization fails,
     /// or the file cannot be written.
     pub fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             let content = serde_json::to_string_pretty(&self.data)?;
             write_private(path, &content)?;
         }
@@ -374,26 +388,37 @@ fn missing_label(provider: Provider, label: &str) -> CautError {
     ))
 }
 
-/// Write a file with owner-only permissions on Unix.
-fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        // `mode` only applies on creation; tighten an existing file too.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        file.write_all(content.as_bytes())
+/// Replace a complete native or converted token store.
+pub(crate) fn write_private(path: &Path, content: &str) -> Result<()> {
+    with_writer_lock(path, |target| {
+        super::cache::write_atomic(target, content.as_bytes())?;
+        Ok(())
+    })
+}
+
+fn with_writer_lock<T>(path: &Path, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    // Keep an existing symlink pointing at its target across atomic replacements.
+    let resolved;
+    let target = if path.is_symlink() {
+        resolved = path.canonicalize()?;
+        &resolved
+    } else {
+        path
+    };
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, content)
-    }
+    // The data inode changes on rename. Lock a stable sibling across the
+    // complete read/edit/replace cycle and leave it in place for waiters.
+    let mut lock_path = target.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    write(target)
 }
 
 /// A UUID-formatted id derived from the account contents and the clock.
@@ -552,6 +577,52 @@ mod tests {
             data: serde_json::from_str(content).unwrap(),
             path: None,
         }
+    }
+
+    #[test]
+    fn simultaneous_edits_preserve_all_accounts_and_failed_edits_roll_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token-accounts.json");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let (path, barrier) = (&path, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    TokenAccountStore::update(path, |store| {
+                        store.add(Provider::Zai, TokenAccount::new(index.to_string(), "test"))
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let before = std::fs::read(&path).unwrap();
+        let store = TokenAccountStore::load(&path).unwrap();
+        assert_eq!(store.get_all(Provider::Zai).len(), 8);
+        let error = TokenAccountStore::update(&path, |store| {
+            store.remove(Provider::Zai, "0")?;
+            store.set_active(Provider::Zai, "missing")
+        });
+        assert!(error.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_linked_store_keeps_link_and_protects_converted_credentials() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        let link = dir.path().join("token-accounts.json");
+        std::fs::write(&target, "{}").unwrap();
+        symlink(&target, &link).unwrap();
+        write_private(&link, CODEXBAR_FILE).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), CODEXBAR_FILE);
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

@@ -253,7 +253,7 @@ pub fn write<T: Serialize>(path: &Path, data: &T) -> Result<()> {
 
 /// Write bytes atomically using temp file + rename.
 /// This prevents corruption if the process is interrupted during write.
-fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     // Create temp file in same directory (required for atomic rename)
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let (temp_path, mut file) = loop {
@@ -263,28 +263,27 @@ fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
             path.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
             std::process::id()
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     };
 
-    // Write to temp file
-    {
-        file.write_all(content)?;
-        file.sync_all()?; // Ensure data is flushed to disk
-    }
+    let written = file.write_all(content).and_then(|()| file.sync_all());
     drop(file);
-
-    // Atomic rename to final path
-    std::fs::rename(&temp_path, path)?;
-
-    Ok(())
+    let published = written.and_then(|()| std::fs::rename(&temp_path, path));
+    if published.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    published
 }
 
 /// Write data to cache asynchronously (non-blocking).

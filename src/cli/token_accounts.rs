@@ -37,12 +37,13 @@ pub fn execute(cmd: TokenAccountsCommand) -> Result<()> {
                 Some(token) => token,
                 None => read_token_from_stdin()?,
             };
-            let mut store = TokenAccountStore::load(&path)?;
-            store.add(provider, TokenAccount::new(label.trim(), token.trim()))?;
-            if activate {
-                store.set_active(provider, &label)?;
-            }
-            store.save()?;
+            TokenAccountStore::update(&path, |store| {
+                store.add(provider, TokenAccount::new(label.trim(), token.trim()))?;
+                if activate {
+                    store.set_active(provider, &label)?;
+                }
+                Ok(())
+            })?;
             println!(
                 "Added {} token account '{}'{}",
                 provider.display_name(),
@@ -53,9 +54,7 @@ pub fn execute(cmd: TokenAccountsCommand) -> Result<()> {
         }
         TokenAccountsCommand::Remove { provider, label } => {
             let provider = Provider::from_cli_name(&provider)?;
-            let mut store = TokenAccountStore::load(&path)?;
-            let removed = store.remove(provider, &label)?;
-            store.save()?;
+            let removed = TokenAccountStore::update(&path, |store| store.remove(provider, &label))?;
             println!(
                 "Removed {} token account '{}'",
                 provider.display_name(),
@@ -65,9 +64,7 @@ pub fn execute(cmd: TokenAccountsCommand) -> Result<()> {
         }
         TokenAccountsCommand::Use { provider, label } => {
             let provider = Provider::from_cli_name(&provider)?;
-            let mut store = TokenAccountStore::load(&path)?;
-            store.set_active(provider, &label)?;
-            store.save()?;
+            TokenAccountStore::update(&path, |store| store.set_active(provider, &label))?;
             println!(
                 "Active {} token account is now '{}'",
                 provider.display_name(),
@@ -184,10 +181,7 @@ fn convert_accounts(from: &str, to: &str, caut_path: &Path) -> Result<()> {
     } else {
         convert::to_caut(&data)?
     };
-    if let Some(parent) = dst_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&dst_path, &output)?;
+    crate::storage::token_accounts::write_private(&dst_path, &output)?;
     println!("Converted {} -> {}", src_path.display(), dst_path.display());
     println!("Providers converted: {}", data.providers.len());
     Ok(())
