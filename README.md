@@ -680,8 +680,8 @@ Budget scans run independently of provider refreshes, with at least one minute
 between completed scans and the next scan. Threshold crossings, incomplete
 coverage and configuration failures produce transition alerts on **stderr**;
 repeated unchanged states stay quiet and provider frames retain their stdout
-format. Budgets cover each provider's discovered local responses independently
-of the token account selected for usage monitoring.
+format. Dollar budgets cover each provider's discovered local responses. Quota
+warnings identify the tracked account and meter whose budget changed.
 
 ### `caut session`
 

@@ -114,10 +114,22 @@ impl BudgetSignal {
     }
 }
 
-/// Only transitions matter: changing dollar totals within a band must not spam.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct QuotaBudgetKey {
+    provider: String,
+    account: Option<String>,
+    period: &'static str,
+    window: Option<&'static str>,
+    scope: Option<String>,
+    kind: Option<String>,
+    reset: Option<DateTime<Utc>>,
+}
+
+/// Only transitions matter: changes within a budget band must not spam.
 #[derive(Default)]
 struct BudgetAlerts {
     windows: BTreeMap<BudgetWindowKey, BudgetSignal>,
+    quotas: BTreeMap<QuotaBudgetKey, (BudgetHealth, crate::core::budget_status::QuotaEvidence, Option<u8>)>,
     unsupported: BTreeMap<String, Vec<String>>,
     failure: Option<String>,
 }
@@ -130,6 +142,7 @@ impl BudgetAlerts {
         self.failure = Some(message.to_string());
         // Once observation has failed, fresh warnings after recovery are useful.
         self.windows.clear();
+        self.quotas.clear();
         self.unsupported.clear();
         vec![format!(
             "[budget] monitoring unavailable: {}; spending is unknown",
@@ -148,6 +161,7 @@ impl BudgetAlerts {
         let mut messages = Vec::new();
         let mut windows = BTreeMap::new();
         let mut unsupported = BTreeMap::new();
+        let mut quotas = BTreeMap::new();
         for provider in &report.providers {
             for budget in &provider.budgets {
                 let key = (
@@ -160,6 +174,28 @@ impl BudgetAlerts {
                     messages.push(budget_message(&provider.provider, budget, signal));
                 }
                 windows.insert(key, signal);
+            }
+            for status in &provider.quota_budgets {
+                let key = QuotaBudgetKey {
+                    provider: provider.provider.clone(),
+                    account: status.account_id.clone(),
+                    period: status.period.name(),
+                    window: status.window,
+                    scope: status.scope.clone(),
+                    kind: status.kind.clone(),
+                    reset: status.resets_at,
+                };
+                let signal = (status.health, status.evidence, status.reached_threshold_percent);
+                if status.health != BudgetHealth::Ok && self.quotas.get(&key) != Some(&signal) {
+                    let threshold = status.reached_threshold_percent
+                        .map_or_else(String::new, |value| format!("; {value}% budget alert reached"));
+                    messages.push(format!(
+                        "[budget] {} {}{threshold}",
+                        safe_line(&provider.provider),
+                        crate::cli::budget::quota_summary(status, false),
+                    ));
+                }
+                quotas.insert(key, signal);
             }
             if !provider.unsupported_limits.is_empty() {
                 if self.unsupported.get(&provider.provider) != Some(&provider.unsupported_limits) {
@@ -178,6 +214,7 @@ impl BudgetAlerts {
         // Prune old periods and removed budgets. Recovery below a threshold
         // records the healthy state so another crossing can alert again.
         self.windows = windows;
+        self.quotas = quotas;
         self.unsupported = unsupported;
         messages
     }
@@ -606,6 +643,47 @@ mod tests {
         assert_eq!(alerts.record_report(&current).len(), 4);
         assert_eq!(alerts.windows.len(), 4);
         assert_eq!(alerts.record_report(&current), Vec::<String>::new());
+    }
+
+    #[test]
+    fn quota_budget_alerts_keep_accounts_and_thresholds_separate() {
+        use crate::core::budget_status::{QuotaBudgetStatus, QuotaEvidence};
+        use crate::core::budgets::BudgetPriority;
+
+        let quota = QuotaBudgetStatus {
+            period: CostPeriod::Weekly,
+            limit_percent: 80.0,
+            limit_source: BudgetPriority::Global,
+            account_id: Some("account-a".into()),
+            account_label: Some("work".into()),
+            source: Some("oauth".into()),
+            observed_at: Some(Utc::now()),
+            window_minutes: 10_080,
+            window: Some("secondary"),
+            scope: None,
+            kind: None,
+            resets_at: None,
+            observed_used_percent: Some(60.0),
+            reached_threshold_percent: Some(75),
+            evidence: QuotaEvidence::Current,
+            health: BudgetHealth::Warning,
+        };
+        let mut second = quota.clone();
+        second.account_id = Some("account-b".into());
+        let mut current = report(Vec::new());
+        current.providers[0].quota_budgets = vec![quota, second];
+        let mut alerts = BudgetAlerts::default();
+        let warnings = alerts.record_report(&current);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("account-a"));
+        assert!(warnings[1].contains("account-b"));
+        assert!(alerts.record_report(&current).is_empty());
+        let first = &mut current.providers[0].quota_budgets[0];
+        first.evidence = QuotaEvidence::Stale;
+        first.health = BudgetHealth::Unknown;
+        let warnings = alerts.record_report(&current);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("observation is stale"));
     }
 
     #[test]
