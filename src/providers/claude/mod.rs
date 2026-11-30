@@ -913,10 +913,9 @@ fn parse_oauth_usage_response(response: &ClaudeOauthUsageResponse) -> UsageSnaps
 
     let mut primary = parse_usage_window(response.five_hour.as_ref(), FIVE_HOUR_WINDOW_MINUTES);
     let mut secondary = parse_usage_window(response.seven_day.as_ref(), SEVEN_DAY_WINDOW_MINUTES);
-    let tertiary = parse_usage_window(response.seven_day_opus.as_ref(), SEVEN_DAY_WINDOW_MINUTES)
-        .or_else(|| {
-            parse_usage_window(response.seven_day_sonnet.as_ref(), SEVEN_DAY_WINDOW_MINUTES)
-        });
+    let opus = parse_usage_window(response.seven_day_opus.as_ref(), SEVEN_DAY_WINDOW_MINUTES);
+    let sonnet = parse_usage_window(response.seven_day_sonnet.as_ref(), SEVEN_DAY_WINDOW_MINUTES);
+    let tertiary = opus.clone().or_else(|| sonnet.clone());
 
     // `limits[]` is the current shape. Every entry is read, not only the ones
     // flagged `is_active`: that flag marks the window binding the account right
@@ -943,6 +942,35 @@ fn parse_oauth_usage_response(response: &ClaudeOauthUsageResponse) -> UsageSnaps
             Some("session") if primary.is_none() => primary = Some(window),
             Some("weekly_all") if secondary.is_none() => secondary = Some(window),
             _ => {}
+        }
+    }
+
+    // Legacy model fields still identify independent allowances. Preserve both,
+    // including when limits[] reports only one of them. Equal utilization and
+    // reset times cannot establish that Opus and Sonnet are the same quota.
+    for (label, window) in [("Opus", opus), ("Sonnet", sonnet)] {
+        let Some(window) = window else {
+            continue;
+        };
+        let already_present = scoped.iter().any(|scope| {
+            scope.kind.as_deref() == Some("weekly_scoped")
+                && scope.label.eq_ignore_ascii_case(label)
+                && scope
+                    .window
+                    .used_percent
+                    .total_cmp(&window.used_percent)
+                    .is_eq()
+                && scope.window.window_minutes == window.window_minutes
+                && scope.window.resets_at == window.resets_at
+        });
+        if !already_present {
+            scoped.push(ScopedWindow {
+                label: label.to_string(),
+                kind: Some("weekly_scoped".to_string()),
+                severity: None,
+                is_active: false,
+                window,
+            });
         }
     }
 
@@ -1385,17 +1413,97 @@ mod tests {
         assert_eq!(snapshot.scoped.as_slice(), [] as [ScopedWindow; 0]);
     }
 
-    /// A response with no `limits[]` at all still parses, and older payloads
-    /// keep the behavior they had.
+    /// Legacy model fields retain their identity even without `limits[]`.
     #[test]
-    fn parse_usage_response_without_limits_is_unchanged() {
+    fn parse_usage_response_preserves_legacy_model_quota_identities() {
         let response: ClaudeOauthUsageResponse =
             serde_json::from_str(sample_usage_json()).expect("deserialize");
         let snapshot = parse_oauth_usage_response(&response);
 
-        assert_eq!(snapshot.scoped.as_slice(), [] as [ScopedWindow; 0]);
-        assert!(snapshot.worst_scoped().is_none());
+        assert_eq!(snapshot.scoped.len(), 2);
+        assert_eq!(snapshot.scoped[0].label, "Sonnet");
+        assert_eq!(snapshot.scoped[1].label, "Opus");
+        assert_eq!(snapshot.worst_scoped().unwrap().label, "Sonnet");
         assert!(snapshot.tertiary.is_some());
+    }
+
+    #[test]
+    fn equal_legacy_opus_and_scoped_sonnet_remain_independent_alerts() {
+        use crate::core::quota_alerts::{QuotaAlertConfig, QuotaAlerts};
+        use crate::test_utils::make_test_provider_payload_minimal;
+
+        let response: ClaudeOauthUsageResponse = serde_json::from_value(serde_json::json!({
+            "seven_day_opus": {
+                "utilization": 90,
+                "resets_at": "2030-01-04T00:00:00Z"
+            },
+            "limits": [{
+                "kind": "weekly_scoped",
+                "group": "weekly",
+                "percent": 90,
+                "resets_at": "2030-01-04T00:00:00Z",
+                "scope": {"model": {"display_name": "Sonnet"}}
+            }]
+        }))
+        .unwrap();
+        let mut payload = make_test_provider_payload_minimal("claude", "oauth");
+        payload.usage = parse_oauth_usage_response(&response);
+        assert_eq!(payload.usage.scoped.len(), 2);
+        let mut monitor = QuotaAlerts::new(QuotaAlertConfig {
+            enabled: true,
+            ..QuotaAlertConfig::default()
+        });
+        let alerts = monitor.observe(&[payload], Utc::now());
+        assert_eq!(alerts.len(), 2);
+        assert!(
+            alerts
+                .iter()
+                .any(|alert| alert.quota == "Opus (weekly_scoped)")
+        );
+        assert!(
+            alerts
+                .iter()
+                .any(|alert| alert.quota == "Sonnet (weekly_scoped)")
+        );
+    }
+
+    #[test]
+    fn legacy_model_deduplication_requires_matching_model_kind_and_window() {
+        let matching = serde_json::json!({
+            "seven_day_opus": {
+                "utilization": 90,
+                "resets_at": "2030-01-04T00:00:00Z"
+            },
+            "limits": [{
+                "kind": "weekly_scoped",
+                "group": "weekly",
+                "percent": 90,
+                "resets_at": "2030-01-04T00:00:00Z",
+                "scope": {"model": {"display_name": "Opus"}},
+                "severity": "critical",
+                "is_active": true
+            }]
+        });
+        let response = serde_json::from_value(matching.clone()).unwrap();
+        let snapshot = parse_oauth_usage_response(&response);
+        assert_eq!(snapshot.scoped.len(), 1);
+        assert_eq!(snapshot.scoped[0].severity.as_deref(), Some("critical"));
+        assert!(snapshot.scoped[0].is_active);
+        for change in ["model", "kind", "usage", "reset"] {
+            let mut changed = matching.clone();
+            match change {
+                "model" => {
+                    changed["limits"][0]["scope"]["model"]["display_name"] =
+                        serde_json::json!("Sonnet");
+                }
+                "kind" => changed["limits"][0]["kind"] = serde_json::json!("other"),
+                "usage" => changed["limits"][0]["percent"] = serde_json::json!(95),
+                _ => changed["limits"][0]["resets_at"] = serde_json::json!("2030-01-05T00:00:00Z"),
+            }
+            let response = serde_json::from_value(changed).unwrap();
+            let snapshot = parse_oauth_usage_response(&response);
+            assert_eq!(snapshot.scoped.len(), 2, "{change}");
+        }
     }
 
     /// A limit with no `percent` says nothing about remaining capacity, and

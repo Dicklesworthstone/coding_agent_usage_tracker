@@ -345,6 +345,128 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn factory_usage_preserves_standard_core_balance_and_scoped_offline_cache() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let server = MockServer::start().await;
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[providers.factory]\napi_base = '{}/regional'\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    let reset = (chrono::Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    Mock::given(method("GET"))
+        .and(path("/regional/api/billing/limits"))
+        .and(header("Authorization", "Bearer fk-account-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(factory_billing_fixture(&reset)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let command = |key: &str| {
+        let mut cmd = caut_cmd();
+        cmd.args([
+            "usage",
+            "--provider",
+            "factory",
+            "--source",
+            "api",
+            "--json",
+        ])
+        .env("CAUT_CONFIG", &config)
+        .env("CAUT_CONFIG_DIR", temp.path().join("config"))
+        .env("CAUT_CACHE_DIR", temp.path().join("cache"))
+        .env("CAUT_DATA_DIR", temp.path().join("data"))
+        .env("FACTORY_API_KEY", key)
+        .env_remove("FACTORY_BEARER_TOKEN");
+        cmd
+    };
+    let live = assert_successful_json(&command("fk-account-a").output().unwrap());
+    let payload = &live["data"][0];
+    let usage = &payload["usage"];
+    assert_eq!(payload["provider"], "factory");
+    assert_eq!(payload["source"], "api");
+    assert!(payload.get("cache").is_none());
+    for (slot, used, minutes) in [
+        ("primary", 25.0, 300),
+        ("secondary", 50.0, 10_080),
+        ("tertiary", 75.0, 43_200),
+    ] {
+        assert_eq!(usage[slot]["usedPercent"], used);
+        assert_eq!(usage[slot]["windowMinutes"], minutes);
+        assert_eq!(usage[slot]["resetsAt"], reset);
+    }
+    let core = usage["scoped"].as_array().unwrap();
+    assert_eq!(core.len(), 3);
+    for (window, (label, kind, used, minutes)) in core.iter().zip([
+        ("Droid Core (5-hour)", "factory_core_5h", 10.0, 300),
+        ("Droid Core (7-day)", "factory_core_7d", 20.0, 10_080),
+        ("Droid Core (30-day)", "factory_core_30d", 30.0, 43_200),
+    ]) {
+        assert_eq!(window["label"], label);
+        assert_eq!(window["kind"], kind);
+        assert_eq!(window["window"]["usedPercent"], used);
+        assert_eq!(window["window"]["windowMinutes"], minutes);
+        assert_eq!(window["window"]["resetsAt"], reset);
+    }
+    assert_eq!(payload["credits"]["remaining"], 12.34);
+    assert!(usage.get("providerCost").is_none());
+    let observed_at = usage["updatedAt"].clone();
+    let cached =
+        assert_successful_json(&command("fk-account-a").arg("--offline").output().unwrap());
+    assert_eq!(&cached["data"][0]["usage"], usage);
+    assert_eq!(cached["data"][0]["usage"]["updatedAt"], observed_at);
+    assert_eq!(cached["data"][0]["credits"], payload["credits"]);
+    assert_eq!(cached["data"][0]["cache"]["reason"], "offline");
+    assert!(cached["data"][0].get("forecasts").is_none());
+    let miss = command("fk-account-b").arg("--offline").output().unwrap();
+    assert!(!miss.status.success());
+    let miss: serde_json::Value = serde_json::from_slice(&miss.stdout).unwrap();
+    assert_eq!(miss["data"], serde_json::json!([]));
+    assert_ne!(
+        miss["errors"].as_array().unwrap().as_slice(),
+        &[] as &[serde_json::Value]
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+fn factory_billing_fixture(reset: &str) -> serde_json::Value {
+    let window = |used: u8| {
+        serde_json::json!({
+            "usedPercent": used,
+            "windowEnd": reset,
+            "secondsRemaining": 3600,
+        })
+    };
+    serde_json::json!({
+        "usesTokenRateLimitsBilling": true,
+        "hasActiveSubscription": true,
+        "limits": {
+            "standard": {
+                "fiveHour": window(25), "weekly": window(50), "monthly": window(75)
+            },
+            "core": {
+                "fiveHour": window(10), "weekly": window(20), "monthly": window(30)
+            },
+        },
+        "canManageOverage": true,
+        "extraUsageBalanceCents": 1234,
+        "overagePreference": "droidCore",
+        "extraUsageAllowed": true,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opencode_go_usage_reports_all_meters_and_isolates_offline_credentials() {
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -559,13 +681,13 @@ fn seed_codex_forecast_accounts(temp: &TempDir) -> chrono::DateTime<chrono::Utc>
             resets_at: Some(reset),
             reset_description: None,
         }),
-        updated_at: now - Duration::hours(1),
         secondary: Some(RateWindow {
-            used_percent: 10.0,
+            used_percent: 40.0,
             window_minutes: Some(10_080),
-            resets_at: Some(reset + Duration::days(3)),
+            resets_at: Some(reset + Duration::days(1)),
             reset_description: None,
         }),
+        updated_at: now - Duration::hours(1),
         ..UsageSnapshot::empty()
     };
     store
@@ -574,6 +696,7 @@ fn seed_codex_forecast_accounts(temp: &TempDir) -> chrono::DateTime<chrono::Utc>
     // Historical accounts can share display labels. Selecting this token must
     // not borrow a different account's substantially different consumption.
     previous.usage.primary.as_mut().unwrap().used_percent = 99.0;
+    previous.usage.secondary.as_mut().unwrap().used_percent = 99.0;
     store
         .record_fetch(
             &previous,
@@ -585,11 +708,35 @@ fn seed_codex_forecast_accounts(temp: &TempDir) -> chrono::DateTime<chrono::Utc>
     reset
 }
 
+#[cfg(target_os = "linux")]
+fn codex_forecast_fixture(reset: chrono::DateTime<chrono::Utc>) -> serde_json::Value {
+    serde_json::json!({
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 80, "limit_window_seconds": 18000,
+                    "reset_at": reset.timestamp()
+                },
+                "secondary_window": {
+                    "used_percent": 90, "limit_window_seconds": 604_800,
+                    "reset_at": (reset + chrono::Duration::days(1)).timestamp()
+                }
+            },
+            "additional_rate_limits": [{
+                "limit_name": "Codex Spark",
+                "metered_feature": "codex-spark",
+                "rate_limit": {"primary_window": {
+                    "used_percent": 100, "limit_window_seconds": 18000,
+                    "reset_at": reset.timestamp()
+                }}
+            }],
+            "individual_limit": {"used": 100, "limit": 100, "reset_at": reset.timestamp()}
+    })
+}
+
 /// Real CLI forecasts use the selected token's history in every output format.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_history() {
-    use serde_json::json;
     use wiremock::{
         Mock, ResponseTemplate,
         matchers::{header, method, path},
@@ -601,24 +748,7 @@ async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_histor
     Mock::given(method("GET"))
         .and(path("/api/codex/usage"))
         .and(header("authorization", "Bearer selected-bearer-token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "rate_limit": {"primary_window": {
-                "used_percent": 80, "limit_window_seconds": 18000,
-                "reset_at": reset.timestamp()
-            }, "secondary_window": {
-                "used_percent": 20, "limit_window_seconds": 604800,
-                "reset_at": (reset + chrono::Duration::days(3)).timestamp()
-            }},
-            "additional_rate_limits": [{
-                "limit_name": "Codex Spark",
-                "metered_feature": "codex-spark",
-                "rate_limit": {"primary_window": {
-                    "used_percent": 100, "limit_window_seconds": 18000,
-                    "reset_at": reset.timestamp()
-                }}
-            }],
-            "individual_limit": {"used": 100, "limit": 100, "reset_at": reset.timestamp()}
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(codex_forecast_fixture(reset)))
         .mount(&server)
         .await;
 
@@ -648,10 +778,6 @@ async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_histor
     let document = assert_successful_json(&output);
     let forecasts = &document["data"][0]["forecasts"];
     assert!(forecasts.get("historyError").is_none());
-    let weekly = &forecasts["secondaryForecast"];
-    assert_eq!(weekly["method"], "recentHistory");
-    assert_eq!(weekly["status"], "exhausting");
-    assert!((9.9..=10.1).contains(&weekly["velocityPercentPerHour"].as_f64().unwrap()));
     assert_eq!(forecasts["primaryForecast"]["method"], "recentHistory");
     assert_eq!(forecasts["primaryForecast"]["status"], "exhausting");
     assert_eq!(forecasts["primaryForecast"]["willLastToReset"], false);
@@ -663,6 +789,13 @@ async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_histor
         .as_f64()
         .unwrap();
     assert!((1700.0..=1900.0).contains(&eta));
+    let weekly = &forecasts["secondaryForecast"];
+    assert_eq!(weekly["method"], "recentHistory");
+    assert_eq!(weekly["status"], "exhausting");
+    assert_eq!(weekly["willLastToReset"], false);
+    assert!((49.0..=51.0).contains(&weekly["velocityPercentPerHour"].as_f64().unwrap()));
+    assert!((700.0..=740.0).contains(&weekly["timeToLimitSeconds"].as_f64().unwrap()));
+    assert!(forecasts["tertiaryForecast"].is_null());
     assert_eq!(
         forecasts["scopedForecasts"][0]["forecast"]["status"],
         "limitReached"
@@ -688,6 +821,12 @@ async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_histor
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("until limit"), "{format}: {text}");
         assert!(text.contains("recent history"), "{format}: {text}");
+        let weekly_label = if format == "human" {
+            "Forecast Weekly"
+        } else {
+            "forecast_secondary"
+        };
+        assert!(text.contains(weekly_label), "{format}: {text}");
         assert!(text.contains("Codex Spark"), "{format}: {text}");
         assert!(text.contains("Limit reached"), "{format}: {text}");
         assert!(!text.contains('\u{1b}'));

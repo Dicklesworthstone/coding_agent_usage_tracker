@@ -304,7 +304,7 @@ impl CredentialWatcher {
         self.watch_login(path, provider, LoginFiles::Single)
     }
 
-    fn watch_login(&mut self, path: &Path, provider: Provider, inputs: LoginFiles) -> Result<()> {
+    fn watch_login(&self, path: &Path, provider: Provider, inputs: LoginFiles) -> Result<()> {
         let path = std::path::absolute(path)?;
         let last_hash = inputs
             .read_hash(&self.hasher, &path)

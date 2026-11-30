@@ -73,8 +73,9 @@ impl Dimension {
     fn label(self, bucket: u32) -> String {
         match self {
             Self::Hour => format!("{bucket:02}:00"),
-            Self::Weekday => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][bucket as usize]
-                .to_string(),
+            Self::Weekday => {
+                ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][bucket as usize].to_string()
+            }
             Self::WeekOfMonth => format!("Week {bucket}"),
             Self::Month => format!("{bucket:02}"),
         }
@@ -119,7 +120,11 @@ fn db_error(error: rusqlite::Error) -> CautError {
 }
 
 pub(super) fn execute(args: &PatternArgs, format: OutputFormat, pretty: bool) -> Result<()> {
-    if args.scope.as_deref().is_some_and(|name| name.trim().is_empty()) {
+    if args
+        .scope
+        .as_deref()
+        .is_some_and(|name| name.trim().is_empty())
+    {
         return Err(CautError::Config("Scope label cannot be empty".into()));
     }
     let until = Utc::now();
@@ -355,9 +360,10 @@ struct Totals {
 
 impl Totals {
     fn observe(&mut self, used: f64) -> Result<()> {
-        self.count = self.count.checked_add(1).ok_or_else(|| {
-            CautError::Config("Too many quota observations in a bucket".into())
-        })?;
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| CautError::Config("Too many quota observations in a bucket".into()))?;
         self.mean += (used - self.mean) / f64::from(self.count);
         self.max = self.max.max(used);
         Ok(())

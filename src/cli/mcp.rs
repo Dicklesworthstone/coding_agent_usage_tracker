@@ -32,8 +32,9 @@ use crate::cli::usage::{UsageResults, fetch_usage};
 use crate::core::cost_scanner::CostScanner;
 use crate::core::models::{ProviderPayload, RateWindow, UsageSnapshot};
 use crate::core::prediction::{
-    UsageForecasts, UsagePace, forecast_account_secondary, forecast_additional_quotas,
-    forecast_from_store as shared_forecast_from_store, forecast_primary, load_usage_history,
+    UsageForecasts, UsagePace, forecast_account_secondary, forecast_account_tertiary,
+    forecast_additional_quotas, forecast_from_store as shared_forecast_from_store,
+    forecast_primary, load_usage_history,
 };
 #[cfg(test)]
 use crate::core::prediction::{UsageHistorySample, forecast_payload as shared_forecast_payload};
@@ -949,6 +950,7 @@ fn forecast_output(
         "primaryHoursToLimit": hours_to_limit,
         "primaryForecast": primary_forecast,
         "secondaryForecast": forecast.and_then(|value| value.secondary_forecast),
+        "tertiaryForecast": forecast.and_then(|value| value.tertiary_forecast),
         "scopedForecasts": scoped_forecasts,
         "providerCostForecast": forecast.and_then(|value| value.provider_cost_forecast.as_ref()),
     });
@@ -1521,6 +1523,9 @@ impl<'a> ResourceReader<'a> {
             "secondaryForecast": forecast_account_secondary(
                 provider.cli_name(), &summary.usage, &usage_history, chrono::Duration::hours(6), as_of,
             ),
+            "tertiaryForecast": forecast_account_tertiary(
+                provider.cli_name(), &summary.usage, &usage_history, chrono::Duration::hours(6), as_of,
+            ),
             "scopedForecasts": additional.scoped_forecasts,
             "providerCostForecast": additional.provider_cost_forecast,
             "usage": summary.usage,
@@ -1722,6 +1727,8 @@ mod tests {
             account: account.map(str::to_string),
             version: None,
             source: "api".to_string(),
+            observation_scope: None,
+            selected_account_id: None,
             cache: None,
             forecasts: None,
             status: None,
@@ -2988,6 +2995,130 @@ mod tests {
         );
         assert_eq!(unknown["scopedForecasts"][0]["sampleCount"], 1);
         assert_eq!(unknown["providerCostForecast"]["sampleCount"], 1);
+    }
+
+    #[test]
+    fn anonymous_credential_scopes_expose_only_observed_ids_and_separate_forecasts() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        for (scope, used) in [("factory-scope-a", 30.0), ("factory-scope-b", 80.0)] {
+            let mut current = payload("factory", None, 10.0, 20.0);
+            current.observation_scope = Some(scope.into());
+            for (at, percent) in [(now - chrono::Duration::hours(1), 10.0), (now, used)] {
+                current.usage.updated_at = at;
+                current.usage.primary.as_mut().unwrap().used_percent = percent;
+                store
+                    .record_fetch(&current, SnapshotTrigger::Manual, None, None)
+                    .unwrap();
+            }
+        }
+        let accounts = read_stored_resource(&server, "caut://accounts/factory");
+        assert_eq!(
+            accounts["configuredAccounts"]
+                .as_array()
+                .unwrap()
+                .as_slice(),
+            &[] as &[serde_json::Value]
+        );
+        let observed = accounts["observedAccounts"].as_array().unwrap();
+        assert_eq!(observed.len(), 2);
+        assert_ne!(observed[0]["accountId"], observed[1]["accountId"]);
+        let mut velocities = Vec::new();
+        for account in observed {
+            assert!(account["label"].is_null());
+            assert!(account["email"].is_null());
+            assert!(account["organization"].is_null());
+            assert!(account.get("tokenAccountId").is_none());
+            let forecast = read_stored_resource(&server, account["forecastUri"].as_str().unwrap());
+            assert_eq!(forecast["accountId"], account["accountId"]);
+            assert_eq!(forecast["historySamples"], 2);
+            velocities.push(
+                forecast["primaryForecast"]["velocityPercentPerHour"]
+                    .as_f64()
+                    .unwrap(),
+            );
+            assert!(!forecast.to_string().contains("factory-scope-"));
+        }
+        velocities.sort_by(f64::total_cmp);
+        assert!((velocities[0] - 20.0).abs() < 1e-9);
+        assert!((velocities[1] - 70.0).abs() < 1e-9);
+        let status = read_stored_resource(&server, "caut://status/factory");
+        for output in [
+            accounts,
+            status,
+            serde_json::to_value(store.get_account_summaries().unwrap()).unwrap(),
+        ] {
+            assert!(!output.to_string().contains("factory-scope-"));
+            assert!(!output.to_string().contains("observationScope"));
+            assert!(!output.to_string().contains("scope:"));
+        }
+    }
+
+    #[test]
+    fn secondary_and_tertiary_forecasts_agree_for_live_and_stored_accounts() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        let observed = now - chrono::Duration::hours(2);
+        for (label, secondary, tertiary) in [("personal", 20.0, 40.0), ("team", 60.0, 20.0)] {
+            let mut current = quota_observation(label, observed, 20.0, 40.0);
+            current.provider = "factory".into();
+            current.source = "api".into();
+            for (at, secondary_used, tertiary_used) in [
+                (observed - chrono::Duration::hours(1), 10.0, 10.0),
+                (observed, secondary, tertiary),
+            ] {
+                current.usage.updated_at = at;
+                current.usage.provider_cost = None;
+                current.usage.secondary = Some(RateWindow {
+                    used_percent: secondary_used,
+                    window_minutes: Some(10_080),
+                    resets_at: Some(observed + chrono::Duration::days(3)),
+                    reset_description: None,
+                });
+                current.usage.tertiary = Some(RateWindow {
+                    used_percent: tertiary_used,
+                    window_minutes: Some(43_200),
+                    resets_at: Some(observed + chrono::Duration::hours(12)),
+                    reset_description: None,
+                });
+                store
+                    .record_fetch(&current, SnapshotTrigger::Manual, Some(label), None)
+                    .unwrap();
+            }
+            let uri = format!("caut://forecast/factory/{label}");
+            let resource = StoredResource::parse(&uri).unwrap();
+            let first = ResourceReader::new(&server, now).read(&resource).unwrap();
+            let later = ResourceReader::new(&server, now + chrono::Duration::days(7))
+                .read(&resource)
+                .unwrap();
+            let live = forecast_from_store(&current, Some(&store), now);
+            for (field, velocity) in [
+                ("secondaryForecast", secondary - 10.0),
+                ("tertiaryForecast", tertiary - 10.0),
+            ] {
+                assert_eq!(first.contents[field]["method"], "recentHistory");
+                assert_eq!(first.contents[field]["velocityPercentPerHour"], velocity);
+                assert_eq!(first.contents[field], live[field]);
+                assert_eq!(first.contents[field], later.contents[field]);
+            }
+            assert_eq!(first.contents["forecastAsOf"], json!(observed));
+            assert_eq!(first.contents["live"], false);
+            assert_eq!(first.contents["stale"], true);
+            assert_eq!(first.revision, later.revision);
+
+            current.cache = Some(crate::core::models::UsageCacheInfo {
+                cached_at: observed,
+                age_seconds: 7200,
+                stale: true,
+                reason: "fallback".into(),
+                fetch_error: Some("offline".into()),
+            });
+            let cached = forecast_from_store(&current, Some(&store), now);
+            assert!(cached["secondaryForecast"].is_null());
+            assert!(cached["tertiaryForecast"].is_null());
+        }
     }
 
     #[test]

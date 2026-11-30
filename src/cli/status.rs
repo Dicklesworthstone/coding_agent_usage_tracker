@@ -52,9 +52,7 @@ async fn collect(providers: &[Provider], directory: &Path, refresh: bool) -> Vec
             continue;
         };
         let path = directory.join(format!("{}-v1.json", provider.cli_name()));
-        if !refresh
-            && let Ok(Some(status)) = cache::read_if_fresh(&path, STATUS_TTL)
-        {
+        if !refresh && let Ok(Some(status)) = cache::read_if_fresh(&path, STATUS_TTL) {
             statuses.insert(provider, status);
         } else {
             urls.insert(url);

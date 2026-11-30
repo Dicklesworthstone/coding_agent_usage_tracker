@@ -688,6 +688,23 @@ fn live_forecasts_have_typed_fields_and_cannot_accompany_cached_usage() {
     value["data"][0]["forecasts"]["primaryForecast"]["timeToLimitSeconds"] = json!(-1);
     assert!(!schema.is_valid(&value));
     value["data"][0]["forecasts"]["primaryForecast"]["timeToLimitSeconds"] = json!(null);
+    for field in ["secondaryForecast", "tertiaryForecast"] {
+        let mut invalid = value.clone();
+        invalid["data"][0]["forecasts"][field] = json!({
+            "status": "exhausting", "method": "recentHistory",
+            "velocityPercentPerHour": -1, "timeToLimitSeconds": 60,
+            "willLastToReset": false
+        });
+        assert!(
+            !schema.is_valid(&invalid),
+            "{field} must reject negative velocity"
+        );
+        invalid["data"][0]["forecasts"][field]["velocityPercentPerHour"] = json!(10);
+        assert!(
+            schema.is_valid(&invalid),
+            "{field} must accept a typed forecast"
+        );
+    }
     value["data"][0]["cache"] = json!({
         "cachedAt": now, "ageSeconds": 0, "stale": false, "reason": "offline"
     });

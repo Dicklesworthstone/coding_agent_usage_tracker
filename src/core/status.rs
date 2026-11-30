@@ -227,6 +227,7 @@ impl StatusFetcher {
                 .unwrap_or_else(|error| FeedStatus::Unavailable(error.to_string()));
             let status = feed.for_page(url);
             *cached = Some((Instant::now(), feed));
+            drop(cached);
             (url, status)
         }))
         .await
@@ -239,7 +240,10 @@ impl StatusFetcher {
     /// # Errors
     /// Returns an error if the HTTP request fails due to network issues or timeout.
     pub async fn fetch(&self, base_url: &str) -> Result<StatusPayload> {
-        Ok(self.fetch_feed(feed_key(base_url)).await?.for_page(base_url))
+        Ok(self
+            .fetch_feed(feed_key(base_url))
+            .await?
+            .for_page(base_url))
     }
 
     async fn fetch_feed(&self, key: &str) -> Result<FeedStatus> {
@@ -329,7 +333,7 @@ mod tests {
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
         let page = fetcher.pages.lock().await[&url].clone();
-        page.lock().await.as_mut().unwrap().0 = Instant::now() - STATUS_TTL;
+        page.lock().await.as_mut().unwrap().0 = Instant::now().checked_sub(STATUS_TTL).unwrap();
         assert_eq!(
             fetcher.fetch_many(urls).await[url.as_str()].indicator,
             StatusIndicator::Major

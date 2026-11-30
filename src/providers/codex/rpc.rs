@@ -275,7 +275,9 @@ fn map_rpc_usage(
             .and_then(|l| credit_limit_cost(l, now))
     });
 
-    let credits = limits.get("credits").and_then(|value| credits_from(value, now));
+    let credits = limits
+        .get("credits")
+        .and_then(|value| credits_from(value, now));
 
     let identity = (email.is_some() || plan.is_some()).then_some(ProviderIdentity {
         account_email: email,
@@ -395,7 +397,8 @@ mod tests {
             json!({"hasCredits": true, "balance": null}),
             json!({"hasCredits": true, "unlimited": true, "balance": "0"}),
         ] {
-            let limits = json!({"rateLimits": {"primary": {"usedPercent": 20}, "credits": credits}});
+            let limits =
+                json!({"rateLimits": {"primary": {"usedPercent": 20}, "credits": credits}});
             let result = map_rpc_usage(&limits, None, now()).unwrap();
             assert!(result.credits.is_none());
             assert!(result.usage.primary.is_some());

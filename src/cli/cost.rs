@@ -30,11 +30,7 @@ async fn scan(args: &CostArgs) -> Result<(Vec<CostPayload>, Vec<String>)> {
         ));
     }
 
-    tracing::debug!(
-        ?providers,
-        refresh = args.refresh,
-        "Starting cost scan"
-    );
+    tracing::debug!(?providers, refresh = args.refresh, "Starting cost scan");
 
     // Scan each provider
     let scanner = CostScanner::configured()?;

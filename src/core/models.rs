@@ -492,6 +492,18 @@ pub struct ProviderPayload {
 
     pub source: String,
 
+    /// Verified non-secret credential/endpoint scope for an unidentified login.
+    /// Set only after the credential scope remained stable throughout a fetch.
+    /// This internal identity is never accepted from or emitted into JSON.
+    #[serde(skip)]
+    pub observation_scope: Option<String>,
+
+    /// Stable saved-account ID selected for this observation. Display labels
+    /// need not be unique in imported stores, and credentials can be refreshed.
+    /// This internal identity is never accepted from or emitted into JSON.
+    #[serde(skip)]
+    pub selected_account_id: Option<String>,
+
     /// Present only when this is a cached observation, never a fresh sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<UsageCacheInfo>,
@@ -520,6 +532,31 @@ pub struct ProviderPayload {
     /// Authentication health warning message (if credentials need attention).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_warning: Option<String>,
+}
+
+impl ProviderPayload {
+    /// Use a verified credential scope only when no user or provider identity
+    /// is available. Known accounts keep their continuity across token refreshes.
+    #[must_use]
+    pub(crate) fn anonymous_observation_scope(&self) -> Option<&str> {
+        if self
+            .account
+            .as_deref()
+            .is_some_and(|label| !label.trim().is_empty())
+            || self
+                .usage
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.account_email.as_deref())
+                .is_some_and(|email| !email.trim().is_empty())
+        {
+            return None;
+        }
+        self.observation_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+    }
 }
 
 // =============================================================================

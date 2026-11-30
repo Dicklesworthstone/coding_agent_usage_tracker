@@ -394,15 +394,7 @@ impl QuotaAlerts {
                 continue;
             }
             let identity = payload.usage.identity.as_ref();
-            // JSON framing distinguishes labels/organizations containing separators.
-            let account_key = serde_json::json!([
-                payload.provider,
-                payload.source,
-                payload.account,
-                identity.and_then(|value| value.account_email.as_deref()),
-                identity.and_then(|value| value.account_organization.as_deref()),
-            ])
-            .to_string();
+            let account_key = alert_account_key(payload);
             for reading in readings(payload, now) {
                 if !reading.percent.is_finite()
                     || reading.percent < 0.0
@@ -483,6 +475,41 @@ impl QuotaAlerts {
     }
 }
 
+fn alert_account_key(payload: &ProviderPayload) -> String {
+    let identity = payload.usage.identity.as_ref();
+    let email = identity.and_then(|value| value.account_email.as_deref());
+    let organization = identity.and_then(|value| value.account_organization.as_deref());
+    // Saved IDs distinguish imported duplicate labels and remain stable when
+    // credentials refresh. Never use a credential fingerprint for this case.
+    if let Some(id) = payload
+        .selected_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return serde_json::json!([
+            payload.provider,
+            payload.source,
+            ["selected_account_id", id],
+            email,
+            organization,
+        ])
+        .to_string();
+    }
+    // Keep established identity keys unchanged when no saved ID was selected.
+    let account_identity = serde_json::json!([
+        payload.provider,
+        payload.source,
+        payload.account,
+        email,
+        organization,
+    ]);
+    payload.anonymous_observation_scope().map_or_else(
+        || account_identity.to_string(),
+        |scope| serde_json::json!([account_identity, ["observation_scope", scope]]).to_string(),
+    )
+}
+
 fn forecast_condition(
     config: &ForecastAlertConfig,
     signal: &mut Signal,
@@ -555,10 +582,22 @@ fn readings(payload: &ProviderPayload, now: DateTime<Utc>) -> Vec<Reading> {
             && value.forecast_as_of >= payload.usage.updated_at
     });
     let mut readings = Vec::new();
-    for (label, window) in [
-        ("primary", &payload.usage.primary),
-        ("secondary", &payload.usage.secondary),
-        ("tertiary", &payload.usage.tertiary),
+    for (label, window, estimate) in [
+        (
+            "primary",
+            &payload.usage.primary,
+            forecast.and_then(|value| value.primary_forecast),
+        ),
+        (
+            "secondary",
+            &payload.usage.secondary,
+            forecast.and_then(|value| value.secondary_forecast),
+        ),
+        (
+            "tertiary",
+            &payload.usage.tertiary,
+            forecast.and_then(|value| value.tertiary_forecast),
+        ),
     ] {
         if let Some(window) = window {
             if mirrors_scoped_window(payload, label, window) {
@@ -570,11 +609,7 @@ fn readings(payload: &ProviderPayload, now: DateTime<Utc>) -> Vec<Reading> {
                 percent: window.used_percent,
                 reset: window.resets_at,
                 observed_at: payload.usage.updated_at,
-                forecast: forecast.and_then(|value| match label {
-                    "primary" => value.primary_forecast,
-                    "secondary" => value.secondary_forecast,
-                    _ => None,
-                }),
+                forecast: estimate,
             });
         }
     }
@@ -625,43 +660,66 @@ fn readings(payload: &ProviderPayload, now: DateTime<Utc>) -> Vec<Reading> {
         }
     }
     readings.extend(scoped.into_values());
-    if let Some(budget) = &payload.usage.provider_cost
-        && budget.limit.is_finite()
-        && budget.limit > 0.0
-        && budget.used.is_finite()
-        && budget.used >= 0.0
-        && let Some(percent) = budget.used_percent()
-    {
-        readings.push(Reading {
-            key: serde_json::json!(["budget", budget.currency_code, budget.period, budget.limit])
-                .to_string(),
-            label: format!(
-                "{} {} budget",
-                budget.period.as_deref().unwrap_or("current"),
-                budget.currency_code
-            ),
-            percent,
-            reset: budget.resets_at,
-            observed_at: budget.updated_at,
-            forecast: forecast
-                .and_then(|value| value.provider_cost_forecast.as_ref())
-                .filter(|value| {
-                    value.budget == *budget && value.reason.is_none() && value.sample_count >= 3
-                })
-                .map(|value| value.forecast),
-        });
+    if let Some(budget) = provider_budget_reading(payload, forecast) {
+        readings.push(budget);
     }
     readings
 }
 
+fn provider_budget_reading(
+    payload: &ProviderPayload,
+    forecast: Option<&super::prediction::UsageForecasts>,
+) -> Option<Reading> {
+    let budget = payload.usage.provider_cost.as_ref()?;
+    if !budget.limit.is_finite()
+        || budget.limit <= 0.0
+        || !budget.used.is_finite()
+        || budget.used < 0.0
+    {
+        return None;
+    }
+    Some(Reading {
+        key: serde_json::json!(["budget", budget.currency_code, budget.period, budget.limit])
+            .to_string(),
+        label: format!(
+            "{} {} budget",
+            budget.period.as_deref().unwrap_or("current"),
+            budget.currency_code
+        ),
+        percent: budget.used_percent()?,
+        reset: budget.resets_at,
+        observed_at: budget.updated_at,
+        forecast: forecast
+            .and_then(|value| value.provider_cost_forecast.as_ref())
+            .filter(|value| {
+                value.budget == *budget && value.reason.is_none() && value.sample_count >= 3
+            })
+            .map(|value| value.forecast),
+    })
+}
+
 fn mirrors_scoped_window(payload: &ProviderPayload, slot: &str, window: &RateWindow) -> bool {
     payload.usage.scoped.iter().any(|scope| {
-        if scope.window != *window {
+        if !scope
+            .window
+            .used_percent
+            .total_cmp(&window.used_percent)
+            .is_eq()
+            || scope.window.window_minutes != window.window_minutes
+            || scope.window.resets_at != window.resets_at
+        {
             return false;
         }
         // These providers deliberately copy named quotas into summary slots.
         // Equal values from unrelated providers or categories remain separate.
         match payload.provider.as_str() {
+            "claude" => {
+                // The Claude parser preserves each legacy Opus/Sonnet field
+                // as its own named scope before choosing the summary slot.
+                slot == "tertiary"
+                    && scope.kind.as_deref() == Some("weekly_scoped")
+                    && matches!(scope.label.to_ascii_lowercase().as_str(), "opus" | "sonnet")
+            }
             "gemini" => {
                 let label = scope.label.to_ascii_lowercase();
                 let expected_slot = if label.contains("flash-lite") {
@@ -707,6 +765,8 @@ mod tests {
             provider: "claude".into(),
             account: Some("work".into()),
             source: "oauth".into(),
+            observation_scope: None,
+            selected_account_id: None,
             version: None,
             cache: None,
             forecasts: None,
@@ -737,10 +797,78 @@ mod tests {
                 will_last_to_reset: Some(false),
             }),
             secondary_forecast: None,
+            tertiary_forecast: None,
             scoped_forecasts: Vec::new(),
             provider_cost_forecast: None,
             history_error: None,
         }
+    }
+
+    #[test]
+    fn saved_account_ids_separate_duplicate_labels_and_preserve_refresh_cooldowns() {
+        let make = |id: &str, scope: &str, at| {
+            let mut current = payload(90.0, at);
+            current.provider = "factory".into();
+            current.source = "api".into();
+            current.selected_account_id = Some(id.into());
+            current.observation_scope = Some(scope.into());
+            current
+        };
+        let mut monitor = monitor();
+        let first = monitor.observe(&[make("saved-a", "credential-a", now())], now());
+        let second = monitor.observe(&[make("saved-b", "credential-b", now())], now());
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(first[0].account.as_deref(), Some("work"));
+        assert_eq!(second[0].account.as_deref(), Some("work"));
+        assert_ne!(first[0].scope_key, second[0].scope_key);
+        assert!(!serde_json::to_string(&first).unwrap().contains("saved-a"));
+
+        let at = now() + Duration::seconds(1);
+        let mut refreshed = make("saved-a", "rotated-credential-a", at);
+        refreshed.account = Some("renamed-work".into());
+        assert!(monitor.observe(&[refreshed], at).is_empty());
+    }
+
+    #[test]
+    fn unidentified_credential_scopes_have_independent_persisted_cooldowns() {
+        let make = |scope: &str, at| {
+            let mut current = payload(90.0, at);
+            current.provider = "factory".into();
+            current.source = "api".into();
+            current.account = None;
+            current.observation_scope = Some(scope.into());
+            current
+        };
+        let mut first = monitor();
+        let alerts_a = first.observe(&[make("scope-a", now())], now());
+        assert_eq!(alerts_a.len(), 1);
+        assert!(
+            !serde_json::to_string(&alerts_a)
+                .unwrap()
+                .contains("scope-a")
+        );
+
+        let checkpoint = serde_json::to_vec(&first.checkpoint()).unwrap();
+        let mut restarted = monitor();
+        restarted
+            .restore(serde_json::from_slice(&checkpoint).unwrap())
+            .unwrap();
+        let at = now() + Duration::seconds(1);
+        let alerts_b = restarted.observe(&[make("scope-b", at)], at);
+        assert_eq!(alerts_b.len(), 1);
+        assert_ne!(alerts_a[0].scope_key, alerts_b[0].scope_key);
+        let at = now() + Duration::seconds(2);
+        assert!(restarted.observe(&[make("scope-a", at)], at).is_empty());
+
+        let at = now() + Duration::seconds(3);
+        let mut known = make("scope-a", at);
+        known.account = Some("known-account".into());
+        assert_eq!(restarted.observe(std::slice::from_ref(&known), at).len(), 1);
+        let at = now() + Duration::seconds(4);
+        known.usage.updated_at = at;
+        known.observation_scope = Some("rotated-scope".into());
+        assert!(restarted.observe(&[known], at).is_empty());
     }
 
     #[test]
@@ -897,6 +1025,50 @@ mod tests {
     }
 
     #[test]
+    fn claude_tertiary_mirrors_only_named_weekly_model_allowances() {
+        for label in ["Opus", "Sonnet"] {
+            let mut current = payload(5.0, now());
+            let window = RateWindow {
+                window_minutes: Some(10_080),
+                resets_at: Some(now() + Duration::days(2)),
+                ..RateWindow::new(90.0)
+            };
+            current.usage.tertiary = Some(window.clone());
+            current.usage.scoped.push(ScopedWindow {
+                label: label.into(),
+                kind: Some("weekly_scoped".into()),
+                severity: None,
+                is_active: false,
+                window,
+            });
+            let alerts = monitor().observe(std::slice::from_ref(&current), now());
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].quota, format!("{label} (weekly_scoped)"));
+
+            // A changing display countdown does not make a second allowance.
+            current.usage.tertiary.as_mut().unwrap().reset_description = Some("in 2d".into());
+            assert_eq!(
+                monitor()
+                    .observe(std::slice::from_ref(&current), now())
+                    .len(),
+                1
+            );
+
+            // Equal values in another provider's independent slot stay distinct.
+            current.provider = "factory".into();
+            assert_eq!(
+                monitor()
+                    .observe(std::slice::from_ref(&current), now())
+                    .len(),
+                2
+            );
+            current.provider = "claude".into();
+            current.usage.scoped[0].kind = Some("session".into());
+            assert_eq!(monitor().observe(&[current], now()).len(), 2);
+        }
+    }
+
+    #[test]
     fn forecast_alerts_require_measured_history_and_escalate() {
         let mut monitor = monitor();
         let mut current = payload(50.0, now());
@@ -918,6 +1090,133 @@ mod tests {
         prediction.history_error = Some("ambiguous account".into());
         current.forecasts = Some(prediction);
         assert!(monitor.observe(&[current], at).is_empty());
+    }
+
+    fn measured_multi_window_payload() -> ProviderPayload {
+        use crate::core::prediction::forecast_from_store;
+        use crate::storage::SnapshotTrigger;
+
+        let store = HistoryStore::open_in_memory().unwrap();
+        let mut current = payload(5.0, now());
+        current.provider = "factory".into();
+        current.source = "api".into();
+        for (minutes, secondary, tertiary) in [(20, 10.0, 10.0), (10, 30.0, 25.0), (0, 50.0, 40.0)]
+        {
+            current.usage.updated_at = now() - Duration::minutes(minutes);
+            current.usage.secondary = Some(RateWindow {
+                used_percent: secondary,
+                window_minutes: Some(10_080),
+                resets_at: Some(now() + Duration::days(2)),
+                reset_description: None,
+            });
+            current.usage.tertiary = Some(RateWindow {
+                used_percent: tertiary,
+                window_minutes: Some(43_200),
+                resets_at: Some(now() + Duration::hours(2)),
+                reset_description: None,
+            });
+            store
+                .record_fetch(&current, SnapshotTrigger::Periodic, Some("work-id"), None)
+                .unwrap();
+        }
+        current.forecasts =
+            forecast_from_store(&current, Some(&store), Some("token:work-id"), now());
+        current
+    }
+
+    #[test]
+    fn secondary_and_tertiary_alerts_use_their_own_history_and_cooldowns() {
+        let current = measured_multi_window_payload();
+        let mut alerts = monitor();
+        let first = alerts.observe(std::slice::from_ref(&current), now());
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].quota, "secondary");
+        assert!(matches!(
+            first[0].condition,
+            AlertCondition::Forecast {
+                within_minutes: 30,
+                ..
+            }
+        ));
+        assert_eq!(first[1].quota, "tertiary");
+        assert!(matches!(
+            first[1].condition,
+            AlertCondition::Forecast {
+                within_minutes: 60,
+                ..
+            }
+        ));
+        assert!(
+            alerts
+                .observe(std::slice::from_ref(&current), now())
+                .is_empty()
+        );
+
+        // Escalating one allowance must not re-send the other's warning.
+        let at = now() + Duration::seconds(1);
+        let mut escalated = current.clone();
+        escalated.usage.updated_at = at;
+        let forecasts = escalated.forecasts.as_mut().unwrap();
+        forecasts.forecast_as_of = at;
+        forecasts
+            .secondary_forecast
+            .as_mut()
+            .unwrap()
+            .time_to_limit_seconds = Some(5.0 * 60.0);
+        let next = alerts.observe(&[escalated], at);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].quota, "secondary");
+        assert!(matches!(
+            next[0].condition,
+            AlertCondition::Forecast {
+                within_minutes: 10,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn secondary_and_tertiary_alerts_reject_unreliable_estimates() {
+        let current = measured_multi_window_payload();
+        for unavailable in ["cache", "pace", "history", "future"] {
+            let mut invalid = current.clone();
+            match unavailable {
+                "cache" => {
+                    invalid.cache = Some(UsageCacheInfo {
+                        cached_at: now(),
+                        age_seconds: 0,
+                        stale: false,
+                        reason: "fallback".into(),
+                        fetch_error: Some("unavailable".into()),
+                    });
+                }
+                "pace" => {
+                    let forecasts = invalid.forecasts.as_mut().unwrap();
+                    forecasts.secondary_forecast.as_mut().unwrap().method =
+                        Some(ForecastMethod::WindowPace);
+                    forecasts.tertiary_forecast.as_mut().unwrap().method =
+                        Some(ForecastMethod::WindowPace);
+                }
+                "history" => {
+                    invalid.forecasts.as_mut().unwrap().history_error =
+                        Some("history unavailable".into());
+                }
+                "future" => {
+                    invalid.forecasts.as_mut().unwrap().forecast_as_of =
+                        now() + Duration::minutes(1);
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                monitor().observe(&[invalid], now()).is_empty(),
+                "{unavailable}"
+            );
+        }
+        assert!(
+            monitor()
+                .observe(&[current], now() + Duration::hours(1))
+                .is_empty()
+        );
     }
 
     #[test]

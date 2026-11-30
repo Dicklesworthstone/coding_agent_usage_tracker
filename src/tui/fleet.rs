@@ -181,6 +181,8 @@ pub(super) fn parse_snapshot(body: &str, now: DateTime<Utc>) -> Result<FleetSnap
                 account: Some(display_text(&label)),
                 version: None,
                 source: display_text(&stored.source),
+                observation_scope: None,
+                selected_account_id: None,
                 cache: Some(cache),
                 forecasts: None,
                 status: None,

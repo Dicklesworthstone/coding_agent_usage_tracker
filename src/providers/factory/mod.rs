@@ -79,7 +79,10 @@ fn read_dotenv_token(path: &Path) -> Option<String> {
 
 fn parse_dotenv_token(content: &str) -> Option<String> {
     content.lines().find_map(|line| {
-        let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
+        let line = line
+            .trim()
+            .strip_prefix("export ")
+            .unwrap_or_else(|| line.trim());
         let (key, value) = line.split_once('=')?;
         if key.trim() != "FACTORY_API_KEY" {
             return None;
@@ -500,7 +503,10 @@ mod tests {
         assert!((usage.scoped[2].window.used_percent - 30.0).abs() < f64::EPSILON);
         let credits = fetched.credits.unwrap();
         assert!((credits.remaining - 12.34).abs() < 1e-9);
-        assert!(credits.events.is_empty());
+        assert_eq!(
+            credits.events.as_slice(),
+            &[] as &[crate::core::models::CreditEvent]
+        );
         assert_eq!(credits.updated_at, usage.updated_at);
         assert!(
             usage.provider_cost.is_none(),

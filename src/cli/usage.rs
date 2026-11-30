@@ -4,7 +4,7 @@ use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::prompt::{ProviderPromptData, update_cache as update_prompt_cache};
 use crate::cli::watch;
 use crate::core::credential_health::AuthHealthAggregator;
-use crate::core::fetch_plan::{FetchAttempt, FetchContext, SourceMode};
+use crate::core::fetch_plan::{FetchAttempt, FetchContext, FetchOutcome, SourceMode};
 use crate::core::models::{
     CreditsSnapshot, ProviderPayload, RobotOutput, StatusIndicator, StatusPayload, UsageSnapshot,
 };
@@ -18,7 +18,10 @@ use crate::storage::cache::OfflineCache;
 use crate::storage::config::{Config, ENV_PROVIDERS, ENV_TIMEOUT};
 use crate::storage::token_accounts::{AccountSelection, TokenAccountStore};
 use crate::storage::{AppPaths, HistoryStore, SnapshotTrigger};
+use futures::FutureExt;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::future::Future;
 use std::sync::LazyLock;
 use tokio::time::Duration;
 
@@ -229,7 +232,10 @@ pub async fn execute_codexbar(args: &UsageArgs, pretty: bool) -> Result<()> {
                 payload.usage.updated_at,
             );
         }
-        let has_ledger = payload.credits.as_ref().is_some_and(|c| !c.events.is_empty());
+        let has_ledger = payload
+            .credits
+            .as_ref()
+            .is_some_and(|c| !c.events.is_empty());
         let has_dashboard_rows = payload.openai_dashboard.as_ref().is_some_and(|dashboard| {
             !dashboard.credit_events.is_empty() || !dashboard.daily_breakdown.is_empty()
         });
@@ -252,6 +258,19 @@ pub async fn execute_codexbar(args: &UsageArgs, pretty: bool) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// A completed fetch with no observation writes yet. The daemon must verify
+/// that its credential generation is current before committing this report.
+pub(crate) struct PendingUsageReport {
+    requests: Vec<FetchRequest>,
+    cache_scopes: Vec<Option<String>>,
+    source_mode: SourceMode,
+    trigger: SnapshotTrigger,
+    history: Option<HistoryStore>,
+    fetched: Vec<FetchOutcome>,
+    statuses: HashMap<&'static str, StatusPayload>,
+    offline: bool,
 }
 
 /// Execute the usage command.
@@ -314,17 +333,18 @@ pub(crate) async fn fetch_usage_with_trigger(
 ) -> Result<UsageResults> {
     fetch_usage_context(args, trigger, true, None)
         .await
-        .map(|report| report.results)
+        .map(|report| report.commit().results)
 }
 
 /// Observe the currently installed provider login. The daemon supplies only
 /// providers whose circuit permits a request; filtering happens before any
 /// network or credential work. Explicit account selectors retain their meaning.
+/// History and caches are written only when the caller commits the report.
 pub(crate) async fn fetch_local_usage_with_trigger(
     args: &UsageArgs,
     trigger: SnapshotTrigger,
     permitted_providers: &[Provider],
-) -> Result<UsageFetchReport> {
+) -> Result<PendingUsageReport> {
     fetch_usage_context(args, trigger, false, Some(permitted_providers)).await
 }
 
@@ -333,41 +353,38 @@ async fn fetch_usage_context(
     trigger: SnapshotTrigger,
     use_active_account: bool,
     permitted_providers: Option<&[Provider]>,
-) -> Result<UsageFetchReport> {
+) -> Result<PendingUsageReport> {
     let config = load_config()?;
     let source_mode = args.effective_source();
     let mut requests = prepare_usage_requests(args, &config, source_mode, use_active_account)?;
     if let Some(permitted) = permitted_providers {
         requests.retain(|request| permitted.contains(&request.provider));
     }
-    if requests.is_empty() {
-        return Ok(UsageFetchReport {
-            results: UsageResults {
-                payloads: Vec::new(),
-                errors: Vec::new(),
-            },
-            outcomes: Vec::new(),
-        });
-    }
-    let cache = OfflineCache::new();
     let cache_scopes: Vec<_> = requests
         .iter()
         .map(|request| cache_scope(request, source_mode))
         .collect();
-    if args.offline {
-        // Offline reads must not create history samples or renew prompt TTLs.
-        return Ok(UsageFetchReport {
-            results: cached_usage_results(&cache, &requests, &cache_scopes),
-            outcomes: Vec::new(),
-        });
+    let mut pending = PendingUsageReport {
+        requests,
+        cache_scopes,
+        source_mode,
+        trigger,
+        history: None,
+        fetched: Vec::new(),
+        statuses: HashMap::new(),
+        offline: args.offline,
+    };
+    if pending.requests.is_empty() || pending.offline {
+        return Ok(pending);
     }
 
     // Validate storage before fetching, so a storage error cannot hide provider
     // outcomes after a request was made.
-    let history = maintained_usage_history(&config)?;
+    pending.history = maintained_usage_history(&config)?;
     let timeout_override = args.effective_timeout_override().map(Duration::from_secs);
-    let (fetched, statuses) = tokio::join!(
-        fetch_requests(&requests, source_mode, timeout_override),
+    let requests = &pending.requests;
+    let (fetched, statuses) = fetch_with_status(
+        fetch_requests(requests, source_mode, timeout_override),
         async {
             if args.status || config.general.include_status {
                 STATUS
@@ -379,86 +396,181 @@ async fn fetch_usage_context(
                     )
                     .await
             } else {
-                Default::default()
+                HashMap::default()
             }
-        }
-    );
-    let auth_checker = AuthHealthAggregator::new();
-    let mut payloads = Vec::new();
-    let mut errors = Vec::new();
-    let mut outcomes = Vec::new();
+        },
+    )
+    .await;
+    pending.fetched = fetched;
+    pending.statuses = statuses;
+    Ok(pending)
+}
 
-    for ((request, outcome), scope) in requests.iter().zip(fetched).zip(&cache_scopes) {
-        let duration_ms = total_fetch_duration_ms(&outcome.attempts);
-        let status = request
-            .provider
-            .status_page_url()
-            .and_then(|url| statuses.get(url));
-        match outcome.result {
-            Ok(snapshot) => {
-                let mut payload = build_payload(
-                    request,
-                    snapshot,
-                    outcome.source_label,
-                    outcome.credits,
-                    status.cloned(),
-                    &auth_checker,
-                );
-                let current_scope = cache_scope(request, source_mode);
-                if let Some(scope) = guard_observation_scope(
-                    request,
-                    &mut payload,
-                    scope.as_deref(),
-                    current_scope.as_deref(),
-                ) && let Err(error) = cache.set_scoped(scope, &payload)
-                {
-                    tracing::warn!("Failed to save offline observation: {error}");
-                }
-                record_observation_and_forecast(
-                    &mut payload,
-                    request,
-                    history.as_ref(),
-                    trigger,
-                    duration_ms,
-                );
-                payloads.push(payload);
-                outcomes.push(ProviderFetchResult {
-                    provider: request.provider,
-                    error: None,
-                });
-            }
-            Err(error) => {
-                // Preserve the original failure even when a saved observation
-                // is available, so automation can distinguish degraded data.
-                if permits_cache_fallback(&error)
-                    && let Some(scope) = scope.as_deref()
-                    && cache_scope(request, source_mode).as_deref() == Some(scope)
-                    && let Some(mut payload) = cache.get_scoped(
-                        request.provider.cli_name(),
-                        scope,
-                        "fallback",
-                        Some(error.to_string()),
-                    )
-                {
-                    if let Some(status) = status {
-                        payload.status = Some(status.clone());
-                    }
-                    payloads.push(payload);
-                }
-                errors.push(fetch_error_message(request, &error, status));
-                outcomes.push(ProviderFetchResult {
-                    provider: request.provider,
-                    error: Some(error),
-                });
-            }
+/// Status enrichment must not hold a received cooldown inside a cancellable
+/// fetch. Return throttling immediately, keeping any status already available.
+async fn fetch_with_status(
+    usage_request: impl Future<Output = Vec<FetchOutcome>>,
+    status_request: impl Future<Output = HashMap<&'static str, StatusPayload>>,
+) -> (Vec<FetchOutcome>, HashMap<&'static str, StatusPayload>) {
+    tokio::pin!(usage_request, status_request);
+    tokio::select! {
+        outcomes = &mut usage_request => {
+            let statuses = if received_rate_limit(&outcomes).is_some() {
+                status_request.as_mut().now_or_never().unwrap_or_default()
+            } else {
+                status_request.await
+            };
+            (outcomes, statuses)
         }
+        statuses = &mut status_request => (usage_request.await, statuses),
+    }
+}
+
+fn received_rate_limit(outcomes: &[FetchOutcome]) -> Option<&CautError> {
+    outcomes.iter().find_map(|outcome| {
+        outcome.result.as_ref().err().filter(|error| {
+            matches!(
+                error,
+                CautError::RateLimited { .. }
+                    | CautError::ProviderApiError {
+                        status_code: Some(429),
+                        ..
+                    }
+            )
+        })
+    })
+}
+
+impl PendingUsageReport {
+    /// Detect changes even when the filesystem watcher's debounce is pending.
+    pub(crate) fn changed_providers(&self) -> Vec<Provider> {
+        self.requests
+            .iter()
+            .zip(&self.cache_scopes)
+            .filter_map(|(request, before)| {
+                (cache_scope(request, self.source_mode) != *before).then_some(request.provider)
+            })
+            .collect()
     }
 
-    refresh_prompt_cache(&payloads);
-    Ok(UsageFetchReport {
-        results: UsageResults { payloads, errors },
-        outcomes,
-    })
+    /// A response already received from the provider can establish a cooldown
+    /// even if an account switch prevents publishing its observation.
+    pub(crate) fn rate_limit_error(&self) -> Option<&CautError> {
+        received_rate_limit(&self.fetched)
+    }
+
+    /// Assemble and persist an admitted observation without yielding between
+    /// the caller's generation check and writes to history or either cache.
+    pub(crate) fn commit(self) -> UsageFetchReport {
+        let cache = OfflineCache::new();
+        if self.offline || self.requests.is_empty() {
+            // Offline reads never create history or renew prompt cache TTLs.
+            return UsageFetchReport {
+                results: cached_usage_results(&cache, &self.requests, &self.cache_scopes),
+                outcomes: Vec::new(),
+            };
+        }
+        self.commit_live(&cache)
+    }
+
+    fn commit_live(self, cache: &OfflineCache) -> UsageFetchReport {
+        let Self {
+            requests,
+            cache_scopes,
+            source_mode,
+            trigger,
+            history,
+            fetched,
+            statuses,
+            offline: _,
+        } = self;
+        let auth_checker = AuthHealthAggregator::new();
+        let mut payloads = Vec::new();
+        let mut errors = Vec::new();
+        let mut outcomes = Vec::new();
+
+        for ((request, outcome), scope) in requests.iter().zip(fetched).zip(&cache_scopes) {
+            let duration_ms = total_fetch_duration_ms(&outcome.attempts);
+            let status = request
+                .provider
+                .status_page_url()
+                .and_then(|url| statuses.get(url));
+            match outcome.result {
+                Ok(snapshot) => {
+                    let mut payload = build_payload(
+                        request,
+                        snapshot,
+                        outcome.source_label,
+                        outcome.credits,
+                        status.cloned(),
+                        &auth_checker,
+                    );
+                    let current_scope = cache_scope(request, source_mode);
+                    if current_scope != *scope {
+                        errors.push(format!(
+                        "{}: credentials changed during refresh; retry for the selected account",
+                        request_name(request)
+                    ));
+                        continue;
+                    }
+                    let stable_scope = guard_observation_scope(
+                        request,
+                        &mut payload,
+                        scope.as_deref(),
+                        current_scope.as_deref(),
+                    );
+                    payload.observation_scope = stable_scope.map(str::to_string);
+                    if let Some(scope) = stable_scope
+                        && let Err(error) = cache.set_scoped(scope, &payload)
+                    {
+                        tracing::warn!("Failed to save offline observation: {error}");
+                    }
+                    record_observation_and_forecast(
+                        &mut payload,
+                        request,
+                        history.as_ref(),
+                        trigger,
+                        duration_ms,
+                    );
+                    payloads.push(payload);
+                    outcomes.push(ProviderFetchResult {
+                        provider: request.provider,
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    // Preserve the original failure even when a saved observation
+                    // is available, so automation can distinguish degraded data.
+                    if permits_cache_fallback(&error)
+                        && let Some(scope) = scope.as_deref()
+                        && cache_scope(request, source_mode).as_deref() == Some(scope)
+                        && let Some(mut payload) = cache.get_scoped(
+                            request.provider.cli_name(),
+                            scope,
+                            "fallback",
+                            Some(error.to_string()),
+                        )
+                    {
+                        if let Some(status) = status {
+                            payload.status = Some(status.clone());
+                        }
+                        payloads.push(payload);
+                    }
+                    errors.push(fetch_error_message(request, &error, status));
+                    outcomes.push(ProviderFetchResult {
+                        provider: request.provider,
+                        error: Some(error),
+                    });
+                }
+            }
+        }
+
+        refresh_prompt_cache(&payloads);
+        UsageFetchReport {
+            results: UsageResults { payloads, errors },
+            outcomes,
+        }
+    }
 }
 
 fn record_observation_and_forecast(
@@ -607,7 +719,7 @@ fn fetch_error_message(
         let description = status
             .description
             .as_deref()
-            .unwrap_or(status.indicator.label());
+            .unwrap_or_else(|| status.indicator.label());
         return format!("{message} (provider status: {description}; {})", status.url);
     }
     message
@@ -820,6 +932,8 @@ fn build_payload(
 
     ProviderPayload {
         provider: request.provider.cli_name().to_string(),
+        observation_scope: None,
+        selected_account_id: observation_token_account_id(request).map(String::from),
         account: observation_account_label(request, &snapshot),
         version: None,
         source,
@@ -903,6 +1017,217 @@ pub(crate) fn render_usage_results(
 mod tests {
     use super::*;
     use crate::storage::token_accounts::TokenAccount;
+
+    fn incident_status() -> HashMap<&'static str, StatusPayload> {
+        HashMap::from([(
+            "https://status.example",
+            StatusPayload {
+                indicator: StatusIndicator::Major,
+                description: Some("Elevated error rate".into()),
+                updated_at: None,
+                url: "https://status.example".into(),
+            },
+        )])
+    }
+
+    #[test]
+    fn received_rate_limits_do_not_wait_for_pending_status() {
+        for error in [
+            CautError::RateLimited {
+                provider: "claude".into(),
+                retry_after: Some(Duration::from_secs(900)),
+                message: "Wait before retrying".into(),
+            },
+            CautError::ProviderApiError {
+                provider: "claude".into(),
+                status_code: Some(429),
+                message: "Too many requests".into(),
+            },
+        ] {
+            let expected_retry = error.retry_after();
+            let expected_message = error.to_string();
+            let (release, waiting) = tokio::sync::oneshot::channel();
+            let (outcomes, statuses) = fetch_with_status(
+                std::future::ready(vec![FetchOutcome::failure(
+                    Provider::Claude,
+                    error,
+                    Vec::new(),
+                )]),
+                async move { waiting.await.unwrap() },
+            )
+            .now_or_never()
+            .expect("a received cooldown must be ready before the status feed");
+            assert!(release.is_closed());
+            assert!(statuses.is_empty());
+            assert_eq!(outcomes.len(), 1);
+            let error = received_rate_limit(&outcomes).unwrap();
+            assert_eq!(error.retry_after(), expected_retry);
+            assert_eq!(error.to_string(), expected_message);
+
+            // The daemon can now record the original response before handling
+            // a queued credential change; that change cannot erase its cooldown.
+            let mut circuit = crate::core::circuit_breaker::CircuitBreaker::default();
+            let now = std::time::Instant::now();
+            circuit.record_failure(error, now, chrono::Utc::now());
+            circuit.credentials_changed(now);
+            assert!(!circuit.try_acquire(now));
+        }
+    }
+
+    #[test]
+    fn rate_limited_usage_retains_an_already_ready_status() {
+        let (outcomes, statuses) = fetch_with_status(
+            std::future::ready(vec![FetchOutcome::failure(
+                Provider::Claude,
+                CautError::RateLimited {
+                    provider: "claude".into(),
+                    retry_after: Some(Duration::from_secs(60)),
+                    message: "Wait before retrying".into(),
+                },
+                Vec::new(),
+            )]),
+            std::future::ready(incident_status()),
+        )
+        .now_or_never()
+        .expect("both responses are ready");
+        assert!(received_rate_limit(&outcomes).is_some());
+        assert_eq!(
+            statuses["https://status.example"].description.as_deref(),
+            Some("Elevated error rate")
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_usage_results_still_wait_for_status_enrichment() {
+        for outcome in [
+            FetchOutcome::success(Provider::Claude, UsageSnapshot::empty(), "api", Vec::new()),
+            FetchOutcome::failure(Provider::Claude, CautError::Timeout(5), Vec::new()),
+        ] {
+            let succeeded = outcome.is_success();
+            let (release, waiting) = tokio::sync::oneshot::channel();
+            let pending = fetch_with_status(std::future::ready(vec![outcome]), async move {
+                waiting.await.unwrap()
+            });
+            tokio::pin!(pending);
+            assert!(pending.as_mut().now_or_never().is_none());
+            assert!(!release.is_closed());
+            release.send(incident_status()).unwrap();
+            let (outcomes, statuses) = pending.await;
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].is_success(), succeeded);
+            assert_eq!(
+                statuses["https://status.example"].description.as_deref(),
+                Some("Elevated error rate")
+            );
+        }
+    }
+
+    fn pending_codex_observation(history: HistoryStore, scope: String) -> PendingUsageReport {
+        PendingUsageReport {
+            requests: vec![FetchRequest::new(Provider::Codex)],
+            cache_scopes: vec![Some(scope)],
+            source_mode: SourceMode::OAuth,
+            trigger: SnapshotTrigger::Periodic,
+            history: Some(history),
+            fetched: vec![FetchOutcome::success(
+                Provider::Codex,
+                UsageSnapshot {
+                    primary: Some(crate::core::models::RateWindow::new(40.0)),
+                    ..UsageSnapshot::empty()
+                },
+                "oauth",
+                Vec::new(),
+            )],
+            statuses: HashMap::new(),
+            offline: false,
+        }
+    }
+
+    #[test]
+    fn pending_observations_recheck_credentials_before_any_persistence() {
+        let _lock = crate::test_utils::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = CursorEnvGuard::set("CODEX_HOME", dir.path().to_str().unwrap());
+        let cache_dir = dir.path().join("cache");
+        let _cache = CursorEnvGuard::set("CAUT_CACHE_DIR", cache_dir.to_str().unwrap());
+        let _cookie = CursorEnvGuard::set("CODEX_COOKIE", "");
+        let _chatgpt_cookie = CursorEnvGuard::set("CHATGPT_COOKIE", "");
+        let auth = dir.path().join("auth.json");
+        let history_path = dir.path().join("history.sqlite");
+        std::fs::write(
+            &auth,
+            r#"{"tokens":{"access_token":"account-a","account_id":"a"}}"#,
+        )
+        .unwrap();
+        let request = FetchRequest::new(Provider::Codex);
+        let first_scope = cache_scope(&request, SourceMode::OAuth).unwrap();
+        let pending = pending_codex_observation(
+            HistoryStore::open(&history_path).unwrap(),
+            first_scope.clone(),
+        );
+        assert!(
+            HistoryStore::open(&history_path)
+                .unwrap()
+                .get_latest_all()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!AppPaths::new().prompt_cache_file().exists());
+
+        // A completed A response waits while the CLI installs B's credentials.
+        std::fs::write(
+            &auth,
+            r#"{"tokens":{"access_token":"account-b","account_id":"b"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pending.changed_providers(), vec![Provider::Codex]);
+        let discarded = pending.commit();
+        assert!(discarded.results.payloads.is_empty());
+        assert!(discarded.results.errors[0].contains("credentials changed"));
+        assert!(discarded.outcomes.is_empty());
+        assert!(
+            HistoryStore::open(&history_path)
+                .unwrap()
+                .get_latest_all()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            OfflineCache::new()
+                .get_scoped("codex", &first_scope, "offline", None)
+                .is_none()
+        );
+        assert!(!AppPaths::new().prompt_cache_file().exists());
+
+        let current_scope = cache_scope(&request, SourceMode::OAuth).unwrap();
+        let pending = pending_codex_observation(
+            HistoryStore::open(&history_path).unwrap(),
+            current_scope.clone(),
+        );
+        assert_eq!(pending.changed_providers().as_slice(), &[] as &[Provider]);
+        let committed = pending.commit();
+        assert_eq!(committed.results.payloads.len(), 1);
+        let payload = &committed.results.payloads[0];
+        assert_eq!(
+            payload.observation_scope.as_deref(),
+            Some(current_scope.as_str())
+        );
+        assert!(
+            serde_json::to_value(payload)
+                .unwrap()
+                .get("observationScope")
+                .is_none()
+        );
+        let store = HistoryStore::open(&history_path).unwrap();
+        assert_eq!(store.get_latest_all().unwrap().len(), 1);
+        assert_eq!(store.get_account_summaries().unwrap().len(), 1);
+        assert!(
+            OfflineCache::new()
+                .get_scoped("codex", &current_scope, "offline", None)
+                .is_some()
+        );
+        assert!(AppPaths::new().prompt_cache_file().exists());
+    }
 
     #[test]
     fn service_errors_preserve_the_original_failure_and_include_active_incidents() {
@@ -1121,6 +1446,59 @@ mod tests {
         assert_eq!(requests[1].ctx.account_token(), Some("tok-2"));
         assert!(requests.iter().all(|r| r.ctx.account_id.is_some()));
         assert_ne!(requests[0].ctx.account_id, requests[1].ctx.account_id);
+    }
+
+    #[test]
+    fn imported_duplicate_labels_preserve_selected_ids_without_exporting_them() {
+        let accounts = [
+            TokenAccount::new("work", "factory-key-a"),
+            TokenAccount::new("work", "factory-key-b"),
+        ];
+        let ids: Vec<_> = accounts.iter().map(|account| account.id.clone()).collect();
+        let imported = serde_json::json!({
+            "version": 1,
+            "providers": {
+                "factory": {
+                    "version": 1,
+                    "activeIndex": 0,
+                    "accounts": accounts,
+                },
+            },
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token-accounts.json");
+        std::fs::write(&path, serde_json::to_vec(&imported).unwrap()).unwrap();
+        let requests = build_requests(
+            &[Provider::Factory],
+            &AccountSelection {
+                all: true,
+                ..AccountSelection::default()
+            },
+            || TokenAccountStore::load(&path),
+        )
+        .unwrap();
+        assert_eq!(requests.len(), 2);
+        let auth_checker = AuthHealthAggregator::new();
+        for (request, id) in requests.iter().zip(&ids) {
+            assert_eq!(request.ctx.account_label.as_deref(), Some("work"));
+            assert_eq!(request.ctx.account_id.as_deref(), Some(id.as_str()));
+            let payload = build_payload(
+                request,
+                UsageSnapshot::empty(),
+                "api".into(),
+                None,
+                None,
+                &auth_checker,
+            );
+            assert_eq!(payload.account.as_deref(), Some("work"));
+            assert_eq!(payload.selected_account_id.as_deref(), Some(id.as_str()));
+            let mut public = serde_json::to_value(&payload).unwrap();
+            assert!(!public.to_string().contains(id));
+            assert!(public.get("selectedAccountId").is_none());
+            public["selectedAccountId"] = serde_json::json!("untrusted-id");
+            let decoded: ProviderPayload = serde_json::from_value(public).unwrap();
+            assert!(decoded.selected_account_id.is_none());
+        }
     }
 
     #[test]

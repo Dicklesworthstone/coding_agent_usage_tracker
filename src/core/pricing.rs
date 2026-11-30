@@ -303,12 +303,13 @@ impl PricingTable {
         let explicit = std::env::var_os("CAUT_PRICING_PATH")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from);
-        if let Some(path) = explicit {
-            Self::report_age("built-in", BUILTIN_EFFECTIVE_DATE.date_naive());
-            Self::from_file(&path)
-        } else {
-            Self::load(&AppPaths::new().config.join("pricing.toml"))
-        }
+        explicit.map_or_else(
+            || Self::load(&AppPaths::new().config.join("pricing.toml")),
+            |path| {
+                Self::report_age("built-in", BUILTIN_EFFECTIVE_DATE.date_naive());
+                Self::from_file(&path)
+            },
+        )
     }
 
     /// Load a required pricing file over the built-in model table.
@@ -1242,15 +1243,15 @@ cache_creation_1h_per_million = 21
             (table
                 .response_cost("claude-custom-model@20261130", &tokens)
                 .unwrap()
-                - 0.008406)
+                - 0.008_406)
                 .abs()
                 < 1e-12
         );
         tokens.fast = true;
         tokens.us_only_inference = true;
+        let expected = 0.008_406 * 2.2;
         assert!(
-            (table.response_cost("claude-custom-model", &tokens).unwrap() - 0.008406 * 2.2).abs()
-                < 1e-12
+            (table.response_cost("claude-custom-model", &tokens).unwrap() - expected).abs() < 1e-12
         );
     }
 

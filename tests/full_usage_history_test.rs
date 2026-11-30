@@ -83,6 +83,8 @@ fn payload(usage: UsageSnapshot) -> ProviderPayload {
         account: Some("work".to_string()),
         version: None,
         source: "oauth".to_string(),
+        observation_scope: None,
+        selected_account_id: None,
         cache: None,
         forecasts: None,
         status: None,

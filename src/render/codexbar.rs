@@ -122,9 +122,9 @@ fn cost_row(payload: &CostPayload) -> Value {
                     models
                         .iter()
                         .filter_map(|model| {
-                            model.cost.map(|cost| {
-                                json!({"modelName": model.model_name, "cost": cost})
-                            })
+                            model
+                                .cost
+                                .map(|cost| json!({"modelName": model.model_name, "cost": cost}))
                         })
                         .collect(),
                 );
@@ -146,7 +146,11 @@ fn cost_row(payload: &CostPayload) -> Value {
         payload.last_30_days_tokens.as_ref(),
     );
     if complete_session {
-        optional(&mut row, "sessionCostUSD", payload.session_cost_usd.as_ref());
+        optional(
+            &mut row,
+            "sessionCostUSD",
+            payload.session_cost_usd.as_ref(),
+        );
     }
     if complete_period {
         optional(

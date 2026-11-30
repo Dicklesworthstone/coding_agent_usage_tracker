@@ -104,6 +104,8 @@ fn make_payload(account: Option<&str>, at: chrono::DateTime<Utc>, used: f64) -> 
         account: account.map(String::from),
         version: None,
         source: "oauth".to_string(),
+        observation_scope: None,
+        selected_account_id: None,
         cache: None,
         forecasts: None,
         status: None,

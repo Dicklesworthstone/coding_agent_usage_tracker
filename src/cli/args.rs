@@ -56,7 +56,9 @@ impl Cli {
         if self.json
             || matches!(
                 self.command,
-                Some(Commands::Usage { codexbar: true, .. } | Commands::Cost { codexbar: true, .. })
+                Some(
+                    Commands::Usage { codexbar: true, .. } | Commands::Cost { codexbar: true, .. }
+                )
             )
         {
             OutputFormat::Json

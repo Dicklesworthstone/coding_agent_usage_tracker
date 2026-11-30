@@ -650,7 +650,9 @@ fn credit_limit_cost(limit_value: &Value, now: DateTime<Utc>) -> Option<Provider
 fn credits_from(value: &Value, now: DateTime<Utc>) -> Option<CreditsSnapshot> {
     let enabled = value.get("has_credits").or_else(|| value.get("hasCredits"));
     if enabled.is_some_and(|flag| flag.as_bool() != Some(true))
-        || value.get("unlimited").is_some_and(|flag| flag.as_bool() != Some(false))
+        || value
+            .get("unlimited")
+            .is_some_and(|flag| flag.as_bool() != Some(false))
     {
         return None;
     }

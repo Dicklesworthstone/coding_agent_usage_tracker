@@ -33,9 +33,9 @@ pub fn fetch_plan() -> FetchPlan {
 pub(crate) fn resolve_key(ctx: &FetchContext) -> Option<String> {
     // KIMI_API_KEY can be a Moonshot credential. Only service-specific
     // environment variables are eligible for transmission to Kimrel.
-    ctx.account_token.clone().or_else(|| {
-        common::resolve_secret(ctx, PROVIDER, &["KIMREL_API_KEY", "KIMI_K2_API_KEY"])
-    })
+    ctx.account_token
+        .clone()
+        .or_else(|| common::resolve_secret(ctx, PROVIDER, &["KIMREL_API_KEY", "KIMI_K2_API_KEY"]))
 }
 
 fn credits_url(ctx: &FetchContext) -> Result<Url> {
@@ -56,7 +56,10 @@ fn credits_url(ctx: &FetchContext) -> Result<Url> {
     {
         return Err(invalid());
     }
-    url.set_path(&format!("{}/user/credits", url.path().trim_end_matches('/')));
+    url.set_path(&format!(
+        "{}/user/credits",
+        url.path().trim_end_matches('/')
+    ));
     Ok(url)
 }
 
@@ -85,7 +88,9 @@ async fn remaining_credits(mut response: reqwest::Response) -> Result<f64> {
         .map_err(|error| common::map_send_error(PROVIDER, &error))?
     {
         if chunk.len() > MAX_BODY_BYTES - body.len() {
-            return Err(CautError::ParseResponse("Kimrel credit report is too large".into()));
+            return Err(CautError::ParseResponse(
+                "Kimrel credit report is too large".into(),
+            ));
         }
         body.extend_from_slice(&chunk);
     }
@@ -99,11 +104,16 @@ async fn remaining_credits(mut response: reqwest::Response) -> Result<f64> {
     // Accept only fields explicitly naming remaining credits. A generic
     // "total", purchase amount or usage count need not be the wallet balance.
     let wallet = report.get("data").unwrap_or(&report);
-    let value = ["creditsRemaining", "credits_remaining", "remainingCredits", "remaining_credits"]
-        .iter()
-        .find_map(|name| wallet.get(*name))
-        .or_else(|| wallet.pointer("/credits/remaining"))
-        .ok_or_else(invalid_balance)?;
+    let value = [
+        "creditsRemaining",
+        "credits_remaining",
+        "remainingCredits",
+        "remaining_credits",
+    ]
+    .iter()
+    .find_map(|name| wallet.get(*name))
+    .or_else(|| wallet.pointer("/credits/remaining"))
+    .ok_or_else(invalid_balance)?;
     match value {
         Value::Number(number) => number
             .as_f64()
@@ -124,7 +134,10 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<ProviderFetc
     }
     let url = credits_url(ctx)?;
     let raw = resolve_key(ctx).ok_or_else(|| {
-        common::missing_credential(PROVIDER, "set KIMREL_API_KEY or select a Kimrel token account")
+        common::missing_credential(
+            PROVIDER,
+            "set KIMREL_API_KEY or select a Kimrel token account",
+        )
     })?;
     let key = common::strip_bearer(&raw);
     if key.is_empty() || key.bytes().any(|byte| !byte.is_ascii_graphic()) {
@@ -183,12 +196,21 @@ mod tests {
             ..FetchContext::with_account("personal", "kimrel-test-key")
         };
         for (body, expected) in [
-            (serde_json::json!({"data": {"creditsRemaining": "0"}}), Some(0.0)),
-            (serde_json::json!({"credits": {"remaining": 1.5}}), Some(1.5)),
+            (
+                serde_json::json!({"data": {"creditsRemaining": "0"}}),
+                Some(0.0),
+            ),
+            (
+                serde_json::json!({"credits": {"remaining": 1.5}}),
+                Some(1.5),
+            ),
             (serde_json::json!({"total": 200, "used": 10}), None),
             (serde_json::json!({"creditsRemaining": -2}), None),
             (serde_json::json!({"creditsRemaining": "NaN"}), None),
-            (serde_json::json!({"error": "unauthorized", "creditsRemaining": 0}), None),
+            (
+                serde_json::json!({"error": "unauthorized", "creditsRemaining": 0}),
+                None,
+            ),
         ] {
             let mock = Mock::given(method("GET"))
                 .and(path("/api/user/credits"))
@@ -200,7 +222,10 @@ mod tests {
             let result = fetch("kimik2-api", &ctx).await;
             if let Some(expected) = expected {
                 let result = result.unwrap();
-                assert_eq!(result.credits.map(|credits| credits.remaining), Some(expected));
+                assert_eq!(
+                    result.credits.map(|credits| credits.remaining),
+                    Some(expected)
+                );
                 assert!(!result.usage.has_quota());
             } else {
                 assert!(matches!(result, Err(CautError::ParseResponse(_))));
@@ -225,6 +250,9 @@ mod tests {
             .mount(&server)
             .await;
         let error = fetch("kimik2-api", &ctx).await.unwrap_err();
-        assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(180)));
+        assert_eq!(
+            error.retry_after(),
+            Some(std::time::Duration::from_secs(180))
+        );
     }
 }

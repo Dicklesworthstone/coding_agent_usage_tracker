@@ -308,15 +308,23 @@ The optional JSON `forecasts` object contains `forecastAsOf`, `primaryForecast`,
 provider spending cap. Each forecast reports whether the limit is reached,
 likely to be reached before reset, or sustainable until reset. Human and Markdown
 output explain the evidence as **recent history** or **window pace**. Codex,
-Claude and OpenCode Go also expose `secondaryForecast` for their weekly allowance.
-It uses that allowance's own observations and reset time. For example, watch
-can warn that weekly quota will run out even when the session limit is healthy.
+Claude, OpenCode Go and Factory also expose `secondaryForecast` for their weekly
+allowance. Factory adds `tertiaryForecast` for its Standard 30-day allowance.
+Each uses that allowance's own observations and reset time. For example, watch
+can warn that weekly or monthly quota will run out even when the session limit
+is healthy. Model-specific Claude limits use named scoped forecasts so switching
+between Opus and Sonnet cannot mix their consumption histories.
 
 Recent-history estimates use only the selected account's observations from the
 last six hours. Stable token IDs or the provider's email and organization keep
 accounts separate even when display labels coincide or change. Ambiguous account
 labels and history failures remain visible through `historyError`; they never
 cause histories from different accounts to be combined.
+
+When a provider supplies no account identity, verified credential scopes keep
+its measured history and alert cooldowns separate. These internal scopes are
+not exposed in JSON or treated as saved token accounts. Missing or incompatible
+quota observations break a history trend instead of joining unrelated windows.
 
 With insufficient history, a primary quota can use window pace when its duration
 and reset are known; otherwise it reports `insufficientData`. Scoped and spending
@@ -498,9 +506,18 @@ of tokens excluded from the dollar amount. The human report shows today's
 models and marks partial dollar totals with ≥. Markdown lists daily model costs
 for the seven most recent reported dates.
 
+### Custom model pricing
+
 To price a new model or use negotiated rates, add `pricing.toml` to the caut
 configuration directory (`CAUT_CONFIG_DIR` overrides the directory). The cost,
 session and budget commands share these rates with the daemon and MCP reports.
+`CAUT_PRICING_PATH` can select a separate pricing file:
+
+```bash
+CAUT_PRICING_PATH=./team-pricing.toml caut cost --provider claude --json
+```
+
+Use ordered pattern rules for rates that cover several model names:
 
 ```toml
 updated_at = "2026-11-01" # optional date when you verified these rates
@@ -517,8 +534,44 @@ Rates are USD per million tokens. Each pattern is a regular expression matching
 the entire canonical model ID after date suffixes and Claude provider prefixes
 are removed. The first matching rule sets rates for all prompt sizes. Omitted
 cache-read and 5-minute write rates default to the rule's input rate. Claude
-1-hour writes use twice the input rate. Editing or removing the file invalidates
-cached cost estimates. Invalid rules produce a configuration error.
+1-hour writes use twice the input rate unless `cache_write_1h_per_mtok` is set.
+
+For a complete tariff with optional long-prompt pricing, use an exact model
+family entry. Exact entries take precedence over pattern rules and require
+explicit input, output, cache-read and ordinary cache-write prices:
+
+```toml
+[models."claude-private-model"]
+input_per_million = 2.0
+output_per_million = 4.0
+cache_read_per_million = 0.5
+cache_creation_per_million = 3.0
+cache_creation_1h_per_million = 7.0 # Optional; defaults to twice input price
+
+# Optional: replace the rates for a response whose total input-side tokens
+# exceed this threshold. The threshold includes cache reads and writes.
+[models."claude-private-model".long_prompt]
+threshold_tokens = 100000
+input_per_million = 6.0
+output_per_million = 12.0
+cache_read_per_million = 1.5
+cache_creation_per_million = 9.0
+cache_creation_1h_per_million = 21.0
+```
+
+These are illustrative rates. Overrides apply to the normalized model family,
+including dated snapshots and supported provider-prefixed identifiers. Duplicate
+family definitions, missing required rates, misspelled fields, negative or
+nonfinite prices, and invalid thresholds are errors. A complete override also
+replaces any bundled long-prompt tier; omit `long_prompt` for one tariff at every
+prompt size. Models absent from the file retain their bundled prices.
+
+Cost caches include the effective pricing, so adding, changing or removing an
+override recalculates costs on the next scan without `--refresh`. An invalid
+configuration cannot silently reuse previously cached prices. A missing default
+`pricing.toml` uses bundled rates; a missing file explicitly selected with
+`CAUT_PRICING_PATH` is an error. The selected rates apply to all responses in the
+report, including historical responses; the file does not define dated tariffs.
 
 ### `caut budget`
 
@@ -796,6 +849,29 @@ Authentication errors do not switch accounts or regions. Reset times use valid
 future absolute timestamps supplied by the API; missing timestamps or relative
 timers alone leave the reset unknown.
 
+### Factory / Droid
+
+Factory uses the authenticated [billing limits API](https://docs.factory.com/api-reference/organization)
+to report independent Standard 5-hour, 7-day and 30-day quotas, plus the
+corresponding Droid Core quotas. Limits require an active paid subscription.
+Standard windows appear in the primary, secondary and tertiary slots; Core
+windows appear in `usage.scoped`.
+
+```bash
+caut token-accounts add --provider factory --label work --activate
+caut usage --provider factory --source api --json
+```
+
+Credential precedence is the selected token account, `FACTORY_API_KEY`,
+`FACTORY_BEARER_TOKEN`, the caut keyring, then `FACTORY_API_KEY` in
+`~/.factory/.env`. The request uses the credential's default Factory scope.
+API keys are scoped to their own organization.
+
+A visible prepaid extra-usage balance appears as `credits.remaining` in USD.
+A missing or member-hidden balance remains unknown. Unlimited windows are
+omitted from metered-quota output. When every window is unlimited, no percentage
+windows are returned, and the human view may describe rate limits as unavailable.
+
 ### Vertex AI project quotas
 
 Vertex AI reads measured project quotas from Google Cloud Monitoring. Enable the
@@ -1007,7 +1083,10 @@ The server follows installed provider logins, even when caut has saved active
 token accounts. `/usage` returns the latest refresh; `/accounts` returns the most
 recent stored observation of each identified account, including accounts used
 earlier. Check each observation's timestamp: inactive accounts are not continuously
-polled, and unidentified observations are omitted from `/accounts`. `/health`
+polled. A verified credential scope can identify observations even when the
+provider supplies no email or organization; the public account uses an observed
+UUID and keeps those identity fields empty. Observations without any usable
+identity or verified scope are omitted from `/accounts`. `/health`
 reports startup/degraded status, refresh times, error counts, and credential watch counts.
 `/cost` and `/session` expose local cost scans. `caut query` discovers the
 listener's port automatically, including ports assigned by `--port 0`. Use
@@ -1025,6 +1104,13 @@ Credential changes clear observations from the previous login and retry the
 affected provider, while preserving any active rate-limit cooldown. `/health`
 reports each circuit's state, failures and next retry time. Circuit state lasts
 for the current daemon process and resets on restart.
+
+Provider requests complete independently, so a slow provider does not hold up
+updates from faster providers. Credential watching continues while requests are
+in flight. A login change cancels the affected request; its old results cannot
+update history, offline observations or the prompt cache. Other providers keep
+their requests and circuit state. An already-received rate-limit response still
+sets its retry cooldown even when the login changes before publication.
 
 The shell prompt cache also drops the affected provider when credentials change.
 Refreshing one provider retains the others with their original observation times,
@@ -1139,7 +1225,7 @@ alone do not trigger notifications.
 | **JetBrains AI** | `jetbrains` | local | Local file |
 | **Antigravity** | `antigravity` | local | Per-bucket quotas and resets from the CLI status line hook |
 | **OpenCode Go** | `opencode` | api | Five-hour, weekly, and monthly Go usage with reset times. Set `OPENCODE_GO_API_KEY` or select a Go API key from token accounts. |
-| **Factory** | `factory` | api | Standard and Droid Core five-hour, seven-day and thirty-day quotas, plus prepaid USD when reported |
+| **Factory / Droid** | `factory` | api | Standard and Droid Core five-hour, seven-day and thirty-day quotas, plus prepaid USD when reported |
 | **Amp** | `amp` | cli | Amp Free daily usage, personal and workspace USD balances |
 
 Amp uses the installed `amp usage` command. An explicit token account supplies
@@ -1148,7 +1234,8 @@ The daily Free allowance reports its remaining percentage and daily cadence.
 Each personal or workspace USD balance appears separately in `usage.balances`.
 The CLI reports remaining funds without a spending cap or exact daily reset time.
 
-All 16 providers in this table have a usage fetcher. Each row lists the supported source and the measurements it can report.
+All 16 providers in this table have a usage fetcher. Each row lists the supported
+source and the measurements it can report.
 
 ---
 

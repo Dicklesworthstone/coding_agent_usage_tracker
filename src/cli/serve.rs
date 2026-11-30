@@ -10,6 +10,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::future::{AbortHandle, Abortable, Aborted, BoxFuture};
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::{AUTHORIZATION, CACHE_CONTROL, HOST, RETRY_AFTER, WWW_AUTHENTICATE};
@@ -27,7 +30,7 @@ use tokio::time::{Duration, interval};
 use crate::cli::args::ServeArgs;
 use crate::cli::daemon::Registration;
 use crate::cli::usage::{
-    UsageFetchReport, fetch_local_usage_with_trigger, resolve_usage_providers,
+    PendingUsageReport, UsageFetchReport, fetch_local_usage_with_trigger, resolve_usage_providers,
 };
 use crate::core::api_rate_limit::{ApiRateLimiter, RateLimitExceeded};
 use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
@@ -394,15 +397,73 @@ async fn fetch_session_data() -> Result<String> {
         .map_err(|error| CautError::Config(format!("Failed to serialize session data: {error}")))
 }
 
-/// CLI, daemon and MCP observations share the same persistence implementation.
-async fn refresh_state(
+struct RefreshCompletion<T> {
+    provider: Provider,
+    generation: u64,
+    result: std::result::Result<T, Aborted>,
+}
+
+/// Provider futures stay owned by the refresh loop. Dropping or invalidating
+/// one cannot leave a detached task writing another login's observations.
+struct ProviderRefreshes<T> {
+    pending: FuturesUnordered<BoxFuture<'static, RefreshCompletion<T>>>,
+    running: HashMap<Provider, AbortHandle>,
+    generations: HashMap<Provider, u64>,
+}
+
+impl<T: Send + 'static> ProviderRefreshes<T> {
+    fn new() -> Self {
+        Self {
+            pending: FuturesUnordered::new(),
+            running: HashMap::new(),
+            generations: HashMap::new(),
+        }
+    }
+
+    fn start(&mut self, provider: Provider, fetch: impl Future<Output = T> + Send + 'static) {
+        self.invalidate(provider);
+        let generation = *self.generations.entry(provider).or_default();
+        let (handle, registration) = AbortHandle::new_pair();
+        self.running.insert(provider, handle);
+        self.pending.push(
+            async move {
+                RefreshCompletion {
+                    provider,
+                    generation,
+                    result: Abortable::new(fetch, registration).await,
+                }
+            }
+            .boxed(),
+        );
+    }
+
+    fn invalidate(&mut self, provider: Provider) {
+        if let Some(handle) = self.running.remove(&provider) {
+            handle.abort();
+        }
+        let generation = self.generations.entry(provider).or_default();
+        *generation = generation.wrapping_add(1);
+    }
+
+    fn finish(&mut self, completed: RefreshCompletion<T>) -> Option<T> {
+        if self.generations.get(&completed.provider) != Some(&completed.generation) {
+            return None;
+        }
+        self.running.remove(&completed.provider);
+        completed.result.ok()
+    }
+}
+
+/// Admit and start independent providers without waiting for their network
+/// requests. CLI, daemon and MCP still share observation persistence.
+async fn schedule_refreshes(
     usage_args: &crate::cli::args::UsageArgs,
     state: &Arc<RwLock<ServerState>>,
     circuits: &mut HashMap<Provider, CircuitBreaker>,
-    trigger: SnapshotTrigger,
-    changed_providers: Option<&[Provider]>,
+    refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
+    changed_providers: Option<&HashMap<Provider, SnapshotTrigger>>,
 ) {
-    let mut providers = match resolve_usage_providers(usage_args) {
+    let providers = match resolve_usage_providers(usage_args) {
         Ok(providers) => providers,
         Err(error) => {
             let mut state = state.write().await;
@@ -412,6 +473,15 @@ async fn refresh_state(
             return;
         }
     };
+    let removed: Vec<_> = refreshes
+        .running
+        .keys()
+        .copied()
+        .filter(|provider| !providers.contains(provider))
+        .collect();
+    for provider in removed {
+        refreshes.invalidate(provider);
+    }
     circuits.retain(|provider, _| providers.contains(provider));
     {
         let mut state = state.write().await;
@@ -424,25 +494,33 @@ async fn refresh_state(
             .provider_errors
             .retain(|provider, _| providers.contains(provider));
     }
-    if let Some(changed) = changed_providers {
-        providers.retain(|provider| changed.contains(provider));
-    }
-    let refreshed = poll_providers(&providers, state, circuits, |permitted| async move {
-        fetch_local_usage_with_trigger(usage_args, trigger, &permitted).await
-    })
-    .await;
-    if refreshed {
-        match HistoryStore::open(&AppPaths::new().history_db_file())
-            .and_then(|store| store.get_account_summaries())
+    for provider in providers {
+        if changed_providers.is_some_and(|changed| !changed.contains_key(&provider))
+            || refreshes.running.contains_key(&provider)
+            || !circuits
+                .entry(provider)
+                .or_default()
+                .try_acquire(Instant::now())
         {
-            Ok(accounts) => state.write().await.accounts = accounts,
-            Err(error) => tracing::warn!("Account history unavailable: {error}"),
+            continue;
         }
+        let trigger = changed_providers
+            .and_then(|changed| changed.get(&provider))
+            .copied()
+            .unwrap_or(SnapshotTrigger::Periodic);
+        let mut args = usage_args.clone();
+        args.provider = Some(provider.cli_name().to_string());
+        refreshes.start(provider, async move {
+            fetch_local_usage_with_trigger(&args, trigger, &[provider]).await
+        });
     }
+    let mut state = state.write().await;
+    update_polling_state(&mut state, circuits, Instant::now(), chrono::Utc::now());
 }
 
 /// Admit providers before invoking the fetcher. This boundary lets tests verify
 /// that an open circuit makes no request and leaves other providers available.
+#[cfg(test)]
 async fn poll_providers<F, Fut>(
     providers: &[Provider],
     state: &Arc<RwLock<ServerState>>,
@@ -471,9 +549,20 @@ where
     let now = Instant::now();
     let wall_now = chrono::Utc::now();
     let mut state = state.write().await;
+    apply_fetch_report(&mut state, circuits, &permitted, report, now, wall_now)
+}
+
+fn apply_fetch_report(
+    state: &mut ServerState,
+    circuits: &mut HashMap<Provider, CircuitBreaker>,
+    permitted: &[Provider],
+    report: Result<UsageFetchReport>,
+    now: Instant,
+    wall_now: chrono::DateTime<chrono::Utc>,
+) -> bool {
     let refreshed = match report {
         Ok(report) => {
-            for provider in &permitted {
+            for provider in permitted {
                 let circuit = circuits.entry(*provider).or_default();
                 let Some(outcome) = report
                     .outcomes
@@ -512,17 +601,18 @@ where
         }
         Err(error) => {
             tracing::warn!("Usage refresh failed: {error}");
-            for provider in &permitted {
+            for provider in permitted {
                 if let Some(circuit) = circuits.get_mut(provider) {
                     circuit.cancel_probe();
                 }
+                state
+                    .provider_errors
+                    .insert(*provider, format!("{}: {error}", provider.cli_name()));
             }
-            state.refresh_error = Some(error.to_string());
             false
         }
     };
-    update_polling_state(&mut state, circuits, now, wall_now);
-    drop(state);
+    update_polling_state(state, circuits, now, wall_now);
     refreshed
 }
 
@@ -618,8 +708,80 @@ fn invalidate_credentials(
     update_polling_state(state, circuits, now, wall_now);
 }
 
-/// Serialize timer and credential refreshes to avoid out-of-order cache writes.
-/// The first timer tick fetches immediately while HTTP health remains available.
+fn pending_credential_changes(
+    watcher: Option<&CredentialWatcher>,
+) -> HashMap<Provider, SnapshotTrigger> {
+    watcher.map_or_else(HashMap::new, |watcher| {
+        credential_events(std::iter::from_fn(|| watcher.try_recv().ok()))
+    })
+}
+
+fn invalidate_refreshes(
+    state: &mut ServerState,
+    circuits: &mut HashMap<Provider, CircuitBreaker>,
+    refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
+    changes: &HashMap<Provider, SnapshotTrigger>,
+) {
+    if changes.is_empty() {
+        return;
+    }
+    for provider in changes.keys() {
+        refreshes.invalidate(*provider);
+        if let Some(circuit) = circuits.get_mut(provider) {
+            circuit.cancel_probe();
+        }
+    }
+    let providers: Vec<_> = changes.keys().copied().collect();
+    if let Err(error) = crate::cli::prompt::invalidate_cache(&providers) {
+        tracing::warn!("Cannot invalidate old login prompt data: {error}");
+    }
+    invalidate_credentials(state, circuits, changes, Instant::now(), chrono::Utc::now());
+}
+
+/// This whole handoff is synchronous under the state lock. In particular, no
+/// queued login change can be handled between checking the generation and
+/// writing/publishing that generation's observations.
+fn finish_refresh(
+    completed: RefreshCompletion<Result<PendingUsageReport>>,
+    state: &mut ServerState,
+    circuits: &mut HashMap<Provider, CircuitBreaker>,
+    refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
+    changes: &mut HashMap<Provider, SnapshotTrigger>,
+) -> bool {
+    let provider = completed.provider;
+    if let Ok(Ok(report)) = &completed.result {
+        for provider in report.changed_providers() {
+            changes.entry(provider).or_insert(SnapshotTrigger::Switch);
+        }
+        if changes.contains_key(&provider)
+            && let Some(error) = report.rate_limit_error()
+        {
+            circuits.entry(provider).or_default().record_failure(
+                error,
+                Instant::now(),
+                chrono::Utc::now(),
+            );
+            state
+                .provider_errors
+                .insert(provider, format!("{}: {error}", provider.cli_name()));
+        }
+    }
+    invalidate_refreshes(state, circuits, refreshes, changes);
+    let Some(report) = refreshes.finish(completed) else {
+        return false;
+    };
+    apply_fetch_report(
+        state,
+        circuits,
+        &[provider],
+        report.map(PendingUsageReport::commit),
+        Instant::now(),
+        chrono::Utc::now(),
+    )
+}
+
+/// Poll credentials while provider futures remain in flight. Each result is
+/// committed by this owning loop only while its credential generation is current.
 fn spawn_refresh_task(
     state: Arc<RwLock<ServerState>>,
     refresh_interval: Duration,
@@ -633,68 +795,53 @@ fn spawn_refresh_task(
         let mut credential_timer = interval(Duration::from_millis(200));
         credential_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut circuits = HashMap::new();
+        let mut refreshes = ProviderRefreshes::new();
         let mut quota_alerts = QuotaAlerts::persistent(notifications, AlertOrigin::Daemon);
         loop {
-            let changed = tokio::select! {
-                _ = ticker.tick() => None,
-                _ = credential_timer.tick() => {
-                    let Some(watcher) = watcher.as_ref() else {
-                        continue;
+            tokio::select! {
+                // Consume already completed responses first so a received 429
+                // establishes its cooldown even when a switch is also pending.
+                biased;
+                Some(completed) = refreshes.pending.next(), if !refreshes.pending.is_empty() => {
+                    let (published, changed) = {
+                        let mut state = state.write().await;
+                        // Drain after acquiring the lock: waiting readers must
+                        // not allow an already queued switch to publish old data.
+                        let mut changed = pending_credential_changes(watcher.as_ref());
+                        let published = finish_refresh(completed, &mut state, &mut circuits, &mut refreshes, &mut changed);
+                        drop(state);
+                        (published, changed)
                     };
-                    let changed = credential_events(std::iter::from_fn(|| watcher.try_recv().ok()));
-                    if changed.is_empty() {
-                        continue;
+                    if !changed.is_empty() {
+                        schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, Some(&changed)).await;
                     }
-                    Some(changed)
-                }
-            };
-            if let Some(changed) = changed {
-                let providers: Vec<_> = changed.keys().copied().collect();
-                if let Err(error) = crate::cli::prompt::invalidate_cache(&providers) {
-                    tracing::warn!("Cannot invalidate old login prompt data: {error}");
-                }
-                {
-                    let mut state = state.write().await;
-                    invalidate_credentials(
-                        &mut state,
-                        &mut circuits,
-                        &changed,
-                        Instant::now(),
-                        chrono::Utc::now(),
-                    );
-                }
-                for trigger in [SnapshotTrigger::Switch, SnapshotTrigger::Periodic] {
-                    let providers: Vec<_> = Provider::ALL
-                        .iter()
-                        .copied()
-                        .filter(|provider| changed.get(provider) == Some(&trigger))
-                        .collect();
-                    if !providers.is_empty() {
-                        refresh_state(
-                            &usage_args,
-                            &state,
-                            &mut circuits,
-                            trigger,
-                            Some(&providers),
-                        )
-                        .await;
+                    if published {
+                        match HistoryStore::open(&AppPaths::new().history_db_file())
+                            .and_then(|store| store.get_account_summaries())
+                        {
+                            Ok(accounts) => state.write().await.accounts = accounts,
+                            Err(error) => tracing::warn!("Account history unavailable: {error}"),
+                        }
+                    }
+                    let payloads = state.read().await.payloads.clone();
+                    for alert in quota_alerts.observe(&payloads, chrono::Utc::now()) {
+                        eprintln!("{}", alert.message());
                     }
                 }
-            } else {
-                refresh_state(
-                    &usage_args,
-                    &state,
-                    &mut circuits,
-                    SnapshotTrigger::Periodic,
-                    None,
-                )
-                .await;
-            }
-            let payloads = state.read().await.payloads.clone();
-            for alert in quota_alerts.observe(&payloads, chrono::Utc::now()) {
-                // Foreground serve uses stderr; detached daemon retains the same
-                // warnings in its private log, accessible with `caut daemon logs`.
-                eprintln!("{}", alert.message());
+                _ = credential_timer.tick() => {
+                    let changed = {
+                        let mut state = state.write().await;
+                        let changed = pending_credential_changes(watcher.as_ref());
+                        invalidate_refreshes(&mut state, &mut circuits, &mut refreshes, &changed);
+                        changed
+                    };
+                    if !changed.is_empty() {
+                        schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, Some(&changed)).await;
+                    }
+                }
+                _ = ticker.tick() => {
+                    schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, None).await;
+                }
             }
         }
     })
@@ -1221,6 +1368,8 @@ mod tests {
     fn observation(provider: Provider, at: chrono::DateTime<chrono::Utc>) -> ProviderPayload {
         ProviderPayload {
             provider: provider.cli_name().to_string(),
+            observation_scope: None,
+            selected_account_id: None,
             account: Some("observed-account".to_string()),
             version: None,
             source: "api".to_string(),
@@ -1263,6 +1412,230 @@ mod tests {
             },
             outcomes,
         }
+    }
+
+    fn successful_refresh(
+        provider: Provider,
+        account: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> UsageFetchReport {
+        let mut payload = observation(provider, at);
+        payload.account = Some(account.to_string());
+        fetch_report(
+            vec![crate::cli::usage::ProviderFetchResult {
+                provider,
+                error: None,
+            }],
+            vec![payload],
+        )
+    }
+
+    async fn next_admitted_refresh(
+        refreshes: &mut ProviderRefreshes<UsageFetchReport>,
+    ) -> (Provider, UsageFetchReport) {
+        loop {
+            let completed = tokio::time::timeout(Duration::from_secs(1), refreshes.pending.next())
+                .await
+                .expect("a ready provider must not wait for a blocked peer")
+                .expect("a refresh is pending");
+            let provider = completed.provider;
+            if let Some(report) = refreshes.finish(completed) {
+                return (provider, report);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_provider_publishes_while_another_request_is_blocked() {
+        let now = chrono::Utc::now();
+        let observed = now - chrono::Duration::hours(2);
+        let mut state = ServerState {
+            payloads: vec![observation(Provider::Codex, observed)],
+            ..ServerState::default()
+        };
+        let mut circuits = HashMap::new();
+        let mut refreshes = ProviderRefreshes::new();
+        let (slow, waiting) = tokio::sync::oneshot::channel();
+        refreshes.start(Provider::Codex, async move { waiting.await.unwrap() });
+        refreshes.start(
+            Provider::Claude,
+            std::future::ready(successful_refresh(Provider::Claude, "fast", now)),
+        );
+
+        let (provider, report) = next_admitted_refresh(&mut refreshes).await;
+        assert_eq!(provider, Provider::Claude);
+        apply_fetch_report(
+            &mut state,
+            &mut circuits,
+            &[provider],
+            Ok(report),
+            Instant::now(),
+            now,
+        );
+        assert!(refreshes.running.contains_key(&Provider::Codex));
+        assert!(!slow.is_closed());
+        assert_eq!(
+            state
+                .payloads
+                .iter()
+                .find(|payload| payload.provider == "codex")
+                .unwrap()
+                .usage
+                .updated_at,
+            observed
+        );
+        assert_eq!(
+            state
+                .payloads
+                .iter()
+                .find(|payload| payload.provider == "claude")
+                .unwrap()
+                .account
+                .as_deref(),
+            Some("fast")
+        );
+
+        slow.send(successful_refresh(Provider::Codex, "eventually-ready", now))
+            .unwrap();
+        let (provider, report) = next_admitted_refresh(&mut refreshes).await;
+        assert_eq!(provider, Provider::Codex);
+        apply_fetch_report(
+            &mut state,
+            &mut circuits,
+            &[provider],
+            Ok(report),
+            Instant::now(),
+            now,
+        );
+        assert_eq!(state.payloads.len(), 2);
+        assert!(
+            state
+                .payloads
+                .iter()
+                .all(|payload| payload.usage.updated_at == now)
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_change_cancels_only_the_changed_inflight_provider() {
+        let now = chrono::Utc::now();
+        let mut state = ServerState {
+            payloads: vec![
+                observation(Provider::Codex, now),
+                observation(Provider::Claude, now),
+            ],
+            ..ServerState::default()
+        };
+        let mut circuits = HashMap::new();
+        let mut refreshes = ProviderRefreshes::new();
+        let (old_login, old_response) = tokio::sync::oneshot::channel();
+        let (other_login, other_response) = tokio::sync::oneshot::channel();
+        refreshes.start(Provider::Codex, async move { old_response.await.unwrap() });
+        refreshes.start(
+            Provider::Claude,
+            async move { other_response.await.unwrap() },
+        );
+        assert!(futures::poll!(refreshes.pending.next()).is_pending());
+
+        let changes = credential_events([WatchEvent::AccountSwitch {
+            provider: Provider::Codex,
+            identity: crate::core::credential_hash::IdentityFields::default(),
+            path: "codex.json".into(),
+        }]);
+        refreshes.invalidate(Provider::Codex);
+        invalidate_credentials(&mut state, &mut circuits, &changes, Instant::now(), now);
+        refreshes.start(
+            Provider::Codex,
+            std::future::ready(successful_refresh(Provider::Codex, "new-login", now)),
+        );
+        let (provider, report) = next_admitted_refresh(&mut refreshes).await;
+        assert_eq!(provider, Provider::Codex);
+        apply_fetch_report(
+            &mut state,
+            &mut circuits,
+            &[provider],
+            Ok(report),
+            Instant::now(),
+            now,
+        );
+        // Poll any canceled completion; the unaffected provider is still pending.
+        while let std::task::Poll::Ready(Some(completed)) = futures::poll!(refreshes.pending.next())
+        {
+            assert!(refreshes.finish(completed).is_none());
+        }
+        assert!(old_login.is_closed());
+        assert!(!other_login.is_closed());
+        assert!(refreshes.running.contains_key(&Provider::Claude));
+        assert_eq!(
+            state
+                .payloads
+                .iter()
+                .find(|payload| payload.provider == "codex")
+                .unwrap()
+                .account
+                .as_deref(),
+            Some("new-login")
+        );
+        assert_eq!(
+            state
+                .payloads
+                .iter()
+                .find(|payload| payload.provider == "claude")
+                .unwrap()
+                .account
+                .as_deref(),
+            Some("observed-account")
+        );
+
+        other_login
+            .send(successful_refresh(
+                Provider::Claude,
+                "unaffected-login",
+                now,
+            ))
+            .unwrap();
+        let (provider, report) = next_admitted_refresh(&mut refreshes).await;
+        assert_eq!(provider, Provider::Claude);
+        apply_fetch_report(
+            &mut state,
+            &mut circuits,
+            &[provider],
+            Ok(report),
+            Instant::now(),
+            now,
+        );
+        assert_eq!(state.payloads.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn completed_old_generation_never_runs_its_persistence_step() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let mut refreshes = ProviderRefreshes::<Box<dyn FnOnce() + Send>>::new();
+        let old_writes = Arc::clone(&writes);
+        refreshes.start(
+            Provider::Codex,
+            std::future::ready(Box::new(move || {
+                old_writes.store(1, Ordering::SeqCst);
+            }) as Box<dyn FnOnce() + Send>),
+        );
+        let completed = refreshes.pending.next().await.unwrap();
+        // The response has arrived, but a login change is queued before commit.
+        refreshes.invalidate(Provider::Codex);
+        assert!(refreshes.finish(completed).is_none());
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+
+        let current_writes = Arc::clone(&writes);
+        refreshes.start(
+            Provider::Codex,
+            std::future::ready(Box::new(move || {
+                current_writes.store(2, Ordering::SeqCst);
+            }) as Box<dyn FnOnce() + Send>),
+        );
+        let completed = refreshes.pending.next().await.unwrap();
+        refreshes.finish(completed).unwrap()();
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

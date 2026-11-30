@@ -1276,8 +1276,10 @@ pub(crate) fn observed_account_key(
         // JSON encoding avoids delimiter collisions and distinguishes the
         // same email used for two organizations with independent quotas.
         format!("identity:{}", serde_json::json!([email, organization]))
+    } else if let Some(label) = label {
+        format!("label:{label}")
     } else {
-        format!("label:{}", label?)
+        format!("scope:{}", payload.anonymous_observation_scope()?)
     })
 }
 
@@ -1508,6 +1510,88 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn verified_ambient_scopes_isolate_history_without_exporting_identity() {
+        use crate::core::models::{ProviderIdentity, ProviderPayload};
+        use crate::core::prediction::{ForecastMethod, forecast_from_store};
+        use crate::test_utils::make_test_provider_payload_minimal;
+
+        let store = open_temp_store();
+        let now = Utc::now();
+        let mut payload = make_test_provider_payload_minimal("factory", "api");
+        payload.usage = make_snapshot(now - Duration::hours(1), 10.0);
+        payload.usage.identity = None;
+        payload.usage.primary.as_mut().unwrap().resets_at = Some(now + Duration::hours(2));
+        payload.observation_scope = Some("factory-scope-a".into());
+        let key_a = observed_account_key(&payload, None).unwrap();
+        store
+            .record_fetch(&payload, SnapshotTrigger::Manual, None, None)
+            .unwrap();
+
+        let mut other = payload.clone();
+        other.observation_scope = Some("factory-scope-b".into());
+        other.usage.updated_at = now - Duration::minutes(30);
+        other.usage.primary.as_mut().unwrap().used_percent = 90.0;
+        let key_b = observed_account_key(&other, None).unwrap();
+        assert_ne!(key_a, key_b);
+        store
+            .record_fetch(&other, SnapshotTrigger::Manual, None, None)
+            .unwrap();
+
+        payload.usage.updated_at = now;
+        payload.usage.primary.as_mut().unwrap().used_percent = 30.0;
+        store
+            .record_fetch(&payload, SnapshotTrigger::Manual, None, None)
+            .unwrap();
+        for (key, count) in [(&key_a, 2), (&key_b, 1)] {
+            let snapshots = store
+                .get_snapshots_for_account(
+                    &Provider::Factory,
+                    Some(key),
+                    now - Duration::hours(6),
+                    now,
+                )
+                .unwrap();
+            assert_eq!(snapshots.len(), count);
+            assert!(snapshots.iter().all(|snapshot| {
+                snapshot.account_email.is_none() && snapshot.account_org.is_none()
+            }));
+        }
+        let forecasts = forecast_from_store(&payload, Some(&store), Some(&key_a), now).unwrap();
+        let primary = forecasts.primary_forecast.unwrap();
+        assert_eq!(primary.method, Some(ForecastMethod::RecentHistory));
+        assert!((primary.velocity_percent_per_hour.unwrap() - 20.0).abs() < 0.001);
+
+        let mut public = serde_json::to_value(&payload).unwrap();
+        assert!(!public.to_string().contains("factory-scope-a"));
+        public["observationScope"] = serde_json::json!("untrusted-scope");
+        let decoded: ProviderPayload = serde_json::from_value(public).unwrap();
+        assert!(decoded.observation_scope.is_none());
+        assert!(observed_account_key(&decoded, None).is_none());
+
+        // Stable known identities retain precedence over changing credentials.
+        assert_eq!(
+            observed_account_key(&payload, Some("saved-account")).as_deref(),
+            Some("token:saved-account")
+        );
+        payload.account = Some("work".into());
+        assert_eq!(
+            observed_account_key(&payload, None).as_deref(),
+            Some("label:work")
+        );
+        payload.usage.identity = Some(ProviderIdentity {
+            account_email: Some("person@example.com".into()),
+            ..ProviderIdentity::default()
+        });
+        let known = observed_account_key(&payload, None).unwrap();
+        payload.observation_scope = Some("rotated-credential-scope".into());
+        assert_eq!(
+            observed_account_key(&payload, None).as_deref(),
+            Some(known.as_str())
+        );
+        assert!(known.starts_with("identity:"));
     }
 
     #[test]

@@ -57,9 +57,14 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
     .await?;
     if !output.success() {
         let diagnostic = format!("{}\n{}", output.stdout, output.stderr).to_ascii_lowercase();
-        if ["amp login", "not logged in", "not signed in", "unauthorized"]
-            .iter()
-            .any(|marker| diagnostic.contains(marker))
+        if [
+            "amp login",
+            "not logged in",
+            "not signed in",
+            "unauthorized",
+        ]
+        .iter()
+        .any(|marker| diagnostic.contains(marker))
         {
             return Err(CautError::AuthInvalid {
                 provider: "amp".to_string(),

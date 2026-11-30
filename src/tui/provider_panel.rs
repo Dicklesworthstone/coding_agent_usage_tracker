@@ -237,6 +237,17 @@ impl<'a> ProviderPanel<'a> {
                     now,
                 ));
             }
+            if let Some(tertiary) = &forecasts.tertiary_forecast {
+                let label = provider
+                    .and_then(Provider::tertiary_label)
+                    .unwrap_or("Other");
+                lines.extend(Self::forecast_lines(
+                    label,
+                    tertiary,
+                    usage.tertiary.as_ref().and_then(|window| window.resets_at),
+                    now,
+                ));
+            }
             for scoped in &forecasts.scoped_forecasts {
                 let label = scoped.scope.kind.as_ref().map_or_else(
                     || scoped.scope.label.clone(),
@@ -484,6 +495,7 @@ mod tests {
                 will_last_to_reset: Some(false),
             }),
             secondary_forecast: None,
+            tertiary_forecast: None,
             scoped_forecasts: Vec::new(),
             provider_cost_forecast: None,
             history_error: None,
@@ -539,11 +551,14 @@ mod tests {
         payload.provider = "amp".into();
         payload.credits = None;
         for (scope, remaining) in [("Personal", 0.0), ("Workspace: Studio", 12.5)] {
-            payload.usage.balances.push(crate::core::models::CreditBalance {
-                scope: scope.into(),
-                remaining,
-                currency_code: "USD".into(),
-            });
+            payload
+                .usage
+                .balances
+                .push(crate::core::models::CreditBalance {
+                    scope: scope.into(),
+                    remaining,
+                    currency_code: "USD".into(),
+                });
         }
         let rendered = text(&payload, now());
         assert!(rendered.contains("Personal: 0.00 USD remaining"));
@@ -651,5 +666,43 @@ mod tests {
         payload.usage.updated_at = now();
         payload.forecasts.as_mut().unwrap().forecast_as_of = now() + Duration::minutes(5);
         assert!(!text(&payload, now()).contains("Forecast"));
+    }
+
+    #[test]
+    fn weekly_and_tertiary_forecasts_keep_provider_labels_and_separate_resets() {
+        let mut payload = forecast_payload();
+        payload.provider = "factory".into();
+        payload.usage.secondary = Some(RateWindow {
+            resets_at: Some(now() + Duration::days(1)),
+            ..RateWindow::new(90.0)
+        });
+        payload.usage.tertiary = Some(RateWindow {
+            resets_at: Some(now() + Duration::minutes(30)),
+            ..RateWindow::new(100.0)
+        });
+        let forecasts = payload.forecasts.as_mut().unwrap();
+        forecasts.secondary_forecast = Some(UsageForecast {
+            status: ForecastStatus::Exhausting,
+            method: Some(ForecastMethod::RecentHistory),
+            velocity_percent_per_hour: Some(50.0),
+            time_to_limit_seconds: Some(720.0),
+            will_last_to_reset: Some(false),
+        });
+        forecasts.tertiary_forecast = Some(UsageForecast {
+            status: ForecastStatus::LimitReached,
+            method: Some(ForecastMethod::CurrentUsage),
+            velocity_percent_per_hour: None,
+            time_to_limit_seconds: Some(0.0),
+            will_last_to_reset: Some(false),
+        });
+
+        let rendered = text(&payload, now());
+        assert!(rendered.contains(
+            "Forecast Standard (7-day):\n  ~12m until limit before reset (recent history)"
+        ));
+        assert!(rendered.contains("Forecast Standard (30-day):\n  Limit reached"));
+        let later = text(&payload, now() + Duration::hours(1));
+        assert!(later.contains("Forecast Standard (7-day):\n  ~12m until limit"));
+        assert!(later.contains("Forecast Standard (30-day):\n  Reset passed; refresh usage"));
     }
 }

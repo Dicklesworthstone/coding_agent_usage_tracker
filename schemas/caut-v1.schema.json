@@ -266,6 +266,9 @@
         "secondaryForecast": {
           "$ref": "#/$defs/UsageForecast"
         },
+        "tertiaryForecast": {
+          "$ref": "#/$defs/UsageForecast"
+        },
         "scopedForecasts": {
           "type": "array",
           "items": { "$ref": "#/$defs/ScopedQuotaForecast" }
