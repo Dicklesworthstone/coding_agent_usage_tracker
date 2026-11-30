@@ -4,6 +4,9 @@
 //! into guessed spend. Known costs remain useful lower bounds when coverage is
 //! incomplete; only complete observations can prove a budget is below its limit.
 
+mod quota;
+pub use quota::{QuotaBudgetStatus, QuotaEvidence};
+
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -44,6 +47,7 @@ week_starts_on = "monday" # "monday" or "sunday"
 # alert_at_percent = [50, 75, 90]
 
 # [claude]
+# weekly_usage_percent = 80.0
 # monthly_cost_usd = 75.0
 
 # [claude.override]
@@ -354,6 +358,8 @@ pub struct ProviderBudgetStatus {
     pub log_files: usize,
     pub undated_responses: usize,
     pub budgets: Vec<CostBudgetStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quota_budgets: Vec<QuotaBudgetStatus>,
     pub unsupported_limits: Vec<String>,
     pub issues: Vec<String>,
 }
@@ -373,14 +379,20 @@ pub struct BudgetReport {
 }
 
 impl BudgetReport {
-    /// Automation succeeds only with configured, fully observed dollar budgets
-    /// below every alert threshold. Unpriced data cannot pass a spending gate.
+    /// Automation succeeds with at least one budget and complete, current evidence
+    /// below every applicable limit and warning threshold.
     #[must_use]
     pub fn check_passes(&self) -> bool {
         let mut has_budget = false;
         for provider in &self.providers {
             if !provider.unsupported_limits.is_empty() {
                 return false;
+            }
+            for quota in &provider.quota_budgets {
+                has_budget = true;
+                if quota.health != BudgetHealth::Ok {
+                    return false;
+                }
             }
             for budget in &provider.budgets {
                 has_budget = true;
@@ -437,26 +449,34 @@ pub fn build_budget_report(
         <[Provider]>::to_vec,
     );
     let configs = configuration.budgets.to_configs();
-    let pricing = PricingTable::configured()?;
     let mut seen = HashSet::new();
+    let budgets: Vec<_> = providers.into_iter()
+        .filter(|provider| seen.insert(*provider))
+        .map(|provider| resolve_budget(provider, &configs))
+        .collect();
+    let pricing = if budgets.iter().any(|budget| has_cost_limits(&budget.limits)) {
+        PricingTable::configured()?
+    } else {
+        PricingTable::current()
+    };
+    let history_path = crate::storage::AppPaths::new().history_db_file();
     let mut reports = Vec::new();
-    for provider in providers {
-        if !seen.insert(provider) {
-            continue;
-        }
-        let budget = resolve_budget(provider, &configs);
+    for budget in budgets {
+        let provider = budget.provider;
         let observations = if has_cost_limits(&budget.limits) {
             read_provider_observations(provider)
         } else {
             CostObservations::default()
         };
-        reports.push(evaluate_provider(
+        let mut report = evaluate_provider(
             &budget,
             &configuration.settings,
             &observations,
             &pricing,
             now,
-        )?);
+        )?;
+        quota::apply(&mut report, &budget, &history_path, now);
+        reports.push(report);
     }
     let health = combine_health(reports.iter().map(|provider| provider.health));
     Ok(BudgetReport {
@@ -628,14 +648,8 @@ fn evaluate_provider(
     now: DateTime<Utc>,
 ) -> Result<ProviderBudgetStatus> {
     let mut unsupported_limits = Vec::new();
-    for (name, amount) in [
-        ("daily_usage_percent", budget.limits.daily_usage_percent),
-        ("weekly_usage_percent", budget.limits.weekly_usage_percent),
-        ("daily_credits", budget.limits.daily_credits),
-    ] {
-        if amount.is_some() {
-            unsupported_limits.push(name.to_string());
-        }
+    if budget.limits.daily_credits.is_some() {
+        unsupported_limits.push("daily_credits".to_string());
     }
     let undated_responses = observations
         .responses
@@ -651,7 +665,7 @@ fn evaluate_provider(
         ));
     }
     if !unsupported_limits.is_empty() {
-        issues.push("Usage percentages and credits require separate provider evidence; these limits were not evaluated as dollar spending".into());
+        issues.push("Daily credit spending requires a provider-reported credit ledger.".into());
     }
     let mut budgets = Vec::new();
     for period in CostPeriod::ALL {
@@ -694,6 +708,7 @@ fn evaluate_provider(
         log_files: observations.log_files,
         undated_responses,
         budgets,
+        quota_budgets: Vec::new(),
         unsupported_limits,
         issues,
     })
@@ -1104,7 +1119,7 @@ alert_at_percent=[90,50,75]
         .unwrap();
         assert_eq!(missing_time.undated_responses, 1);
         assert!(!report(missing_time).check_passes());
-        let unsupported = resolved("[claude]\ndaily_usage_percent=80");
+        let unsupported = resolved("[claude]\ndaily_credits=80");
         let usage = evaluate_provider(
             &unsupported,
             &settings(),
@@ -1114,7 +1129,7 @@ alert_at_percent=[90,50,75]
         )
         .unwrap();
         assert_eq!(usage.health, BudgetHealth::Unknown);
-        assert_eq!(usage.unsupported_limits, vec!["daily_usage_percent"]);
+        assert_eq!(usage.unsupported_limits, vec!["daily_credits"]);
         assert!(!report(usage).check_passes());
     }
 

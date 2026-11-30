@@ -595,7 +595,8 @@ report, including historical responses; the file does not define dated tariffs.
 ### `caut budget`
 
 Check daily, weekly and monthly dollar budgets against deduplicated local Claude
-and Codex response logs. `caut budgets` is an alias; omitting `status` shows the
+and Codex response logs. Set daily or weekly quota percentage limits for any
+provider that reports a matching window. `caut budgets` is an alias; omitting `status` shows the
 same report. Human, JSON and Markdown output include limits, known costs,
 coverage, alert thresholds and calendar reset times.
 
@@ -632,6 +633,7 @@ alert_at_percent = [50, 75, 90]
 
 [claude]
 monthly_cost_usd = 75.0
+weekly_usage_percent = 80.0
 ```
 
 Global limits are **per-provider defaults**: the example gives Claude and Codex
@@ -648,7 +650,24 @@ responses and unpriced models leave coverage incomplete. JSON keeps the priced
 lower bound in `knownCostUsd` and makes `spentUsd` null when a complete total is
 unavailable. Known spending can still prove that a threshold or limit was
 reached. `--check` fails for these warnings, exceeded limits, incomplete coverage,
-unsupported limit types, or an absence of configured dollar budgets.
+unsupported limit types, or an absence of configured budgets.
+
+Quota limits use the latest saved observation for each tracked account. Capture
+one with `caut usage --provider claude`, for example. `daily_usage_percent`
+matches a 1,440-minute provider window, and `weekly_usage_percent` matches a
+10,080-minute window. A five-hour session cannot satisfy a daily limit. Calendar
+settings apply to dollar budgets. Provider reset times apply to quota windows.
+
+The JSON `quotaBudgets` rows name the account, source, window or model scope,
+observed percentage, limit and evidence state. For an 80% weekly limit and a
+75% alert, a warning starts at 60% of the provider's weekly allowance. Each
+matching meter is checked independently. A missing measurement, a future
+timestamp, an observation older than one hour, or a reset already reached
+makes the check unknown. Old values remain visible with their observation
+times. Legacy rows can still show known windows and crossings. A legacy row
+without model-level detail cannot certify that all quotas are below budget.
+Deactivated accounts are excluded. A remaining credit balance alone
+cannot establish how many credits were spent today.
 
 `caut usage --watch` automatically monitors budgets when the default file exists
 at startup or `CAUT_BUDGETS` selects a file:

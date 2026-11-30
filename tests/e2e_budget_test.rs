@@ -32,12 +32,25 @@ impl BudgetHome {
             .arg("budget")
             .arg("--config")
             .arg(self.config())
+            .env("CAUT_DATA_DIR", self.root.path().join("data"))
             .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
             .env("CODEX_HOME", self.root.path().join("codex"))
             .env("NO_COLOR", "1")
             .args(arguments)
             .output()
             .unwrap()
+    }
+
+    fn observe(&self, label: &str, at: chrono::DateTime<Utc>, windows: Value) {
+        use caut::core::models::ProviderPayload;
+        use caut::storage::{HistoryStore, SnapshotTrigger};
+        let mut usage = windows;
+        usage["updatedAt"] = serde_json::json!(at);
+        let payload: ProviderPayload = serde_json::from_value(serde_json::json!({
+            "provider": "claude", "account": label, "source": "oauth", "usage": usage
+        })).unwrap();
+        let history = HistoryStore::open(&self.root.path().join("data/usage-history.sqlite")).unwrap();
+        history.record_fetch(&payload, SnapshotTrigger::Manual, Some(label), None).unwrap();
     }
 
     fn write_config(&self, limit: f64) {
@@ -154,6 +167,113 @@ fn budget_check_fails_for_exceeded_unknown_and_missing_data_without_inventing_to
     let report = json(&unavailable);
     assert_eq!(report["health"], "unknown");
     assert!(report["providers"][0]["budgets"][0]["spentUsd"].is_null());
+}
+
+#[test]
+fn quota_budgets_check_each_tracked_account_and_real_window_without_cost_logs() {
+    let home = BudgetHome::new();
+    fs::write(home.config(), "[claude]\ndaily_usage_percent=80\nweekly_usage_percent=80\nalert_at_percent=[75]\n").unwrap();
+    let args = ["--provider", "claude", "--check", "--json"];
+    let missing = home.run(&args);
+    assert!(!missing.status.success());
+    let report = json(&missing);
+    assert_eq!(report["providers"][0]["quotaBudgets"][0]["evidence"], "missingObservation");
+    assert!(!home.root.path().join("data/usage-history.sqlite").exists());
+
+    let now = Utc::now() - chrono::Duration::seconds(10);
+    let meters = |daily, weekly| serde_json::json!({
+        "primary": {"windowMinutes":1440, "usedPercent":daily},
+        "secondary":{"windowMinutes":10080, "usedPercent":weekly}
+    });
+    home.observe("work", now, meters(20, 30));
+    home.observe("personal", now, meters(0, 55));
+    let healthy = home.run(&args);
+    assert!(healthy.status.success(), "{}", String::from_utf8_lossy(&healthy.stderr));
+    let report = json(&healthy);
+    assert_eq!(report["health"], "ok");
+    assert_eq!(report["providers"][0]["quotaBudgets"].as_array().unwrap().len(), 4);
+
+    let newer = now + chrono::Duration::seconds(1);
+    let mut scoped = meters(60, 30);
+    scoped["scoped"] = serde_json::json!([{
+        "label":"Fable","kind":"weekly_scoped","window":{"windowMinutes":10080,"usedPercent":90}
+    }]);
+    home.observe("work", newer, scoped);
+    home.observe("personal", newer, serde_json::json!({
+        "primary":{"windowMinutes":300,"usedPercent":99},
+        "secondary":{"windowMinutes":10080,"usedPercent":5}
+    }));
+    let changed = home.run(&args);
+    assert!(!changed.status.success());
+    let report = json(&changed);
+    assert_eq!(report["health"], "exceeded");
+    let rows = report["providers"][0]["quotaBudgets"].as_array().unwrap();
+    let work = rows.iter().find(|r| r["scope"] == "Fable").unwrap();
+    assert_eq!(work["accountLabel"], "work");
+    assert_eq!(work["observedUsedPercent"], 90.0);
+    assert_eq!(work["health"], "exceeded");
+    let daily = |account: &str| rows.iter().find(|r| r["period"] == "daily" && r["accountLabel"] == account).unwrap();
+    assert_eq!(daily("work")["health"], "warning");
+    assert_eq!(daily("work")["reachedThresholdPercent"], 75);
+    assert_eq!(daily("personal")["evidence"], "missingWindow");
+    assert!(daily("personal")["observedUsedPercent"].is_null());
+    assert_ne!(work["accountId"], daily("personal")["accountId"]);
+    for format in ["human", "md"] {
+        let text = String::from_utf8(home.run(&["--provider", "claude", "--format", format]).stdout).unwrap();
+        assert!(text.contains("work ("));
+        assert!(text.contains("weekly Fable"));
+        assert!(text.contains("no matching quota window"));
+    }
+}
+
+#[test]
+fn quota_budgets_reject_old_expired_and_future_measurements() {
+    let home = BudgetHome::new();
+    fs::write(home.config(), "[claude]\nweekly_usage_percent=80\n").unwrap();
+    let now = Utc::now();
+    let week = |reset| serde_json::json!({
+        "secondary":{"windowMinutes":10080,"usedPercent":5.0,"resetsAt":reset}
+    });
+    let future_reset = now + chrono::Duration::days(1);
+    home.observe("stale", now - chrono::Duration::hours(2), week(future_reset));
+    home.observe("expired", now - chrono::Duration::minutes(2), week(now - chrono::Duration::seconds(30)));
+    home.observe("future", now + chrono::Duration::minutes(2), week(future_reset));
+    let output = home.run(&["--provider", "claude", "--check", "--json"]);
+    assert!(!output.status.success());
+    let report = json(&output);
+    let rows = report["providers"][0]["quotaBudgets"].as_array().unwrap();
+    for (label, expected) in [("stale","stale"), ("expired","resetPassed"), ("future","futureObservation")] {
+        let row = rows.iter().find(|r| r["accountLabel"] == label).unwrap();
+        assert_eq!(row["health"], "unknown");
+        assert_eq!(row["evidence"], expected);
+        assert_eq!(row["observedUsedPercent"], 5.0);
+    }
+}
+
+#[test]
+fn quota_gate_skips_inactive_accounts_and_marks_legacy_scope_coverage() {
+    let home = BudgetHome::new();
+    fs::write(home.config(), "[claude]\nweekly_usage_percent=80\n").unwrap();
+    let now = Utc::now() - chrono::Duration::seconds(10);
+    let week = |used| serde_json::json!({"secondary":{"windowMinutes":10080,"usedPercent":used}});
+    home.observe("work", now, week(5));
+    home.observe("retired", now, week(95));
+    let db = rusqlite::Connection::open(home.root.path().join("data/usage-history.sqlite")).unwrap();
+    db.execute("UPDATE accounts SET is_active=0 WHERE label='retired'", []).unwrap();
+    let args = ["--provider", "claude", "--check", "--json"];
+    assert!(home.run(&args).status.success());
+    db.execute(
+        "UPDATE usage_snapshots SET usage_json=NULL WHERE account_id=(SELECT id FROM accounts WHERE label='work')",
+        [],
+    ).unwrap();
+    let partial = home.run(&args);
+    assert!(!partial.status.success());
+    let report = json(&partial);
+    let rows = report["providers"][0]["quotaBudgets"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["accountLabel"] == "work"));
+    assert_eq!(rows[0]["observedUsedPercent"], 5.0);
+    assert_eq!(rows[1]["evidence"], "incompleteObservation");
 }
 
 #[test]

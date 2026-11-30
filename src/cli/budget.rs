@@ -9,7 +9,7 @@ use chrono::Utc;
 
 use crate::cli::args::{BudgetAction, BudgetArgs, OutputFormat};
 use crate::core::budget_status::{
-    BudgetReport, CostBudgetStatus, STARTER_BUDGET_CONFIG, build_budget_report,
+    BudgetReport, CostBudgetStatus, QuotaBudgetStatus, STARTER_BUDGET_CONFIG, build_budget_report,
 };
 use crate::core::provider::ProviderSelection;
 use crate::error::{CautError, Result};
@@ -37,13 +37,13 @@ pub fn execute(args: &BudgetArgs, format: OutputFormat, pretty: bool) -> Result<
                     "command": "budget init",
                     "configPath": path.display().to_string(),
                     "created": true,
-                    "note": "Uncomment dollar limits, set your amounts, then run caut budget."
+                    "note": "Uncomment budget limits, set your thresholds, then run caut budget."
                 });
                 print_json(&output, pretty)?;
             }
             OutputFormat::Human | OutputFormat::Md => {
                 println!(
-                    "Created {}\nUncomment dollar limits, set your amounts, then run caut budget.",
+                    "Created {}\nUncomment budget limits, set your thresholds, then run caut budget.",
                     safe_text(&path.display().to_string(), format == OutputFormat::Md)
                 );
             }
@@ -72,7 +72,7 @@ pub fn execute(args: &BudgetArgs, format: OutputFormat, pretty: bool) -> Result<
     }
     if args.check && !report.check_passes() {
         return Err(CautError::Config(
-            "Budget check failed: a limit or alert threshold was reached, cost coverage is incomplete, or no dollar budgets are configured. Inspect the budget report.".into(),
+            "Budget check failed: a limit or alert threshold was reached, cost or quota coverage is incomplete, or no budgets are configured. Inspect the budget report.".into(),
         ));
     }
     Ok(())
@@ -123,7 +123,12 @@ fn print_json(value: &impl serde::Serialize, pretty: bool) -> Result<()> {
 fn render_report(report: &BudgetReport, markdown: bool) -> String {
     let mut output = String::new();
     let heading = if markdown { "# " } else { "" };
-    let _ = writeln!(output, "{heading}Cost budgets — {}\n", report.health.name());
+    let title = if report.providers.iter().any(|p| !p.quota_budgets.is_empty()) {
+        "Usage budgets"
+    } else {
+        "Cost budgets"
+    };
+    let _ = writeln!(output, "{heading}{title} — {}\n", report.health.name());
     let _ = writeln!(
         output,
         "Configuration: {}",
@@ -149,11 +154,14 @@ fn render_report(report: &BudgetReport, markdown: bool) -> String {
             provider.provider,
             provider.health.name()
         );
-        if provider.budgets.is_empty() {
+        if provider.budgets.is_empty() && provider.quota_budgets.is_empty() {
             let _ = writeln!(output, "No dollar budgets configured.\n");
         }
         for budget in &provider.budgets {
             render_window(&mut output, budget, markdown);
+        }
+        for quota in &provider.quota_budgets {
+            render_quota(&mut output, quota, markdown);
         }
         for issue in &provider.issues {
             let _ = writeln!(output, "- Coverage: {}", safe_text(issue, markdown));
@@ -168,6 +176,33 @@ fn render_report(report: &BudgetReport, markdown: bool) -> String {
         let _ = writeln!(output);
     }
     output
+}
+
+pub(super) fn quota_summary(row: &QuotaBudgetStatus, markdown: bool) -> String {
+    let account = match (&row.account_label, &row.account_id) {
+        (Some(label), Some(id)) => format!("{} ({})", safe_text(label, markdown), safe_text(id, markdown)),
+        (_, Some(id)) => safe_text(id, markdown),
+        _ => "unidentified".to_string(),
+    };
+    let meter = safe_text(row.scope.as_deref().or(row.window).unwrap_or("quota"), markdown);
+    let amount = row.observed_used_percent.map_or_else(|| "unavailable".into(), |used| format!("{used:.1}%"));
+    format!(
+        "{account} {} {meter}: {amount} observed / {:.1}% limit — {} ({})",
+        row.period.name(), row.limit_percent, row.health.name(), row.evidence.description()
+    )
+}
+
+fn render_quota(output: &mut String, row: &QuotaBudgetStatus, markdown: bool) {
+    let _ = writeln!(output, "- {}", quota_summary(row, markdown));
+    if let (Some(at), Some(source)) = (row.observed_at, &row.source) {
+        let _ = writeln!(output, "  Observed {} via {}", at.to_rfc3339(), safe_text(source, markdown));
+    }
+    if let Some(reset) = row.resets_at {
+        let _ = writeln!(output, "  Provider reset: {}", reset.to_rfc3339());
+    }
+    if let Some(threshold) = row.reached_threshold_percent {
+        let _ = writeln!(output, "  Highest alert reached: {threshold}% of the configured limit");
+    }
 }
 
 fn render_window(output: &mut String, budget: &CostBudgetStatus, markdown: bool) {

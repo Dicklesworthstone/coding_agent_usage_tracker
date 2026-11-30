@@ -459,6 +459,7 @@ mod tests {
                 log_files: 1,
                 undated_responses: 0,
                 budgets,
+                quota_budgets: Vec::new(),
                 unsupported_limits: Vec::new(),
                 issues: Vec::new(),
             }],
