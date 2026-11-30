@@ -81,6 +81,11 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool, reset_time: 
         None
     };
     let mut content_lines = cache_notice_lines(payload);
+    if payload.usage.ordinary_usage_allowed == Some(false) {
+        content_lines.push(vec![Segment::plain(
+            "Ordinary usage blocked by provider".to_string(),
+        )]);
+    }
     let provider = Provider::from_cli_name(&payload.provider).ok();
 
     // Primary window
@@ -128,6 +133,7 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool, reset_time: 
     // (see #7). The truly-empty case ("No usage data available") is still
     // handled by the fallback below.
     if !payload.usage.has_quota()
+        && payload.usage.ordinary_usage_allowed.is_none()
         && payload.usage.balances.is_empty()
         && payload.credits.is_none()
         && payload.usage.identity.is_some()
@@ -1194,6 +1200,7 @@ mod tests {
         let payload = make_test_provider_payload_minimal("empty", "test");
         let empty_payload = ProviderPayload {
             usage: UsageSnapshot {
+                ordinary_usage_allowed: None,
                 primary: None,
                 secondary: None,
                 tertiary: None,

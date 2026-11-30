@@ -452,6 +452,9 @@ fn map_usage_response(
         });
 
     let usage = UsageSnapshot {
+        ordinary_usage_allowed: rate_limit
+            .and_then(|limit| limit.get("allowed"))
+            .and_then(Value::as_bool),
         primary,
         secondary,
         scoped: additional_windows(value.get("additional_rate_limits")),

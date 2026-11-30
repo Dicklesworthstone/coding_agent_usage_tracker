@@ -898,6 +898,7 @@ fn make_snapshot(
             .then_with(|| left.kind.cmp(&right.kind))
     });
     Ok(UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: None,
         secondary: None,
         tertiary: None,

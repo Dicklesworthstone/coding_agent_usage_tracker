@@ -36,7 +36,7 @@ impl Candidate<'_> {
 fn live_used_percent(usage: &UsageSnapshot, now: DateTime<Utc>) -> Option<f64> {
     let max_age = std::time::Duration::from_secs(crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS);
     let fresh = |at: DateTime<Utc>| (now - at).to_std().is_ok_and(|age| age <= max_age);
-    if !fresh(usage.updated_at) {
+    if usage.ordinary_usage_allowed == Some(false) || !fresh(usage.updated_at) {
         return None;
     }
     let mut windows = [
@@ -302,6 +302,18 @@ mod tests {
         assert_eq!(plan.selected_account, Some("working"));
         assert_eq!(plan.candidates.len(), 2);
         assert_eq!(plan.candidates[0].account, "spare");
+    }
+
+    #[test]
+    fn ordinary_access_denial_excludes_even_an_idle_account() {
+        let now = Utc::now();
+        let mut usage = UsageSnapshot::new(crate::core::models::RateWindow::new(0.0));
+        usage.updated_at = now;
+        assert_eq!(live_used_percent(&usage, now), Some(0.0));
+        usage.ordinary_usage_allowed = Some(false);
+        assert_eq!(live_used_percent(&usage, now), None);
+        usage.ordinary_usage_allowed = Some(true);
+        assert_eq!(live_used_percent(&usage, now), Some(0.0));
     }
 
     #[test]

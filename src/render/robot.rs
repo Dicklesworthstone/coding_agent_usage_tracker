@@ -60,6 +60,9 @@ pub fn render_usage_md(results: &[ProviderPayload]) -> Result<String> {
             let _ = writeln!(output, "- observed_at: {}", payload.usage.updated_at);
         }
 
+        if let Some(allowed) = payload.usage.ordinary_usage_allowed {
+            let _ = writeln!(output, "- ordinary_usage_allowed: {allowed}");
+        }
         if let Some(primary) = &payload.usage.primary {
             let _ = writeln!(
                 output,

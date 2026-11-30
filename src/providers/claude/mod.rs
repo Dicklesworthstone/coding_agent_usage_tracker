@@ -985,6 +985,7 @@ fn parse_oauth_usage_response(response: &ClaudeOauthUsageResponse) -> UsageSnaps
     });
 
     UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary,
         secondary,
         tertiary,

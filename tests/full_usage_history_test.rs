@@ -30,6 +30,7 @@ fn rate_window(used_percent: f64, description: &str) -> RateWindow {
 
 fn scoped_usage() -> UsageSnapshot {
     UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: None,
         secondary: None,
         tertiary: None,

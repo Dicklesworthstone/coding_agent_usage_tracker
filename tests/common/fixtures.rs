@@ -107,6 +107,7 @@ pub fn load_fixture_json(path: &str) -> serde_json::Value {
 #[must_use]
 pub fn usage_snapshot(primary_pct: f64, secondary_pct: Option<f64>) -> UsageSnapshot {
     UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: Some(rate_window(primary_pct, 180)),
         secondary: secondary_pct.map(|pct| rate_window(pct, 10080)),
         tertiary: None,
@@ -132,6 +133,7 @@ pub fn usage_snapshot_full(
     tertiary_pct: f64,
 ) -> UsageSnapshot {
     UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: Some(rate_window(primary_pct, 180)),
         secondary: Some(rate_window(secondary_pct, 10080)),
         tertiary: Some(rate_window(tertiary_pct, 10080)),

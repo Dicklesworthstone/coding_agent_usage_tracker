@@ -32,6 +32,7 @@ mod common;
 /// Create a test snapshot with given parameters.
 fn make_snapshot(at: chrono::DateTime<Utc>, primary_pct: f64) -> UsageSnapshot {
     UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: Some(RateWindow {
             used_percent: primary_pct,
             window_minutes: Some(180),
@@ -60,6 +61,7 @@ fn make_full_snapshot(
     tertiary_pct: f64,
 ) -> UsageSnapshot {
     UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: Some(RateWindow {
             used_percent: primary_pct,
             window_minutes: Some(180),
@@ -1243,6 +1245,7 @@ fn test_snapshot_with_no_identity() {
     let now = Utc::now();
 
     let snapshot = UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: Some(RateWindow {
             used_percent: 50.0,
             window_minutes: Some(180),
@@ -1281,6 +1284,7 @@ fn test_snapshot_with_no_rate_windows() {
     let now = Utc::now();
 
     let snapshot = UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: None,
         secondary: None,
         tertiary: None,

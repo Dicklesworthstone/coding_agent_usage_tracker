@@ -315,6 +315,7 @@ fn map_rpc_usage(
     });
 
     let usage = UsageSnapshot {
+        ordinary_usage_allowed: limits_result.get("ordinaryUsageAllowed").and_then(Value::as_bool),
         primary,
         secondary,
         scoped,
@@ -323,7 +324,11 @@ fn map_rpc_usage(
         identity,
         ..UsageSnapshot::empty()
     };
-    if !usage.has_quota() && usage.identity.is_none() && credits.is_none() {
+    if !usage.has_quota()
+        && usage.ordinary_usage_allowed.is_none()
+        && usage.identity.is_none()
+        && credits.is_none()
+    {
         return Err(common::fetch_failed(
             Provider::Codex,
             "codex app-server returned no rate limits",
@@ -492,6 +497,31 @@ mod tests {
         let scoped = map_rpc_usage(&model_only, None, now()).unwrap().usage.scoped;
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].kind.as_deref(), Some("codex-spark-weekly"));
+    }
+
+    #[test]
+    fn preserves_ordinary_permission_independently_of_quota_and_model_limits() {
+        for allowed in [true, false] {
+            let http = json!({"rate_limit": {
+                "allowed": allowed, "primary_window": {"used_percent": 4}
+            }});
+            let api = super::super::map_usage_response(&http, None, None, now()).usage;
+            assert_eq!(api.ordinary_usage_allowed, Some(allowed));
+            assert_eq!(api.worst_used_percent(), Some(4.0));
+
+            let rpc = json!({"ordinaryUsageAllowed": allowed, "rateLimits": {}});
+            let cli = map_rpc_usage(&rpc, None, now()).unwrap().usage;
+            assert_eq!(cli.ordinary_usage_allowed, Some(allowed));
+            assert_eq!(cli.worst_used_percent(), None);
+        }
+        let model_only = json!({"additional_rate_limits": [{
+            "metered_feature": "review", "rate_limit": {"allowed": false}
+        }]});
+        assert_eq!(
+            super::super::map_usage_response(&model_only, None, None, now())
+                .usage.ordinary_usage_allowed,
+            None
+        );
     }
 
     #[test]

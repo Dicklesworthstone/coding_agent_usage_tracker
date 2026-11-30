@@ -1462,6 +1462,7 @@ fn map_legacy_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageSnapsh
         None
     };
     Ok(UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: map_legacy_usage_window(row, 1)?,
         secondary: map_legacy_usage_window(row, 4)?,
         tertiary: map_legacy_usage_window(row, 7)?,

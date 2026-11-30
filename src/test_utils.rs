@@ -80,6 +80,7 @@ pub const fn make_test_rate_window_minimal(used_percent: f64) -> RateWindow {
 #[must_use]
 pub fn make_test_usage_snapshot() -> UsageSnapshot {
     UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: Some(make_test_rate_window(28.0)),
         secondary: Some(make_test_rate_window(45.0)),
         tertiary: None,
@@ -99,6 +100,7 @@ pub fn make_test_usage_snapshot() -> UsageSnapshot {
 #[must_use]
 pub fn make_test_usage_snapshot_with_tertiary() -> UsageSnapshot {
     UsageSnapshot {
+        ordinary_usage_allowed: None,
         primary: Some(make_test_rate_window(28.0)),
         secondary: Some(make_test_rate_window(45.0)),
         tertiary: Some(make_test_rate_window(55.0)),

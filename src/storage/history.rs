@@ -1402,6 +1402,7 @@ mod tests {
 
     fn make_snapshot(at: DateTime<Utc>, used: f64) -> UsageSnapshot {
         UsageSnapshot {
+            ordinary_usage_allowed: None,
             primary: Some(RateWindow {
                 used_percent: used,
                 window_minutes: Some(180),

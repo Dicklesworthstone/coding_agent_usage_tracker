@@ -938,6 +938,7 @@ mod tests {
 
     fn scoped_usage() -> UsageSnapshot {
         UsageSnapshot {
+            ordinary_usage_allowed: None,
             primary: None,
             secondary: None,
             tertiary: None,

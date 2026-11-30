@@ -279,6 +279,9 @@ impl<'a> ProviderPanel<'a> {
         let mut lines = Vec::new();
         let usage = &self.payload.usage;
         let provider = Provider::from_cli_name(&self.payload.provider).ok();
+        if usage.ordinary_usage_allowed == Some(false) {
+            lines.push(Line::from("Ordinary usage blocked by provider"));
+        }
 
         if let Some(account) = account_label(self.payload) {
             lines.push(Line::from(format!("Account: {account}")));

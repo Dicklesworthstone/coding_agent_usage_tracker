@@ -109,6 +109,11 @@ impl ProviderIdentity {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSnapshot {
+    /// The provider's explicit permission for ordinary included usage.
+    /// Independent of metered windows, prepaid balances and reset forecasts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary_usage_allowed: Option<bool>,
+
     /// Primary rate window (usually session-based).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary: Option<RateWindow>,
@@ -161,6 +166,7 @@ impl UsageSnapshot {
     #[must_use]
     pub fn empty() -> Self {
         Self {
+            ordinary_usage_allowed: None,
             primary: None,
             secondary: None,
             tertiary: None,
