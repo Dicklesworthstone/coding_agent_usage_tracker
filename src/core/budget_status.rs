@@ -1,0 +1,997 @@
+//! Calendar cost budgets backed by deduplicated local response usage.
+//!
+//! Provider quotas, subscription fees and unpriced models are never converted
+//! into guessed spend. Known costs remain useful lower bounds when coverage is
+//! incomplete; only complete observations can prove a budget is below its limit.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::core::budgets::{
+    BudgetFileConfig, BudgetLimits, BudgetPriority, ProviderBudgetConfig, ResolvedBudget,
+    resolve_budget,
+};
+use crate::core::pricing::PricingTable;
+use crate::core::provider::Provider;
+use crate::core::session_logs::{
+    ClaudeSessionParser, CodexSessionParser, SessionResponse, SessionResponses,
+    claude_config_dirs, codex_config_dir,
+};
+use crate::error::{CautError, Result};
+
+pub const BUDGET_NOTE: &str = "Costs are API-rate estimates from local Claude/Codex response logs, \
+    not subscription bills. Global limits are per-provider defaults. Missing logs, undated \
+    responses and unknown prices cannot prove that spending is within budget.";
+
+pub const STARTER_BUDGET_CONFIG: &str = r#"# Cost budgets for locally recorded Claude and Codex responses.
+# These are API-rate estimates, not subscription invoices.
+# Global limits are inherited separately by each provider.
+# Uncomment limits and set amounts appropriate for your work.
+
+[settings]
+timezone = "local"       # "local" or "utc"
+week_starts_on = "monday" # "monday" or "sunday"
+
+# [global]
+# daily_cost_usd = 10.0
+# weekly_cost_usd = 50.0
+# monthly_cost_usd = 150.0
+# alert_at_percent = [50, 75, 90]
+
+# [claude]
+# monthly_cost_usd = 75.0
+
+# [claude.override]
+# daily_cost_usd = 5.0
+
+# [codex]
+# monthly_cost_usd = 75.0
+"#;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetTimezone {
+    #[default]
+    Local,
+    Utc,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WeekStart {
+    #[default]
+    Monday,
+    Sunday,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetSettings {
+    pub timezone: BudgetTimezone,
+    pub week_starts_on: WeekStart,
+}
+
+/// Validated budget file, including the calendar used for all period boundaries.
+#[derive(Debug, Clone, Default)]
+pub struct BudgetConfiguration {
+    pub budgets: BudgetFileConfig,
+    pub settings: BudgetSettings,
+}
+
+impl BudgetConfiguration {
+    /// Read either [claude] or [providers.claude], rejecting unknown keys,
+    /// duplicate provider aliases and invalid numeric limits.
+    ///
+    /// # Errors
+    /// Returns an error for malformed TOML or unsupported configuration.
+    pub fn parse(source: &str) -> Result<Self> {
+        let document: toml::Value = toml::from_str(source)
+            .map_err(|error| CautError::Config(format!("Invalid budget configuration: {error}")))?;
+        let table = document.as_table().ok_or_else(|| {
+            CautError::Config("Budget configuration must be a TOML table".into())
+        })?;
+        let mut result = Self::default();
+        for (name, value) in table {
+            match name.as_str() {
+                "settings" => {
+                    result.settings = value.clone().try_into().map_err(|error| {
+                        CautError::Config(format!(
+                            "Invalid budget settings (timezone must be local or utc): {error}"
+                        ))
+                    })?;
+                }
+                "global" => result.budgets.global = Some(parse_limits(value, "global")?),
+                "providers" => {
+                    let providers = value.as_table().ok_or_else(|| {
+                        CautError::Config("budgets.providers must be a table".into())
+                    })?;
+                    for (provider, limits) in providers {
+                        result.add_provider(provider, limits)?;
+                    }
+                }
+                _ => result.add_provider(name, value)?,
+            }
+        }
+        Ok(result)
+    }
+
+    fn add_provider(&mut self, name: &str, value: &toml::Value) -> Result<()> {
+        let provider = Provider::from_cli_name(name).map_err(|_| {
+            CautError::Config(format!("Unknown budget provider '{name}'"))
+        })?;
+        let table = value.as_table().ok_or_else(|| {
+            CautError::Config(format!("Budget section '{name}' must be a table"))
+        })?;
+        let mut limits = table.clone();
+        let override_limits = limits
+            .remove("override")
+            .map(|value| parse_limits(&value, &format!("{name}.override")))
+            .transpose()?;
+        let config = ProviderBudgetConfig {
+            limits: parse_limits(&toml::Value::Table(limits), name)?,
+            override_limits,
+        };
+        if self
+            .budgets
+            .providers
+            .insert(provider.cli_name().to_string(), config)
+            .is_some()
+        {
+            return Err(CautError::Config(format!(
+                "Duplicate budget configuration for {}; use either [{name}] or [providers.{name}]",
+                provider.cli_name()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn parse_limits(value: &toml::Value, section: &str) -> Result<BudgetLimits> {
+    const FIELDS: &[&str] = &[
+        "daily_cost_usd", "weekly_cost_usd", "monthly_cost_usd",
+        "daily_usage_percent", "weekly_usage_percent", "daily_credits", "alert_at_percent",
+    ];
+    let table = value.as_table().ok_or_else(|| {
+        CautError::Config(format!("Budget section '{section}' must be a table"))
+    })?;
+    for field in table.keys() {
+        if !FIELDS.contains(&field.as_str()) {
+            return Err(CautError::Config(format!(
+                "Unknown budget setting '{section}.{field}'"
+            )));
+        }
+    }
+    let limits: BudgetLimits = value.clone().try_into().map_err(|error| {
+        CautError::Config(format!("Invalid budget section '{section}': {error}"))
+    })?;
+    for (field, amount, maximum) in [
+        ("daily_cost_usd", limits.daily_cost_usd, None),
+        ("weekly_cost_usd", limits.weekly_cost_usd, None),
+        ("monthly_cost_usd", limits.monthly_cost_usd, None),
+        ("daily_credits", limits.daily_credits, None),
+        ("daily_usage_percent", limits.daily_usage_percent, Some(100.0)),
+        ("weekly_usage_percent", limits.weekly_usage_percent, Some(100.0)),
+    ] {
+        if let Some(amount) = amount
+            && (!amount.is_finite() || amount < 0.0 || maximum.is_some_and(|max| amount > max))
+        {
+            return Err(CautError::Config(format!(
+                "Invalid {section}.{field}: limits must be finite and nonnegative; percentage limits cannot exceed 100"
+            )));
+        }
+    }
+    if limits.alert_at_percent.iter().any(|value| !(1..=100).contains(value)) {
+        return Err(CautError::Config(format!(
+            "{section}.alert_at_percent must contain percentages between 1 and 100"
+        )));
+    }
+    Ok(limits)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CostPeriod {
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl CostPeriod {
+    const ALL: [Self; 3] = [Self::Daily, Self::Weekly, Self::Monthly];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+            Self::Monthly => "monthly",
+        }
+    }
+}
+
+/// Calendar boundaries retain their actual UTC offsets for reset display.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetPeriod {
+    pub period: CostPeriod,
+    pub start_inclusive: DateTime<FixedOffset>,
+    pub resets_at: DateTime<FixedOffset>,
+}
+
+impl BudgetPeriod {
+    fn current(kind: CostPeriod, settings: &BudgetSettings, now: DateTime<Utc>) -> Result<Self> {
+        let date = match settings.timezone {
+            BudgetTimezone::Local => now.with_timezone(&Local).date_naive(),
+            BudgetTimezone::Utc => now.date_naive(),
+        };
+        let start = match kind {
+            CostPeriod::Daily => date,
+            CostPeriod::Weekly => {
+                let days = match settings.week_starts_on {
+                    WeekStart::Monday => date.weekday().num_days_from_monday(),
+                    WeekStart::Sunday => date.weekday().num_days_from_sunday(),
+                };
+                date.checked_sub_signed(Duration::days(i64::from(days)))
+                    .ok_or_else(|| CautError::Config("Budget week is outside the date range".into()))?
+            }
+            CostPeriod::Monthly => date.with_day(1).ok_or_else(|| {
+                CautError::Config("Cannot determine budget month".into())
+            })?,
+        };
+        let next = match kind {
+            CostPeriod::Daily => start.succ_opt(),
+            CostPeriod::Weekly => start.checked_add_signed(Duration::days(7)),
+            CostPeriod::Monthly => {
+                let (year, month) = if start.month() == 12 {
+                    (start.year().checked_add(1), 1)
+                } else {
+                    (Some(start.year()), start.month() + 1)
+                };
+                year.and_then(|year| NaiveDate::from_ymd_opt(year, month, 1))
+            }
+        }
+        .ok_or_else(|| CautError::Config("Budget reset is outside the date range".into()))?;
+        Ok(Self {
+            period: kind,
+            start_inclusive: calendar_midnight(start, settings.timezone)?,
+            resets_at: calendar_midnight(next, settings.timezone)?,
+        })
+    }
+}
+
+fn calendar_midnight(date: NaiveDate, timezone: BudgetTimezone) -> Result<DateTime<FixedOffset>> {
+    let midnight = date.and_hms_opt(0, 0, 0).ok_or_else(|| {
+        CautError::Config(format!("Invalid budget boundary {date}"))
+    })?;
+    match timezone {
+        BudgetTimezone::Utc => Ok(midnight.and_utc().fixed_offset()),
+        BudgetTimezone::Local => Local.from_local_datetime(&midnight)
+            .single()
+            .map(|time| time.fixed_offset())
+            .ok_or_else(|| CautError::Config(format!(
+                "Budget midnight on {date} is ambiguous or unavailable locally; set settings.timezone = \"utc\" for explicit UTC periods"
+            ))),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BudgetHealth {
+    Ok,
+    Warning,
+    Exceeded,
+    Unknown,
+    Unconfigured,
+}
+
+impl BudgetHealth {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warning => "warning",
+            Self::Exceeded => "exceeded",
+            Self::Unknown => "unknown",
+            Self::Unconfigured => "unconfigured",
+        }
+    }
+}
+
+/// One configured dollar limit, with complete totals distinguished from lower bounds.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostBudgetStatus {
+    #[serde(flatten)]
+    pub window: BudgetPeriod,
+    pub limit_usd: f64,
+    pub limit_source: BudgetPriority,
+    pub known_cost_usd: f64,
+    pub spent_usd: Option<f64>,
+    pub remaining_usd: Option<f64>,
+    pub percent_used: Option<f64>,
+    pub known_percent_used: Option<f64>,
+    pub health: BudgetHealth,
+    pub coverage_complete: bool,
+    pub priced_responses: usize,
+    pub unpriced_responses: usize,
+    pub unpriced_models: Vec<String>,
+    pub reached_threshold_percent: Option<u8>,
+    pub next_alert_percent: Option<u8>,
+    pub next_alert_cost_usd: Option<f64>,
+    pub remaining_to_next_alert_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBudgetStatus {
+    pub provider: String,
+    pub health: BudgetHealth,
+    pub source: &'static str,
+    pub observed_through_exclusive: DateTime<Utc>,
+    pub log_files: usize,
+    pub undated_responses: usize,
+    pub budgets: Vec<CostBudgetStatus>,
+    pub unsupported_limits: Vec<String>,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetReport {
+    pub schema_version: &'static str,
+    pub command: &'static str,
+    pub generated_at: DateTime<Utc>,
+    pub config_path: String,
+    pub configuration_present: bool,
+    pub settings: BudgetSettings,
+    pub health: BudgetHealth,
+    pub providers: Vec<ProviderBudgetStatus>,
+    pub note: &'static str,
+}
+
+impl BudgetReport {
+    /// Automation succeeds only with configured, fully observed dollar budgets
+    /// below every alert threshold. Unpriced data cannot pass a spending gate.
+    #[must_use]
+    pub fn check_passes(&self) -> bool {
+        let mut has_budget = false;
+        for provider in &self.providers {
+            if !provider.unsupported_limits.is_empty() {
+                return false;
+            }
+            for budget in &provider.budgets {
+                has_budget = true;
+                if budget.health != BudgetHealth::Ok || !budget.coverage_complete {
+                    return false;
+                }
+            }
+        }
+        has_budget
+    }
+}
+
+/// Evaluate configured limits using all local response logs, with no rolling
+/// 30-day truncation or provider-quota conversion. A missing configuration
+/// returns an unconfigured report without creating files.
+///
+/// # Errors
+/// Returns an error for invalid configuration or calendar boundaries.
+pub fn build_budget_report(
+    config_path: &Path,
+    selected: Option<&[Provider]>,
+    now: DateTime<Utc>,
+) -> Result<BudgetReport> {
+    let source = match fs::read_to_string(config_path) {
+        Ok(source) => Some(source),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(CautError::Config(format!(
+            "Cannot read budget configuration {}: {error}", config_path.display()
+        ))),
+    };
+    let configuration = source.as_deref().map(BudgetConfiguration::parse)
+        .transpose()?.unwrap_or_default();
+    let providers = selected.map_or_else(
+        || {
+            let mut providers = Provider::PRIMARY.to_vec();
+            for provider in Provider::ALL {
+                if configuration.budgets.providers.contains_key(provider.cli_name())
+                    && !providers.contains(provider)
+                {
+                    providers.push(*provider);
+                }
+            }
+            providers
+        },
+        <[Provider]>::to_vec,
+    );
+    let configs = configuration.budgets.to_configs();
+    let pricing = PricingTable::current();
+    let mut seen = HashSet::new();
+    let mut reports = Vec::new();
+    for provider in providers {
+        if !seen.insert(provider) {
+            continue;
+        }
+        let budget = resolve_budget(provider, &configs);
+        let observations = if has_cost_limits(&budget.limits) {
+            read_provider_observations(provider)
+        } else {
+            CostObservations::default()
+        };
+        reports.push(evaluate_provider(
+            &budget, &configuration.settings, &observations, &pricing, now,
+        )?);
+    }
+    let health = combine_health(reports.iter().map(|provider| provider.health));
+    Ok(BudgetReport {
+        schema_version: "caut.v1",
+        command: "budget",
+        generated_at: now,
+        config_path: config_path.display().to_string(),
+        configuration_present: source.is_some(),
+        settings: configuration.settings,
+        health,
+        providers: reports,
+        note: BUDGET_NOTE,
+    })
+}
+
+const fn has_cost_limits(limits: &BudgetLimits) -> bool {
+    limits.daily_cost_usd.is_some()
+        || limits.weekly_cost_usd.is_some()
+        || limits.monthly_cost_usd.is_some()
+}
+
+#[derive(Debug, Default)]
+struct CostObservations {
+    responses: Vec<SessionResponse>,
+    log_files: usize,
+    issues: Vec<String>,
+}
+
+fn read_provider_observations(provider: Provider) -> CostObservations {
+    let roots = match provider {
+        Provider::Claude => claude_config_dirs().map(|roots| {
+            roots.into_iter().map(|root| root.join("projects")).collect::<Vec<_>>()
+        }),
+        Provider::Codex => codex_config_dir().map(|root| {
+            vec![root.join("sessions"), root.join("archived_sessions")]
+        }),
+        _ => return CostObservations {
+            issues: vec![format!(
+                "{} has no supported local cost source; budget consumption is unknown",
+                provider.cli_name()
+            )],
+            ..CostObservations::default()
+        },
+    };
+    match roots {
+        Ok(roots) => scan_directories(provider, &roots),
+        Err(error) => CostObservations {
+            issues: vec![error.to_string()],
+            ..CostObservations::default()
+        },
+    }
+}
+
+fn collect_logs(directory: &Path, paths: &mut BTreeSet<PathBuf>, issues: &mut Vec<String>) {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            issues.push(format!("Cannot inspect {}: {error}", directory.display()));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                issues.push(format!("Cannot inspect {}: {error}", directory.display()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => collect_logs(&path, paths, issues),
+            Ok(kind) if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") => {
+                paths.insert(path);
+            }
+            Ok(kind) if kind.is_symlink() => issues.push(format!(
+                "Skipped symlink {}; linked transcripts may be missing", path.display()
+            )),
+            Ok(_) => {}
+            Err(error) => issues.push(format!("Cannot inspect {}: {error}", path.display())),
+        }
+    }
+}
+
+fn scan_directories(provider: Provider, directories: &[PathBuf]) -> CostObservations {
+    let mut observed = CostObservations::default();
+    let mut paths = BTreeSet::new();
+    for directory in directories {
+        collect_logs(directory, &mut paths, &mut observed.issues);
+    }
+    observed.log_files = paths.len();
+    if paths.is_empty() {
+        observed.issues.push("No local session logs found; spending is unknown".into());
+        return observed;
+    }
+    let mut responses = SessionResponses::default();
+    for path in paths {
+        let before = fs::metadata(&path).ok().map(|data| (data.len(), data.modified().ok()));
+        match malformed_lines(&path) {
+            Ok(0) => {}
+            Ok(count) => observed.issues.push(format!(
+                "{} contains {count} malformed JSON lines; totals are incomplete", path.display()
+            )),
+            Err(error) => {
+                observed.issues.push(format!("Cannot read {}: {error}", path.display()));
+                continue;
+            }
+        }
+        let parsed = match provider {
+            Provider::Claude => ClaudeSessionParser.parse_sessions(&path),
+            Provider::Codex => CodexSessionParser.parse_sessions(&path),
+            _ => unreachable!("only supported local providers are scanned"),
+        };
+        match parsed {
+            Ok(sessions) => {
+                for usage in sessions {
+                    responses.extend(usage.responses);
+                }
+            }
+            Err(error) => observed.issues.push(format!("Cannot parse {}: {error}", path.display())),
+        }
+        let after = fs::metadata(&path).ok().map(|data| (data.len(), data.modified().ok()));
+        if before != after {
+            observed.issues.push(format!(
+                "{} changed during the scan; run budget again for a complete observation",
+                path.display()
+            ));
+        }
+    }
+    // Deduplicate complete records before clipping calendar windows. Replays
+    // can live in archives or copied logs with unrelated modification dates.
+    observed.responses = responses.into_records();
+    observed
+}
+
+fn malformed_lines(path: &Path) -> std::io::Result<usize> {
+    let mut count = 0;
+    for line in BufReader::new(File::open(path)?).lines() {
+        let line = line?;
+        if !line.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&line).is_err() {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn evaluate_provider(
+    budget: &ResolvedBudget,
+    settings: &BudgetSettings,
+    observations: &CostObservations,
+    pricing: &PricingTable,
+    now: DateTime<Utc>,
+) -> Result<ProviderBudgetStatus> {
+    let mut unsupported_limits = Vec::new();
+    for (name, amount) in [
+        ("daily_usage_percent", budget.limits.daily_usage_percent),
+        ("weekly_usage_percent", budget.limits.weekly_usage_percent),
+        ("daily_credits", budget.limits.daily_credits),
+    ] {
+        if amount.is_some() {
+            unsupported_limits.push(name.to_string());
+        }
+    }
+    let undated_responses = observations.responses.iter()
+        .filter(|response| response.timestamp.is_none()).count();
+    let source_complete = observations.issues.is_empty()
+        && observations.log_files > 0 && undated_responses == 0;
+    let mut issues = observations.issues.clone();
+    if undated_responses > 0 {
+        issues.push(format!(
+            "{undated_responses} responses have no billing timestamp and cannot be assigned to a period"
+        ));
+    }
+    if !unsupported_limits.is_empty() {
+        issues.push("Usage percentages and credits require separate provider evidence; these limits were not evaluated as dollar spending".into());
+    }
+    let mut budgets = Vec::new();
+    for period in CostPeriod::ALL {
+        let (limit, source) = match period {
+            CostPeriod::Daily => (budget.limits.daily_cost_usd, budget.sources.daily_cost_usd),
+            CostPeriod::Weekly => (budget.limits.weekly_cost_usd, budget.sources.weekly_cost_usd),
+            CostPeriod::Monthly => (budget.limits.monthly_cost_usd, budget.sources.monthly_cost_usd),
+        };
+        if let Some(limit) = limit {
+            let window = BudgetPeriod::current(period, settings, now)?;
+            budgets.push(evaluate_window(
+                window, limit, source.unwrap_or(BudgetPriority::Global),
+                &budget.limits.alert_at_percent, observations, pricing, source_complete, now,
+            ));
+        }
+    }
+    let health = combine_health(
+        budgets.iter().map(|status| status.health)
+            .chain((!unsupported_limits.is_empty()).then_some(BudgetHealth::Unknown)),
+    );
+    Ok(ProviderBudgetStatus {
+        provider: budget.provider.cli_name().to_string(),
+        health,
+        source: "localResponseLogs",
+        observed_through_exclusive: now,
+        log_files: observations.log_files,
+        undated_responses,
+        budgets,
+        unsupported_limits,
+        issues,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_window(
+    window: BudgetPeriod,
+    limit: f64,
+    source: BudgetPriority,
+    thresholds: &[u8],
+    observations: &CostObservations,
+    pricing: &PricingTable,
+    source_complete: bool,
+    now: DateTime<Utc>,
+) -> CostBudgetStatus {
+    let start = window.start_inclusive.with_timezone(&Utc);
+    let mut known = 0.0;
+    let mut priced = 0;
+    let mut unpriced = 0;
+    let mut models = BTreeSet::new();
+    for response in &observations.responses {
+        let Some(timestamp) = response.timestamp else { continue };
+        if timestamp < start || timestamp >= now {
+            continue;
+        }
+        match pricing.response_cost(&response.model, &response.tokens) {
+            Some(cost) if cost.is_finite() && cost >= 0.0 => {
+                known += cost;
+                priced += 1;
+            }
+            _ => {
+                unpriced += 1;
+                models.insert(response.model.clone());
+            }
+        }
+    }
+    let finite_total = known.is_finite();
+    let complete = source_complete && unpriced == 0 && finite_total;
+    // An overflow cannot serialize as a valid amount or establish a healthy budget.
+    if !finite_total {
+        known = f64::MAX;
+    }
+    let known_percent = if limit > 0.0 {
+        let percent = (known / limit) * 100.0;
+        percent.is_finite().then_some(percent)
+    } else {
+        None
+    };
+    let reached = thresholds.iter().copied()
+        .filter(|percent| known >= limit * (f64::from(*percent) / 100.0))
+        .max()
+        .filter(|_| limit > 0.0);
+    let health = if (limit > 0.0 && known >= limit) || (limit == 0.0 && known > 0.0) {
+        BudgetHealth::Exceeded
+    } else if reached.is_some() {
+        BudgetHealth::Warning
+    } else if !complete {
+        BudgetHealth::Unknown
+    } else {
+        BudgetHealth::Ok
+    };
+    let next_alert_percent = thresholds.iter().copied().chain(std::iter::once(100))
+        .filter(|percent| limit > 0.0 && known < limit * (f64::from(*percent) / 100.0))
+        .min();
+    let next_alert_cost = next_alert_percent.map(|percent| limit * (f64::from(percent) / 100.0));
+    CostBudgetStatus {
+        window,
+        limit_usd: limit,
+        limit_source: source,
+        known_cost_usd: known,
+        spent_usd: complete.then_some(known),
+        remaining_usd: complete.then_some((limit - known).max(0.0)),
+        percent_used: complete.then_some(known_percent).flatten(),
+        known_percent_used: known_percent,
+        health,
+        coverage_complete: complete,
+        priced_responses: priced,
+        unpriced_responses: unpriced,
+        unpriced_models: models.into_iter().collect(),
+        reached_threshold_percent: reached,
+        next_alert_percent,
+        next_alert_cost_usd: next_alert_cost,
+        remaining_to_next_alert_usd: complete.then_some(next_alert_cost)
+            .flatten().map(|amount| (amount - known).max(0.0)),
+    }
+}
+
+fn combine_health(values: impl IntoIterator<Item = BudgetHealth>) -> BudgetHealth {
+    values.into_iter().max_by_key(|health| match health {
+        BudgetHealth::Unconfigured => 0,
+        BudgetHealth::Ok => 1,
+        BudgetHealth::Unknown => 2,
+        BudgetHealth::Warning => 3,
+        BudgetHealth::Exceeded => 4,
+    }).unwrap_or(BudgetHealth::Unconfigured)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::pricing::ResponseTokens;
+
+    fn timestamp(value: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(value).unwrap().with_timezone(&Utc)
+    }
+
+    fn settings() -> BudgetSettings {
+        BudgetSettings { timezone: BudgetTimezone::Utc, week_starts_on: WeekStart::Monday }
+    }
+
+    fn resolved(source: &str) -> ResolvedBudget {
+        let config = BudgetConfiguration::parse(source).unwrap();
+        resolve_budget(Provider::Claude, &config.budgets.to_configs())
+    }
+
+    fn response(date: Option<&str>, model: &str, output: i64) -> SessionResponse {
+        SessionResponse {
+            timestamp: date.map(timestamp),
+            model: model.into(),
+            tokens: ResponseTokens { output, ..ResponseTokens::default() },
+            dedup_key: None,
+        }
+    }
+
+    fn report(provider: ProviderBudgetStatus) -> BudgetReport {
+        BudgetReport {
+            schema_version: "caut.v1",
+            command: "budget",
+            generated_at: timestamp("2026-01-31T12:00:00Z"),
+            config_path: "budgets.toml".into(),
+            configuration_present: true,
+            settings: settings(),
+            health: provider.health,
+            providers: vec![provider],
+            note: BUDGET_NOTE,
+        }
+    }
+
+    #[test]
+    fn configuration_validates_names_numbers_and_resolves_each_priority() {
+        let parsed = BudgetConfiguration::parse(r#"
+[settings]
+timezone = "utc"
+week_starts_on = "sunday"
+[global]
+daily_cost_usd = 10.0
+weekly_cost_usd = 50.0
+monthly_cost_usd = 150.0
+alert_at_percent = [50, 90]
+[providers.claude]
+daily_cost_usd = 5.0
+alert_at_percent = [75]
+[providers.claude.override]
+monthly_cost_usd = 40.0
+"#).unwrap();
+        let budget = resolve_budget(Provider::Claude, &parsed.budgets.to_configs());
+        assert_eq!(budget.limits.daily_cost_usd, Some(5.0));
+        assert_eq!(budget.sources.daily_cost_usd, Some(BudgetPriority::ProviderSpecific));
+        assert_eq!(budget.limits.weekly_cost_usd, Some(50.0));
+        assert_eq!(budget.sources.weekly_cost_usd, Some(BudgetPriority::Global));
+        assert_eq!(budget.limits.monthly_cost_usd, Some(40.0));
+        assert_eq!(budget.sources.monthly_cost_usd, Some(BudgetPriority::Override));
+        assert_eq!(budget.limits.alert_at_percent, vec![50, 75, 90]);
+        for invalid in [
+            "[cluade]\ndaily_cost_usd = 1",
+            "[claude]\ndaliy_cost_usd = 1",
+            "[claude]\ndaily_cost_usd = -1",
+            "[claude]\ndaily_cost_usd = nan",
+            "[claude]\ndaily_cost_usd = inf",
+            "[claude]\ndaily_usage_percent = 101",
+            "[claude]\nalert_at_percent = [0, 90]",
+            "[settings]\ntimezone = 'America/New_York'",
+            "[settings]\nweek_starts_on = 'friday'",
+            "[claude]\ndaily_cost_usd = 1\n[providers.Claude]\nweekly_cost_usd = 2",
+        ] {
+            assert!(BudgetConfiguration::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn calendar_bounds_cover_full_months_and_year_rollovers() {
+        let now = timestamp("2026-12-31T12:00:00Z");
+        for (kind, start, reset) in [
+            (CostPeriod::Daily, "2026-12-31T00:00:00Z", "2027-01-01T00:00:00Z"),
+            (CostPeriod::Weekly, "2026-12-28T00:00:00Z", "2027-01-04T00:00:00Z"),
+            (CostPeriod::Monthly, "2026-12-01T00:00:00Z", "2027-01-01T00:00:00Z"),
+        ] {
+            let period = BudgetPeriod::current(kind, &settings(), now).unwrap();
+            assert_eq!(period.start_inclusive.with_timezone(&Utc), timestamp(start));
+            assert_eq!(period.resets_at.with_timezone(&Utc), timestamp(reset));
+        }
+        let sunday = BudgetSettings { week_starts_on: WeekStart::Sunday, ..settings() };
+        let week = BudgetPeriod::current(CostPeriod::Weekly, &sunday, now).unwrap();
+        assert_eq!(week.start_inclusive.with_timezone(&Utc), timestamp("2026-12-27T00:00:00Z"));
+        assert_eq!(week.resets_at.with_timezone(&Utc), timestamp("2027-01-03T00:00:00Z"));
+        let february = BudgetPeriod::current(
+            CostPeriod::Monthly, &settings(), timestamp("2028-02-29T23:59:59Z")
+        ).unwrap();
+        assert_eq!(february.resets_at.with_timezone(&Utc), timestamp("2028-03-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn event_times_distinguish_day_week_and_full_31_day_month() {
+        let budget = resolved("[claude]\ndaily_cost_usd=10\nweekly_cost_usd=10\nmonthly_cost_usd=10");
+        let observed = CostObservations {
+            log_files: 1,
+            responses: vec![
+                response(Some("2025-12-31T23:59:59Z"), "gpt-4o", 100_000),
+                response(Some("2026-01-01T00:00:00Z"), "gpt-4o", 100_000),
+                response(Some("2026-01-26T00:00:00Z"), "gpt-4o", 100_000),
+                response(Some("2026-01-31T00:00:00Z"), "gpt-4o", 100_000),
+                response(Some("2026-01-31T12:00:00Z"), "gpt-4o", 100_000),
+                response(Some("2026-02-01T00:00:00Z"), "gpt-4o", 100_000),
+            ],
+            ..CostObservations::default()
+        };
+        let provider = evaluate_provider(
+            &budget, &settings(), &observed, &PricingTable::current(),
+            timestamp("2026-01-31T12:00:00Z")
+        ).unwrap();
+        for (status, expected) in provider.budgets.iter().zip([1.0, 2.0, 3.0]) {
+            assert!((status.spent_usd.unwrap() - expected).abs() < 1e-9);
+            assert!(status.coverage_complete);
+        }
+        assert!(report(provider).check_passes());
+    }
+
+    #[test]
+    fn unpriced_responses_cannot_pass_but_known_lower_bounds_can_exceed() {
+        let now = timestamp("2026-01-31T12:00:00Z");
+        let observed = CostObservations {
+            log_files: 1,
+            responses: vec![
+                response(Some("2026-01-31T01:00:00Z"), "gpt-4o", 100_000),
+                response(Some("2026-01-31T02:00:00Z"), "unpriced-model", 100_000),
+            ],
+            ..CostObservations::default()
+        };
+        let high_limit = resolved("[claude]\ndaily_cost_usd=10");
+        let partial = evaluate_provider(&high_limit, &settings(), &observed, &PricingTable::current(), now).unwrap();
+        let status = &partial.budgets[0];
+        assert_eq!(status.health, BudgetHealth::Unknown);
+        assert!(status.spent_usd.is_none());
+        assert!(status.remaining_usd.is_none());
+        assert!(status.percent_used.is_none());
+        assert!((status.known_cost_usd - 1.0).abs() < 1e-9);
+        assert_eq!(status.unpriced_models, vec!["unpriced-model"]);
+        assert!(!report(partial).check_passes());
+
+        let low_limit = resolved("[claude]\ndaily_cost_usd=0.5");
+        let exceeded = evaluate_provider(&low_limit, &settings(), &observed, &PricingTable::current(), now).unwrap();
+        assert_eq!(exceeded.health, BudgetHealth::Exceeded);
+        assert!(exceeded.budgets[0].spent_usd.is_none());
+        assert!(!report(exceeded).check_passes());
+    }
+
+    #[test]
+    fn every_period_reports_its_highest_threshold_and_next_action() {
+        let budget = resolved(r#"
+[claude]
+daily_cost_usd=1
+weekly_cost_usd=1
+monthly_cost_usd=1
+alert_at_percent=[90,50,75]
+"#);
+        let observed = CostObservations {
+            log_files: 1,
+            responses: vec![response(Some("2026-01-31T01:00:00Z"), "gpt-4o", 80_000)],
+            ..CostObservations::default()
+        };
+        let provider = evaluate_provider(&budget, &settings(), &observed, &PricingTable::current(),
+            timestamp("2026-01-31T12:00:00Z")).unwrap();
+        assert_eq!(provider.health, BudgetHealth::Warning);
+        assert_eq!(provider.budgets.len(), 3);
+        for status in &provider.budgets {
+            assert_eq!(status.reached_threshold_percent, Some(75));
+            assert_eq!(status.next_alert_percent, Some(90));
+            assert!((status.remaining_to_next_alert_usd.unwrap() - 0.1).abs() < 1e-9);
+        }
+        assert!(!report(provider).check_passes());
+    }
+
+    #[test]
+    fn absent_sources_undated_responses_and_unknown_limit_types_fail_checks() {
+        let budget = resolved("[claude]\ndaily_cost_usd=10");
+        let now = timestamp("2026-01-31T12:00:00Z");
+        let missing = evaluate_provider(&budget, &settings(), &CostObservations::default(), &PricingTable::current(), now).unwrap();
+        assert_eq!(missing.health, BudgetHealth::Unknown);
+        assert!(!report(missing).check_passes());
+        let no_activity = CostObservations {
+            log_files: 1,
+            responses: vec![response(Some("2025-12-31T01:00:00Z"), "gpt-4o", 100_000)],
+            ..CostObservations::default()
+        };
+        let zero = evaluate_provider(&budget, &settings(), &no_activity, &PricingTable::current(), now).unwrap();
+        assert_eq!(zero.budgets[0].spent_usd, Some(0.0));
+        assert!(report(zero).check_passes());
+        let undated = CostObservations {
+            log_files: 1,
+            responses: vec![response(None, "gpt-4o", 100_000)],
+            ..CostObservations::default()
+        };
+        let missing_time = evaluate_provider(&budget, &settings(), &undated, &PricingTable::current(), now).unwrap();
+        assert_eq!(missing_time.undated_responses, 1);
+        assert!(!report(missing_time).check_passes());
+        let unsupported = resolved("[claude]\ndaily_usage_percent=80");
+        let usage = evaluate_provider(&unsupported, &settings(), &no_activity, &PricingTable::current(), now).unwrap();
+        assert_eq!(usage.health, BudgetHealth::Unknown);
+        assert_eq!(usage.unsupported_limits, vec!["daily_usage_percent"]);
+        assert!(!report(usage).check_passes());
+    }
+
+    #[test]
+    fn zero_limit_allows_zero_cost_and_rejects_positive_spending() {
+        let budget = resolved("[claude]\ndaily_cost_usd=0");
+        let now = timestamp("2026-01-31T12:00:00Z");
+        let mut observed = CostObservations { log_files: 1, ..CostObservations::default() };
+        let empty = evaluate_provider(&budget, &settings(), &observed, &PricingTable::current(), now).unwrap();
+        assert!(report(empty).check_passes());
+        observed.responses.push(response(Some("2026-01-31T01:00:00Z"), "gpt-4o", 1));
+        let positive = evaluate_provider(&budget, &settings(), &observed, &PricingTable::current(), now).unwrap();
+        assert_eq!(positive.budgets[0].health, BudgetHealth::Exceeded);
+        assert!(positive.budgets[0].percent_used.is_none());
+    }
+
+    #[test]
+    fn archive_copies_are_deduplicated_before_billing_dates_are_filtered() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = temp.path().join("sessions");
+        let archive = temp.path().join("archived_sessions");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&archive).unwrap();
+        let fixture = include_str!("../../tests/fixtures/cost/codex/token_usage.jsonl");
+        fs::write(active.join("first.jsonl"), fixture).unwrap();
+        fs::write(archive.join("copy.jsonl"), fixture).unwrap();
+        let observed = scan_directories(Provider::Codex, &[active, archive]);
+        assert_eq!(observed.log_files, 2);
+        assert_eq!(observed.responses.len(), 3);
+        assert!(observed.issues.is_empty());
+        let budget = resolve_budget(Provider::Codex,
+            &BudgetConfiguration::parse("[codex]\ndaily_cost_usd=1\nmonthly_cost_usd=1").unwrap().budgets.to_configs());
+        let status = evaluate_provider(&budget, &settings(), &observed, &PricingTable::current(),
+            timestamp("2026-11-20T12:00:00Z")).unwrap();
+        assert!((status.budgets[0].spent_usd.unwrap() - 0.002_675).abs() < 1e-9);
+        assert!((status.budgets[1].spent_usd.unwrap() - 0.006_925).abs() < 1e-9);
+    }
+
+    #[test]
+    fn truncated_json_keeps_known_costs_but_never_proves_a_healthy_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = include_str!("../../tests/fixtures/cost/codex/token_usage.jsonl");
+        fs::write(temp.path().join("growing.jsonl"), format!("{fixture}{{\"timestamp\":")).unwrap();
+        let observed = scan_directories(Provider::Codex, &[temp.path().to_path_buf()]);
+        assert_eq!(observed.responses.len(), 3);
+        assert!(observed.issues.iter().any(|issue| issue.contains("malformed")));
+        let budget = resolve_budget(Provider::Codex,
+            &BudgetConfiguration::parse("[codex]\nmonthly_cost_usd=1").unwrap().budgets.to_configs());
+        let status = evaluate_provider(&budget, &settings(), &observed, &PricingTable::current(),
+            timestamp("2026-11-20T12:00:00Z")).unwrap();
+        assert!(status.budgets[0].known_cost_usd > 0.0);
+        assert!(status.budgets[0].spent_usd.is_none());
+        assert!(!report(status).check_passes());
+    }
+}

@@ -1,0 +1,226 @@
+//! Budget status and automation checks using actual local response costs.
+
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+
+use crate::cli::args::{BudgetAction, BudgetArgs, OutputFormat};
+use crate::core::budget_status::{
+    BudgetReport, CostBudgetStatus, STARTER_BUDGET_CONFIG, build_budget_report,
+};
+use crate::core::provider::ProviderSelection;
+use crate::error::{CautError, Result};
+use crate::storage::AppPaths;
+
+/// Render current calendar budgets or create a commented starter configuration.
+///
+/// # Errors
+/// Returns an error for invalid configuration, initialization failures, or an
+/// unsuccessful --check. Reports are printed before a check failure is returned.
+pub fn execute(args: &BudgetArgs, format: OutputFormat, pretty: bool) -> Result<()> {
+    let path = config_path(args);
+    if matches!(args.action, Some(BudgetAction::Init)) {
+        if args.check || args.provider.is_some() {
+            return Err(CautError::Config(
+                "budget init cannot be combined with --check or --provider".into(),
+            ));
+        }
+        initialize(&path)?;
+        match format {
+            OutputFormat::Json => {
+                let output = serde_json::json!({
+                    "schemaVersion": "caut.v1",
+                    "command": "budget init",
+                    "configPath": path.display().to_string(),
+                    "created": true,
+                    "note": "Uncomment dollar limits, set your amounts, then run caut budget."
+                });
+                print_json(&output, pretty)?;
+            }
+            OutputFormat::Human | OutputFormat::Md => {
+                println!(
+                    "Created {}\nUncomment dollar limits, set your amounts, then run caut budget.",
+                    safe_text(&path.display().to_string(), format == OutputFormat::Md)
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let selected = args.provider.as_deref()
+        .map(ProviderSelection::from_arg)
+        .transpose()?
+        .map(|selection| selection.providers());
+    if args.config.is_some() && !path.try_exists()? {
+        return Err(CautError::Config(format!(
+            "Budget configuration {} does not exist; create it with caut budget init --config PATH",
+            path.display()
+        )));
+    }
+    let report = build_budget_report(&path, selected.as_deref(), Utc::now())?;
+    match format {
+        OutputFormat::Json => print_json(&report, pretty)?,
+        OutputFormat::Human | OutputFormat::Md => {
+            print!("{}", render_report(&report, format == OutputFormat::Md));
+        }
+    }
+    if args.check && !report.check_passes() {
+        return Err(CautError::Config(
+            "Budget check failed: a limit or alert threshold was reached, cost coverage is incomplete, or no dollar budgets are configured. Inspect the budget report.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn config_path(args: &BudgetArgs) -> PathBuf {
+    args.config.clone()
+        .or_else(|| std::env::var_os("CAUT_BUDGETS").filter(|path| !path.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| AppPaths::new().config.join("budgets.toml"))
+}
+
+fn initialize(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)
+        .map_err(|error| CautError::Config(format!(
+            "Cannot create budget configuration {}: {error}", path.display()
+        )))?;
+    file.write_all(STARTER_BUDGET_CONFIG.as_bytes())?;
+    Ok(())
+}
+
+fn print_json(value: &impl serde::Serialize, pretty: bool) -> Result<()> {
+    let output = if pretty {
+        serde_json::to_string_pretty(value)?
+    } else {
+        serde_json::to_string(value)?
+    };
+    println!("{output}");
+    Ok(())
+}
+
+fn render_report(report: &BudgetReport, markdown: bool) -> String {
+    let mut output = String::new();
+    let heading = if markdown { "# " } else { "" };
+    let _ = writeln!(output, "{heading}Cost budgets — {}\n", report.health.name());
+    let _ = writeln!(
+        output, "Configuration: {}",
+        safe_text(&report.config_path, markdown)
+    );
+    let _ = writeln!(output, "Observed through: {}", report.generated_at.to_rfc3339());
+    let _ = writeln!(output, "{}\n", report.note);
+    if !report.configuration_present {
+        let _ = writeln!(output, "No budget configuration found. Run caut budget init, then set your dollar limits.\n");
+    }
+    for provider in &report.providers {
+        let heading = if markdown { "## " } else { "" };
+        let _ = writeln!(
+            output, "{heading}{} — {}\n",
+            provider.provider, provider.health.name()
+        );
+        if provider.budgets.is_empty() {
+            let _ = writeln!(output, "No dollar budgets configured.\n");
+        }
+        for budget in &provider.budgets {
+            render_window(&mut output, budget, markdown);
+        }
+        for issue in &provider.issues {
+            let _ = writeln!(output, "- Coverage: {}", safe_text(issue, markdown));
+        }
+        if !provider.unsupported_limits.is_empty() {
+            let _ = writeln!(
+                output, "- Unevaluated limits: {}", provider.unsupported_limits.join(", ")
+            );
+        }
+        let _ = writeln!(output);
+    }
+    output
+}
+
+fn render_window(output: &mut String, budget: &CostBudgetStatus, markdown: bool) {
+    let amount = budget.spent_usd.map_or_else(
+        || format!("at least USD {:.4} (incomplete)", budget.known_cost_usd),
+        |spent| format!("USD {spent:.4}"),
+    );
+    let _ = writeln!(
+        output, "- {}: {} / USD {:.2} — {}",
+        budget.window.period.name(), amount, budget.limit_usd, budget.health.name()
+    );
+    if let Some(percent) = budget.percent_used {
+        let _ = writeln!(output, "  Used: {percent:.1}%");
+    }
+    if let Some(remaining) = budget.remaining_usd {
+        let _ = writeln!(output, "  Remaining: USD {remaining:.4}");
+    }
+    let _ = writeln!(
+        output, "  Period: {} to {} (reset); limit source: {}",
+        budget.window.start_inclusive.to_rfc3339(),
+        budget.window.resets_at.to_rfc3339(),
+        budget.limit_source
+    );
+    if let Some(threshold) = budget.reached_threshold_percent {
+        let _ = writeln!(output, "  Highest alert reached: {threshold}%");
+    }
+    if let (Some(percent), Some(amount)) = (
+        budget.next_alert_percent, budget.next_alert_cost_usd
+    ) {
+        let _ = writeln!(output, "  Next alert: {percent}% at USD {amount:.4}");
+    }
+    if !budget.unpriced_models.is_empty() {
+        let models: Vec<_> = budget.unpriced_models.iter()
+            .map(|model| safe_text(model, markdown)).collect();
+        let _ = writeln!(
+            output, "  Unpriced responses: {} ({})",
+            budget.unpriced_responses, models.join(", ")
+        );
+    }
+}
+
+fn safe_text(value: &str, markdown: bool) -> String {
+    let mut result = String::new();
+    for character in value.chars() {
+        if character.is_control() {
+            result.extend(character.escape_default());
+        } else {
+            if markdown && ("\\*_{}[]<>|".contains(character) || character == '\x60') {
+                result.push('\\');
+            }
+            result.push(character);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starter_is_valid_and_existing_configuration_is_preserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config").join("budgets.toml");
+        initialize(&path).unwrap();
+        let source = fs::read_to_string(&path).unwrap();
+        crate::core::budget_status::BudgetConfiguration::parse(&source).unwrap();
+        assert!(initialize(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+
+    #[test]
+    fn missing_configuration_report_explains_how_to_enable_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("missing.toml");
+        let report = build_budget_report(&path, None, Utc::now()).unwrap();
+        assert!(!path.exists());
+        assert!(!report.check_passes());
+        for markdown in [false, true] {
+            let rendered = render_report(&report, markdown);
+            assert!(rendered.contains("caut budget init"));
+            assert!(rendered.contains("No dollar budgets configured"));
+        }
+    }
+}

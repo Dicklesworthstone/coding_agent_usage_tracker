@@ -224,7 +224,7 @@ impl ResolvedBudget {
 /// 1. Collect all applicable configs (global + provider-specific)
 /// 2. Sort by priority (lowest first)
 /// 3. For each field, take the first non-None value from highest priority
-/// 4. For alert thresholds, take the most conservative (lowest) values
+/// 4. For alert thresholds, retain every unique configured percentage
 ///
 /// # Arguments
 ///
@@ -299,8 +299,7 @@ pub fn resolve_budget(provider: Provider, configs: &[BudgetConfig]) -> ResolvedB
         }
     }
 
-    // Alert thresholds: take the most conservative (lowest) values
-    // Merge all threshold sets and keep the unique lowest values
+    // Merge every configured alert, preserving early warnings and later thresholds.
     let mut all_thresholds: Vec<u8> = applicable
         .iter()
         .flat_map(|c| c.limits.alert_at_percent.iter().copied())
@@ -309,9 +308,6 @@ pub fn resolve_budget(provider: Provider, configs: &[BudgetConfig]) -> ResolvedB
     if !all_thresholds.is_empty() {
         all_thresholds.sort_unstable();
         all_thresholds.dedup();
-        // Take the most conservative: prefer lower thresholds
-        // Keep up to 5 unique thresholds
-        all_thresholds.truncate(5);
         limits.alert_at_percent = all_thresholds;
         // Find which config contributed the lowest threshold
         if let Some(lowest) = limits.alert_at_percent.first() {
@@ -841,6 +837,29 @@ mod tests {
 
         // Should merge and keep lowest unique values
         assert_eq!(resolved.limits.alert_at_percent, vec![50, 75, 80, 90]);
+    }
+
+    #[test]
+    fn merged_alerts_preserve_late_thresholds_after_five_early_warnings() {
+        let configs = vec![
+            BudgetConfig::global(BudgetLimits {
+                alert_at_percent: vec![10, 20, 30, 40, 50],
+                ..Default::default()
+            }),
+            BudgetConfig::for_provider(
+                Provider::Claude,
+                BudgetLimits {
+                    alert_at_percent: vec![75, 90, 50],
+                    ..Default::default()
+                },
+            ),
+        ];
+        let resolved = resolve_budget(Provider::Claude, &configs);
+        assert_eq!(
+            resolved.limits.alert_at_percent,
+            vec![10, 20, 30, 40, 50, 75, 90]
+        );
+        assert_eq!(resolved.sources.alert_at_percent, Some(BudgetPriority::Global));
     }
 
     #[test]

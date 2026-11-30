@@ -70,6 +70,10 @@ pub enum Commands {
     /// Show local cost usage
     Cost(CostArgs),
 
+    /// Check calendar cost budgets against local response usage
+    #[command(visible_alias = "budgets")]
+    Budget(BudgetArgs),
+
     /// Show session cost attribution
     Session(SessionArgs),
 
@@ -434,6 +438,35 @@ impl UsageArgs {
     pub fn effective_timeout_override(&self) -> Option<u64> {
         self.timeout.or(self.web_timeout)
     }
+}
+
+/// Arguments for calendar cost budget status and checks.
+#[derive(Parser, Debug, Default)]
+pub struct BudgetArgs {
+    /// Omit the subcommand to show current budget status
+    #[command(subcommand)]
+    pub action: Option<BudgetAction>,
+
+    /// Provider(s) to inspect (default: local cost providers and configured providers)
+    #[arg(short, long, value_name = "PROVIDER", global = true)]
+    pub provider: Option<String>,
+
+    /// Budget file (default: CAUT_BUDGETS or the config directory's budgets.toml)
+    #[arg(long, value_name = "PATH", global = true)]
+    pub config: Option<std::path::PathBuf>,
+
+    /// Fail unless configured dollar budgets are complete and below all alert thresholds
+    #[arg(long, global = true)]
+    pub check: bool,
+}
+
+/// Optional budget actions; status is the default.
+#[derive(Subcommand, Debug)]
+pub enum BudgetAction {
+    /// Show costs, limits, coverage, alerts and calendar reset times
+    Status,
+    /// Create a commented starter file without overwriting an existing one
+    Init,
 }
 
 /// Arguments for the `cost` command.

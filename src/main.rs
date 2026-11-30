@@ -98,6 +98,8 @@ async fn run(cli: Cli) -> caut::Result<()> {
             caut::cli::cost::execute(&args, format, pretty, no_color).await
         }
 
+        Some(Commands::Budget(args)) => caut::cli::budget::execute(&args, format, pretty),
+
         Some(Commands::TokenAccounts(cmd)) => caut::cli::token_accounts::execute(cmd),
 
         Some(Commands::Accounts(cmd)) => caut::cli::accounts::execute(&cmd, format, pretty),
@@ -144,6 +146,7 @@ USAGE:
 COMMANDS:
     usage           Show usage for providers (default)
     cost            Show local cost usage
+    budget          Check calendar spending limits and alert thresholds
     session         Show session cost attribution
     dashboard       Launch interactive TUI dashboard
     serve           Start background HTTP server for programmatic queries
@@ -160,6 +163,7 @@ QUICK START:
     caut usage --status           # Include provider status
     caut dashboard                # Launch interactive TUI dashboard
     caut cost --provider claude   # Show Claude cost usage
+    caut budget                   # Check configured daily/weekly/monthly spending
     caut session                  # Show last session cost attribution
     caut session --list           # List recent sessions with costs
     caut doctor                   # Check setup and provider health

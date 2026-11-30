@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod args;
+pub mod budget;
 pub mod config;
 pub mod cost;
 pub mod daemon;

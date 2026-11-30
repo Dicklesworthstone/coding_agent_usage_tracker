@@ -1,5 +1,6 @@
 //! Core data models and provider infrastructure.
 
+pub mod budget_status;
 pub mod budgets;
 pub(crate) mod circuit_breaker;
 pub mod cli_runner;
