@@ -288,8 +288,8 @@ The optional JSON `forecasts` object contains `forecastAsOf`, `primaryForecast`,
 `scopedForecasts` for individual model quotas, and `providerCostForecast` for a
 provider spending cap. Each forecast reports whether the limit is reached,
 likely to be reached before reset, or sustainable until reset. Human and Markdown
-output explain the evidence as **recent history** or **window pace**. Codex and
-Claude also expose `secondaryForecast` for their account-wide weekly allowance.
+output explain the evidence as **recent history** or **window pace**. Codex,
+Claude and OpenCode Go also expose `secondaryForecast` for their weekly allowance.
 It uses that allowance's own observations and reset time. For example, watch
 can warn that weekly quota will run out even when the session limit is healthy.
 
@@ -1060,7 +1060,7 @@ alone do not trigger notifications.
 | **Vertex AI** | `vertexai` | oauth | Measured project allocation and rate-v2 quotas |
 | **JetBrains AI** | `jetbrains` | local | Local file |
 | **Antigravity** | `antigravity` | local | Local probe |
-| **OpenCode** | `opencode` | web | Cookie auth |
+| **OpenCode Go** | `opencode` | api | Five-hour, weekly, and monthly Go usage with reset times. Set `OPENCODE_GO_API_KEY` or select a Go API key from token accounts. |
 | **Factory** | `factory` | web | Cookie auth |
 | **Amp** | `amp` | web | Cookie auth |
 

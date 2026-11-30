@@ -319,6 +319,75 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_go_usage_reports_all_meters_and_isolates_offline_credentials() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let server = MockServer::start().await;
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[providers.opencode]\napi_base = '{}/go/v1'\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/go/v1/usage"))
+        .and(header("Authorization", "Bearer go-account-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "usage": {
+                "rolling": {"status": "ok", "percent": 30, "resetsAt": "2026-11-21T15:00:00.000Z"},
+                "weekly": {"status": "rate-limited", "percent": 100, "resetsAt": "2026-11-23T00:00:00.000Z"},
+                "monthly": {"status": "ok", "percent": 50, "resetsAt": "2026-12-01T00:00:00.000Z"}
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let command = |key: &str| {
+        let mut cmd = caut_cmd();
+        cmd.args([
+            "usage",
+            "--provider",
+            "opencode",
+            "--source",
+            "api",
+            "--json",
+        ])
+        .env("CAUT_CONFIG", &config)
+        .env("CAUT_CONFIG_DIR", temp.path().join("config"))
+        .env("CAUT_CACHE_DIR", temp.path().join("cache"))
+        .env("CAUT_DATA_DIR", temp.path().join("data"))
+        .env("OPENCODE_GO_API_KEY", key);
+        cmd
+    };
+    let live = assert_successful_json(&command("go-account-a").output().unwrap());
+    let usage = &live["data"][0]["usage"];
+    assert_eq!(usage["primary"]["usedPercent"], 30.0);
+    assert_eq!(usage["primary"]["windowMinutes"], 300);
+    assert_eq!(usage["secondary"]["usedPercent"], 100.0);
+    assert_eq!(usage["secondary"]["windowMinutes"], 10080);
+    assert!(live["data"][0]["forecasts"]["secondaryForecast"].is_object());
+    assert_eq!(usage["tertiary"]["usedPercent"], 50.0);
+    assert_eq!(usage["tertiary"]["resetsAt"], "2026-12-01T00:00:00Z");
+    assert!(usage["tertiary"].get("windowMinutes").is_none());
+
+    let cached =
+        assert_successful_json(&command("go-account-a").arg("--offline").output().unwrap());
+    assert_eq!(&cached["data"][0]["usage"], usage);
+    let miss = command("go-account-b").arg("--offline").output().unwrap();
+    assert!(!miss.status.success());
+    let err: serde_json::Value = serde_json::from_slice(&miss.stdout).unwrap();
+    assert_eq!(err["data"], serde_json::json!([]));
+}
+
+#[cfg(target_os = "linux")]
 fn seed_codex_forecast_accounts(temp: &TempDir) -> chrono::DateTime<chrono::Utc> {
     use caut::core::models::{RateWindow, UsageSnapshot};
     use caut::storage::token_accounts::{TokenAccount, TokenAccountStore};

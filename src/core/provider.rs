@@ -279,6 +279,7 @@ impl Provider {
             Self::Claude => Some("Opus/Sonnet"),
             Self::Gemini => Some("Flash Lite"),
             Self::Cursor => Some("Third Party"),
+            Self::OpenCode => Some("Monthly"),
             Self::Zai => Some("MCP (monthly)"),
             _ => None,
         }

@@ -150,7 +150,7 @@ pub fn forecast_payload(
     })
 }
 
-/// Codex and Claude expose a separate account-wide allowance in this slot.
+/// Codex, Claude and `OpenCode` Go expose a separate weekly allowance in this slot.
 /// Other providers can use it for a changing model, bonus credits or a gauge.
 pub(crate) fn forecast_account_secondary(
     provider: &str,
@@ -159,7 +159,7 @@ pub(crate) fn forecast_account_secondary(
     lookback: Duration,
     reference_time: DateTime<Utc>,
 ) -> Option<UsageForecast> {
-    if !matches!(provider, "claude" | "codex") {
+    if !matches!(provider, "claude" | "codex" | "opencode") {
         return None;
     }
     let window = usage.secondary.as_ref()?;

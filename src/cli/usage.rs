@@ -654,6 +654,12 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
                     crate::providers::gemini::credential_fingerprint(&request.ctx)?,
                 ));
             }
+            Provider::OpenCode => {
+                material.push((
+                    "go-api-key".to_string(),
+                    crate::providers::opencode::resolve_key(&request.ctx)?,
+                ));
+            }
             _ => return None,
         }
     }
