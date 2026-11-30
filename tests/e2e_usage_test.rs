@@ -136,6 +136,9 @@ fn caut_cmd() -> Command {
         ENV_NO_COLOR,
         ENV_VERBOSE,
         ENV_PRETTY,
+        "CAUT_CONFIG_DIR",
+        "CAUT_CACHE_DIR",
+        "CAUT_DATA_DIR",
     ] {
         cmd.env_remove(key);
     }
@@ -466,12 +469,12 @@ async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_histor
 /// Setup a test environment with a temporary directory.
 fn setup_env() -> (Command, TempDir) {
     let temp_dir = TempDir::new().expect("failed to create temp dir");
-    let data_home = temp_dir.path();
+    let app_dir = temp_dir.path().join("caut");
 
     let mut cmd = caut_cmd();
-    cmd.env("XDG_DATA_HOME", data_home)
-        .env("XDG_CONFIG_HOME", data_home)
-        .env("XDG_CACHE_HOME", data_home);
+    cmd.env("CAUT_DATA_DIR", &app_dir)
+        .env("CAUT_CONFIG_DIR", &app_dir)
+        .env("CAUT_CACHE_DIR", &app_dir);
 
     (cmd, temp_dir)
 }
@@ -1206,8 +1209,8 @@ fn usage_creates_history_db() {
 // =============================================================================
 
 #[test]
-fn doctor_config_detects_xdg_config_home() {
-    let log = TestLogger::new("doctor_config_detects_xdg_config_home");
+fn doctor_config_detects_config_directory_override() {
+    let log = TestLogger::new("doctor_config_detects_config_directory_override");
     log.phase("setup");
 
     let temp_dir = TempDir::new().expect("failed to create temp dir");
@@ -1220,12 +1223,12 @@ fn doctor_config_detects_xdg_config_home() {
     let output = caut_cmd()
         .arg("doctor")
         .arg("--json")
-        .env("XDG_CONFIG_HOME", temp_dir.path())
+        .env("CAUT_CONFIG_DIR", &config_dir)
         .output()
         .expect("Failed to execute");
 
     log.phase("verify");
-    save_artifact("e2e_doctor_config_xdg_stdout.json", &output.stdout);
+    save_artifact("e2e_doctor_config_override_stdout.json", &output.stdout);
 
     let stdout_str = String::from_utf8_lossy(&output.stdout);
     let json: serde_json::Value = serde_json::from_str(&stdout_str).expect("doctor json output");
@@ -1235,7 +1238,7 @@ fn doctor_config_detects_xdg_config_home() {
 
     let details = config_status["status"]["details"].as_str().unwrap_or("");
     assert!(
-        details.contains("config.toml"),
+        details.contains(config_path.to_string_lossy().as_ref()),
         "config details should include config path"
     );
 
@@ -1257,7 +1260,7 @@ fn doctor_config_invalid_toml_reports_failure() {
     let output = caut_cmd()
         .arg("doctor")
         .arg("--json")
-        .env("XDG_CONFIG_HOME", temp_dir.path())
+        .env("CAUT_CONFIG_DIR", &config_dir)
         .output()
         .expect("Failed to execute");
 

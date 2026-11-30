@@ -288,16 +288,21 @@ fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
 }
 
 /// Write data to cache asynchronously (non-blocking).
+///
 /// Spawns a background task to write the cache.
-/// Returns immediately without waiting for write to complete.
-pub fn write_async<T: Serialize + Send + 'static>(path: std::path::PathBuf, data: T) {
-    // Spawn a background task to handle the write
+/// Returns immediately with a handle that can be joined to await completion and
+/// inspect write failures. Dropping the handle leaves the write running.
+pub fn write_async<T: Serialize + Send + 'static>(
+    path: std::path::PathBuf,
+    data: T,
+) -> std::thread::JoinHandle<Result<()>> {
     std::thread::spawn(move || {
-        if let Err(e) = write(&path, &data) {
-            // Log error but don't propagate - this is fire-and-forget
+        let result = write(&path, &data);
+        if let Err(e) = &result {
             tracing::warn!("Failed to write cache: {}", e);
         }
-    });
+        result
+    })
 }
 
 /// Write data to cache asynchronously using tokio.
@@ -830,14 +835,35 @@ mod tests {
             count: 99,
         };
 
-        write_async(cache_path.clone(), data.clone());
-
-        // Wait a bit for async write to complete
-        thread::sleep(Duration::from_millis(100));
+        write_async(cache_path.clone(), data.clone())
+            .join()
+            .expect("cache writer should not panic")
+            .expect("cache write should succeed");
 
         assert!(cache_path.exists());
         let read_data: TestData = read_fast(&cache_path).unwrap();
         assert_eq!(read_data, data);
+    }
+
+    #[test]
+    fn test_write_async_reports_failure() {
+        let tmp = TempDir::new().unwrap();
+        let parent = tmp.path().join("not-a-directory");
+        std::fs::write(&parent, "occupied").unwrap();
+        let data = TestData {
+            value: "async".to_string(),
+            count: 99,
+        };
+
+        let result = write_async(parent.join("cache.json"), data)
+            .join()
+            .expect("cache writer should not panic");
+
+        assert!(
+            result.is_err(),
+            "background write errors must be observable"
+        );
+        assert_eq!(std::fs::read_to_string(parent).unwrap(), "occupied");
     }
 
     #[test]
