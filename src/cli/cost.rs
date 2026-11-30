@@ -7,17 +7,7 @@ use crate::core::provider::ProviderSelection;
 use crate::error::{CautError, Result};
 use crate::render::{human, robot};
 
-/// Execute the cost command.
-///
-/// # Errors
-/// Returns an error if no selected providers support cost scanning, if
-/// the cost scan fails, or if output serialization fails.
-pub async fn execute(
-    args: &CostArgs,
-    format: OutputFormat,
-    pretty: bool,
-    no_color: bool,
-) -> Result<()> {
+async fn scan(args: &CostArgs) -> Result<(Vec<CostPayload>, Vec<String>)> {
     // Parse provider selection
     let selection = args
         .provider
@@ -43,7 +33,6 @@ pub async fn execute(
     tracing::debug!(
         ?providers,
         refresh = args.refresh,
-        ?format,
         "Starting cost scan"
     );
 
@@ -61,6 +50,54 @@ pub async fn execute(
             }
         }
     }
+
+    Ok((results, errors))
+}
+
+/// Write the local cost scan in the CodexBar array format.
+///
+/// # Errors
+/// Returns an error if scanning fails for any selected cost provider.
+pub async fn execute_codexbar(args: &CostArgs, pretty: bool) -> Result<()> {
+    let (results, errors) = scan(args).await?;
+    let output = crate::render::codexbar::cost(&results, pretty)?;
+    println!("{output}");
+    for payload in &results {
+        if let Some(count) = payload
+            .totals
+            .as_ref()
+            .and_then(|totals| totals.unpriced_tokens)
+            && count > 0
+        {
+            eprintln!(
+                "{}: {count} tokens have no price. Affected dollar totals omitted",
+                payload.provider,
+            );
+        }
+    }
+    for error in &errors {
+        eprintln!("Error: {error}");
+    }
+    if !errors.is_empty() {
+        return Err(CautError::PartialFailure {
+            failed: errors.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Execute the cost command.
+///
+/// # Errors
+/// Returns an error if no selected providers support cost scanning, if
+/// the cost scan fails, or if output serialization fails.
+pub async fn execute(
+    args: &CostArgs,
+    format: OutputFormat,
+    pretty: bool,
+    no_color: bool,
+) -> Result<()> {
+    let (results, errors) = scan(args).await?;
 
     // Render output based on format
     match format {

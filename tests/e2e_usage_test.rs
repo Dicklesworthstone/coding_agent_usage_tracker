@@ -286,6 +286,31 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     assert_eq!(count(), 1);
     assert_eq!(fs::read(&prompt_path).unwrap(), prompt_before);
 
+    let compatibility = command(true).arg("--codexbar").output().unwrap();
+    assert!(String::from_utf8_lossy(&compatibility.stderr).contains("offline"));
+    let compatibility = assert_successful_json(&compatibility);
+    assert_eq!(compatibility.as_array().unwrap().len(), 1);
+    let row = &compatibility[0];
+    assert_eq!(row["provider"], "codex");
+    assert_eq!(row["usage"]["primary"]["usedPercent"], 42.0);
+    assert_eq!(row["usage"].get("tertiary"), Some(&serde_json::Value::Null));
+    assert_eq!(row["usage"]["loginMethod"], "pro");
+    assert_eq!(row["usage"]["identity"]["loginMethod"], "pro");
+    assert_eq!(row["usage"]["updatedAt"], observed_at);
+    assert_eq!(row["cache"]["reason"], "offline");
+    assert!(row.get("forecasts").is_none());
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        requests_before
+    );
+    let failure = command(false).arg("--codexbar").output().unwrap();
+    assert!(!failure.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&failure.stdout).unwrap();
+    assert_eq!(rows[0]["cache"]["reason"], "fallback");
+    assert!(rows[0]["cache"].get("fetchError").is_none());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("Error:"));
+    assert_eq!(count(), 1);
+
     // Changing either the login or the backend must never reveal saved data
     // from the previous scope, even when the provider name is identical.
     fs::write(

@@ -53,7 +53,12 @@ impl Cli {
     /// Resolve the effective output format.
     #[must_use]
     pub const fn effective_format(&self) -> OutputFormat {
-        if self.json {
+        if self.json
+            || matches!(
+                self.command,
+                Some(Commands::Usage { codexbar: true, .. } | Commands::Cost { codexbar: true, .. })
+            )
+        {
             OutputFormat::Json
         } else {
             self.format
@@ -65,7 +70,13 @@ impl Cli {
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Show usage for providers (default command)
-    Usage(UsageArgs),
+    Usage {
+        #[command(flatten)]
+        args: UsageArgs,
+        /// Emit a CodexBar-compatible JSON array
+        #[arg(long, conflicts_with_all = ["watch", "tui"])]
+        codexbar: bool,
+    },
 
     /// Capture a quota observation from Antigravity CLI's status line on stdin
     AntigravityStatusline,
@@ -74,7 +85,13 @@ pub enum Commands {
     Status(StatusArgs),
 
     /// Show local cost usage
-    Cost(CostArgs),
+    Cost {
+        #[command(flatten)]
+        args: CostArgs,
+        /// Emit a CodexBar-compatible JSON array
+        #[arg(long)]
+        codexbar: bool,
+    },
 
     /// Check calendar cost budgets against local response usage
     #[command(visible_alias = "budgets")]
@@ -870,6 +887,18 @@ mod tests {
     #[test]
     fn cli_parses() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn codexbar_selects_json_for_single_usage_and_cost_reports() {
+        for command in ["usage", "cost"] {
+            let cli = Cli::try_parse_from(["caut", command, "--codexbar"]).unwrap();
+            assert_eq!(cli.effective_format(), OutputFormat::Json);
+        }
+        for mode in ["--watch", "--tui"] {
+            assert!(Cli::try_parse_from(["caut", "usage", "--codexbar", mode]).is_err());
+        }
+        assert!(Cli::try_parse_from(["caut", "budget", "--codexbar"]).is_err());
     }
 
     #[test]

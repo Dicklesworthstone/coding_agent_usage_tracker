@@ -210,6 +210,50 @@ pub(crate) struct UsageFetchReport {
     pub outcomes: Vec<ProviderFetchResult>,
 }
 
+/// Write the selected observations in the CodexBar array format.
+///
+/// # Errors
+/// Returns an error for invalid arguments or if any requested fetch failed.
+pub async fn execute_codexbar(args: &UsageArgs, pretty: bool) -> Result<()> {
+    args.validate()?;
+    let results = fetch_usage(args).await?;
+    let output = crate::render::codexbar::usage(&results.payloads, pretty)?;
+    println!("{output}");
+    for payload in &results.payloads {
+        if let Some(cache) = &payload.cache {
+            eprintln!(
+                "{}: {} ({}, observed {})",
+                payload.provider,
+                cache.label(),
+                cache.reason,
+                payload.usage.updated_at,
+            );
+        }
+        let has_ledger = payload.credits.as_ref().is_some_and(|c| !c.events.is_empty());
+        let has_dashboard_rows = payload.openai_dashboard.as_ref().is_some_and(|dashboard| {
+            !dashboard.credit_events.is_empty() || !dashboard.daily_breakdown.is_empty()
+        });
+        if has_ledger || has_dashboard_rows {
+            eprintln!(
+                "{}: native ledger or dashboard rows lack service-level credit amounts. Use --json for these rows.",
+                payload.provider,
+            );
+        }
+        if let Some(warning) = &payload.auth_warning {
+            eprintln!("{}: {warning}", payload.provider);
+        }
+    }
+    for error in &results.errors {
+        eprintln!("Error: {error}");
+    }
+    if !results.errors.is_empty() {
+        return Err(CautError::PartialFailure {
+            failed: results.errors.len(),
+        });
+    }
+    Ok(())
+}
+
 /// Execute the usage command.
 ///
 /// # Errors

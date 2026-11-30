@@ -1139,7 +1139,7 @@ alone do not trigger notifications.
 | **JetBrains AI** | `jetbrains` | local | Local file |
 | **Antigravity** | `antigravity` | local | Per-bucket quotas and resets from the CLI status line hook |
 | **OpenCode Go** | `opencode` | api | Five-hour, weekly, and monthly Go usage with reset times. Set `OPENCODE_GO_API_KEY` or select a Go API key from token accounts. |
-| **Factory** | `factory` | web | Cookie auth |
+| **Factory** | `factory` | api | Standard and Droid Core five-hour, seven-day and thirty-day quotas, plus prepaid USD when reported |
 | **Amp** | `amp` | cli | Amp Free daily usage, personal and workspace USD balances |
 
 Amp uses the installed `amp usage` command. An explicit token account supplies
@@ -1148,10 +1148,7 @@ The daily Free allowance reports its remaining percentage and daily cadence.
 Each personal or workspace USD balance appears separately in `usage.balances`.
 The CLI reports remaining funds without a spending cap or exact daily reset time.
 
-Working fetchers currently cover Amp, Codex, Claude, Gemini, Cursor, Copilot, z.ai,
-Kimi, Kimi K2 (Kimrel), MiniMax, Vertex AI, Kiro and JetBrains AI. The other entries have registry
-metadata but their fetch implementations remain pending; selecting one reports
-that no fetch strategy is available.
+All 16 providers in this table have a usage fetcher. Each row lists the supported source and the measurements it can report.
 
 ---
 
@@ -1262,7 +1259,27 @@ Multi-account support uses `token-accounts.json`:
 
 ### Schema Version
 
-All JSON output includes `schemaVersion: "caut.v1"` for forward compatibility.
+The native `usage --json` and `cost --json` responses include `schemaVersion: "caut.v1"`.
+
+### CodexBar-compatible JSON
+
+Use `caut usage --provider codex --codexbar` or `caut cost --provider both --codexbar`
+to write one JSON array to stdout. Add `--pretty` for indentation. Usage entries
+include all three quota windows, with JSON `null` for unavailable windows, and
+include account identity fields both inside `usage.identity` and beside the windows.
+Cost entries use `sessionCostUSD`, `last30DaysCostUSD`, and `totalCost` on daily
+and total rows. A missing price leaves the affected dollar totals absent. Token
+counts, model names and individually priced models remain available.
+
+The same account selection, data sources and cache rules apply in both formats.
+Cached entries retain their source and observation timestamp and add a `cache`
+object with age, staleness and reason. Model-scoped windows and separate prepaid
+balances use the optional `usage.scoped` and `usage.balances` extensions. Errors
+and incomplete-price notices go to stderr. Native ledger events and daily dashboard
+rows lack the service-level credit amounts that CodexBar expects. Their compatible
+arrays stay empty, and native `--json` retains the original rows. A live fetch failure returns a nonzero
+exit code even when a prior observation is available. The compatibility array is
+for single reports. Watch mode and forecasts use the native format.
 
 ### Usage Response
 

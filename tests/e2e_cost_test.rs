@@ -915,6 +915,20 @@ fn codex_local_cost_and_session_agree_with_archived_replays() {
     assert_json_cost(&data["last30DaysCostUsd"], 0.006_925);
     assert_json_cost(&data["sessionCostUsd"], 0.002_675);
 
+    let compatibility = isolated_local_json_with("cost", "codex", temp.path(), &["--codexbar"]);
+    assert_eq!(compatibility.as_array().unwrap().len(), 1);
+    let row = &compatibility[0];
+    assert_eq!(row["last30DaysTokens"], data["last30DaysTokens"]);
+    assert_json_cost(&row["last30DaysCostUSD"], 0.006_925);
+    assert_json_cost(&row["sessionCostUSD"], 0.002_675);
+    assert_json_cost(&row["totals"]["totalCost"], 0.006_925);
+    assert!(row.get("sessionCostUsd").is_none());
+    assert_eq!(row["daily"][0]["totalCost"], data["daily"][0]["totalCost"]);
+    let model = &row["daily"][0]["modelBreakdowns"][0];
+    assert!(model["modelName"].is_string());
+    assert!(model["cost"].is_number());
+    assert!(model.get("totalTokens").is_none());
+
     // Compare complete sessions with the 30-day cost total. The default session
     // report deliberately includes only usage recorded in the last 24 hours.
     let session = isolated_local_json_with("session", "codex", temp.path(), &["--list"]);

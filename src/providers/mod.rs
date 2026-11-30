@@ -119,6 +119,10 @@ mod tests {
         for &provider in Provider::ALL {
             let plan = fetch_plan(provider);
             assert_eq!(plan.provider, provider);
+            assert!(
+                !plan.strategies.is_empty(),
+                "{provider:?} must have a concrete usage fetch strategy"
+            );
             let mut ids: Vec<_> = plan.strategies.iter().map(|s| s.id).collect();
             let total = ids.len();
             ids.sort_unstable();

@@ -93,17 +93,25 @@ async fn run(cli: Cli) -> caut::Result<ExitCode> {
                 .map(ExitCode::from);
         }
 
-        Some(Commands::Usage(ref args)) => {
+        Some(Commands::Usage { ref args, codexbar }) => {
             // Output settings follow CLI > env > config file > defaults.
             let resolved = caut::storage::ResolvedConfig::resolve(&cli, Some(args))?;
             let no_color = resolved.no_color || no_color;
-            caut::cli::usage::execute(args, resolved.format, resolved.pretty, no_color).await
+            if codexbar {
+                caut::cli::usage::execute_codexbar(args, resolved.pretty).await
+            } else {
+                caut::cli::usage::execute(args, resolved.format, resolved.pretty, no_color).await
+            }
         }
 
         Some(Commands::AntigravityStatusline) => caut::providers::antigravity::capture_stdin(),
 
-        Some(Commands::Cost(args)) => {
-            caut::cli::cost::execute(&args, format, pretty, no_color).await
+        Some(Commands::Cost { args, codexbar }) => {
+            if codexbar {
+                caut::cli::cost::execute_codexbar(&args, pretty).await
+            } else {
+                caut::cli::cost::execute(&args, format, pretty, no_color).await
+            }
         }
 
         Some(Commands::Budget(args)) => caut::cli::budget::execute(&args, format, pretty),

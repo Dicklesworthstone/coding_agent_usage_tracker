@@ -1,5 +1,6 @@
 //! Output rendering for human and robot modes.
 
+pub(crate) mod codexbar;
 pub mod doctor;
 pub mod error;
 pub mod human;
