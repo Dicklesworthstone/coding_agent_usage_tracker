@@ -16,7 +16,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
-use super::{CLI_NAME, credit_limit_cost, credits_from, non_empty, normalize_windows, number};
+use super::{
+    CLI_NAME, append_scoped_windows, credit_limit_cost, credits_from, non_empty, normalize_windows,
+    number,
+};
 use crate::core::fetch_plan::ProviderFetch;
 use crate::core::models::{ProviderIdentity, RateWindow, UsageSnapshot};
 use crate::core::provider::Provider;
@@ -232,9 +235,16 @@ fn map_rpc_usage(
     account_result: Option<&Value>,
     now: DateTime<Utc>,
 ) -> Result<ProviderFetch> {
-    let limits = limits_result.get("rateLimits").ok_or_else(|| {
-        common::fetch_failed(Provider::Codex, "no rateLimits in app-server reply")
-    })?;
+    let by_limit_id = limits_result
+        .get("rateLimitsByLimitId")
+        .or_else(|| limits_result.get("rate_limits_by_limit_id"))
+        .and_then(Value::as_object);
+    let empty = Value::Null;
+    let limits = limits_result
+        .get("rateLimits")
+        .filter(|value| value.is_object())
+        .or_else(|| by_limit_id.and_then(|map| map.get("codex")))
+        .unwrap_or(&empty);
 
     let account = account_result.and_then(|a| a.get("account"));
     let is_chatgpt = account
@@ -256,12 +266,31 @@ fn map_rpc_usage(
         limits.get("secondary").and_then(rpc_window),
     );
 
-    let by_limit_id = limits_result
-        .get("rateLimitsByLimitId")
-        .or_else(|| limits_result.get("rate_limits_by_limit_id"))
-        .and_then(Value::as_object);
+    let default_id = limits
+        .get("limitId")
+        .and_then(Value::as_str)
+        .unwrap_or("codex");
+    let mut scoped = Vec::new();
     let mut candidates = vec![limits];
     if let Some(map) = by_limit_id {
+        for (key, bucket) in map {
+            let id = bucket
+                .get("limitId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(key);
+            if id == default_id || key == default_id {
+                continue;
+            }
+            let name = non_empty(bucket.get("limitName"));
+            append_scoped_windows(
+                &mut scoped,
+                id,
+                name.as_deref().unwrap_or(id),
+                bucket.get("primary").and_then(rpc_window),
+                bucket.get("secondary").and_then(rpc_window),
+            );
+        }
         let mut others: Vec<&Value> = map.values().collect();
         others.sort_by_key(|v| {
             non_empty(v.get("limitName").or_else(|| v.get("limitId"))).unwrap_or_default()
@@ -288,6 +317,7 @@ fn map_rpc_usage(
     let usage = UsageSnapshot {
         primary,
         secondary,
+        scoped,
         provider_cost,
         updated_at: now,
         identity,
@@ -428,6 +458,40 @@ mod tests {
         let fetch = map_rpc_usage(&limits, None, now()).unwrap();
         let cost = fetch.usage.provider_cost.unwrap();
         assert!((cost.used - 40.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn http_and_rpc_keep_the_same_model_quota_windows() {
+        let http = json!({"additional_rate_limits": [{
+            "metered_feature": "review", "limit_name": "Code Review", "rate_limit": {
+                "primary_window": {"used_percent": 1, "limit_window_seconds": 18000},
+                "secondary_window": {"used_percent": 99, "limit_window_seconds": 604800}
+            }
+        }]});
+        let rpc = json!({
+            "rateLimits": {"limitId": "codex", "primary": {"usedPercent": 10}},
+            "rateLimitsByLimitId": {
+                "codex": {"limitId": "codex", "primary": {"usedPercent": 10}},
+                "review": {"limitName": "Code Review",
+                    "primary": {"usedPercent": 1, "windowDurationMins": 300},
+                    "secondary": {"usedPercent": 99, "windowDurationMins": 10080}}
+            }
+        });
+        let cli = map_rpc_usage(&rpc, None, now()).unwrap().usage;
+        let api = super::super::map_usage_response(&http, None, None, now()).usage;
+        assert_eq!(cli.scoped.len(), 2);
+        assert_eq!(cli.scoped[1].kind.as_deref(), Some("codex-review-weekly"));
+        assert_eq!(cli.worst_used_percent(), Some(99.0));
+        assert_eq!(
+            serde_json::to_value(&cli.scoped).unwrap(),
+            serde_json::to_value(&api.scoped).unwrap()
+        );
+        let model_only = json!({"rateLimitsByLimitId": {
+            "gpt_5_codex_spark": {"secondary": {"usedPercent": 61, "windowDurationMins": 10080}}
+        }});
+        let scoped = map_rpc_usage(&model_only, None, now()).unwrap().usage.scoped;
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].kind.as_deref(), Some("codex-spark-weekly"));
     }
 
     #[test]

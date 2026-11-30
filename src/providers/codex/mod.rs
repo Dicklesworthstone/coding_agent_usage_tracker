@@ -527,77 +527,76 @@ fn additional_windows(value: Option<&Value>) -> Vec<ScopedWindow> {
     let Some(entries) = value.and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut used_ids: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for entry in entries {
-        let limit_name = non_empty(entry.get("limit_name"));
+        let name = non_empty(entry.get("limit_name"));
         let feature = non_empty(entry.get("metered_feature"));
-        let rate_limit = entry.get("rate_limit");
-        let primary = rate_limit.and_then(|r| r.get("primary_window"));
-        let secondary = rate_limit.and_then(|r| r.get("secondary_window"));
-
-        let is_spark = [&limit_name, &feature]
-            .iter()
-            .filter_map(|v| v.as_deref())
-            .any(|v| v.to_lowercase().contains("spark"));
-
-        let mut push = |id: String, title: String, snapshot: &Value| {
-            if used_ids.contains(&id) {
-                return;
-            }
-            if let Some(window) = window_from_snapshot(snapshot) {
-                used_ids.push(id.clone());
-                out.push(ScopedWindow {
-                    label: title,
-                    kind: Some(id),
-                    severity: None,
-                    is_active: false,
-                    window,
-                });
-            }
-        };
-
-        if is_spark {
-            for (snapshot, fallback_weekly) in [(primary, false), (secondary, true)] {
-                let Some(snapshot) = snapshot.filter(|s| s.is_object()) else {
-                    continue;
-                };
-                let minutes = number(snapshot.get("limit_window_seconds")).unwrap_or(0.0) / 60.0;
-                let weekly = if minutes > 0.0 && minutes <= 6.0 * 60.0 {
-                    false
-                } else if minutes >= 6.0 * 24.0 * 60.0 {
-                    true
-                } else {
-                    fallback_weekly
-                };
-                let (id, title) = if weekly {
-                    ("codex-spark-weekly", "Codex Spark Weekly")
-                } else {
-                    ("codex-spark", "Codex Spark 5-hour")
-                };
-                push(id.to_string(), title.to_string(), snapshot);
-            }
-            continue;
-        }
-
-        // Model-specific limits report utilization in the primary window;
-        // the secondary is a fallback.
-        let Some(snapshot) = primary.or(secondary).filter(|s| s.is_object()) else {
+        let Some(id) = feature.as_deref().or(name.as_deref()) else {
             continue;
         };
-        let Some(source) = feature.clone().or_else(|| limit_name.clone()) else {
+        let Some(limit) = entry.get("rate_limit") else {
             continue;
         };
-        let slug = slugify(&source);
-        if slug.is_empty() {
-            continue;
-        }
-        let title = limit_name
-            .or(feature)
-            .unwrap_or_else(|| "Codex extra limit".to_string());
-        push(format!("codex-{slug}"), title, snapshot);
+        append_scoped_windows(
+            &mut out,
+            id,
+            name.as_deref().unwrap_or(id),
+            limit.get("primary_window").and_then(window_from_snapshot),
+            limit.get("secondary_window").and_then(window_from_snapshot),
+        );
     }
     out
+}
+
+/// Give the HTTP and app-server representations of a metered feature the same
+/// history keys. Keep both windows even when only the secondary quota is tight.
+fn append_scoped_windows(
+    out: &mut Vec<ScopedWindow>,
+    id: &str,
+    title: &str,
+    primary: Option<RateWindow>,
+    secondary: Option<RateWindow>,
+) {
+    let slug = slugify(id);
+    if slug.is_empty() {
+        return;
+    }
+    let spark = slug.contains("spark") || title.to_ascii_lowercase().contains("spark");
+    for (is_secondary, window) in [(false, primary), (true, secondary)] {
+        let Some(window) = window else {
+            continue;
+        };
+        let (kind, label) = if spark {
+            let weekly = match window.window_minutes {
+                Some(1..=360) => false,
+                Some(minutes) if minutes >= 6 * 24 * 60 => true,
+                _ => is_secondary,
+            };
+            if weekly {
+                ("codex-spark-weekly".to_string(), "Codex Spark Weekly".to_string())
+            } else {
+                ("codex-spark".to_string(), "Codex Spark 5-hour".to_string())
+            }
+        } else if is_secondary {
+            let suffix = match window.window_minutes {
+                Some(WEEKLY_WINDOW_MINUTES) => "weekly",
+                Some(1440) => "daily",
+                _ => "secondary",
+            };
+            (format!("codex-{slug}-{suffix}"), format!("{title} ({suffix})"))
+        } else {
+            (format!("codex-{slug}"), title.to_string())
+        };
+        if !out.iter().any(|existing| existing.kind.as_deref() == Some(kind.as_str())) {
+            out.push(ScopedWindow {
+                label,
+                kind: Some(kind),
+                severity: None,
+                is_active: false,
+                window,
+            });
+        }
+    }
 }
 
 /// Lowercase alphanumerics joined by single dashes.
@@ -624,9 +623,25 @@ fn credit_limit_cost(limit_value: &Value, now: DateTime<Utc>) -> Option<Provider
             .get("remainingPercent")
             .or_else(|| limit_value.get("remaining_percent")),
     );
-    let used = number(limit_value.get("used")).unwrap_or_else(|| {
-        remaining_percent.map_or(0.0, |rp| limit * (100.0 - rp).clamp(0.0, 100.0) / 100.0)
-    });
+    let used = number(limit_value.get("used"))
+        .filter(|used| *used >= 0.0)
+        .or_else(|| {
+            number(limit_value.get("remaining"))
+                .filter(|remaining| (0.0..=limit).contains(remaining))
+                .map(|remaining| limit - remaining)
+        })
+        .or_else(|| {
+            let used_percent = number(
+                limit_value
+                    .get("used_percent")
+                    .or_else(|| limit_value.get("usedPercent")),
+            )?;
+            (0.0..=100.0).contains(&used_percent).then(|| limit * used_percent / 100.0)
+        })
+        .or_else(|| {
+            let remaining = remaining_percent?;
+            (0.0..=100.0).contains(&remaining).then(|| limit * (100.0 - remaining) / 100.0)
+        })?;
     #[allow(clippy::cast_possible_truncation)] // epoch seconds fit in i64
     let resets_at = ["resetsAt", "resets_at", "reset_at"]
         .iter()
@@ -1058,6 +1073,22 @@ mod tests {
             .provider_cost
             .unwrap();
         assert!((cost.limit - 10.0).abs() < f64::EPSILON);
+
+        // A cap without consumption evidence has unknown headroom.
+        for limit in [
+            json!({"limit": "100"}),
+            json!({"limit": "100", "used": -1}),
+            json!({"limit": "100", "remaining_percent": 110}),
+        ] {
+            assert!(credit_limit_cost(&limit, now()).is_none());
+        }
+        for limit in [
+            json!({"limit": "100", "remaining": "32"}),
+            json!({"limit": "100", "used_percent": 68}),
+        ] {
+            let cost = credit_limit_cost(&limit, now()).unwrap();
+            assert!((cost.used - 68.0).abs() < f64::EPSILON);
+        }
 
         // A zero cap is no cap.
         let value = json!({"individual_limit": {"limit": 0, "used": 3}});
