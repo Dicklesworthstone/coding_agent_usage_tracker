@@ -2,7 +2,7 @@
 //!
 //! Provides stable, token-efficient output for AI agents.
 
-use crate::core::models::{CostPayload, ProviderPayload, RobotOutput};
+use crate::core::models::{CostDailyEntry, CostPayload, ProviderPayload, RobotOutput};
 use crate::core::provider::Provider;
 use crate::error::Result;
 use std::fmt::Write;
@@ -226,37 +226,43 @@ pub fn render_cost_md(results: &[CostPayload]) -> Result<String> {
         // Summary section
         output.push_str("### Summary\n");
 
-        // Today's usage
-        match (payload.session_cost_usd, payload.session_tokens) {
-            (Some(cost), Some(tokens)) => {
-                let _ = writeln!(output, "- today_cost_usd: {cost:.2}");
-                let _ = writeln!(output, "- today_messages: {tokens}");
+        let today = payload.updated_at.date_naive().to_string();
+        let today_entry = payload.daily.iter().find(|entry| entry.date == today);
+        for (period, cost, tokens, unpriced, has_activity) in [
+            (
+                "today",
+                payload.session_cost_usd,
+                payload.session_tokens,
+                today_entry.and_then(CostDailyEntry::unpriced_tokens),
+                today_entry.is_some(),
+            ),
+            (
+                "last_30d",
+                payload.last_30_days_cost_usd,
+                payload.last_30_days_tokens,
+                payload
+                    .totals
+                    .as_ref()
+                    .and_then(|totals| totals.unpriced_tokens),
+                !payload.daily.is_empty(),
+            ),
+        ] {
+            if let Some(usd) = cost {
+                let _ = writeln!(output, "- {period}_cost_usd: {usd:.4}");
             }
-            (Some(cost), None) => {
-                let _ = writeln!(output, "- today_cost_usd: {cost:.2}");
+            if let Some(tokens) = tokens {
+                let _ = writeln!(output, "- {period}_tokens: {tokens}");
             }
-            (None, Some(tokens)) => {
-                let _ = writeln!(output, "- today_messages: {tokens}");
+            if let Some(tokens) = unpriced.filter(|n| *n > 0) {
+                let _ = writeln!(output, "- {period}_unpriced_tokens: {tokens}");
             }
-            (None, None) => {
-                output.push_str("- today: no_activity\n");
-            }
-        }
-
-        // Last 30 days
-        match (payload.last_30_days_cost_usd, payload.last_30_days_tokens) {
-            (Some(cost), Some(tokens)) => {
-                let _ = writeln!(output, "- last_30d_cost_usd: {cost:.2}");
-                let _ = writeln!(output, "- last_30d_messages: {tokens}");
-            }
-            (Some(cost), None) => {
-                let _ = writeln!(output, "- last_30d_cost_usd: {cost:.2}");
-            }
-            (None, Some(tokens)) => {
-                let _ = writeln!(output, "- last_30d_messages: {tokens}");
-            }
-            (None, None) => {
-                output.push_str("- last_30d: no_activity\n");
+            if cost.is_none() && tokens.is_none() {
+                let activity = if has_activity {
+                    "activity_recorded_counts_unknown"
+                } else {
+                    "no_activity"
+                };
+                let _ = writeln!(output, "- {period}: {activity}");
             }
         }
 
@@ -292,24 +298,54 @@ pub fn render_cost_md(results: &[CostPayload]) -> Result<String> {
         // Daily breakdown (last 7 days for token efficiency)
         if !payload.daily.is_empty() {
             output.push_str("\n### Daily (last 7 days)\n");
-            output.push_str("| date | messages | cost |\n");
+            output.push_str("| date | tokens | known cost |\n");
             output.push_str("|------|----------|------|\n");
 
             for entry in payload.daily.iter().take(7) {
-                let messages = entry
+                let tokens = entry
                     .total_tokens
                     .map_or_else(|| "-".to_string(), |t| t.to_string());
                 let cost = entry
                     .total_cost
-                    .map_or_else(|| "-".to_string(), |c| format!("${c:.2}"));
-                let _ = writeln!(output, "| {} | {} | {} |", entry.date, messages, cost);
+                    .map_or_else(|| "-".to_string(), |c| format!("${c:.4}"));
+                let _ = writeln!(output, "| {} | {} | {} |", entry.date, tokens, cost);
             }
+            write_model_costs(&mut output, &payload.daily);
         }
 
         output.push('\n');
     }
 
     Ok(output)
+}
+
+fn write_model_costs(output: &mut String, daily: &[CostDailyEntry]) {
+    let mut models = daily
+        .iter()
+        .take(7)
+        .flat_map(|day| {
+            day.model_breakdowns
+                .iter()
+                .flatten()
+                .map(move |model| (&day.date, model))
+        })
+        .peekable();
+    if models.peek().is_some() {
+        output.push_str(
+            "\n### Daily model costs\n| date | model | tokens | cost |\n|---|---|---:|---:|\n",
+        );
+        for (date, row) in models {
+            let name = super::safe_text(&row.model_name, true);
+            let cost = row
+                .cost
+                .map_or_else(|| "unpriced".to_string(), |c| format!("${c:.4}"));
+            let _ = writeln!(
+                output,
+                "| {date} | {name} | {} | {cost} |",
+                row.total_tokens
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -680,9 +716,9 @@ mod tests {
         assert_contains!(&md, "## claude Cost (local)");
         assert_contains!(&md, "### Summary");
         assert_contains!(&md, "today_cost_usd: 2.45");
-        assert_contains!(&md, "today_messages: 124500");
+        assert_contains!(&md, "today_tokens: 124500");
         assert_contains!(&md, "last_30d_cost_usd: 47.82");
-        assert_contains!(&md, "last_30d_messages: 2400000");
+        assert_contains!(&md, "last_30d_tokens: 2400000");
         assert_contains!(&md, "### Daily");
     }
 
@@ -711,7 +747,7 @@ mod tests {
 
         let md = render_cost_md(&[payload]).unwrap();
         // Check markdown table formatting
-        assert_contains!(&md, "| date | messages | cost |");
+        assert_contains!(&md, "| date | tokens | known cost |");
         assert_contains!(&md, "|------|----------|------|");
     }
 

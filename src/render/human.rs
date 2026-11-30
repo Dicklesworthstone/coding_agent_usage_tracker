@@ -3,7 +3,7 @@
 //! Renders usage and cost data with styled panels, tables, and progress bars.
 
 use crate::core::models::{
-    CostPayload, ProviderCostSnapshot, ProviderPayload, RateWindow, StatusIndicator,
+    CostDailyEntry, CostPayload, ProviderCostSnapshot, ProviderPayload, RateWindow, StatusIndicator,
 };
 use crate::core::prediction::{ForecastStatus, UsageForecast, UsagePace};
 use crate::core::provider::Provider;
@@ -480,6 +480,26 @@ fn format_auth_warning_segments(warning: &str, no_color: bool) -> Vec<Segment<'s
     segments
 }
 
+fn cost_period_text(
+    label: &str,
+    usd: Option<f64>,
+    tokens: Option<i64>,
+    unpriced: i64,
+    has_activity: bool,
+) -> String {
+    let prefix = if unpriced > 0 { "≥" } else { "" };
+    match (usd, tokens) {
+        (Some(cost), Some(count)) => format!(
+            "{label}: {prefix}${cost:.2} · {} tokens",
+            format_number(count)
+        ),
+        (Some(cost), None) => format!("{label}: {prefix}${cost:.2}"),
+        (None, Some(count)) => format!("{label}: {} tokens", format_number(count)),
+        (None, None) if has_activity => format!("{label}: activity recorded, tokens unknown"),
+        (None, None) => format!("{label}: No activity"),
+    }
+}
+
 /// Render cost results for human consumption.
 ///
 /// # Errors
@@ -499,42 +519,53 @@ pub fn render_cost(results: &[CostPayload], no_color: bool) -> Result<String> {
         };
         let mut content_lines: Vec<Vec<Segment>> = Vec::new();
 
-        // Claude's local scan reports token counts; Codex's counts session events.
-        let unit = if payload.provider == "claude" {
-            "tokens"
-        } else {
-            "messages"
-        };
+        let today = payload.updated_at.date_naive().to_string();
+        let today = payload.daily.iter().find(|entry| entry.date == today);
+        let today_unpriced = today.and_then(CostDailyEntry::unpriced_tokens).unwrap_or(0);
+        let unpriced = payload
+            .totals
+            .as_ref()
+            .and_then(|totals| totals.unpriced_tokens)
+            .unwrap_or(0);
 
-        // Today's usage
-        let today_text = match (payload.session_cost_usd, payload.session_tokens) {
-            (Some(cost), Some(tokens)) => {
-                format!(
-                    "Today: ${:.2} \u{00B7} {} {unit}",
-                    cost,
-                    format_number(tokens)
-                )
+        content_lines.push(vec![Segment::plain(cost_period_text(
+            "Today",
+            payload.session_cost_usd,
+            payload.session_tokens,
+            today_unpriced,
+            today.is_some(),
+        ))]);
+        content_lines.push(vec![Segment::plain(cost_period_text(
+            "Last 30 days",
+            payload.last_30_days_cost_usd,
+            payload.last_30_days_tokens,
+            unpriced,
+            !payload.daily.is_empty(),
+        ))]);
+        if unpriced > 0 {
+            content_lines.push(vec![Segment::plain(format!(
+                "Unpriced (30 days): {} tokens",
+                format_number(unpriced)
+            ))]);
+        }
+        if let Some(rows) = today.and_then(|entry| entry.model_breakdowns.as_ref())
+            && !rows.is_empty()
+        {
+            content_lines.push(vec![Segment::plain("Today by model")]);
+            for row in rows {
+                content_lines.push(vec![Segment::plain(super::safe_text(
+                    &row.model_name,
+                    false,
+                ))]);
+                let cost = row
+                    .cost
+                    .map_or_else(|| "unpriced".to_string(), |v| format!("${v:.4}"));
+                content_lines.push(vec![Segment::plain(format!(
+                    "  {} tokens · {cost}",
+                    format_number(row.total_tokens)
+                ))]);
             }
-            (Some(cost), None) => format!("Today: ${cost:.2}"),
-            (None, Some(tokens)) => format!("Today: {} {unit}", format_number(tokens)),
-            (None, None) => "Today: No activity".to_string(),
-        };
-        content_lines.push(vec![Segment::plain(today_text)]);
-
-        // Last 30 days
-        let monthly_text = match (payload.last_30_days_cost_usd, payload.last_30_days_tokens) {
-            (Some(cost), Some(tokens)) => {
-                format!(
-                    "Last 30 days: ${:.2} \u{00B7} {} {unit}",
-                    cost,
-                    format_number(tokens)
-                )
-            }
-            (Some(cost), None) => format!("Last 30 days: ${cost:.2}"),
-            (None, Some(tokens)) => format!("Last 30 days: {} {unit}", format_number(tokens)),
-            (None, None) => "Last 30 days: No activity".to_string(),
-        };
-        content_lines.push(vec![Segment::plain(monthly_text)]);
+        }
 
         // Build panel
         let title_text = format!("{} Cost (local)", payload.provider);

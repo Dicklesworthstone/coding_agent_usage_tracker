@@ -472,6 +472,13 @@ are unavailable when usage exists but none can be priced. Claude's stats-cache f
 without estimating dollars. `caut session` can use fallback prices for unknown
 models and marks those estimates with low confidence.
 
+Each daily JSON entry includes `modelBreakdowns` when the log supplies model
+usage. Each row has `modelName`, `totalTokens`, and an estimated `cost` in USD
+when it can be calculated. The 30-day `totals.unpricedTokens` gives the number
+of tokens excluded from the dollar amount. The human report shows today's
+models and marks partial dollar totals with ≥. Markdown lists daily model costs
+for the seven most recent reported dates.
+
 To price a new model or use negotiated rates, add `pricing.toml` to the caut
 configuration directory (`CAUT_CONFIG_DIR` overrides the directory). The cost,
 session and budget commands share these rates with the daemon and MCP reports.

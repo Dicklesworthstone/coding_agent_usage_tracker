@@ -11,6 +11,21 @@ use crate::core::models::{CostPayload, ProviderPayload};
 use crate::error::Result;
 pub use human::{HistoryDay, HistoryRenderOptions, render_history_chart};
 
+pub(crate) fn safe_text(value: &str, markdown: bool) -> String {
+    let mut result = String::new();
+    for character in value.chars() {
+        if character.is_control() {
+            result.extend(character.escape_default());
+        } else {
+            if markdown && ("\\*_{}[]<>|".contains(character) || character == '\x60') {
+                result.push('\\');
+            }
+            result.push(character);
+        }
+    }
+    result
+}
+
 /// Render usage results.
 ///
 /// # Errors

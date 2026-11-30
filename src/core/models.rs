@@ -512,6 +512,17 @@ pub struct ProviderPayload {
 // Cost Usage Models
 // =============================================================================
 
+/// One model's tokens and estimated API cost on a UTC day.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostModelBreakdown {
+    pub model_name: String,
+    pub total_tokens: i64,
+    /// Missing when no price or input/output split is available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+}
+
 /// Daily cost entry for local cost scanning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -538,12 +549,32 @@ pub struct CostDailyEntry {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models_used: Option<Vec<String>>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_breakdowns: Option<Vec<CostModelBreakdown>>,
+}
+
+impl CostDailyEntry {
+    /// Number of tokens for which the scan could not calculate a cost.
+    #[must_use]
+    pub fn unpriced_tokens(&self) -> Option<i64> {
+        Some(
+            self.model_breakdowns
+                .as_ref()?
+                .iter()
+                .filter(|row| row.cost.is_none())
+                .fold(0_i64, |sum, row| sum.saturating_add(row.total_tokens)),
+        )
+    }
 }
 
 /// Aggregated cost totals.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CostTotals {
+    /// Tokens omitted from the reported dollar amount.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unpriced_tokens: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<i64>,
 

@@ -3,7 +3,7 @@
 //! Scans local JSONL history files and stats caches to compute
 //! usage statistics for the cost command.
 
-use crate::core::models::{CostDailyEntry, CostPayload, CostTotals};
+use crate::core::models::{CostDailyEntry, CostModelBreakdown, CostPayload, CostTotals};
 use crate::core::pricing::{PricingTable, canonical_model_id};
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
@@ -14,7 +14,7 @@ use crate::error::{CautError, Result};
 use crate::storage::{cache, paths::AppPaths};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ fn reporting_days(now: DateTime<Utc>) -> RangeInclusive<NaiveDate> {
 
 /// Version of the on-disk envelope. The build revision also invalidates cached
 /// prices and parser results when a new binary is installed.
-const COST_CACHE_VERSION: u32 = 1;
+const COST_CACHE_VERSION: u32 = 2;
 const COST_CACHE_BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     ":",
@@ -134,7 +134,7 @@ struct ClaudeStatsCache {
 struct ClaudeDailyModelTokens {
     date: String,
     #[serde(default)]
-    tokens_by_model: HashMap<String, i64>,
+    tokens_by_model: BTreeMap<String, i64>,
 }
 
 /// One day of provider usage read from session logs.
@@ -146,7 +146,13 @@ struct DailyUsage {
     cache_creation: i64,
     cost_usd: f64,
     priced_responses: u64,
-    models: BTreeSet<String>,
+    models: BTreeMap<String, ModelUsage>,
+}
+
+#[derive(Debug, Default)]
+struct ModelUsage {
+    tokens: i64,
+    cost: Option<f64>,
 }
 
 impl DailyUsage {
@@ -377,7 +383,7 @@ impl CostScanner {
             CautError::ParseResponse(format!("Failed to parse Claude stats cache: {e}"))
         })?;
 
-        let mut days: BTreeMap<String, Option<(i64, BTreeSet<String>)>> = BTreeMap::new();
+        let mut days: BTreeMap<String, Option<Vec<CostModelBreakdown>>> = BTreeMap::new();
         let in_window = |date: &str| {
             date.parse::<NaiveDate>()
                 .is_ok_and(|date| window.contains(&date))
@@ -387,29 +393,36 @@ impl CostScanner {
                 days.entry(activity.date.clone()).or_insert(None);
             }
         }
-        for day in &stats.daily_model_tokens {
+        for day in stats.daily_model_tokens {
             if in_window(&day.date) {
-                let tokens = day.tokens_by_model.values().sum();
-                let models = day.tokens_by_model.keys().cloned().collect();
-                days.insert(day.date.clone(), Some((tokens, models)));
+                let models = day
+                    .tokens_by_model
+                    .into_iter()
+                    .map(|(model_name, tokens)| CostModelBreakdown {
+                        model_name,
+                        total_tokens: tokens.max(0),
+                        cost: None,
+                    })
+                    .collect();
+                days.insert(day.date, Some(models));
             }
         }
 
         let today = now.format("%Y-%m-%d").to_string();
         let mut total_tokens: Option<i64> = None;
-        let mut today_tokens: Option<i64> = None;
         let daily_entries: Vec<CostDailyEntry> = days
             .into_iter()
             .rev()
-            .map(|(date, usage)| {
-                let (tokens, models) = usage.map_or((None, None), |(tokens, models)| {
-                    (Some(tokens), Some(models.into_iter().collect()))
+            .map(|(date, model_breakdowns)| {
+                let tokens = model_breakdowns.as_ref().map(|rows| {
+                    rows.iter()
+                        .fold(0_i64, |sum, row| sum.saturating_add(row.total_tokens))
                 });
+                let models = model_breakdowns
+                    .as_ref()
+                    .map(|rows| rows.iter().map(|row| row.model_name.clone()).collect());
                 if let Some(tokens) = tokens {
-                    *total_tokens.get_or_insert(0) += tokens;
-                    if date == today {
-                        today_tokens = Some(tokens);
-                    }
+                    total_tokens = Some(total_tokens.unwrap_or(0).saturating_add(tokens));
                 }
                 CostDailyEntry {
                     date,
@@ -420,6 +433,7 @@ impl CostScanner {
                     total_tokens: tokens,
                     total_cost: None,
                     models_used: models,
+                    model_breakdowns,
                 }
             })
             .collect();
@@ -428,12 +442,16 @@ impl CostScanner {
             provider: "claude".to_string(),
             source: "local".to_string(),
             updated_at: now,
-            session_tokens: today_tokens.or_else(|| total_tokens.map(|_| 0)),
+            session_tokens: daily_entries
+                .iter()
+                .find(|entry| entry.date == today)
+                .map_or_else(|| total_tokens.map(|_| 0), |entry| entry.total_tokens),
             session_cost_usd: None,
             last_30_days_tokens: total_tokens,
             last_30_days_cost_usd: None,
             daily: daily_entries,
             totals: Some(CostTotals {
+                unpriced_tokens: total_tokens,
                 input_tokens: None,
                 output_tokens: None,
                 cache_read_tokens: None,
@@ -534,16 +552,21 @@ fn add_responses(
             .cache_creation
             .saturating_add(tokens.cache_write_5m)
             .saturating_add(tokens.cache_write_1h);
+        let model = day
+            .models
+            .entry(canonical_model_id(&response.model))
+            .or_default();
+        model.tokens = model.tokens.saturating_add(tokens.total_tokens());
         match pricing.response_cost(&response.model, &tokens) {
             Some(cost) => {
                 day.cost_usd += cost;
                 day.priced_responses += 1;
+                *model.cost.get_or_insert(0.0) += cost;
             }
             None => {
                 scan.unpriced_models.insert(response.model.clone());
             }
         }
-        day.models.insert(canonical_model_id(&response.model));
     }
 }
 
@@ -572,7 +595,17 @@ fn payload_from_logs(provider: &str, scan: &SessionLogScan, now: DateTime<Utc>) 
             cache_creation_tokens: Some(day.cache_creation),
             total_tokens: Some(day.total_tokens()),
             total_cost: day.cost(),
-            models_used: Some(day.models.iter().cloned().collect()),
+            models_used: Some(day.models.keys().cloned().collect()),
+            model_breakdowns: Some(
+                day.models
+                    .iter()
+                    .map(|(model_name, model)| CostModelBreakdown {
+                        model_name: model_name.clone(),
+                        total_tokens: model.tokens,
+                        cost: model.cost,
+                    })
+                    .collect(),
+            ),
         })
         .collect();
 
@@ -585,6 +618,10 @@ fn payload_from_logs(provider: &str, scan: &SessionLogScan, now: DateTime<Utc>) 
         }
     };
     let today_usage = scan.days.get(&today);
+    let unpriced_tokens = daily
+        .iter()
+        .filter_map(CostDailyEntry::unpriced_tokens)
+        .fold(0_i64, i64::saturating_add);
 
     CostPayload {
         provider: provider.to_string(),
@@ -596,6 +633,7 @@ fn payload_from_logs(provider: &str, scan: &SessionLogScan, now: DateTime<Utc>) 
         last_30_days_cost_usd: cost_or_zero(&totals),
         daily,
         totals: Some(CostTotals {
+            unpriced_tokens: Some(unpriced_tokens),
             input_tokens: Some(totals.input),
             output_tokens: Some(totals.output),
             cache_read_tokens: Some(totals.cache_read),
@@ -741,6 +779,7 @@ mod tests {
             total_tokens: Some(42),
             total_cost: None,
             models_used: None,
+            model_breakdowns: None,
         };
 
         assert_eq!(entry.date, "2026-01-18");
@@ -939,6 +978,21 @@ mod tests {
         // Opus 5.5: 1,000 x $4 + 2,000 x $20 + 1M cache reads x $0.20 + 10,000 1-hour
         // cache writes x $8 (per million) = $0.324. The unpriced model adds tokens only.
         assert_cost(today.total_cost, 0.324);
+        let breakdowns = today.model_breakdowns.as_ref().unwrap();
+        assert_eq!(breakdowns.len(), 2);
+        assert_eq!(breakdowns[0].model_name, "claude-imaginary-9");
+        assert_eq!(breakdowns[0].total_tokens, 200);
+        assert_eq!(breakdowns[0].cost, None);
+        assert_eq!(breakdowns[1].model_name, "claude-opus-5-5");
+        assert_eq!(breakdowns[1].total_tokens, 1_013_000);
+        assert_cost(breakdowns[1].cost, 0.324);
+        let human =
+            crate::render::human::render_cost(std::slice::from_ref(&payload), true).unwrap();
+        assert!(human.contains("Today: ≥$0.32"));
+        assert!(human.contains("Unpriced (30 days): 200 tokens"));
+        let md = crate::render::robot::render_cost_md(std::slice::from_ref(&payload)).unwrap();
+        assert!(md.contains("last_30d_unpriced_tokens: 200"));
+        assert!(md.contains("| 2026-11-20 | claude-imaginary-9 | 200 | unpriced |"));
         assert_eq!(
             today.models_used.as_deref(),
             Some(
@@ -964,6 +1018,7 @@ mod tests {
         assert_eq!(payload.last_30_days_tokens, Some(1_653_200));
         assert_cost(payload.last_30_days_cost_usd, 3.474);
         let totals = payload.totals.expect("totals");
+        assert_eq!(totals.unpriced_tokens, Some(200));
         assert_eq!(totals.input_tokens, Some(501_100));
         assert_eq!(totals.output_tokens, Some(102_100));
         assert_eq!(totals.cache_creation_tokens, Some(50_000));
@@ -1042,6 +1097,12 @@ mod tests {
         let dates: Vec<&str> = payload.daily.iter().map(|d| d.date.as_str()).collect();
         assert_eq!(dates, vec!["2026-11-20", "2026-11-18"]);
         assert_eq!(payload.daily[0].total_tokens, Some(1_549_500));
+        let models = payload.daily[0].model_breakdowns.as_ref().unwrap();
+        assert_eq!(models[0].model_name, "claude-haiku-4-5");
+        assert_eq!(models[0].total_tokens, 3);
+        assert_eq!(models[0].cost, None);
+        assert_eq!(payload.daily[0].unpriced_tokens(), Some(1_549_500));
+        assert_eq!(payload.daily[1].unpriced_tokens(), None);
         // A day with only a message count has no token count.
         assert_eq!(payload.daily[1].total_tokens, None);
         assert_eq!(payload.session_tokens, Some(1_549_500));

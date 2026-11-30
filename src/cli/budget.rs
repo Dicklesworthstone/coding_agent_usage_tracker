@@ -13,6 +13,7 @@ use crate::core::budget_status::{
 };
 use crate::core::provider::ProviderSelection;
 use crate::error::{CautError, Result};
+use crate::render::safe_text;
 use crate::storage::AppPaths;
 
 /// Render current calendar budgets or create a commented starter configuration.
@@ -214,21 +215,6 @@ fn render_window(output: &mut String, budget: &CostBudgetStatus, markdown: bool)
             models.join(", ")
         );
     }
-}
-
-fn safe_text(value: &str, markdown: bool) -> String {
-    let mut result = String::new();
-    for character in value.chars() {
-        if character.is_control() {
-            result.extend(character.escape_default());
-        } else {
-            if markdown && ("\\*_{}[]<>|".contains(character) || character == '\x60') {
-                result.push('\\');
-            }
-            result.push(character);
-        }
-    }
-    result
 }
 
 #[cfg(test)]

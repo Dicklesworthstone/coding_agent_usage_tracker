@@ -470,12 +470,29 @@
           "items": {
             "type": "string"
           }
+        },
+        "modelBreakdowns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["modelName", "totalTokens"],
+            "properties": {
+              "modelName": {"type": "string"},
+              "totalTokens": {"type": "integer", "minimum": 0},
+              "cost": {"type": "number", "minimum": 0}
+            }
+          }
         }
       }
     },
     "CostTotals": {
       "type": "object",
       "properties": {
+        "unpricedTokens": {
+          "description": "Tokens omitted from the reported USD amount.",
+          "type": "integer",
+          "minimum": 0
+        },
         "inputTokens": {
           "type": "integer"
         },

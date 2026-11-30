@@ -345,8 +345,10 @@ pub fn cost_payload(
             total_tokens: Some(session_tokens),
             total_cost: Some(session_cost),
             models_used: Some(vec!["test-model".to_string()]),
+            model_breakdowns: None,
         }],
         totals: Some(CostTotals {
+            unpriced_tokens: None,
             input_tokens: Some(session_tokens * 15),
             output_tokens: Some(session_tokens * 5),
             cache_read_tokens: None,

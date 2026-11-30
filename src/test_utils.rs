@@ -299,6 +299,7 @@ pub fn make_test_cost_payload(provider: &str) -> CostPayload {
                 cache_creation_tokens: Some(1_000),
                 total_tokens: Some(124_500),
                 total_cost: Some(2.45),
+                model_breakdowns: None,
                 models_used: Some(vec![
                     "claude-3-opus".to_string(),
                     "claude-3-sonnet".to_string(),
@@ -312,10 +313,12 @@ pub fn make_test_cost_payload(provider: &str) -> CostPayload {
                 cache_creation_tokens: None,
                 total_tokens: Some(100_000),
                 total_cost: Some(1.95),
+                model_breakdowns: None,
                 models_used: Some(vec!["claude-3-sonnet".to_string()]),
             },
         ],
         totals: Some(CostTotals {
+            unpriced_tokens: None,
             input_tokens: Some(1_800_000),
             output_tokens: Some(600_000),
             cache_read_tokens: Some(50_000),
