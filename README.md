@@ -302,6 +302,42 @@ are unavailable when usage exists but none can be priced. Claude's stats-cache f
 without estimating dollars. `caut session` can use fallback prices for unknown
 models and marks those estimates with low confidence.
 
+### API providers: z.ai and Copilot
+
+Both providers support saved token accounts and `--all-accounts`. Add credentials
+through stdin so they do not appear in your shell history:
+
+```bash
+caut token-accounts add --provider zai --label work --activate
+caut usage --provider zai --source api --json
+
+caut token-accounts add --provider copilot --label work --activate
+caut usage --provider copilot --source api --json
+```
+
+z.ai also accepts `ZAI_API_KEY` or `GLM_API_KEY`, followed by the caut keyring
+entry. Use a **Coding Plan** key. Its quota response supplies five-hour and weekly
+allowances for both token and credit plans, plus the separate monthly MCP
+allowance when present. Reset timestamps come from the provider; an absent quota
+or reset stays unknown. For a regional endpoint, configure its base URL:
+
+```toml
+[providers.zai]
+api_base = "https://open.bigmodel.cn"
+```
+
+Copilot accepts `COPILOT_GITHUB_TOKEN`, then `GH_TOKEN`, then `GITHUB_TOKEN`,
+followed by the caut keyring entry. If none is configured, it can reuse
+`gh auth login --hostname github.com`. That CLI fallback is restricted to the
+official HTTPS GitHub API; a custom `api_base` requires explicitly configured
+credentials. The token needs access to the account's Copilot subscription.
+
+Copilot reports premium requests or AI credits, chat quotas, and completion
+quotas when GitHub supplies them. Unlimited or unallocated quotas do not become
+invented percentages. GitHub's internal quota endpoint can change independently
+of its public API; rejected credentials and malformed quota responses remain
+explicit errors.
+
 ### `caut token-accounts`
 
 Save named credentials for providers that support token accounts.
@@ -399,8 +435,8 @@ call. The `caut://providers` resource describes provider metadata.
 | **Claude** | `claude` | oauth, web, cli | Chat, weekly, opus tier |
 | **Gemini** | `gemini` | oauth | Pro, Flash, Flash Lite and model-specific quotas |
 | **Cursor** | `cursor` | web | Session limits |
-| **Copilot** | `copilot` | api | Request limits |
-| **z.ai** | `zai` | api | Token limits |
+| **Copilot** | `copilot` | api | Premium requests/credits, chat and completions |
+| **z.ai** | `zai` | api | Five-hour, weekly and monthly MCP allowances |
 | **MiniMax** | `minimax` | api, web | Usage tracking |
 | **Kimi** | `kimi` | api | Token limits |
 | **Kimi K2** | `kimik2` | api | Token limits |
@@ -412,8 +448,8 @@ call. The `caut://providers` resource describes provider metadata.
 | **Factory** | `factory` | web | Cookie auth |
 | **Amp** | `amp` | web | Cookie auth |
 
-Working fetchers currently cover Codex, Claude, Gemini, Kiro and JetBrains AI.
-The other entries have registry metadata but their fetch implementations remain
+Working fetchers currently cover Codex, Claude, Gemini, Copilot, z.ai, Kiro and
+JetBrains AI. The other entries have registry metadata but their fetch implementations remain
 pending; selecting one reports that no fetch strategy is available.
 
 ---

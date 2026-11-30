@@ -6,6 +6,8 @@
 //! Credit-based plans use `CREDIT_LIMIT` with the same window encoding as
 //! legacy `TOKENS_LIMIT` plans. Monthly MCP calls remain a separate allowance.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use crate::core::fetch_plan::{FetchContext, FetchKind, FetchPlan, FetchStrategy};
@@ -74,7 +76,8 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok()),
+                .and_then(|value| value.parse().ok())
+                .map(Duration::from_secs),
             message: "z.ai quota API rate limit exceeded".to_string(),
         });
     }
@@ -386,13 +389,10 @@ mod tests {
             assert!(!error.to_string().contains("selected-secret"));
             match status {
                 401 | 403 => assert!(matches!(error, CautError::AuthInvalid { .. })),
-                429 => assert!(matches!(
-                    error,
-                    CautError::RateLimited {
-                        retry_after: Some(120),
-                        ..
-                    }
-                )),
+                429 => {
+                    assert!(matches!(error, CautError::RateLimited { .. }));
+                    assert_eq!(error.retry_after(), Some(Duration::from_secs(120)));
+                }
                 502 => assert!(matches!(
                     error,
                     CautError::ProviderApiError {
