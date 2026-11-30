@@ -89,6 +89,10 @@ pub enum Commands {
     #[command(subcommand)]
     Accounts(AccountsCommand),
 
+    /// Inspect and export recorded quota alerts
+    #[command(subcommand)]
+    Alerts(crate::cli::alerts::AlertsCommand),
+
     /// Diagnose caut setup and provider health
     Doctor(DoctorArgs),
 

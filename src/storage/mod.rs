@@ -1,5 +1,6 @@
 //! Storage for configuration, caches, and token accounts.
 
+pub mod alerts;
 pub mod cache;
 pub mod config;
 pub mod history;

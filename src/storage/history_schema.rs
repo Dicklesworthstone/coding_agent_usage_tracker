@@ -26,6 +26,10 @@ const HISTORY_MIGRATIONS: &[Migration] = &[
         version: 4,
         sql: include_str!("../../migrations/004_full_usage_snapshots.sql"),
     },
+    Migration {
+        version: 5,
+        sql: include_str!("../../migrations/005_quota_alert_history.sql"),
+    },
 ];
 
 /// Default retention window for usage history.
@@ -159,7 +163,7 @@ mod tests {
         let mut conn = open_in_memory();
         let version = run_migrations(&mut conn).expect("run migrations");
 
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         let table_exists: i32 = conn
             .query_row(
@@ -186,15 +190,55 @@ mod tests {
         let version_first = run_migrations(&mut conn).expect("first run");
         let version_second = run_migrations(&mut conn).expect("second run");
 
-        assert_eq!(version_first, 4);
-        assert_eq!(version_second, 4);
+        assert_eq!(version_first, 5);
+        assert_eq!(version_second, 5);
 
         let count: i32 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .expect("count migrations");
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
+    }
+
+    #[test]
+    fn alert_migration_preserves_version_four_observations() {
+        let mut connection = open_in_memory();
+        ensure_schema_migrations_table(&connection).unwrap();
+        for migration in HISTORY_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version <= 4)
+        {
+            apply_migration(&mut connection, migration).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO usage_snapshots (provider, fetched_at, source, usage_json)
+             VALUES ('claude', '2026-11-30T12:00:00Z', 'oauth', ?1)",
+                ["existing complete observation"],
+            )
+            .unwrap();
+        let id = connection.last_insert_rowid();
+        assert_eq!(run_migrations(&mut connection).unwrap(), 5);
+        assert_eq!(run_migrations(&mut connection).unwrap(), 5);
+        let preserved: String = connection
+            .query_row(
+                "SELECT usage_json FROM usage_snapshots WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, "existing complete observation");
+        for table in ["quota_alert_events", "quota_alert_checkpoints"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists);
+        }
     }
 
     #[test]

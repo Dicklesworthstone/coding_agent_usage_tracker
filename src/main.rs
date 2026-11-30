@@ -104,6 +104,8 @@ async fn run(cli: Cli) -> caut::Result<()> {
 
         Some(Commands::Accounts(cmd)) => caut::cli::accounts::execute(&cmd, format, pretty),
 
+        Some(Commands::Alerts(command)) => caut::cli::alerts::execute(&command, format, pretty),
+
         Some(Commands::Doctor(args)) => {
             caut::cli::doctor::execute(&args, format, pretty, no_color).await
         }

@@ -163,6 +163,103 @@ where
     .expect("quota warning within timeout")
 }
 
+fn spawn_quota_watch(home: &Path, claude: &Path, config: &Path) -> tokio::process::Child {
+    let mut command = isolated_command(home);
+    command
+        .env("CLAUDE_CONFIG_DIR", claude)
+        .env("CAUT_CONFIG", config)
+        .args([
+            "usage",
+            "--provider",
+            "claude",
+            "--source",
+            "oauth",
+            "--watch",
+            "--interval",
+            "1",
+            "--json",
+        ]);
+    tokio::process::Command::from(command)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+fn saved_quota_alerts(home: &Path) -> serde_json::Value {
+    let output = isolated_command(home)
+        .args([
+            "--json",
+            "alerts",
+            "list",
+            "--provider",
+            "claude",
+            "--kind",
+            "threshold",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-token"));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["schemaVersion"], "caut.v1");
+    assert_eq!(result["count"], 2);
+    assert_eq!(result["alerts"][0]["condition"]["percent"], 95);
+    assert_eq!(result["alerts"][1]["condition"]["percent"], 85);
+    assert_eq!(result["alerts"][0]["origin"], "watch");
+    result
+}
+
+async fn assert_quota_alert_restart(home: &Path, claude: &Path, config: &Path) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let before = saved_quota_alerts(home);
+    let mut restarted = spawn_quota_watch(home, claude, config);
+    let mut frames = BufReader::new(restarted.stdout.take().unwrap()).lines();
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(Duration::from_secs(15), frames.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("usage frame after restart");
+        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["data"][0]["usage"]["primary"]["usedPercent"], 96.0);
+    }
+    restarted.kill().await.unwrap();
+    let output = restarted.wait_with_output().await.unwrap();
+    assert!(
+        !String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.starts_with("[quota]") && line.contains("threshold reached")),
+        "restarting must retain the existing threshold cooldown"
+    );
+    assert_eq!(saved_quota_alerts(home)["alerts"], before["alerts"]);
+
+    let exported = isolated_command(home)
+        .args([
+            "alerts",
+            "export",
+            "--provider",
+            "claude",
+            "--kind",
+            "threshold",
+            "--export-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(exported.status.success());
+    let exported: serde_json::Value = serde_json::from_slice(&exported.stdout).unwrap();
+    assert_eq!(exported["alerts"], before["alerts"]);
+    assert_eq!(exported["count"], 2);
+}
+
 #[tokio::test]
 async fn watch_quota_alerts_keep_json_clean_and_escalate_without_repeats() {
     use std::sync::Arc;
@@ -208,28 +305,7 @@ async fn watch_quota_alerts_keep_json_clean_and_escalate_without_repeats() {
         })
         .mount(&server)
         .await;
-    let mut command = isolated_command(temp.path());
-    command
-        .env("CLAUDE_CONFIG_DIR", &claude)
-        .env("CAUT_CONFIG", &config)
-        .args([
-            "usage",
-            "--provider",
-            "claude",
-            "--source",
-            "oauth",
-            "--watch",
-            "--interval",
-            "1",
-            "--json",
-        ]);
-    let mut child = tokio::process::Command::from(command)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut child = spawn_quota_watch(temp.path(), &claude, &config);
     let mut frames = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut messages = BufReader::new(child.stderr.take().unwrap()).lines();
     for index in 0..2 {
@@ -257,6 +333,7 @@ async fn watch_quota_alerts_keep_json_clean_and_escalate_without_repeats() {
     assert!(escalation.contains("95% threshold reached"), "{escalation}");
     child.kill().await.unwrap();
     child.wait().await.unwrap();
+    assert_quota_alert_restart(temp.path(), &claude, &config).await;
 }
 
 #[test]

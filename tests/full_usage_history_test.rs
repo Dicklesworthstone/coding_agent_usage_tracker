@@ -123,7 +123,7 @@ fn bare_snapshot_round_trip_preserves_all_usage_fields_after_reopen() {
         .expect("stored snapshot");
     assert!(stored.complete);
     assert_same_usage(&stored.usage, &usage);
-    assert_eq!(store.count_rows("schema_migrations").unwrap(), 4);
+    assert_eq!(store.count_rows("schema_migrations").unwrap(), 5);
     assert!(store.get_usage_snapshot(-1).unwrap().is_none());
 }
 
@@ -350,7 +350,7 @@ fn schema_three_read_only_fallback_and_migration_preserve_existing_history() {
 
     let new_id = {
         let store = HistoryStore::open(&path).expect("migrate existing database");
-        assert_eq!(store.count_rows("schema_migrations").unwrap(), 4);
+        assert_eq!(store.count_rows("schema_migrations").unwrap(), 5);
         assert_eq!(store.count_rows("usage_snapshots").unwrap(), 1);
         let legacy = store.get_usage_snapshot(legacy_id).unwrap().unwrap();
         assert!(!legacy.complete);
@@ -360,7 +360,7 @@ fn schema_three_read_only_fallback_and_migration_preserve_existing_history() {
             .expect("record after migration")
     };
     let store = HistoryStore::open(&path).expect("reopen migrated database");
-    assert_eq!(store.count_rows("schema_migrations").unwrap(), 4);
+    assert_eq!(store.count_rows("schema_migrations").unwrap(), 5);
     assert_eq!(store.count_rows("usage_snapshots").unwrap(), 2);
     assert!(
         !store

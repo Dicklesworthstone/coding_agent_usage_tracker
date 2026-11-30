@@ -14,7 +14,7 @@ use crate::core::budget_status::{
     BudgetHealth, BudgetReport, CostBudgetStatus, build_budget_report,
 };
 use crate::core::models::UsageCacheInfo;
-use crate::core::quota_alerts::QuotaAlerts;
+use crate::core::quota_alerts::{AlertOrigin, QuotaAlerts};
 use crate::error::{CautError, Result};
 use crate::storage::AppPaths;
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
@@ -294,8 +294,10 @@ pub async fn run_watch(
     let mut budget_check = None;
     let mut budget_due = Instant::now();
     let mut budget_alerts = BudgetAlerts::default();
-    let mut quota_alerts =
-        QuotaAlerts::new(crate::storage::config::Config::load_for_invocation()?.notifications);
+    let mut quota_alerts = QuotaAlerts::persistent(
+        crate::storage::config::Config::load_for_invocation()?.notifications,
+        AlertOrigin::Watch,
+    );
 
     let usage_fetch = fetch_usage(args);
     tokio::pin!(usage_fetch);

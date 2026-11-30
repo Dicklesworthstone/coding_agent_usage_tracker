@@ -375,10 +375,44 @@ their normal format. Forecast alerts require measured recent history; window
 pace estimates do not trigger them. Cached or stale observations do not generate
 new alerts.
 
-Cooldowns track each account and quota within the running monitor and reset when
-that process restarts. Settings are read at startup. Percentages must be strictly
-increasing from 1 through 100, cooldowns must be 1–86400 seconds, and forecast
-minutes must satisfy `0 < critical < urgent < warning <= 1440`.
+Detections and cooldowns are stored in the usage-history database. Restarting a
+monitor preserves each account/source/quota's cooldown, and concurrent watch and
+daemon processes with matching notification settings share those decisions.
+Recovery below a threshold and a newly observed quota period rearm alerts; these
+transitions persist even when no warning is emitted.
+
+If the database cannot be opened or updated, the monitor logs a warning and
+continues with in-memory cooldowns until restart. Alerts during that fallback
+may be absent from history. Settings are read at startup. Percentages must be
+strictly increasing from 1 through 100, cooldowns must be 1–86400 seconds, and
+forecast minutes must satisfy `0 < critical < urgent < warning <= 1440`.
+
+### `caut alerts`
+
+Inspect detected warnings without contacting providers:
+
+```bash
+caut alerts list
+caut alerts list --provider claude --kind threshold --json
+caut alerts list --account work --since 2026-11-01 --format md
+caut alerts export --export-format csv --output quota-alerts.csv
+caut alerts export --provider codex --export-format json
+```
+
+List output defaults to the newest 100 events; `--limit` accepts 1–10000. Exports
+include all matching events unless a limit is supplied, stream JSON or CSV, and
+create a new output file when `--output` is given. Existing files are preserved.
+Both commands support provider, exact recorded account label/email, condition
+(`threshold` or `forecast`), and `--since`/`--until` filters. Dates use UTC and an
+`--until` calendar date includes the entire day; RFC 3339 timestamps are also
+accepted.
+
+Records include the observation time, detection time, source, quota, condition,
+and detecting monitor (`watch` or `daemon`). They describe what was observed when
+the warning was detected; they are not current quota readings or delivery
+receipts. Queries are read-only: an absent or older database produces an empty
+alert list without creating directories or applying migrations. Normal history
+collection applies the additive migration and preserves existing usage data.
 
 ### `caut cost`
 

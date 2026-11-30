@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::models::{ProviderPayload, RateWindow};
 use super::prediction::{ForecastMethod, ForecastStatus, UsageForecast, format_duration_secs};
 use crate::error::{CautError, Result};
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
+use crate::storage::{AppPaths, HistoryStore};
 
 /// Settings in `[notifications]`. Notifications are opt-in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,23 +96,50 @@ impl QuotaAlertConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum AlertCondition {
     Threshold { percent: u8 },
     Forecast { within_minutes: u32, seconds: f64 },
 }
 
 /// A warning contains observations only, never credentials or automatic actions.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaAlert {
     pub provider: String,
+    pub source: String,
     pub account: Option<String>,
     pub quota: String,
+    pub observed_at: DateTime<Utc>,
     pub used_percent: f64,
     pub resets_at: Option<DateTime<Utc>>,
     pub condition: AlertCondition,
+    /// Account/source/quota identity for idempotent storage, never exported.
+    #[serde(skip)]
+    pub(crate) scope_key: String,
+}
+
+/// The monitor that detected an alert; this is not a delivery receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertOrigin {
+    Watch,
+    Daemon,
+}
+
+impl AlertOrigin {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Watch => "watch",
+            Self::Daemon => "daemon",
+        }
+    }
 }
 
 impl QuotaAlert {
@@ -155,7 +184,7 @@ fn safe_line(value: &str) -> String {
     line
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Signal {
     level: Option<usize>,
     last_sent: Option<DateTime<Utc>>,
@@ -178,12 +207,27 @@ impl Signal {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct QuotaState {
     reset: Option<DateTime<Utc>>,
     observed_at: DateTime<Utc>,
     last_seen: DateTime<Utc>,
     threshold: Signal,
     forecast: Signal,
+}
+
+/// Versioned cooldown state. A vector preserves tuple keys in JSON without
+/// using concatenated labels that could collide across accounts or quotas.
+#[derive(Serialize, Deserialize)]
+pub struct QuotaAlertCheckpoint {
+    version: u32,
+    states: Vec<((String, String), QuotaState)>,
+}
+
+struct AlertPersistence {
+    history: HistoryStore,
+    config_key: String,
+    origin: AlertOrigin,
 }
 
 struct Reading {
@@ -201,6 +245,7 @@ struct Reading {
 pub struct QuotaAlerts {
     config: QuotaAlertConfig,
     states: BTreeMap<(String, String), QuotaState>,
+    persistence: Option<AlertPersistence>,
 }
 
 impl QuotaAlerts {
@@ -208,10 +253,132 @@ impl QuotaAlerts {
         Self {
             config,
             states: BTreeMap::new(),
+            persistence: None,
         }
     }
 
+    /// Persist detections and cooldowns in the ordinary usage-history database.
+    /// Disabled notifications do not open/create storage. If storage is
+    /// unavailable, monitoring continues in memory with a diagnostic warning.
+    pub(crate) fn persistent(config: QuotaAlertConfig, origin: AlertOrigin) -> Self {
+        if !config.enabled {
+            return Self::new(config);
+        }
+        match HistoryStore::open(&AppPaths::new().history_db_file())
+            .and_then(|history| Self::with_history(config.clone(), origin, history))
+        {
+            Ok(monitor) => monitor,
+            Err(error) => {
+                tracing::warn!(
+                    "Quota alert history unavailable; monitoring in memory until restart: {error}"
+                );
+                Self::new(config)
+            }
+        }
+    }
+
+    fn with_history(
+        config: QuotaAlertConfig,
+        origin: AlertOrigin,
+        history: HistoryStore,
+    ) -> Result<Self> {
+        config.validate()?;
+        let config_key = hex::encode(Sha256::digest(serde_json::to_vec(&config)?));
+        Ok(Self {
+            config,
+            states: BTreeMap::new(),
+            persistence: Some(AlertPersistence {
+                history,
+                config_key,
+                origin,
+            }),
+        })
+    }
+
     pub(crate) fn observe(
+        &mut self,
+        payloads: &[ProviderPayload],
+        now: DateTime<Utc>,
+    ) -> Vec<QuotaAlert> {
+        let Some(persistence) = self.persistence.take() else {
+            return self.observe_in_memory(payloads, now);
+        };
+        let mut attempted = None;
+        let result = persistence.history.alert_history().observe(
+            &persistence.config_key,
+            persistence.origin,
+            now,
+            |checkpoint| {
+                if let Some(checkpoint) = checkpoint {
+                    self.restore(checkpoint)?;
+                }
+                let alerts = self.observe_in_memory(payloads, now);
+                attempted = Some(alerts.clone());
+                Ok((self.checkpoint(), alerts))
+            },
+        );
+        match result {
+            Ok(alerts) => {
+                self.persistence = Some(persistence);
+                alerts
+            }
+            Err(error) => {
+                // Keep the advanced in-memory cooldown after a failed write.
+                // Retrying with an older database checkpoint on the next poll
+                // would erase that cooldown and repeat the warning indefinitely.
+                tracing::warn!(
+                    "Cannot save quota alerts; monitoring in memory until restart: {error}"
+                );
+                attempted.unwrap_or_else(|| self.observe_in_memory(payloads, now))
+            }
+        }
+    }
+
+    fn checkpoint(&self) -> QuotaAlertCheckpoint {
+        QuotaAlertCheckpoint {
+            version: 1,
+            states: self
+                .states
+                .iter()
+                .map(|(key, state)| (key.clone(), state.clone()))
+                .collect(),
+        }
+    }
+
+    fn restore(&mut self, checkpoint: QuotaAlertCheckpoint) -> Result<()> {
+        if checkpoint.version != 1 {
+            return Err(CautError::Config(
+                "Unsupported quota alert checkpoint version".into(),
+            ));
+        }
+        let mut restored = BTreeMap::new();
+        for (key, state) in checkpoint.states {
+            if state
+                .threshold
+                .level
+                .is_some_and(|level| level >= self.config.thresholds_percent.len())
+                || state.forecast.level.is_some_and(|level| level >= 3)
+                || state.observed_at > state.last_seen
+                || state
+                    .threshold
+                    .last_sent
+                    .is_some_and(|sent| sent > state.last_seen)
+                || state
+                    .forecast
+                    .last_sent
+                    .is_some_and(|sent| sent > state.last_seen)
+                || restored.insert(key, state).is_some()
+            {
+                return Err(CautError::Config(
+                    "Invalid quota alert checkpoint state".into(),
+                ));
+            }
+        }
+        self.states = restored;
+        Ok(())
+    }
+
+    fn observe_in_memory(
         &mut self,
         payloads: &[ProviderPayload],
         now: DateTime<Utc>,
@@ -297,14 +464,17 @@ impl QuotaAlerts {
                 for condition in conditions {
                     alerts.push(QuotaAlert {
                         provider: payload.provider.clone(),
+                        source: payload.source.clone(),
                         account: payload
                             .account
                             .clone()
                             .or_else(|| identity.and_then(|value| value.account_email.clone())),
                         quota: reading.label.clone(),
+                        observed_at: reading.observed_at,
                         used_percent: reading.percent,
                         resets_at: reading.reset,
                         condition,
+                        scope_key: serde_json::json!([account_key, reading.key]).to_string(),
                     });
                 }
             }
@@ -815,5 +985,168 @@ mod tests {
         let message = monitor().observe(&[current], now())[0].message();
         assert!(!message.contains('\n'));
         assert!(!message.contains('\u{1b}'));
+    }
+
+    fn durable_monitor(
+        path: &std::path::Path,
+        origin: AlertOrigin,
+        cooldown_seconds: u32,
+    ) -> QuotaAlerts {
+        QuotaAlerts::with_history(
+            QuotaAlertConfig {
+                enabled: true,
+                cooldown_seconds,
+                ..QuotaAlertConfig::default()
+            },
+            origin,
+            HistoryStore::open(path).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn durable_alerts_survive_restart_and_keep_accounts_and_sources_separate() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let mut first = durable_monitor(&path, AlertOrigin::Watch, 900);
+        assert_eq!(first.observe(&[payload(90.0, now())], now()).len(), 1);
+        drop(first);
+
+        let mut restarted = durable_monitor(&path, AlertOrigin::Daemon, 900);
+        let at = now() + Duration::seconds(1);
+        assert!(restarted.observe(&[payload(90.0, at)], at).is_empty());
+        let mut personal = payload(90.0, at);
+        personal.account = Some("personal".into());
+        assert_eq!(restarted.observe(&[personal], at).len(), 1);
+        let mut other_source = payload(90.0, at);
+        other_source.source = "web".into();
+        assert_eq!(restarted.observe(&[other_source], at).len(), 1);
+
+        let history = HistoryStore::open(&path).unwrap();
+        let rows = history
+            .alert_history()
+            .list(&crate::storage::alerts::AlertFilter::default())
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.last().unwrap().origin, AlertOrigin::Watch);
+        assert_eq!(rows[0].alert.source, "web");
+        assert_eq!(rows[1].alert.account.as_deref(), Some("personal"));
+        let json = serde_json::to_string(&rows).unwrap();
+        assert!(!json.contains("scope_key"));
+        assert!(!json.contains("scopeKey"));
+        assert!(!json.contains("config_key"));
+    }
+
+    #[test]
+    fn durable_recovery_and_reset_transitions_rearm_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let mut first = durable_monitor(&path, AlertOrigin::Watch, 86_400);
+        assert_eq!(first.observe(&[payload(95.0, now())], now()).len(), 1);
+        let at = now() + Duration::seconds(1);
+        assert!(first.observe(&[payload(20.0, at)], at).is_empty());
+        drop(first);
+
+        let mut restarted = durable_monitor(&path, AlertOrigin::Watch, 86_400);
+        let at = now() + Duration::seconds(2);
+        assert_eq!(restarted.observe(&[payload(95.0, at)], at).len(), 1);
+        let at = at + Duration::seconds(1);
+        let mut cached_recovery = payload(20.0, at);
+        cached_recovery.cache = Some(UsageCacheInfo {
+            cached_at: at,
+            age_seconds: 0,
+            stale: false,
+            reason: "offline".into(),
+            fetch_error: None,
+        });
+        assert!(restarted.observe(&[cached_recovery], at).is_empty());
+        drop(restarted);
+
+        let mut restarted = durable_monitor(&path, AlertOrigin::Daemon, 86_400);
+        let at = now() + Duration::seconds(4);
+        assert!(restarted.observe(&[payload(95.0, at)], at).is_empty());
+        let at = now() + Duration::hours(5) + Duration::seconds(1);
+        let mut next_period = payload(95.0, at);
+        next_period.usage.primary.as_mut().unwrap().resets_at = Some(at + Duration::hours(5));
+        assert_eq!(restarted.observe(&[next_period], at).len(), 1);
+        assert_eq!(
+            HistoryStore::open(&path)
+                .unwrap()
+                .alert_history()
+                .list(&crate::storage::alerts::AlertFilter::default())
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn concurrent_monitors_claim_an_alert_under_the_same_write_transaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let monitors = [
+            durable_monitor(&path, AlertOrigin::Watch, 900),
+            durable_monitor(&path, AlertOrigin::Daemon, 900),
+        ];
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = monitors
+            .into_iter()
+            .map(|mut monitor| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    monitor.observe(&[payload(90.0, now())], now()).len()
+                })
+            })
+            .collect();
+        let delivered: usize = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .sum();
+        assert_eq!(delivered, 1);
+        assert_eq!(
+            HistoryStore::open(&path)
+                .unwrap()
+                .alert_history()
+                .list(&crate::storage::alerts::AlertFilter::default())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn failed_checkpoint_write_rolls_back_events_and_retains_memory_cooldown() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let mut monitor = durable_monitor(&path, AlertOrigin::Watch, 900);
+        let database = rusqlite::Connection::open(&path).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_alert_checkpoint BEFORE INSERT ON quota_alert_checkpoints
+             BEGIN SELECT RAISE(ABORT, 'fixture checkpoint write failure'); END;",
+            )
+            .unwrap();
+        // Insertion of the alert precedes the failing checkpoint write. Both
+        // must roll back, while terminal monitoring still gets its first alert.
+        assert_eq!(monitor.observe(&[payload(90.0, now())], now()).len(), 1);
+        assert!(
+            monitor.persistence.is_none(),
+            "failed persistence stays disabled until restart"
+        );
+        for table in ["quota_alert_events", "quota_alert_checkpoints"] {
+            let count: i64 = database
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        let at = now() + Duration::seconds(1);
+        assert!(monitor.observe(&[payload(90.0, at)], at).is_empty());
+        let at = now() + Duration::seconds(2);
+        assert!(monitor.observe(&[payload(20.0, at)], at).is_empty());
+        let at = now() + Duration::seconds(3);
+        assert_eq!(monitor.observe(&[payload(90.0, at)], at).len(), 1);
     }
 }

@@ -34,7 +34,7 @@ use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
 use crate::core::credential_watcher::{CredentialWatcher, WatchEvent};
 use crate::core::models::{ProviderPayload, UsageCacheInfo};
 use crate::core::provider::Provider;
-use crate::core::quota_alerts::{QuotaAlertConfig, QuotaAlerts};
+use crate::core::quota_alerts::{AlertOrigin, QuotaAlertConfig, QuotaAlerts};
 use crate::error::{CautError, Result};
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 use crate::storage::history::AccountUsageSummary;
@@ -201,7 +201,11 @@ async fn handle_request<B: Send>(
 ) -> std::result::Result<Response<Full<Bytes>>, std::convert::Infallible> {
     // Use the transport peer only. Forwarded headers and reconnecting with a
     // different source port must not reset a client's request budget.
-    if let Err(limited) = limits.lock().await.check(peer, Instant::now()) {
+    let rate_limit = {
+        let mut limiter = limits.lock().await;
+        limiter.check(peer, Instant::now())
+    };
+    if let Err(limited) = rate_limit {
         return Ok(rate_limited_response(limited));
     }
     // Authenticate before route selection or data access so every endpoint,
@@ -629,7 +633,7 @@ fn spawn_refresh_task(
         let mut credential_timer = interval(Duration::from_millis(200));
         credential_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut circuits = HashMap::new();
-        let mut quota_alerts = QuotaAlerts::new(notifications);
+        let mut quota_alerts = QuotaAlerts::persistent(notifications, AlertOrigin::Daemon);
         loop {
             let changed = tokio::select! {
                 _ = ticker.tick() => None,

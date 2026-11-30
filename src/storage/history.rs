@@ -180,6 +180,13 @@ pub struct AccountUsageSummary {
 }
 
 impl HistoryStore {
+    /// Query recorded quota alerts or transactionally update monitor state on
+    /// the same database connection used for usage observations.
+    #[must_use]
+    pub const fn alert_history(&self) -> crate::storage::alerts::AlertHistory<'_> {
+        crate::storage::alerts::AlertHistory::new(&self.conn)
+    }
+
     /// Create or open a history database at the given path.
     ///
     /// # Errors

@@ -1,6 +1,7 @@
 //! CLI argument parsing and command dispatch.
 
 pub mod accounts;
+pub mod alerts;
 pub mod args;
 pub mod budget;
 pub mod config;
