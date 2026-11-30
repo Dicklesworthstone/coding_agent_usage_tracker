@@ -389,9 +389,17 @@ pub(crate) fn credential_fingerprint(ctx: &FetchContext) -> Option<String> {
 
 /// Diagnose the same local/env/ADC credential the fetcher would actually use.
 pub(crate) fn credential_health() -> crate::core::credential_health::CredentialHealth {
+    credential_health_for(&FetchContext::default())
+}
+
+/// Diagnose the selected account's credential metadata without borrowing
+/// another account's credentials. Refreshed access tokens remain in memory.
+pub(crate) fn credential_health_for(
+    ctx: &FetchContext,
+) -> crate::core::credential_health::CredentialHealth {
     use crate::core::credential_health::{CredentialHealth, check_oauth_json};
 
-    match credentials_for(&FetchContext::default()) {
+    match credentials_for(ctx) {
         Ok(credentials) => check_oauth_json(
             &json!({
                 "access_token": credentials.access_token,

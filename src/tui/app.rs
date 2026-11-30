@@ -267,7 +267,7 @@ impl App {
                 .map(|payload| payload.usage.updated_at)
                 .min();
 
-            self.selected = selected.unwrap_or(self.selected.min(self.payloads.len() - 1));
+            self.selected = selected.unwrap_or_else(|| self.selected.min(self.payloads.len() - 1));
         } else if !results.errors.is_empty() {
             // A retained observation is useful, but its old prediction must not
             // look like a newly computed estimate after a failed refresh.

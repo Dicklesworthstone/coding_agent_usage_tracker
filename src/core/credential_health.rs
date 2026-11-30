@@ -10,6 +10,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+use crate::core::fetch_plan::FetchContext;
 use crate::core::provider::Provider;
 
 // =============================================================================
@@ -214,18 +215,21 @@ impl JwtHealthChecker {
 
         // Check expiration
         claims.exp.map_or(JwtHealth::NoExpiration, |exp_timestamp| {
+            let Some(expires_at) = DateTime::from_timestamp(exp_timestamp, 0) else {
+                return JwtHealth::Invalid {
+                    reason: "JWT expiration is outside the supported timestamp range".to_string(),
+                };
+            };
             let now = Utc::now().timestamp();
-            let remaining_secs = exp_timestamp - now;
+            let remaining_secs = exp_timestamp.saturating_sub(now);
 
-            if remaining_secs < 0 {
+            if remaining_secs <= 0 {
                 // Token has expired
-                let expired_at =
-                    DateTime::from_timestamp(exp_timestamp, 0).unwrap_or_else(Utc::now);
-                JwtHealth::Expired { expired_at }
+                JwtHealth::Expired {
+                    expired_at: expires_at,
+                }
             } else {
                 let expires_in = Duration::from_secs(remaining_secs.unsigned_abs());
-                let expires_at =
-                    DateTime::from_timestamp(exp_timestamp, 0).unwrap_or_else(Utc::now);
 
                 if remaining_secs < 3600 {
                     // Expires within 1 hour
@@ -298,7 +302,9 @@ fn decode_jwt_exp_claims(token: &str) -> Result<JwtExpClaims, String> {
 
     // Parse JSON
     serde_json::from_slice::<JwtExpClaims>(&decoded)
-        .map_err(|e| format!("failed to parse JWT claims: {e}"))
+        // Serde's error can contain a rejected claim value. Never put token
+        // contents into a diagnostic that is printed with usage or doctor.
+        .map_err(|_| "failed to parse JWT expiration claims".to_string())
 }
 
 /// Simple base64 decoder (standard alphabet with padding).
@@ -524,21 +530,11 @@ impl CredentialHealth {
     #[must_use]
     pub fn suggested_action(&self, provider: &Provider) -> Option<String> {
         match self {
-            Self::OAuth(oauth) if oauth.access.needs_attention() => {
-                if oauth.can_refresh {
-                    Some(format!("Run: caut auth refresh {}", provider.cli_name()))
-                } else {
-                    Some(format!("Run: caut auth login {}", provider.cli_name()))
-                }
-            }
-            Self::Jwt(jwt) if jwt.needs_attention() => {
-                Some(format!("Run: {} auth login", provider.cli_name()))
-            }
-            Self::Missing => Some(format!("Run: {} auth login", provider.cli_name())),
             Self::CheckFailed(_) => Some(format!(
                 "Run: caut doctor --provider {}",
                 provider.cli_name()
             )),
+            _ if self.needs_attention() => Some(get_reauth_instructions(provider, "oauth")),
             _ => None,
         }
     }
@@ -579,14 +575,14 @@ pub fn check_oauth_file(path: &Path) -> CredentialHealth {
 /// - Direct top-level tokens: `{"access_token": "...", "refresh_token": "..."}`
 /// - Codex `auth.json` format: `{"tokens": {"access_token": "...", "id_token": "..."}}`
 ///   or `{"OPENAI_API_KEY": "sk-..."}`
-/// - Claude `.credentials.json` format: `{"claudeAiOauth": {"accessToken": "..."}}`
+/// - Claude `.credentials.json` / Keychain format, including `expiresAt` in milliseconds
 /// - Google OAuth credentials with opaque tokens and `expiry_date` in milliseconds
 #[must_use]
 pub fn check_oauth_json(json: &str) -> CredentialHealth {
     // Parse into a generic JSON value first so we can probe multiple shapes
     let value: serde_json::Value = match serde_json::from_str(json) {
         Ok(v) => v,
-        Err(e) => return CredentialHealth::CheckFailed(format!("invalid JSON: {e}")),
+        Err(_) => return CredentialHealth::CheckFailed("invalid credential JSON".to_string()),
     };
 
     // Strategy 1: Direct top-level tokens (generic OAuth files)
@@ -653,37 +649,44 @@ pub fn check_oauth_json(json: &str) -> CredentialHealth {
     // Strategy 4: Claude .credentials.json - tokens under "claudeAiOauth"
     //   {"claudeAiOauth": {"accessToken": "...", "refreshToken": "..."}}
     if let Some(claude_oauth) = value.get("claudeAiOauth") {
-        let access = claude_oauth
-            .get("accessToken")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-        let refresh = claude_oauth
-            .get("refreshToken")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-
-        if access.is_some() {
-            return check_token_triple(access, refresh, None);
-        }
+        return check_claude_oauth(claude_oauth);
     }
 
     // No tokens found in any known format
     CredentialHealth::Missing
 }
 
+/// Claude's access tokens are opaque. Their expiration is stored alongside
+/// them in both the credentials file and the native macOS Keychain payload.
+fn check_claude_oauth(oauth: &serde_json::Value) -> CredentialHealth {
+    let token = |field: &str| {
+        oauth
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+    };
+    // Claude Code uses non-positive timestamps to mean no recorded expiry.
+    // Keep malformed values so the common checker reports invalid metadata.
+    let expiry = oauth
+        .get("expiresAt")
+        .filter(|value| value.as_i64().is_none_or(|timestamp| timestamp > 0));
+    check_token_triple(token("accessToken"), token("refreshToken"), expiry)
+}
+
 /// Check a set of extracted token strings and return the appropriate health status.
 fn check_token_triple(
     access_or_id: Option<&str>,
     refresh: Option<&str>,
-    expiry_date: Option<&serde_json::Value>,
+    expiry: Option<&serde_json::Value>,
 ) -> CredentialHealth {
     let access_health = match access_or_id {
-        Some(token) => expiry_date.filter(|value| !value.is_null()).map_or_else(
+        Some(token) => expiry.filter(|value| !value.is_null()).map_or_else(
             || oauth_token_health(token),
             |value| {
                 value.as_i64().map_or_else(
                     || JwtHealth::Invalid {
-                        reason: "OAuth expiry_date must be epoch milliseconds".to_string(),
+                        reason: "OAuth expiration must be epoch milliseconds".to_string(),
                     },
                     |expiry| oauth_expiry_health(expiry, Utc::now()),
                 )
@@ -708,7 +711,8 @@ fn check_token_triple(
 /// locally readable expiry; its validity is established by the provider.
 /// The JWT-only checker deliberately keeps rejecting non-JWT input.
 fn oauth_token_health(token: &str) -> JwtHealth {
-    if token.trim().is_empty() {
+    let token = token.trim();
+    if token.is_empty() {
         JwtHealth::Invalid {
             reason: "empty OAuth token".to_string(),
         }
@@ -722,7 +726,7 @@ fn oauth_token_health(token: &str) -> JwtHealth {
 fn oauth_expiry_health(expiry_ms: i64, now: DateTime<Utc>) -> JwtHealth {
     let Some(expires_at) = DateTime::from_timestamp_millis(expiry_ms) else {
         return JwtHealth::Invalid {
-            reason: "OAuth expiry_date is outside the supported timestamp range".to_string(),
+            reason: "OAuth expiration is outside the supported timestamp range".to_string(),
         };
     };
     let remaining_ms = expiry_ms.saturating_sub(now.timestamp_millis());
@@ -911,11 +915,19 @@ impl AuthHealthAggregator {
     #[must_use]
     pub fn check_provider(&self, provider: Provider) -> ProviderAuthHealth {
         let sources = self.find_and_check_sources(provider);
+        self.report_for_sources(provider, sources)
+    }
+
+    fn report_for_sources(
+        &self,
+        provider: Provider,
+        sources: Vec<SourceHealth>,
+    ) -> ProviderAuthHealth {
         let overall = self.aggregate_health(&sources);
         let recommended_action = if overall == OverallHealth::Healthy {
             None
         } else {
-            Some(provider.auth_suggestion().to_string())
+            Some(get_reauth_instructions(&provider, "oauth"))
         };
 
         ProviderAuthHealth {
@@ -926,9 +938,79 @@ impl AuthHealthAggregator {
         }
     }
 
+    /// Warn about approaching expiry of the credential used by a successful
+    /// OAuth fetch. Other sources and selected accounts must not inherit the
+    /// health of an unrelated local CLI login.
+    #[must_use]
+    pub fn warning_for_fetch(
+        &self,
+        provider: Provider,
+        ctx: &FetchContext,
+        source: &str,
+    ) -> Option<String> {
+        self.warning_for_fetch_with(provider, ctx, source, || self.check_provider(provider))
+    }
+
+    fn warning_for_fetch_with(
+        &self,
+        provider: Provider,
+        ctx: &FetchContext,
+        source: &str,
+        check_local: impl FnOnce() -> ProviderAuthHealth,
+    ) -> Option<String> {
+        if source != "oauth" {
+            return None;
+        }
+
+        let health = ctx.account_token().map_or_else(check_local, |token| {
+            let selected_health = if provider == Provider::Gemini {
+                crate::providers::gemini::credential_health_for(ctx)
+            } else {
+                CredentialHealth::OAuth(OAuthHealth::access_only(oauth_token_health(
+                    crate::providers::common::strip_bearer(token),
+                )))
+            };
+            self.report_for_sources(
+                provider,
+                vec![SourceHealth {
+                    source_type: "selected account".to_string(),
+                    health: selected_health,
+                }],
+            )
+        });
+
+        // Gemini renews refreshable tokens itself and keeps the new expiry in
+        // memory. Its source file/account JSON can retain the old expiry even
+        // after this successful request, so do not tell users to log in again.
+        if provider == Provider::Gemini
+            && health.sources.iter().any(|source| {
+                matches!(&source.health, CredentialHealth::OAuth(oauth) if oauth.can_refresh)
+            })
+        {
+            return None;
+        }
+
+        // A successful fetch establishes that authentication worked. Missing,
+        // invalid or already expired local metadata is not evidence that the
+        // request failed (the provider may have refreshed or used a fallback).
+        (health.overall == OverallHealth::ExpiringSoon)
+            .then(|| health.warning_message())
+            .flatten()
+    }
+
     /// Find and check all credential sources for a provider.
     #[allow(clippy::unused_self)]
     fn find_and_check_sources(&self, provider: Provider) -> Vec<SourceHealth> {
+        if provider == Provider::Claude {
+            let token = keyring::Entry::new("caut", "claude-oauth-token")
+                .ok()
+                .and_then(|entry| entry.get_password().ok())
+                .filter(|token| !token.is_empty());
+            return vec![claude_source_health(
+                token,
+                crate::providers::claude::read_credentials_payload,
+            )];
+        }
         if provider == Provider::Gemini {
             // The local CLI file can be shadowed by an environment token, or
             // absent while ADC is selected. Check the actual fetch credential.
@@ -990,19 +1072,44 @@ impl AuthHealthAggregator {
     }
 }
 
+/// Match Claude's caut-keyring precedence, then diagnose the same payload
+/// format from the credentials file or the native macOS Keychain. The lazy
+/// reader prevents an unrelated local login from affecting a keyring token.
+fn claude_source_health(
+    keyring_token: Option<String>,
+    read_payload: impl FnOnce() -> Option<(crate::providers::claude::CredentialsSource, String)>,
+) -> SourceHealth {
+    if let Some(token) = keyring_token {
+        return SourceHealth {
+            source_type: "caut keyring".to_string(),
+            health: CredentialHealth::OAuth(OAuthHealth::access_only(oauth_token_health(&token))),
+        };
+    }
+
+    let Some((source, payload)) = read_payload() else {
+        return SourceHealth {
+            source_type: "credentials".to_string(),
+            health: CredentialHealth::Missing,
+        };
+    };
+    let health = serde_json::from_str::<serde_json::Value>(&payload).map_or_else(
+        |_| CredentialHealth::CheckFailed("invalid credential JSON".to_string()),
+        |value| {
+            value
+                .get("claudeAiOauth")
+                .map_or(CredentialHealth::Missing, check_claude_oauth)
+        },
+    );
+    SourceHealth {
+        source_type: source.label().to_string(),
+        health,
+    }
+}
+
 /// Get re-authentication instructions for a provider and source type.
 #[must_use]
-pub fn get_reauth_instructions(provider: &Provider, source: &str) -> String {
-    match (provider.cli_name(), source) {
-        ("claude", "oauth" | _) => "Run: claude auth login".to_string(),
-        ("codex", "oauth" | _) => "Run: codex auth login".to_string(),
-        ("gemini", "oauth" | _) => Provider::Gemini.auth_suggestion().to_string(),
-        ("cursor", _) => "Open Cursor and sign in".to_string(),
-        ("copilot", _) => "Sign in with your GitHub account".to_string(),
-        ("vertexai", _) => "Run: gcloud auth application-default login".to_string(),
-        ("jetbrains", _) => "Configure in IDE Settings > AI Assistant".to_string(),
-        _ => provider.auth_suggestion().to_string(),
-    }
+pub fn get_reauth_instructions(provider: &Provider, _source: &str) -> String {
+    provider.auth_suggestion().to_string()
 }
 
 // =============================================================================
@@ -1170,6 +1277,27 @@ mod tests {
         assert!(matches!(health, JwtHealth::Invalid { .. }));
     }
 
+    #[test]
+    fn jwt_expiry_rejects_out_of_range_claims_without_overflow_or_secret_leaks() {
+        for exp in [i64::MIN, i64::MAX] {
+            let token = make_test_jwt(&serde_json::json!({"exp": exp}).to_string());
+            assert!(matches!(
+                JwtHealthChecker::new().check(&token),
+                JwtHealth::Invalid { .. }
+            ));
+        }
+
+        let token = make_test_jwt(r#"{"exp":"secret-marker"}"#);
+        let health = JwtHealthChecker::new().check(&token);
+        assert!(matches!(health, JwtHealth::Invalid { .. }));
+        assert!(!health.description().contains("secret-marker"));
+        let expired_now = make_jwt_with_exp(0);
+        assert!(matches!(
+            JwtHealthChecker::new().check(&expired_now),
+            JwtHealth::Expired { .. }
+        ));
+    }
+
     // =========================================================================
     // JwtHealthChecker::check_worst tests
     // =========================================================================
@@ -1248,6 +1376,32 @@ mod tests {
         assert!(!health.needs_attention());
         assert_eq!(health.severity(), HealthSeverity::Ok);
         assert!(health.suggested_action(&Provider::Claude).is_none());
+    }
+
+    #[test]
+    fn credential_remediation_uses_supported_provider_login_commands() {
+        let expired = JwtHealthChecker::new().check(&make_jwt_with_exp(-3600));
+        let health_states = [
+            CredentialHealth::Missing,
+            CredentialHealth::Jwt(expired.clone()),
+            CredentialHealth::OAuth(OAuthHealth::with_refresh(
+                expired.clone(),
+                JwtHealth::NoExpiration,
+            )),
+            CredentialHealth::OAuth(OAuthHealth::with_refresh(JwtHealth::NoExpiration, expired)),
+        ];
+        for health in health_states {
+            for (provider, instruction) in [
+                (Provider::Claude, "Run: claude auth login"),
+                (Provider::Codex, "Run: codex login"),
+                (Provider::Gemini, "Run: gemini and sign in with Google"),
+            ] {
+                assert_eq!(
+                    health.suggested_action(&provider).as_deref(),
+                    Some(instruction)
+                );
+            }
+        }
     }
 
     // =========================================================================
@@ -1448,6 +1602,150 @@ mod tests {
             matches!(health, CredentialHealth::OAuth(_)),
             "Expected OAuth health for Claude credentials with refresh, got {health:?}"
         );
+    }
+
+    #[test]
+    fn claude_opaque_tokens_use_recorded_expiry_and_preserve_refresh_health() {
+        for (remaining_ms, expected) in [
+            (-60_000, OverallHealth::Expired),
+            (1_800_000, OverallHealth::ExpiringSoon),
+            (43_200_000, OverallHealth::ExpiringSoon),
+            (172_800_000, OverallHealth::Healthy),
+        ] {
+            let expiry = Utc::now().timestamp_millis() + remaining_ms;
+            let health = check_oauth_json(
+                &serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": "sk-ant-oat01-secret-marker",
+                        "refreshToken": "sk-ant-ort01-secret-marker",
+                        "expiresAt": expiry,
+                        "unknownField": "secret-marker"
+                    }
+                })
+                .to_string(),
+            );
+            let CredentialHealth::OAuth(oauth) = &health else {
+                panic!("expected OAuth health");
+            };
+            assert!(oauth.can_refresh);
+            assert!(!oauth.description().contains("secret-marker"));
+            let source = SourceHealth {
+                source_type: "oauth".to_string(),
+                health,
+            };
+            assert_eq!(
+                AuthHealthAggregator::new().aggregate_health(&[source]),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn claude_expiry_sentinels_do_not_claim_tokens_expired_in_1970() {
+        for expiry in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(0.into()),
+            Some((-1).into()),
+        ] {
+            let mut value = serde_json::json!({
+                "claudeAiOauth": {"accessToken": "sk-ant-oat01-secret-marker"}
+            });
+            if let Some(expiry) = expiry {
+                value["claudeAiOauth"]["expiresAt"] = expiry;
+            }
+            let CredentialHealth::OAuth(oauth) = check_oauth_json(&value.to_string()) else {
+                panic!("expected OAuth health");
+            };
+            assert_eq!(oauth.access, JwtHealth::NoExpiration);
+            assert!(!oauth.needs_attention());
+        }
+    }
+
+    #[test]
+    fn claude_invalid_expiry_and_missing_access_tokens_are_actionable_without_secrets() {
+        for expiry in [
+            serde_json::json!("secret-marker"),
+            serde_json::json!({"secret-marker": true}),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!(i64::MAX),
+        ] {
+            let health = check_oauth_json(
+                &serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": "sk-ant-oat01-secret-marker",
+                        "expiresAt": expiry
+                    }
+                })
+                .to_string(),
+            );
+            assert!(health.needs_attention());
+            assert!(!health.description().contains("secret-marker"));
+        }
+
+        let health = check_oauth_json(
+            r#"{"claudeAiOauth":{"accessToken":" \t ","refreshToken":"sk-ant-ort01-refresh"}}"#,
+        );
+        let CredentialHealth::OAuth(oauth) = health else {
+            panic!("expected refresh-only OAuth health");
+        };
+        assert!(matches!(oauth.access, JwtHealth::Invalid { .. }));
+        assert!(oauth.can_refresh);
+        assert!(matches!(
+            check_oauth_json(r#"{"claudeAiOauth":{"accessToken":" ","refreshToken":" "}}"#),
+            CredentialHealth::Missing
+        ));
+    }
+
+    #[test]
+    fn claude_file_and_native_keychain_payloads_share_expiry_checks() {
+        use crate::providers::claude::CredentialsSource;
+
+        for source in [CredentialsSource::File, CredentialsSource::MacosKeychain] {
+            let health = claude_source_health(None, || {
+                Some((
+                    source,
+                    serde_json::json!({
+                        "claudeAiOauth": {
+                            "accessToken": "sk-ant-oat01-fixture",
+                            "expiresAt": 1_000
+                        }
+                    })
+                    .to_string(),
+                ))
+            });
+            assert_eq!(health.source_type, source.label());
+            let CredentialHealth::OAuth(oauth) = health.health else {
+                panic!("expected OAuth health");
+            };
+            assert_eq!(
+                oauth.access,
+                JwtHealth::Expired {
+                    expired_at: DateTime::from_timestamp_millis(1_000).unwrap(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn claude_health_uses_keyring_precedence_and_ignores_unrelated_payload_fields() {
+        let health = claude_source_health(Some("sk-ant-oat01-fixture".to_string()), || {
+            panic!("keyring token must not inspect another local login");
+        });
+        assert_eq!(health.source_type, "caut keyring");
+        assert!(health.is_valid());
+        assert!(!health.is_expiring_soon());
+
+        let unrelated = claude_source_health(None, || {
+            Some((
+                crate::providers::claude::CredentialsSource::File,
+                r#"{"access_token":"secret-marker","mcpOAuth":{"accessToken":"secret-marker"}}"#
+                    .to_string(),
+            ))
+        });
+        assert!(matches!(unrelated.health, CredentialHealth::Missing));
+        assert!(!unrelated.health.description().contains("secret-marker"));
     }
 
     // =========================================================================
@@ -1667,7 +1965,7 @@ mod tests {
             provider: Provider::Codex,
             overall: OverallHealth::Missing,
             sources: vec![],
-            recommended_action: Some("Run: codex auth login".to_string()),
+            recommended_action: Some("Run: codex login".to_string()),
         };
         let msg = health.warning_message().unwrap();
         assert!(msg.contains("missing") || msg.contains("Missing"));
@@ -1769,6 +2067,103 @@ mod tests {
 
         let health = aggregator.aggregate_health(&sources);
         assert_eq!(health, OverallHealth::Expired);
+    }
+
+    #[test]
+    fn fetch_warnings_use_selected_accounts_without_reading_local_credentials() {
+        let aggregator = AuthHealthAggregator::new();
+        let selected = FetchContext::with_account("selected", "sk-ant-oat01-secret-marker");
+        assert!(
+            aggregator
+                .warning_for_fetch_with(Provider::Claude, &selected, "oauth", || {
+                    panic!("selected accounts must not inspect the local login");
+                })
+                .is_none()
+        );
+
+        let claims = serde_json::json!({
+            "exp": Utc::now().timestamp() + 1800,
+            "unknownProviderField": "secret-marker"
+        });
+        let selected = FetchContext::with_account(
+            "selected-secret-marker",
+            format!("Bearer {}", make_test_jwt(&claims.to_string())),
+        );
+        let warning = aggregator
+            .warning_for_fetch_with(Provider::Codex, &selected, "oauth", || {
+                panic!("selected accounts must not inspect the local login");
+            })
+            .expect("selected JWT nearing expiry should warn");
+        assert!(warning.contains("expiring soon"));
+        assert!(!warning.contains("secret-marker"));
+    }
+
+    #[test]
+    fn fetch_warnings_skip_other_sources_and_unusable_local_metadata() {
+        let aggregator = AuthHealthAggregator::new();
+        for source in ["cli", "web", "api", "local", "web-dashboard", "unknown"] {
+            assert!(
+                aggregator
+                    .warning_for_fetch_with(
+                        Provider::Claude,
+                        &FetchContext::default(),
+                        source,
+                        || {
+                            panic!("non-OAuth fetches must not inspect local OAuth credentials");
+                        }
+                    )
+                    .is_none()
+            );
+        }
+
+        for (remaining, should_warn) in [(-60, false), (1800, true), (172_800, false)] {
+            let warning = aggregator.warning_for_fetch_with(
+                Provider::Codex,
+                &FetchContext::default(),
+                "oauth",
+                || {
+                    aggregator.report_for_sources(
+                        Provider::Codex,
+                        vec![SourceHealth {
+                            source_type: "oauth".to_string(),
+                            health: CredentialHealth::Jwt(
+                                JwtHealthChecker::new().check(&make_jwt_with_exp(remaining)),
+                            ),
+                        }],
+                    )
+                },
+            );
+            assert_eq!(warning.is_some(), should_warn);
+        }
+    }
+
+    #[test]
+    fn gemini_fetch_warnings_distinguish_access_only_and_refreshable_accounts() {
+        let aggregator = AuthHealthAggregator::new();
+        let expiry = Utc::now().timestamp_millis() + 1_800_000;
+        for refreshable in [false, true] {
+            let mut credentials = serde_json::json!({
+                "access_token": "ya29.selected-secret-marker",
+                "expiry_date": expiry,
+                "unknownProviderField": "secret-marker"
+            });
+            if refreshable {
+                credentials["refresh_token"] = "1//selected-refresh".into();
+                credentials["client_id"] = "fixture-client".into();
+                credentials["client_secret"] = "fixture-client-secret".into();
+            }
+            let ctx = FetchContext::with_account("selected", credentials.to_string());
+            let warning =
+                aggregator.warning_for_fetch_with(Provider::Gemini, &ctx, "oauth", || {
+                    panic!("selected Gemini credentials must not inspect the local login");
+                });
+            assert_eq!(warning.is_some(), !refreshable);
+            assert!(
+                warning
+                    .as_deref()
+                    .is_none_or(|text| !text.contains("secret-marker"))
+            );
+        }
     }
 
     // =========================================================================

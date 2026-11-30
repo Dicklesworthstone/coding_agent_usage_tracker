@@ -357,7 +357,11 @@ mod tests {
         assert_eq!(dashboard.calculate_grid(area), (4, vec![area]));
         let mut buffer = Buffer::empty(area);
         dashboard.render(area, &mut buffer);
-        let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        let text: String = buffer
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
         assert!(text.contains("account-4"));
         assert!(!text.contains("account-0"));
     }

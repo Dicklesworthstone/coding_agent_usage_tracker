@@ -3,7 +3,7 @@
 use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::prompt::{ProviderPromptData, update_cache as update_prompt_cache};
 use crate::cli::watch;
-use crate::core::credential_health::{AuthHealthAggregator, OverallHealth};
+use crate::core::credential_health::AuthHealthAggregator;
 use crate::core::fetch_plan::{FetchAttempt, FetchContext, SourceMode};
 use crate::core::models::{CreditsSnapshot, ProviderPayload, RobotOutput, UsageSnapshot};
 use crate::core::pipeline::{FetchRequest, fetch_requests};
@@ -323,11 +323,13 @@ async fn fetch_usage_context(
                     &auth_checker,
                 )
                 .await;
-                // A login changed while fetching: keep the result but do not
-                // associate it with a possibly different set of credentials.
-                if let Some(scope) = scope.as_deref()
-                    && cache_scope(request, source_mode).as_deref() == Some(scope)
-                    && let Err(error) = cache.set_scoped(scope, &payload)
+                let current_scope = cache_scope(request, source_mode);
+                if let Some(scope) = guard_observation_scope(
+                    request,
+                    &mut payload,
+                    scope.as_deref(),
+                    current_scope.as_deref(),
+                ) && let Err(error) = cache.set_scoped(scope, &payload)
                 {
                     tracing::warn!("Failed to save offline observation: {error}");
                 }
@@ -516,6 +518,23 @@ const fn permits_cache_fallback(error: &CautError) -> bool {
         )
 }
 
+/// Only attach an observation to credentials that remained stable while it
+/// was fetched. Local OAuth health is rediscovered after the request, so its
+/// warning can belong to a different login when the credential scope changed.
+fn guard_observation_scope<'a>(
+    request: &FetchRequest,
+    payload: &mut ProviderPayload,
+    before: Option<&'a str>,
+    after: Option<&str>,
+) -> Option<&'a str> {
+    let stable_scope = before.filter(|scope| Some(*scope) == after);
+    if stable_scope.is_none() && request.ctx.account_token().is_none() && payload.source == "oauth"
+    {
+        payload.auth_warning = None;
+    }
+    stable_scope
+}
+
 /// Fingerprint the exact account credentials and fetch scope, without writing
 /// secrets to disk. Unknown local credential mechanisms bypass the cache rather
 /// than reusing another login's provider-wide observation.
@@ -663,12 +682,7 @@ async fn build_payload(
         None
     };
 
-    // A successful fetch demonstrates that the credential actually used
-    // works; a missing local credential file is not an actionable warning.
-    let auth_health = auth_checker.check_provider(request.provider);
-    let auth_warning = (auth_health.overall == OverallHealth::ExpiringSoon)
-        .then(|| auth_health.warning_message())
-        .flatten();
+    let auth_warning = auth_checker.warning_for_fetch(request.provider, &request.ctx, &source);
 
     ProviderPayload {
         provider: request.provider.cli_name().to_string(),
@@ -755,6 +769,129 @@ pub(crate) fn render_usage_results(
 mod tests {
     use super::*;
     use crate::storage::token_accounts::TokenAccount;
+
+    #[tokio::test]
+    async fn payload_auth_warning_tracks_the_selected_token_and_successful_source() {
+        use base64::Engine as _;
+
+        let claims = serde_json::json!({
+            "exp": chrono::Utc::now().timestamp() + 1800,
+            "providerSecret": "secret-marker"
+        });
+        let token = format!(
+            "e30.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let mut request = FetchRequest::new(Provider::Codex);
+        request.ctx = FetchContext::with_account("selected", token);
+        for (source, should_warn) in [("oauth", true), ("cli", false), ("web", false)] {
+            let payload = build_payload(
+                &request,
+                UsageSnapshot::empty(),
+                source.to_string(),
+                None,
+                None,
+                &AuthHealthAggregator::new(),
+            )
+            .await;
+            assert_eq!(payload.auth_warning.is_some(), should_warn);
+            assert!(
+                payload
+                    .auth_warning
+                    .as_deref()
+                    .is_none_or(|warning| !warning.contains("secret-marker"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_login_switch_does_not_attach_new_accounts_expiry_to_old_usage() {
+        use base64::Engine as _;
+
+        let _lock = crate::test_utils::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let _codex_home = CursorEnvGuard::set("CODEX_HOME", dir.path().to_str().unwrap());
+        let _codex_cookie = CursorEnvGuard::set("CODEX_COOKIE", "");
+        let _chatgpt_cookie = CursorEnvGuard::set("CHATGPT_COOKIE", "");
+        let auth_path = dir.path().join("auth.json");
+        let credentials = |seconds| {
+            let claims = serde_json::json!({
+                "exp": chrono::Utc::now().timestamp() + seconds
+            });
+            let token = format!(
+                "e30.{}.sig",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
+            );
+            serde_json::json!({"tokens": {"access_token": token}}).to_string()
+        };
+
+        std::fs::write(&auth_path, credentials(172_800)).unwrap();
+        let request = FetchRequest::new(Provider::Codex);
+        let before = cache_scope(&request, SourceMode::OAuth).unwrap();
+        // The provider response belongs to A, but a login switch installs B's
+        // near-expiry credentials before health is checked for the response.
+        std::fs::write(&auth_path, credentials(1800)).unwrap();
+        let mut snapshot = UsageSnapshot::empty();
+        snapshot.identity = Some(crate::core::models::ProviderIdentity {
+            account_email: Some("account-a@example.com".to_string()),
+            account_organization: None,
+            login_method: Some("oauth".to_string()),
+        });
+        let mut payload = build_payload(
+            &request,
+            snapshot,
+            "oauth".to_string(),
+            None,
+            None,
+            &AuthHealthAggregator::new(),
+        )
+        .await;
+        assert!(
+            payload.auth_warning.is_some(),
+            "B's metadata would otherwise warn"
+        );
+        let after = cache_scope(&request, SourceMode::OAuth).unwrap();
+        assert_ne!(before, after);
+        assert!(
+            guard_observation_scope(&request, &mut payload, Some(&before), Some(&after)).is_none()
+        );
+        assert!(payload.auth_warning.is_none());
+        assert_eq!(
+            payload.usage.identity.unwrap().account_email.as_deref(),
+            Some("account-a@example.com")
+        );
+    }
+
+    #[test]
+    fn auth_warning_scope_guard_preserves_selected_accounts_and_other_sources() {
+        let mut request = FetchRequest::new(Provider::Codex);
+        for (before, after, stable) in [
+            (Some("account-a"), Some("account-a"), true),
+            (Some("account-a"), Some("account-b"), false),
+            (Some("account-a"), None, false),
+            (None, Some("account-b"), false),
+            (None, None, false),
+        ] {
+            for source in ["oauth", "cli", "web", "api"] {
+                for selected in [false, true] {
+                    request.ctx = if selected {
+                        FetchContext::with_account("selected", "fixture-token")
+                    } else {
+                        FetchContext::default()
+                    };
+                    let mut payload =
+                        crate::test_utils::make_test_provider_payload("codex", source);
+                    payload.auth_warning = Some("fixture warning".to_string());
+                    let scope = guard_observation_scope(&request, &mut payload, before, after);
+                    assert_eq!(scope.is_some(), stable);
+                    assert_eq!(
+                        payload.auth_warning.is_some(),
+                        stable || selected || source != "oauth"
+                    );
+                }
+            }
+        }
+    }
 
     fn store_with_zai_accounts() -> Result<TokenAccountStore> {
         let mut store = TokenAccountStore::empty();

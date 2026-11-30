@@ -430,7 +430,11 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buffer = Buffer::empty(area);
         ProviderPanel::new(&payload, true).render(area, &mut buffer);
-        let rendered: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        let rendered: String = buffer
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
         assert!(rendered.contains("claude / team-work (oauth)"));
         assert!(rendered.contains("Account: team-work"));
 

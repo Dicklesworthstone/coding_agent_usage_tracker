@@ -1619,7 +1619,7 @@ mod tests {
             r#"{"email":"secret-marker"}"#,
             r#"{"loggedIn":"secret-marker"}"#,
             r#"{"loggedIn":null}"#,
-            r#"[]"#,
+            "[]",
         ] {
             let error = snapshot_from_cli_auth_status(&cli_output(payload, 0)).unwrap_err();
             assert!(matches!(error, CautError::ParseResponse(_)));

@@ -326,7 +326,7 @@ impl Provider {
     #[must_use]
     pub const fn auth_suggestion(self) -> &'static str {
         match self {
-            Self::Codex => "Run: codex auth login",
+            Self::Codex => "Run: codex login",
             Self::Claude => "Run: claude auth login",
             Self::Gemini => "Run: gemini and sign in with Google",
             Self::Cursor => {
