@@ -410,6 +410,9 @@ enabled = true
 thresholds_percent = [70, 85, 95]
 cooldown_seconds = 900
 
+[notifications.channels]
+desktop = true  # optional, off by default
+
 [notifications.forecast]
 enabled = true
 warning_minutes = 60
@@ -429,6 +432,22 @@ background daemon retains them in its log. JSON usage frames on stdout keep
 their normal format. Forecast alerts require measured recent history; window
 pace estimates do not trigger them. Cached or stale observations do not generate
 new alerts.
+
+Desktop delivery works in `caut serve`, `caut daemon start`, and `caut usage --watch`.
+Set `notifications.enabled` and `notifications.channels.desktop` to `true`, then
+restart the monitor in your signed-in desktop session. Linux uses `notify-send`
+(from `libnotify-bin` on Debian/Ubuntu) and the session notification service.
+macOS uses the system `osascript` and Notification Center. The desktop can display
+the account and model names from the alert, including on the lock screen if your
+system allows notification previews.
+
+Concurrent detections are summarized in one banner showing the most urgent
+condition and the number of additional alerts. Banners are at least 15 seconds
+apart per monitor. The highest configured percentage or the critical forecast
+produces a critical alert. Linux also receives the native urgency level.
+Use `caut alerts list` for individual detections or `caut dashboard --daemon`
+for the current observations. Native delivery is best effort. If a helper is
+unavailable, the monitor continues polling and records the error in its log.
 
 Detections and cooldowns are stored in the usage-history database. Restarting a
 monitor preserves each account/source/quota's cooldown, and concurrent watch and

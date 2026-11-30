@@ -492,3 +492,73 @@ async fn daemon_captures_a_claude_identity_only_switch_before_the_next_poll() {
     daemon.kill().await.unwrap();
     daemon.wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn daemon_delivers_one_native_summary_for_scoped_quota_alerts() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let config = home.join("config.toml");
+    let receipt = home.join("native-alert");
+    let helper = home.join("notify-send");
+    std::fs::write(
+        &config,
+        "[notifications]\nenabled = true\n[notifications.channels]\ndesktop = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &helper,
+        "#!/bin/sh\nprintf '%s\\n' '<call>' \"$@\" >> \"$CAPTURE\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut hook = isolated_command(home)
+        .arg("antigravity-statusline")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin.take().unwrap().write_all(
+        br#"{"product":"antigravity","email":"work@example.test","quota":{"first":{"remaining_fraction":0.25},"<critical>&$(id)":{"remaining_fraction":0.01}}}"#
+    ).unwrap();
+    assert!(hook.wait().unwrap().success());
+    let mut command = isolated_command(home);
+    command
+        .env("CAUT_CONFIG", &config)
+        .env("CAPTURE", &receipt)
+        .env("PATH", home)
+        .args(["serve", "--provider", "antigravity", "--interval", "1", "--port", "0"]);
+    let mut daemon = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let body = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(body) = std::fs::read_to_string(&receipt)
+                && body.contains("See caut alerts list.")
+            {
+                break body;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("desktop helper should receive the two detections together");
+    assert!(body.contains("--urgency\ncritical\n--\n"));
+    assert!(body.contains("&lt;critical&gt;&amp;$(id)"), "{body}");
+    assert!(body.contains("+1 more."), "{body}");
+    // The helper receives only fresh detections, even when the daemon polls
+    // the same captured observation a second time.
+    let history = isolated_command(home)
+        .args(["alerts", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(history.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
+    assert_eq!(report["count"], 2);
+    assert_eq!(body.lines().filter(|line| *line == "<call>").count(), 1);
+    daemon.kill().await.unwrap();
+    daemon.wait().await.unwrap();
+}

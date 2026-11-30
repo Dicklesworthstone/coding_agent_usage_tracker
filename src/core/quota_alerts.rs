@@ -4,6 +4,8 @@
 //! reset as current exhaustion. Delivery is separate from threshold tracking,
 //! so watch mode and the daemon can share the same rules.
 
+mod desktop;
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
@@ -26,6 +28,21 @@ pub struct QuotaAlertConfig {
     /// Repeat an unchanged warning only after this many seconds.
     pub cooldown_seconds: u32,
     pub forecast: ForecastAlertConfig,
+    #[serde(skip_serializing_if = "NotificationChannels::is_empty")]
+    pub channels: NotificationChannels,
+}
+
+/// Additional delivery destinations. Terminal warnings remain available.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationChannels {
+    pub desktop: bool,
+}
+
+impl NotificationChannels {
+    const fn is_empty(&self) -> bool {
+        !self.desktop
+    }
 }
 
 impl Default for QuotaAlertConfig {
@@ -35,6 +52,7 @@ impl Default for QuotaAlertConfig {
             thresholds_percent: vec![70, 85, 95],
             cooldown_seconds: 15 * 60,
             forecast: ForecastAlertConfig::default(),
+            channels: NotificationChannels::default(),
         }
     }
 }
@@ -246,6 +264,7 @@ pub struct QuotaAlerts {
     config: QuotaAlertConfig,
     states: BTreeMap<(String, String), QuotaState>,
     persistence: Option<AlertPersistence>,
+    desktop: Option<desktop::DesktopDelivery>,
 }
 
 impl QuotaAlerts {
@@ -254,6 +273,7 @@ impl QuotaAlerts {
             config,
             states: BTreeMap::new(),
             persistence: None,
+            desktop: None,
         }
     }
 
@@ -264,7 +284,8 @@ impl QuotaAlerts {
         if !config.enabled {
             return Self::new(config);
         }
-        match HistoryStore::open(&AppPaths::new().history_db_file())
+        let desktop = desktop::DesktopDelivery::start(&config);
+        let mut monitor = match HistoryStore::open(&AppPaths::new().history_db_file())
             .and_then(|history| Self::with_history(config.clone(), origin, history))
         {
             Ok(monitor) => monitor,
@@ -274,7 +295,9 @@ impl QuotaAlerts {
                 );
                 Self::new(config)
             }
-        }
+        };
+        monitor.desktop = desktop;
+        monitor
     }
 
     fn with_history(
@@ -283,10 +306,17 @@ impl QuotaAlerts {
         history: HistoryStore,
     ) -> Result<Self> {
         config.validate()?;
-        let config_key = hex::encode(Sha256::digest(serde_json::to_vec(&config)?));
+        // Delivery settings must never reset a cooldown. The empty channel
+        // configuration serializes exactly like the original detector policy.
+        let policy = QuotaAlertConfig {
+            channels: NotificationChannels::default(),
+            ..config.clone()
+        };
+        let config_key = hex::encode(Sha256::digest(serde_json::to_vec(&policy)?));
         Ok(Self {
             config,
             states: BTreeMap::new(),
+            desktop: None,
             persistence: Some(AlertPersistence {
                 history,
                 config_key,
@@ -300,6 +330,14 @@ impl QuotaAlerts {
         payloads: &[ProviderPayload],
         now: DateTime<Utc>,
     ) -> Vec<QuotaAlert> {
+        let alerts = self.detect(payloads, now);
+        if let Some(desktop) = &self.desktop {
+            desktop.submit(&alerts, &self.config);
+        }
+        alerts
+    }
+
+    fn detect(&mut self, payloads: &[ProviderPayload], now: DateTime<Utc>) -> Vec<QuotaAlert> {
         let Some(persistence) = self.persistence.take() else {
             return self.observe_in_memory(payloads, now);
         };
@@ -1332,6 +1370,27 @@ mod tests {
             HistoryStore::open(path).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn changing_desktop_delivery_preserves_existing_cooldowns() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let mut first = durable_monitor(&path, AlertOrigin::Watch, 900);
+        assert_eq!(first.observe(&[payload(85.0, now())], now()).len(), 1);
+        let mut config = first.config.clone();
+        drop(first);
+        config.channels.desktop = true;
+        let mut second = QuotaAlerts::with_history(
+            config,
+            AlertOrigin::Daemon,
+            HistoryStore::open(&path).unwrap(),
+        )
+        .unwrap();
+        let later = now() + Duration::seconds(10);
+        assert!(second.observe(&[payload(86.0, later)], later).is_empty());
+        let escalation = later + Duration::seconds(1);
+        assert_eq!(second.observe(&[payload(99.0, escalation)], escalation).len(), 1);
     }
 
     #[test]
