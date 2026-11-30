@@ -606,6 +606,11 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
             "credentials".to_string(),
             crate::providers::minimax::credential_fingerprint(&request.ctx)?,
         ));
+    } else if request.provider == Provider::Factory {
+        material.push((
+            "credentials".to_string(),
+            crate::providers::factory::credential_fingerprint(&request.ctx)?,
+        ));
     } else if request.provider == Provider::VertexAI {
         material.push((
             "credentials".to_string(),

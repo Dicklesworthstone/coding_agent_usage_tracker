@@ -68,8 +68,9 @@ pub async fn execute(
     ctx: &FetchContext,
 ) -> Result<ProviderFetch> {
     match provider {
-        // Codex also reports a credit balance alongside its windows.
+        // These providers report a credit balance alongside their windows.
         Provider::Codex => codex::fetch(strategy_id, ctx).await,
+        Provider::Factory => factory::fetch(strategy_id, ctx).await,
         _ => execute_usage(provider, strategy_id, ctx)
             .await
             .map(ProviderFetch::from),
@@ -89,7 +90,7 @@ async fn execute_usage(
         Provider::Antigravity => antigravity::fetch(strategy_id, ctx).await,
         Provider::Cursor => cursor::fetch(strategy_id, ctx).await,
         Provider::OpenCode => opencode::fetch(strategy_id, ctx).await,
-        Provider::Factory => factory::fetch(strategy_id, ctx).await,
+        Provider::Factory => factory::fetch(strategy_id, ctx).await.map(|f| f.usage),
         Provider::Zai => zai::fetch(strategy_id, ctx).await,
         Provider::MiniMax => minimax::fetch(strategy_id, ctx).await,
         Provider::Kimi => kimi::fetch(strategy_id, ctx).await,

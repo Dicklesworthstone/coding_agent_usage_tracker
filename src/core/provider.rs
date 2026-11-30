@@ -127,7 +127,7 @@ impl Provider {
     /// Whether this provider supports credits.
     #[must_use]
     pub const fn supports_credits(self) -> bool {
-        matches!(self, Self::Codex)
+        matches!(self, Self::Codex | Self::Factory)
     }
 
     /// Whether this provider supports token accounts.
@@ -239,7 +239,7 @@ impl Provider {
             Self::Antigravity => "Gemini Models",
             Self::Cursor => "Total",
             Self::OpenCode | Self::Zai | Self::MiniMax => "5-hour",
-            Self::Factory => "Standard",
+            Self::Factory => "Standard (5-hour)",
             Self::Kimi => "7-day usage",
             Self::Copilot => "Premium",
             Self::KimiK2 | Self::Kiro => "Credits",
@@ -262,7 +262,7 @@ impl Provider {
             Self::Gemini => "Flash",
             Self::Antigravity => "Claude and GPT",
             Self::Cursor => "Cursor",
-            Self::Factory => "Premium",
+            Self::Factory => "Standard (7-day)",
             Self::Kimi => "5-hour usage",
             Self::Copilot => "Chat",
             Self::Kiro => "Bonus",
@@ -281,6 +281,7 @@ impl Provider {
             Self::Cursor => Some("Third Party"),
             Self::OpenCode => Some("Monthly"),
             Self::Zai => Some("MCP (monthly)"),
+            Self::Factory => Some("Standard (30-day)"),
             _ => None,
         }
     }
