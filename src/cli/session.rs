@@ -616,7 +616,7 @@ fn render_markdown(output: &SessionOutput) -> String {
             buf,
             "| {} | {} | {} | ${:.2} | {} | {} |",
             session.provider,
-            &session.session_id[..session.session_id.len().min(12)],
+            session.session_id.chars().take(12).collect::<String>(),
             duration,
             session.total_cost_usd,
             tokens,
@@ -820,7 +820,9 @@ mod tests {
 
     #[test]
     fn render_markdown_format() {
-        let usage = make_test_usage();
+        let mut usage = make_test_usage();
+        // The twelfth character crosses the old byte-slice boundary.
+        usage.session_id = "12345678901é-archive".to_string();
         let summary =
             SessionSummary::from_usage(&usage, Provider::Claude, &SessionCostCalculator::new());
         let totals = calculate_totals(std::slice::from_ref(&summary));
@@ -838,6 +840,7 @@ mod tests {
         let rendered = render_markdown(&output);
         assert!(rendered.contains("# Session Summary"));
         assert!(rendered.contains("| Provider |"));
+        assert!(rendered.contains("| 12345678901é |"));
         assert!(rendered.contains("## Totals"));
     }
 }

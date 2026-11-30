@@ -569,7 +569,11 @@ impl SessionCostCalculator {
 
         SessionCost {
             total_usd: breakdown.total_cost_usd,
-            fallback_cost_usd: if model_known { 0.0 } else { breakdown.total_cost_usd },
+            fallback_cost_usd: if model_known {
+                0.0
+            } else {
+                breakdown.total_cost_usd
+            },
             breakdown,
             model: primary_model,
             confidence,
