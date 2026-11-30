@@ -1233,3 +1233,23 @@ fn test_camel_case_naming() {
         );
     }
 }
+
+#[test]
+fn native_status_contract_distinguishes_missing_feeds_from_feed_failures() {
+    let schema = load_schema();
+    let mut output = serde_json::to_value(caut::core::models::RobotOutput::new(
+        "status",
+        json!([
+            {"provider": "kimik2", "status": null},
+            {"provider": "claude", "status": {
+                "indicator": "unknown", "description": "HTTP 503", "url": "https://status.claude.com"
+            }}
+        ]),
+    ))
+    .unwrap();
+    assert!(schema.is_valid(&output));
+    output["data"][1]["status"]["indicator"] = json!("online");
+    assert!(!schema.is_valid(&output));
+    output["data"] = json!([{"provider": "claude"}]);
+    assert!(!schema.is_valid(&output));
+}

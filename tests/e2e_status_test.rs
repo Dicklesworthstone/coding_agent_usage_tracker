@@ -54,7 +54,10 @@ fn cached_status_drives_output_and_exit_codes_without_credentials() {
     seed(root, "codex", "unknown");
     let output = run(root, &["both", "--json"]);
     assert_eq!(output.status.code(), Some(2));
-    let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schemaVersion"], "caut.v1");
+    assert_eq!(report["command"], "status");
+    let rows = &report["data"];
     assert_eq!(rows[0]["provider"], "codex");
     assert_eq!(rows[1]["provider"], "claude");
     assert_eq!(rows[1]["status"]["indicator"], "critical");
@@ -75,6 +78,9 @@ fn provider_without_a_feed_is_explicitly_unknown() {
     let out = run(temp.path(), &["kimik2", "--json"]);
     assert_eq!(out.status.code(), Some(3));
     let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(rows, json!([{"provider": "kimik2", "status": null}]));
+    assert_eq!(
+        rows["data"],
+        json!([{"provider": "kimik2", "status": null}])
+    );
     assert!(!temp.path().join("cache").exists());
 }

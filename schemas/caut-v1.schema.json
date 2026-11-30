@@ -22,10 +22,7 @@
     },
     "data": {
       "type": "array",
-      "description": "Array of provider payloads (type depends on command)",
-      "items": {
-        "oneOf": [{ "$ref": "#/$defs/ProviderPayload" }, { "$ref": "#/$defs/CostPayload" }]
-      }
+      "description": "Array of provider payloads (type depends on command)"
     },
     "errors": {
       "type": "array",
@@ -38,7 +35,20 @@
       "$ref": "#/$defs/RobotMeta"
     }
   },
+  "if": { "properties": { "command": { "const": "status" } } },
+  "then": { "properties": { "data": { "items": { "$ref": "#/$defs/StatusRow" } } } },
+  "else": { "properties": { "data": { "items": {
+    "oneOf": [{ "$ref": "#/$defs/ProviderPayload" }, { "$ref": "#/$defs/CostPayload" }]
+  } } } },
   "$defs": {
+    "StatusRow": {
+      "type": "object",
+      "required": ["provider", "status"],
+      "properties": {
+        "provider": { "type": "string" },
+        "status": { "oneOf": [{ "$ref": "#/$defs/StatusPayload" }, { "type": "null" }] }
+      }
+    },
     "RobotMeta": {
       "type": "object",
       "required": ["format", "flags", "runtime"],

@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::cli::args::{OutputFormat, StatusArgs};
-use crate::core::models::{StatusIndicator, StatusPayload};
+use crate::core::models::{RobotOutput, StatusIndicator, StatusPayload};
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::core::status::{STATUS_TTL, StatusFetcher};
 use crate::error::Result;
@@ -29,10 +29,11 @@ pub async fn execute(args: &StatusArgs, format: OutputFormat, pretty: bool) -> R
     if !args.quiet {
         match format {
             OutputFormat::Json => {
+                let report = RobotOutput::new("status", &rows);
                 let json = if pretty {
-                    serde_json::to_string_pretty(&rows)?
+                    serde_json::to_string_pretty(&report)?
                 } else {
-                    serde_json::to_string(&rows)?
+                    serde_json::to_string(&report)?
                 };
                 println!("{json}");
             }
@@ -120,12 +121,8 @@ fn print_table(rows: &[StatusRow], format: OutputFormat) {
                 )
             },
         );
-        let detail: String = description
-            .chars()
-            .map(|ch| if ch.is_control() { ' ' } else { ch })
-            .collect();
+        let detail = crate::render::safe_text(description, markdown);
         if markdown {
-            let detail = detail.replace('|', "\\|");
             println!("| {} | {indicator} | {detail} |", row.provider);
         } else {
             println!("{:<14} {indicator:<14} {detail}", row.provider);
