@@ -71,6 +71,7 @@ pub async fn execute(
         // These providers report a credit balance alongside their windows.
         Provider::Codex => codex::fetch(strategy_id, ctx).await,
         Provider::Factory => factory::fetch(strategy_id, ctx).await,
+        Provider::KimiK2 => kimik2::fetch(strategy_id, ctx).await,
         _ => execute_usage(provider, strategy_id, ctx)
             .await
             .map(ProviderFetch::from),
@@ -95,7 +96,7 @@ async fn execute_usage(
         Provider::MiniMax => minimax::fetch(strategy_id, ctx).await,
         Provider::Kimi => kimi::fetch(strategy_id, ctx).await,
         Provider::Copilot => copilot::fetch(strategy_id, ctx).await,
-        Provider::KimiK2 => kimik2::fetch(strategy_id, ctx).await,
+        Provider::KimiK2 => kimik2::fetch(strategy_id, ctx).await.map(|f| f.usage),
         Provider::Kiro => kiro::fetch(strategy_id, ctx).await,
         Provider::VertexAI => vertexai::fetch(strategy_id, ctx).await,
         Provider::JetBrainsAI => jetbrains::fetch(strategy_id, ctx).await,

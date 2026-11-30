@@ -1060,7 +1060,7 @@ alone do not trigger notifications.
 | **z.ai** | `zai` | api | Five-hour, weekly and monthly MCP allowances |
 | **MiniMax** | `minimax` | api | Five-hour, weekly and model/service quotas |
 | **Kimi** | `kimi` | api | Five-hour, weekly and monthly quotas; extra-usage spending |
-| **Kimi K2** | `kimik2` | api | Token limits |
+| **Kimi K2 (Kimrel)** | `kimik2` | api | Prepaid wallet balance. Set `KIMREL_API_KEY`, `KIMI_K2_API_KEY`, or select a Kimrel token account. |
 | **Kiro** | `kiro` | cli | Session limits |
 | **Vertex AI** | `vertexai` | oauth | Measured project allocation and rate-v2 quotas |
 | **JetBrains AI** | `jetbrains` | local | Local file |
@@ -1070,7 +1070,7 @@ alone do not trigger notifications.
 | **Amp** | `amp` | web | Cookie auth |
 
 Working fetchers currently cover Codex, Claude, Gemini, Cursor, Copilot, z.ai,
-Kimi, MiniMax, Vertex AI, Kiro and JetBrains AI. The other entries have registry
+Kimi, Kimi K2 (Kimrel), MiniMax, Vertex AI, Kiro and JetBrains AI. The other entries have registry
 metadata but their fetch implementations remain pending; selecting one reports
 that no fetch strategy is available.
 

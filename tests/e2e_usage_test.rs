@@ -388,6 +388,49 @@ async fn opencode_go_usage_reports_all_meters_and_isolates_offline_credentials()
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kimrel_wallet_flows_through_usage_and_the_account_scoped_cache() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let config = temp.path().join("config.toml");
+    fs::write(
+        &config,
+        format!("[providers.kimik2]\napi_base = '{}/api'\n", server.uri()),
+    )
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/user/credits"))
+        .and(header("Authorization", "Bearer wallet-a"))
+        .respond_with(ResponseTemplate::new(200).insert_header("X-Credits-Remaining", "4523"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let command = |key: &str| {
+        let mut cmd = caut_cmd();
+        cmd.args(["usage", "--provider", "kimik2", "--source", "api", "--json"])
+            .env("CAUT_CONFIG", &config)
+            .env("CAUT_CONFIG_DIR", temp.path().join("config"))
+            .env("CAUT_CACHE_DIR", temp.path().join("cache"))
+            .env("CAUT_DATA_DIR", temp.path().join("data"))
+            .env("KIMREL_API_KEY", key)
+            .env("KIMI_API_KEY", "separate-moonshot-key");
+        cmd
+    };
+    let live = assert_successful_json(&command("wallet-a").output().unwrap());
+    let payload = &live["data"][0];
+    assert_eq!(payload["provider"], "kimik2");
+    assert_eq!(payload["credits"]["remaining"], 4523.0);
+    assert!(payload["usage"]["primary"].is_null());
+    let cached = assert_successful_json(&command("wallet-a").arg("--offline").output().unwrap());
+    assert_eq!(cached["data"][0]["credits"], payload["credits"]);
+    let miss = command("wallet-b").arg("--offline").output().unwrap();
+    assert!(!miss.status.success());
+}
+
+#[cfg(target_os = "linux")]
 fn seed_codex_forecast_accounts(temp: &TempDir) -> chrono::DateTime<chrono::Utc> {
     use caut::core::models::{RateWindow, UsageSnapshot};
     use caut::storage::token_accounts::{TokenAccount, TokenAccountStore};

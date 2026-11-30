@@ -128,12 +128,12 @@ where
                 // Differentiate "fetched rate-limit data" from "fetched identity
                 // only" so users understand why `primary`/`secondary` may be absent
                 // on platforms where the CLI doesn't expose quota (see #7).
-                if snapshot.has_quota() {
+                if snapshot.has_quota() || credits.is_some() {
                     tracing::info!(
                         provider = %provider.cli_name(),
                         strategy = strategy.id,
                         duration_ms,
-                        "Fetch succeeded (rate-limit data populated)"
+                        "Fetch succeeded (quota or credit balance populated)"
                     );
                 } else {
                     tracing::info!(

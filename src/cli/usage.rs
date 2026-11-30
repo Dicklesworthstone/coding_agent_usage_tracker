@@ -659,6 +659,12 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
                     crate::providers::gemini::credential_fingerprint(&request.ctx)?,
                 ));
             }
+            Provider::KimiK2 => {
+                material.push((
+                    "wallet-key".to_string(),
+                    crate::providers::kimik2::resolve_key(&request.ctx)?,
+                ));
+            }
             Provider::OpenCode => {
                 material.push((
                     "go-api-key".to_string(),

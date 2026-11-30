@@ -127,7 +127,7 @@ impl Provider {
     /// Whether this provider supports credits.
     #[must_use]
     pub const fn supports_credits(self) -> bool {
-        matches!(self, Self::Codex | Self::Factory)
+        matches!(self, Self::Codex | Self::Factory | Self::KimiK2)
     }
 
     /// Whether this provider supports token accounts.
@@ -305,7 +305,8 @@ impl Provider {
             Self::Kiro => Some("https://app.kiro.dev/account/usage"),
             Self::VertexAI => Some("https://console.cloud.google.com/vertex-ai"),
             Self::Amp => Some("https://ampcode.com/settings/usage"),
-            Self::Antigravity | Self::KimiK2 | Self::JetBrainsAI => None,
+            Self::KimiK2 => Some("https://kimrel.com/my-credits"),
+            Self::Antigravity | Self::JetBrainsAI => None,
         }
     }
 
