@@ -16,11 +16,17 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Days of history the cost command reports.
 const COST_WINDOW_DAYS: i64 = 30;
+
+fn reporting_days(now: DateTime<Utc>) -> RangeInclusive<NaiveDate> {
+    let today = now.date_naive();
+    (today - Duration::days(COST_WINDOW_DAYS - 1))..=today
+}
 
 /// Version of the on-disk envelope. The build revision also invalidates cached
 /// prices and parser results when a new binary is installed.
@@ -300,9 +306,7 @@ impl CostScanner {
     /// `stats-cache.json` gives per-day token totals but no cost. With neither, this is an
     /// error, so a missing source is not reported as zero usage.
     fn scan_claude_dirs(&self, config_dirs: &[PathBuf], now: DateTime<Utc>) -> Result<CostPayload> {
-        let cutoff_date = (now - Duration::days(COST_WINDOW_DAYS))
-            .format("%Y-%m-%d")
-            .to_string();
+        let window = reporting_days(now);
         let projects_dirs: Vec<PathBuf> = config_dirs
             .iter()
             .map(|dir| dir.join("projects"))
@@ -310,7 +314,7 @@ impl CostScanner {
             .collect();
 
         if !projects_dirs.is_empty() {
-            let scan = scan_claude_session_logs(&projects_dirs, &cutoff_date, &self.pricing)?;
+            let scan = scan_claude_session_logs(&projects_dirs, &window, &self.pricing)?;
             if scan.log_files > 0 {
                 if !scan.unpriced_models.is_empty() {
                     tracing::warn!(
@@ -328,7 +332,7 @@ impl CostScanner {
             .map(|dir| dir.join("stats-cache.json"))
             .find(|path| path.is_file())
         {
-            return Self::scan_claude_stats_cache(&stats_path, &cutoff_date, now);
+            return Self::scan_claude_stats_cache(&stats_path, &window, now);
         }
 
         let searched: Vec<String> = config_dirs
@@ -348,7 +352,7 @@ impl CostScanner {
     /// only message counts get no token count: a message count is not a token count.
     fn scan_claude_stats_cache(
         stats_path: &Path,
-        cutoff_date: &str,
+        window: &RangeInclusive<NaiveDate>,
         now: DateTime<Utc>,
     ) -> Result<CostPayload> {
         tracing::debug!(?stats_path, "Reading Claude stats cache");
@@ -361,13 +365,17 @@ impl CostScanner {
         })?;
 
         let mut days: BTreeMap<String, Option<(i64, BTreeSet<String>)>> = BTreeMap::new();
+        let in_window = |date: &str| {
+            date.parse::<NaiveDate>()
+                .is_ok_and(|date| window.contains(&date))
+        };
         for activity in &stats.daily_activity {
-            if activity.date.as_str() >= cutoff_date {
+            if in_window(&activity.date) {
                 days.entry(activity.date.clone()).or_insert(None);
             }
         }
         for day in &stats.daily_model_tokens {
-            if day.date.as_str() >= cutoff_date {
+            if in_window(&day.date) {
                 let tokens = day.tokens_by_model.values().sum();
                 let models = day.tokens_by_model.keys().cloned().collect();
                 days.insert(day.date.clone(), Some((tokens, models)));
@@ -425,9 +433,7 @@ impl CostScanner {
 
     /// Scan Codex's local session files, including archived sessions.
     fn scan_codex_dir(&self, codex_dir: &Path, now: DateTime<Utc>) -> Result<CostPayload> {
-        let cutoff = (now - Duration::days(COST_WINDOW_DAYS))
-            .format("%Y-%m-%d")
-            .to_string();
+        let window = reporting_days(now);
         let mut scan = SessionLogScan::default();
         let mut responses = SessionResponses::default();
         for directory in ["sessions", "archived_sessions"] {
@@ -443,7 +449,7 @@ impl CostScanner {
                 codex_dir.display()
             )));
         }
-        add_responses(responses.into_records(), &cutoff, &self.pricing, &mut scan);
+        add_responses(responses.into_records(), &window, &self.pricing, &mut scan);
         if !scan.unpriced_models.is_empty() {
             tracing::warn!(
                 models = ?scan.unpriced_models,
@@ -463,15 +469,15 @@ impl Default for CostScanner {
 /// Read Claude usage per UTC day from the same parser used by session reporting.
 fn scan_claude_session_logs(
     projects_dirs: &[PathBuf],
-    cutoff_date: &str,
+    window: &RangeInclusive<NaiveDate>,
     pricing: &PricingTable,
 ) -> Result<SessionLogScan> {
     let mut scan = SessionLogScan::default();
     let mut responses = SessionResponses::default();
     // Append-only logs last written before the window have no new usage.
-    let window_start = chrono::NaiveDate::parse_from_str(cutoff_date, "%Y-%m-%d")
-        .ok()
-        .and_then(|date| date.and_hms_opt(0, 0, 0))
+    let window_start = window
+        .start()
+        .and_hms_opt(0, 0, 0)
         .map(|start| SystemTime::from(start.and_utc()));
 
     for projects_dir in projects_dirs {
@@ -488,13 +494,13 @@ fn scan_claude_session_logs(
     }
     // Deduplicate across all files before aggregation: a later copy can contain
     // the completed response while the first file still has its streaming usage.
-    add_responses(responses.into_records(), cutoff_date, pricing, &mut scan);
+    add_responses(responses.into_records(), window, pricing, &mut scan);
     Ok(scan)
 }
 
 fn add_responses(
     responses: Vec<SessionResponse>,
-    cutoff_date: &str,
+    window: &RangeInclusive<NaiveDate>,
     pricing: &PricingTable,
     scan: &mut SessionLogScan,
 ) {
@@ -502,12 +508,12 @@ fn add_responses(
         let Some(timestamp) = response.timestamp else {
             continue;
         };
-        let date = timestamp.format("%Y-%m-%d").to_string();
-        if date.as_str() < cutoff_date {
+        let date = timestamp.date_naive();
+        if !window.contains(&date) {
             continue;
         }
         let tokens = response.tokens;
-        let day = scan.days.entry(date).or_default();
+        let day = scan.days.entry(date.to_string()).or_default();
         day.input = day.input.saturating_add(tokens.input);
         day.output = day.output.saturating_add(tokens.output);
         day.cache_read = day.cache_read.saturating_add(tokens.cache_read);
@@ -1303,8 +1309,10 @@ mod tests {
         write_lines(
             &dir.path().join("projects/p/session.jsonl"),
             &[
-                cached_claude_line("old", 2_000, now - Duration::days(COST_WINDOW_DAYS)),
+                cached_claude_line("expired", 4_000, now - Duration::days(30)),
+                cached_claude_line("old", 2_000, now - Duration::days(29)),
                 cached_claude_line("today", 1_000, now),
+                cached_claude_line("future", 8_000, now + Duration::days(1)),
             ],
         );
         let scanner = isolated_scanner(dir.path());
@@ -1316,9 +1324,9 @@ mod tests {
         let tomorrow = scanner
             .scan_cached(Provider::Claude, &roots, false, now + Duration::days(1))
             .unwrap();
-        assert_eq!(tomorrow.last_30_days_tokens, Some(1_000));
-        assert_eq!(tomorrow.session_tokens, Some(0));
-        assert_eq!(tomorrow.daily.len(), 1);
+        assert_eq!(tomorrow.last_30_days_tokens, Some(9_000));
+        assert_eq!(tomorrow.session_tokens, Some(8_000));
+        assert_eq!(tomorrow.daily.len(), 2);
     }
 
     #[test]
