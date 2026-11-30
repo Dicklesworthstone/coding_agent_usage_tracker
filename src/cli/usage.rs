@@ -380,7 +380,7 @@ pub(super) async fn fetch_token_account_usage(
             Some((scope.clone()?, request.ctx.account_label.clone()?))
         })
         .collect();
-    let mut results = report.commit().results;
+    let mut results = report.commit_with_prompt(false).results;
     for payload in &mut results.payloads {
         payload.account = payload
             .observation_scope
@@ -506,6 +506,12 @@ impl PendingUsageReport {
     /// Assemble and persist an admitted observation without yielding between
     /// the caller's generation check and writes to history or either cache.
     pub(crate) fn commit(self) -> UsageFetchReport {
+        self.commit_with_prompt(true)
+    }
+
+    // A credential comparison keeps per-account history and offline caches. Its
+    // multiple accounts cannot all represent the provider in the shell prompt.
+    fn commit_with_prompt(self, update_prompt: bool) -> UsageFetchReport {
         let cache = OfflineCache::new();
         if self.offline || self.requests.is_empty() {
             // Offline reads never create history or renew prompt cache TTLs.
@@ -514,10 +520,10 @@ impl PendingUsageReport {
                 outcomes: Vec::new(),
             };
         }
-        self.commit_live(&cache)
+        self.commit_live(&cache, update_prompt)
     }
 
-    fn commit_live(self, cache: &OfflineCache) -> UsageFetchReport {
+    fn commit_live(self, cache: &OfflineCache, update_prompt: bool) -> UsageFetchReport {
         let Self {
             requests,
             cache_scopes,
@@ -609,7 +615,9 @@ impl PendingUsageReport {
             }
         }
 
-        refresh_prompt_cache(&payloads);
+        if update_prompt {
+            refresh_prompt_cache(&payloads);
+        }
         UsageFetchReport {
             results: UsageResults { payloads, errors },
             outcomes,
@@ -992,7 +1000,7 @@ fn build_payload(
 }
 
 /// Update the shell-prompt cache with successful results.
-fn refresh_prompt_cache(payloads: &[ProviderPayload]) {
+pub(super) fn refresh_prompt_cache(payloads: &[ProviderPayload]) {
     if payloads.is_empty() {
         return;
     }

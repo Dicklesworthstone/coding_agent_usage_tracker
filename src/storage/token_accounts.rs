@@ -356,11 +356,22 @@ impl TokenAccountStore {
     /// # Errors
     /// Returns storage errors or the error from the requested edit.
     pub fn update<T>(path: &Path, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        Self::update_then(path, edit, || {})
+    }
+
+    /// Complete a dependent local update after the atomic save, while another
+    /// process cannot change the just-selected credential.
+    pub(crate) fn update_then<T>(
+        path: &Path,
+        edit: impl FnOnce(&mut Self) -> Result<T>,
+        after_save: impl FnOnce(),
+    ) -> Result<T> {
         with_writer_lock(path, |target| {
             let mut store = Self::load(target)?;
             let result = edit(&mut store)?;
             let content = serde_json::to_vec_pretty(&store.data)?;
             super::cache::write_atomic(target, &content)?;
+            after_save();
             Ok(result)
         })
     }

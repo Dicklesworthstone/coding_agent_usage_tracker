@@ -2011,14 +2011,34 @@ async fn token_rotation_previews_applies_and_excludes_cached_candidates() {
             .label
             .clone()
     };
+    let prompt_path = temp.path().join("cache/prompt-cache.json");
+    fs::create_dir_all(prompt_path.parent().unwrap()).unwrap();
+    let original_prompt = serde_json::to_vec(&serde_json::json!({
+        "cached_at": chrono::Utc::now(),
+        "providers": [
+            {"provider":"codex","primary_pct":44.0},
+            {"provider":"claude","primary_pct":71.0}
+        ]
+    })).unwrap();
+    fs::write(&prompt_path, &original_prompt).unwrap();
     let preview = assert_successful_json(&run(false));
+    assert_eq!(fs::read(&prompt_path).unwrap(), original_prompt);
     assert_eq!(preview["selectedAccount"], "team");
     assert_eq!(preview["applied"], false);
     assert_eq!(active(), "work");
     let applied = assert_successful_json(&run(true));
     assert_eq!(applied["applied"], true);
     assert_eq!(active(), "team");
+    let applied_prompt = fs::read(&prompt_path).unwrap();
+    let prompt: serde_json::Value = serde_json::from_slice(&applied_prompt).unwrap();
+    let entries = prompt["providers"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["provider"], "codex");
+    assert_eq!(entries[0]["primary_pct"], 15.0);
+    assert_eq!(entries[1]["provider"], "claude");
+    assert_eq!(entries[1]["primary_pct"], 71.0);
     assert_eq!(assert_successful_json(&run(true))["applied"], false);
+    assert_eq!(fs::read(&prompt_path).unwrap(), applied_prompt);
 
     server.reset().await;
     Mock::given(method("GET"))
@@ -2031,4 +2051,5 @@ async fn token_rotation_previews_applies_and_excludes_cached_candidates() {
     assert!(report["selectedAccount"].is_null());
     assert_eq!(report["candidates"], serde_json::json!([]));
     assert_eq!(active(), "team");
+    assert_eq!(fs::read(&prompt_path).unwrap(), applied_prompt);
 }

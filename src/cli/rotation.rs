@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::cli::OutputFormat;
-use crate::cli::usage::{UsageResults, fetch_token_account_usage};
+use crate::cli::usage::{UsageResults, fetch_token_account_usage, refresh_prompt_cache};
 use crate::core::models::UsageSnapshot;
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
@@ -212,15 +212,32 @@ fn activate(
     provider: Provider,
     before: &ProviderTokenAccountData,
     target: &str,
-) -> Result<()> {
-    TokenAccountStore::update(path, |store| {
-        if store.get_provider(provider) != Some(before) {
-            return Err(CautError::Config(
+    after_switch: impl FnOnce(),
+) -> Result<bool> {
+    let verify = |store: &TokenAccountStore| {
+        if store.get_provider(provider) == Some(before) {
+            Ok(())
+        } else {
+            Err(CautError::Config(
                 "Token accounts changed during measurement; retry rotation".into(),
-            ));
+            ))
         }
-        store.set_active(provider, target)
-    })
+    };
+    if before.accounts.get(before.clamped_active_index()).is_some_and(|a| a.label == target) {
+        // Account writers replace atomically. A read verifies this no-op without
+        // changing the token file, its timestamp, the lock file or the prompt.
+        verify(&TokenAccountStore::load(path)?)?;
+        return Ok(false);
+    }
+    TokenAccountStore::update_then(
+        path,
+        |store| {
+            verify(store)?;
+            store.set_active(provider, target)
+        },
+        after_switch,
+    )?;
+    Ok(true)
 }
 
 pub(super) async fn execute(
@@ -240,11 +257,13 @@ pub(super) async fn execute(
     let (before, results) = observe(provider, path).await?;
     let active = &before.accounts[before.clamped_active_index()].label;
     let mut rotation = Rotation::decide(provider, active, minimum, &results);
-    if apply
-        && let Some(target) = rotation.selected_account.filter(|label| *label != active.as_str())
-    {
-        activate(path, provider, &before, target)?;
-        rotation.applied = true;
+    if apply && let Some(target) = rotation.selected_account {
+        let selected = results.payloads.iter()
+            .find(|payload| payload.cache.is_none() && payload.account.as_deref() == Some(target))
+            .ok_or_else(|| CautError::Config("Selected credential has no live observation".into()))?;
+        rotation.applied = activate(path, provider, &before, target, || {
+            refresh_prompt_cache(std::slice::from_ref(selected));
+        })?;
     }
     rotation.print(format, pretty)?;
     if rotation.selected_account.is_none() {
@@ -357,7 +376,8 @@ mod tests {
             store.add(provider, TokenAccount::new("team", "replacement-key"))
         })
         .unwrap();
-        assert!(activate(&path, provider, &previous, "team").is_err());
+        assert!(activate(&path, provider, &previous, "team", || panic!("changed credential")).is_err());
+        assert!(activate(&path, provider, &previous, "first", || panic!("invalid no-op")).is_err());
         let stored = TokenAccountStore::load(&path).unwrap();
         assert_eq!(stored.get_active(provider).unwrap().label, "first");
         assert_eq!(

@@ -1055,7 +1055,9 @@ with the most capacity in its tightest limit. Model-specific quotas and capped
 spending are included. A cached observation or a wallet balance alone cannot
 establish a current percentage. If no account qualifies, the command returns
 a nonzero exit status. Applying a switch rechecks the saved credentials under
-the account-file lock to avoid overwriting a concurrent change.
+the account-file lock to avoid overwriting a concurrent change. A preview or MCP
+recommendation preserves the shell prompt. A completed switch updates that
+provider's prompt with the new account's measured quota.
 
 Claude's OAuth quota endpoint does not identify the account. Usage fetched with
 a selected token account or a standalone caut keyring token therefore leaves
