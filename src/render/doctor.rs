@@ -382,7 +382,7 @@ pub fn render_md(report: &DoctorReport) -> Result<String> {
             );
             let _ = writeln!(
                 output,
-                "| Authenticated | {} |",
+                "| Quota source | {} |",
                 format_check_status_md(&health.authenticated)
             );
             if let Some(ref cred_health) = health.credential_health {

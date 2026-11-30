@@ -1,7 +1,7 @@
 //! Doctor command implementation.
 
 use crate::cli::args::{DoctorArgs, OutputFormat};
-use crate::core::doctor::checks::check_all_providers;
+use crate::core::doctor::checks::check_all_providers_with_timeout;
 use crate::core::doctor::{CheckStatus, DiagnosticCheck, DoctorReport};
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::error::Result;
@@ -29,7 +29,11 @@ pub async fn execute(
         let mut providers = Vec::new();
         for name in provider_args {
             let selection = ProviderSelection::from_arg(name)?;
-            providers.extend(selection.providers());
+            for provider in selection.providers() {
+                if !providers.contains(&provider) {
+                    providers.push(provider);
+                }
+            }
         }
         providers
     } else {
@@ -41,7 +45,12 @@ pub async fn execute(
     let config_status = check_config();
 
     // Run provider checks in parallel
-    let provider_health = check_all_providers(&providers).await;
+    if args.timeout == 0 {
+        return Err(crate::error::CautError::Config("--timeout must be positive".into()));
+    }
+    let provider_health = check_all_providers_with_timeout(
+        &providers, std::time::Duration::from_secs(args.timeout)
+    ).await;
 
     // Build report
     let report = DoctorReport {
@@ -55,10 +64,9 @@ pub async fn execute(
     };
 
     // Render output
-    let output = doctor::render_human(&report, no_color)?;
     match format {
         OutputFormat::Human => {
-            print!("{output}");
+            print!("{}", doctor::render_human(&report, no_color)?);
         }
         OutputFormat::Json => {
             let json = doctor::render_json(&report, pretty)?;
@@ -84,9 +92,10 @@ pub async fn execute(
 fn check_config() -> DiagnosticCheck {
     let start = Instant::now();
 
-    match Config::load() {
+    let config_path = std::env::var_os(crate::storage::config::ENV_CONFIG)
+        .map_or_else(Config::config_path, std::path::PathBuf::from);
+    match Config::load_for_invocation() {
         Ok(_config) => {
-            let config_path = Config::config_path();
             if config_path.exists() {
                 DiagnosticCheck {
                     name: "Config".to_string(),
@@ -106,11 +115,11 @@ fn check_config() -> DiagnosticCheck {
                 }
             }
         }
-        Err(e) => DiagnosticCheck {
+        Err(_) => DiagnosticCheck {
             name: "Config".to_string(),
             status: CheckStatus::Fail {
-                reason: format!("Failed to load: {e}"),
-                suggestion: Some("Check ~/.config/caut/config.toml".to_string()),
+                reason: "Configuration could not be loaded or validated".into(),
+                suggestion: Some(format!("Check {}", config_path.display())),
             },
             duration: Some(start.elapsed()),
         },

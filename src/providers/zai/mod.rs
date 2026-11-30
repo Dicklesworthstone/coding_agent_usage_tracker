@@ -59,6 +59,19 @@ fn authorization_header(token: &str) -> Result<HeaderValue> {
     Ok(header)
 }
 
+/// Resolve the same validated local inputs for diagnostics and live usage.
+pub(crate) fn request_inputs(ctx: &FetchContext) -> Result<(Url, HeaderValue)> {
+    let url = quota_url(ctx)?;
+    let token = resolve_token(ctx).ok_or_else(|| {
+        common::missing_credential(
+            Provider::Zai,
+            "set ZAI_API_KEY or add a z.ai Coding Plan token account",
+        )
+    })?;
+    let authorization = authorization_header(&token)?;
+    Ok((url, authorization))
+}
+
 fn quota_url(ctx: &FetchContext) -> Result<Url> {
     let base = ctx.api_base.as_deref().unwrap_or(API_BASE).trim();
     let invalid_base = || {
@@ -90,14 +103,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
     if strategy_id != "zai-api" {
         return Err(super::unknown_strategy(Provider::Zai, strategy_id));
     }
-    let url = quota_url(ctx)?;
-    let token = resolve_token(ctx).ok_or_else(|| {
-        common::missing_credential(
-            Provider::Zai,
-            "set ZAI_API_KEY or add a z.ai Coding Plan token account",
-        )
-    })?;
-    let authorization = authorization_header(&token)?;
+    let (url, authorization) = request_inputs(ctx)?;
     let response = common::http_client()?
         .get(url)
         .header(reqwest::header::AUTHORIZATION, authorization)

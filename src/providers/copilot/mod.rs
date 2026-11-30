@@ -77,6 +77,19 @@ fn direct_token(ctx: &FetchContext) -> Option<String> {
     })
 }
 
+/// Inspect passive acquisition options without invoking gh or sending credentials.
+/// A false result means the CLI is available but its login remains unverified.
+pub(crate) fn local_credential_source(ctx: &FetchContext) -> Result<bool> {
+    let endpoint = usage_endpoint(ctx)?;
+    if let Some(token) = direct_token(ctx) {
+        normalize_token(&token)?;
+        return Ok(true);
+    }
+    validate_github_cli_host(&endpoint)?;
+    which::which("gh").map_err(|_| missing_credential())?;
+    Ok(false)
+}
+
 fn normalize_token(token: &str) -> Result<&str> {
     let token = common::strip_bearer(token);
     let token = token.strip_prefix("token ").unwrap_or(token).trim();

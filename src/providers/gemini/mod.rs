@@ -364,8 +364,13 @@ pub(crate) fn uses_environment_token() -> bool {
 ///
 /// # Errors
 /// Returns an authentication or I/O error for unusable credentials.
-pub(crate) fn auth_summary() -> Result<&'static str> {
-    let credentials = credentials_for(&FetchContext::default())?;
+#[cfg(test)]
+fn auth_summary() -> Result<&'static str> {
+    auth_summary_for(&FetchContext::default())
+}
+
+pub(crate) fn auth_summary_for(ctx: &FetchContext) -> Result<&'static str> {
+    let credentials = credentials_for(ctx)?;
     if credentials.has_valid_access_token(Utc::now().timestamp_millis()) {
         Ok(if credentials.expiry_date.is_some() {
             "Gemini OAuth access token found"

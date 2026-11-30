@@ -38,6 +38,25 @@ pub(crate) fn resolve_key(ctx: &FetchContext) -> Option<String> {
         .or_else(|| common::resolve_secret(ctx, PROVIDER, &["KIMREL_API_KEY", "KIMI_K2_API_KEY"]))
 }
 
+/// Resolve the same validated local inputs for diagnostics and live usage.
+pub(crate) fn request_inputs(ctx: &FetchContext) -> Result<(Url, String)> {
+    let url = credits_url(ctx)?;
+    let raw = resolve_key(ctx).ok_or_else(|| {
+        common::missing_credential(
+            PROVIDER,
+            "set KIMREL_API_KEY or select a Kimrel token account",
+        )
+    })?;
+    let key = common::strip_bearer(&raw);
+    if key.is_empty() || key.bytes().any(|byte| !byte.is_ascii_graphic()) {
+        return Err(CautError::AuthInvalid {
+            provider: PROVIDER.cli_name().into(),
+            reason: "expected a non-empty Kimrel API key without whitespace".into(),
+        });
+    }
+    Ok((url, key.to_owned()))
+}
+
 fn credits_url(ctx: &FetchContext) -> Result<Url> {
     let invalid = || {
         CautError::Config(
@@ -132,20 +151,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<ProviderFetc
     if strategy_id != "kimik2-api" {
         return Err(super::unknown_strategy(PROVIDER, strategy_id));
     }
-    let url = credits_url(ctx)?;
-    let raw = resolve_key(ctx).ok_or_else(|| {
-        common::missing_credential(
-            PROVIDER,
-            "set KIMREL_API_KEY or select a Kimrel token account",
-        )
-    })?;
-    let key = common::strip_bearer(&raw);
-    if key.is_empty() || key.bytes().any(|byte| !byte.is_ascii_graphic()) {
-        return Err(CautError::AuthInvalid {
-            provider: PROVIDER.cli_name().into(),
-            reason: "expected a non-empty Kimrel API key without whitespace".into(),
-        });
-    }
+    let (url, key) = request_inputs(ctx)?;
     let response = common::http_client()?
         .get(url)
         .bearer_auth(key)

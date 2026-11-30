@@ -208,7 +208,7 @@ fn resolve_cli_binary_from(
     })
 }
 
-fn resolve_cli_binary() -> Option<PathBuf> {
+pub(crate) fn resolve_cli_binary() -> Option<PathBuf> {
     let override_path = std::env::var_os(CLI_PATH_ENV).map(PathBuf::from);
     let home = common::home_dir();
     resolve_cli_binary_from(

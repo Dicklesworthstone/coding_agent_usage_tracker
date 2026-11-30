@@ -35,6 +35,32 @@ pub(crate) fn resolve_key(ctx: &FetchContext) -> Option<String> {
         .or_else(|| common::resolve_secret(ctx, PROVIDER, &["OPENCODE_GO_API_KEY"]))
 }
 
+/// Resolve the same validated local inputs for diagnostics and live usage.
+pub(crate) fn request_inputs(ctx: &FetchContext) -> Result<(Url, String)> {
+    let url = usage_url(ctx)?;
+    let raw = resolve_key(ctx).ok_or_else(|| {
+        common::missing_credential(
+            PROVIDER,
+            "set OPENCODE_GO_API_KEY or select a Go token account",
+        )
+    })?;
+    let key = common::strip_bearer(&raw);
+    // Older OpenCode token accounts can contain cookie headers. Accept only
+    // the RFC 6750 bearer token grammar before choosing this API strategy.
+    let unpadded = key.trim_end_matches('=');
+    if unpadded.is_empty()
+        || !unpadded
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._~+/".contains(&c))
+    {
+        return Err(CautError::AuthInvalid {
+            provider: PROVIDER.cli_name().into(),
+            reason: "expected an OpenCode Go API key".into(),
+        });
+    }
+    Ok((url, key.to_owned()))
+}
+
 fn usage_url(ctx: &FetchContext) -> Result<Url> {
     let invalid = || {
         CautError::Config(
@@ -101,27 +127,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
     if strategy_id != "opencode-go-api" {
         return Err(super::unknown_strategy(PROVIDER, strategy_id));
     }
-    let url = usage_url(ctx)?;
-    let raw = resolve_key(ctx).ok_or_else(|| {
-        common::missing_credential(
-            PROVIDER,
-            "set OPENCODE_GO_API_KEY or select a Go token account",
-        )
-    })?;
-    let key = common::strip_bearer(&raw);
-    // Older OpenCode token accounts can contain cookie headers. Accept only
-    // the RFC 6750 bearer token grammar before choosing this API strategy.
-    let unpadded = key.trim_end_matches('=');
-    if unpadded.is_empty()
-        || !unpadded
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-._~+/".contains(&c))
-    {
-        return Err(CautError::AuthInvalid {
-            provider: PROVIDER.cli_name().into(),
-            reason: "expected an OpenCode Go API key".into(),
-        });
-    }
+    let (url, key) = request_inputs(ctx)?;
     let response = common::http_client()?
         .get(url)
         .bearer_auth(key)

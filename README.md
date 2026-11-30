@@ -1268,6 +1268,21 @@ alone do not trigger notifications.
 
 ---
 
+## Diagnosing provider setup
+
+`caut doctor --provider kimi --json` checks the inputs caut can use to read that
+provider's quota. Use `--provider all` to inspect every provider. API and web
+providers can use their active token account or their normal local credential
+sources. Amp requires the `amp` executable. Antigravity and JetBrains are checked
+by reading the quota data their local integrations actually supplied.
+
+Doctor runs passively. A configured credential, an installed CLI or a readable
+quota capture establishes local setup. The `apiReachable` check is skipped
+because doctor does not contact the provider. To verify live access for an API
+provider, run `caut usage --provider kimi --source api --json`. JSON retains the
+existing `authenticated` field for the quota-source check and names its evidence
+in the check details.
+
 ## Supported Providers
 
 | Provider | CLI Name | Source Types | Features |
