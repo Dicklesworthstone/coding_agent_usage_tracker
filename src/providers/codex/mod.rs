@@ -648,22 +648,15 @@ fn credit_limit_cost(limit_value: &Value, now: DateTime<Utc>) -> Option<Provider
 /// `None` when the account has no metered credits (unlimited or none) and
 /// reports no balance.
 fn credits_from(value: &Value, now: DateTime<Utc>) -> Option<CreditsSnapshot> {
-    let has_credits = value
-        .get("has_credits")
-        .or_else(|| value.get("hasCredits"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let unlimited = value
-        .get("unlimited")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let balance = number(value.get("balance"));
-    let metered = has_credits && !unlimited;
-    if balance.is_none() && !metered {
+    let enabled = value.get("has_credits").or_else(|| value.get("hasCredits"));
+    if enabled.is_some_and(|flag| flag.as_bool() != Some(true))
+        || value.get("unlimited").is_some_and(|flag| flag.as_bool() != Some(false))
+    {
         return None;
     }
+    // A metered account may omit its balance. Only a measured zero is zero.
     Some(CreditsSnapshot {
-        remaining: balance.unwrap_or(0.0),
+        remaining: number(value.get("balance")).filter(|amount| *amount >= 0.0)?,
         events: Vec::new(),
         updated_at: now,
     })
@@ -1076,11 +1069,18 @@ mod tests {
 
     #[test]
     fn credits_rules() {
-        assert!(credits_from(&json!({"has_credits": false, "unlimited": false}), now()).is_none());
-        assert!(credits_from(&json!({"has_credits": true, "unlimited": true}), now()).is_none());
-        let metered =
-            credits_from(&json!({"has_credits": true, "unlimited": false}), now()).unwrap();
-        assert!(metered.remaining.abs() < f64::EPSILON);
+        for unknown in [
+            json!({"has_credits": false, "balance": "1"}),
+            json!({"hasCredits": true, "unlimited": true, "balance": "0"}),
+            json!({"has_credits": true, "unlimited": false}),
+            json!({"has_credits": true, "balance": null}),
+            json!({"balance": "unknown"}),
+            json!({"balance": "NaN"}),
+        ] {
+            assert!(credits_from(&unknown, now()).is_none());
+        }
+        let zero = credits_from(&json!({"has_credits": true, "balance": "0"}), now()).unwrap();
+        assert!(zero.remaining.abs() < f64::EPSILON);
         let numeric = credits_from(&json!({"balance": 4.25}), now()).unwrap();
         assert!((numeric.remaining - 4.25).abs() < f64::EPSILON);
     }

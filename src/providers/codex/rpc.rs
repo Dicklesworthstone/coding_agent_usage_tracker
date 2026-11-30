@@ -16,9 +16,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
-use super::{CLI_NAME, credit_limit_cost, non_empty, normalize_windows, number};
+use super::{CLI_NAME, credit_limit_cost, credits_from, non_empty, normalize_windows, number};
 use crate::core::fetch_plan::ProviderFetch;
-use crate::core::models::{CreditsSnapshot, ProviderIdentity, RateWindow, UsageSnapshot};
+use crate::core::models::{ProviderIdentity, RateWindow, UsageSnapshot};
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::providers::common;
@@ -275,14 +275,7 @@ fn map_rpc_usage(
             .and_then(|l| credit_limit_cost(l, now))
     });
 
-    let credits = limits.get("credits").and_then(|c| {
-        // A missing or unparseable balance reads as zero, as in `CodexBar`.
-        c.is_object().then(|| CreditsSnapshot {
-            remaining: number(c.get("balance")).unwrap_or(0.0),
-            events: Vec::new(),
-            updated_at: now,
-        })
-    });
+    let credits = limits.get("credits").and_then(|value| credits_from(value, now));
 
     let identity = (email.is_some() || plan.is_some()).then_some(ProviderIdentity {
         account_email: email,
@@ -393,6 +386,23 @@ mod tests {
         assert_eq!(identity.account_email.as_deref(), Some("stub@example.com"));
         assert_eq!(identity.login_method.as_deref(), Some("pro"));
         assert!((fetch.credits.unwrap().remaining - 7.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn missing_and_unlimited_rpc_credit_balances_are_not_recorded_as_zero() {
+        for credits in [
+            json!({}),
+            json!({"hasCredits": true, "balance": null}),
+            json!({"hasCredits": true, "unlimited": true, "balance": "0"}),
+        ] {
+            let limits = json!({"rateLimits": {"primary": {"usedPercent": 20}, "credits": credits}});
+            let result = map_rpc_usage(&limits, None, now()).unwrap();
+            assert!(result.credits.is_none());
+            assert!(result.usage.primary.is_some());
+        }
+        let limits = json!({"rateLimits": {"credits": {"hasCredits": true, "balance": "0"}}});
+        let result = map_rpc_usage(&limits, None, now()).unwrap();
+        assert!(result.credits.unwrap().remaining.abs() < f64::EPSILON);
     }
 
     #[test]
