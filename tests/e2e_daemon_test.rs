@@ -29,11 +29,17 @@ fn manage_background_monitor_through_cli() {
         String::from_utf8_lossy(&started.stderr)
     );
     let status = run("status", &[]);
+    let health = Command::new(env!("CARGO_BIN_EXE_caut"))
+        .env_clear()
+        .args(["query", "health", "--pid-file"])
+        .arg(&discovery)
+        .output()
+        .unwrap();
     let duplicate = run("start", &args);
     let logs = run("logs", &["--lines", "5"]);
     let stopped = run("stop", &[]);
     let after_stop = run("status", &[]);
-    for output in [&status, &logs, &stopped, &after_stop] {
+    for output in [&status, &health, &logs, &stopped, &after_stop] {
         assert!(
             output.status.success(),
             "{}",
@@ -43,6 +49,7 @@ fn manage_background_monitor_through_cli() {
     let json =
         |output: &Output| -> serde_json::Value { serde_json::from_slice(&output.stdout).unwrap() };
     assert_eq!(json(&started), json(&status));
+    assert!(json(&health)["uptimeSeconds"].as_u64().is_some());
     assert_eq!(json(&status)["status"], "running");
     assert!(json(&status)["server"]["port"].as_u64().unwrap() > 0);
     assert!(!duplicate.status.success());

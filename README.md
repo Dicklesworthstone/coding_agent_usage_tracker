@@ -458,8 +458,10 @@ recent stored observation of each identified account, including accounts used
 earlier. Check each observation's timestamp: inactive accounts are not continuously
 polled, and unidentified observations are omitted from `/accounts`. `/health`
 reports startup/degraded status, refresh times, error counts, and credential watch counts.
-`/cost` and `/session` expose local cost scans. Use `--port` on both commands for a
-different port.
+`/cost` and `/session` expose local cost scans. `caut query` discovers the
+listener's port automatically, including ports assigned by `--port 0`. Use
+`caut query health --pid-file PATH` for a separate monitor or supply `--host`
+or `--port` for a direct connection.
 
 Each provider has an independent circuit breaker. Three consecutive failures open
 the circuit; authentication failures and HTTP 429 responses open it immediately.

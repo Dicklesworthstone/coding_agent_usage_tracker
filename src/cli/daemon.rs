@@ -151,6 +151,18 @@ fn running(path: &Path) -> Result<Option<ServerInfo>> {
     }
 }
 
+/// A wildcard listener can be reached on the matching loopback interface.
+pub(super) fn discover_address(path: Option<&Path>) -> Result<Option<SocketAddr>> {
+    Ok(running(&discovery_path(path))?.map(|info| {
+        let ip = match info.bind {
+            IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            ip => ip,
+        };
+        SocketAddr::new(ip, info.port)
+    }))
+}
+
 async fn start(args: &ServeArgs, path: &Path) -> Result<ServerInfo> {
     if args.foreground {
         return Err(CautError::Config(
@@ -202,7 +214,7 @@ async fn start(args: &ServeArgs, path: &Path) -> Result<ServerInfo> {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let previous = read_info(path).ok().flatten();
-    let mut child = command.spawn()?;
+    let mut child = tokio::process::Command::from(command).spawn()?;
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -212,14 +224,13 @@ async fn start(args: &ServeArgs, path: &Path) -> Result<ServerInfo> {
             )));
         }
         if let Ok(Some(info)) = read_info(path)
-            && info.pid == child.id()
+            && Some(info.pid) == child.id()
             && previous.as_ref() != Some(&info)
         {
             return Ok(info);
         }
         if tokio::time::Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
+            child.kill().await?;
             return Err(CautError::Config(format!(
                 "Monitor startup timed out. See {}",
                 log_path.display()

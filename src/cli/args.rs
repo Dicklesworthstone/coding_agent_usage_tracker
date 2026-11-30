@@ -566,13 +566,17 @@ pub struct QueryArgs {
     #[arg(default_value = "usage")]
     pub endpoint: String,
 
-    /// Port of the running server (default: 19485)
-    #[arg(long, default_value = "19485")]
-    pub port: u16,
+    /// Connect directly to this port (default for direct connections: 19485)
+    #[arg(long)]
+    pub port: Option<u16>,
 
-    /// Host of the running server (default: 127.0.0.1)
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
+    /// Connect directly to this host (default for direct connections: 127.0.0.1)
+    #[arg(long)]
+    pub host: Option<String>,
+
+    /// Discover a running monitor from this server discovery file
+    #[arg(long, conflicts_with_all = ["host", "port"])]
+    pub pid_file: Option<std::path::PathBuf>,
 
     /// Connection timeout in seconds
     #[arg(long, default_value = "5")]

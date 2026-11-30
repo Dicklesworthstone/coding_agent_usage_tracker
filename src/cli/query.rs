@@ -16,7 +16,8 @@ use tokio::time::Duration;
 pub async fn execute(args: &QueryArgs, pretty: bool) -> Result<()> {
     let endpoint = normalize_endpoint(&args.endpoint);
 
-    let url = format!("http://{}:{}{endpoint}", args.host, args.port);
+    let authority = server_authority(args)?;
+    let url = format!("http://{authority}{endpoint}");
 
     tracing::debug!(%url, "Querying caut server");
 
@@ -28,14 +29,10 @@ pub async fn execute(args: &QueryArgs, pretty: bool) -> Result<()> {
     let response = client.get(&url).send().await.map_err(|e| {
         if e.is_connect() {
             CautError::Config(format!(
-                "Cannot connect to caut server at {}:{}. Is `caut serve` running?",
-                args.host, args.port
+                "Cannot connect to caut server at {authority}. Is `caut serve` running?"
             ))
         } else if e.is_timeout() {
-            CautError::Config(format!(
-                "Timeout connecting to caut server at {}:{}",
-                args.host, args.port
-            ))
+            CautError::Config(format!("Timeout connecting to caut server at {authority}"))
         } else {
             CautError::Config(format!("Request failed: {e}"))
         }
@@ -68,6 +65,28 @@ pub async fn execute(args: &QueryArgs, pretty: bool) -> Result<()> {
     Ok(())
 }
 
+/// Explicit network arguments select a direct connection. Otherwise prefer
+/// the address actually bound by the local monitor, including ephemeral ports.
+fn server_authority(args: &QueryArgs) -> Result<String> {
+    if args.host.is_none() && args.port.is_none() {
+        if let Some(addr) = crate::cli::daemon::discover_address(args.pid_file.as_deref())? {
+            return Ok(addr.to_string());
+        }
+        if let Some(path) = &args.pid_file {
+            return Err(CautError::Config(format!(
+                "No running monitor at {}",
+                path.display()
+            )));
+        }
+    }
+    let port = args.port.unwrap_or(19485);
+    let host = args.host.as_deref().unwrap_or("127.0.0.1");
+    Ok(host.parse::<std::net::IpAddr>().map_or_else(
+        |_| format!("{host}:{port}"),
+        |ip| std::net::SocketAddr::new(ip, port).to_string(),
+    ))
+}
+
 /// Normalize the endpoint path (add leading slash if missing).
 fn normalize_endpoint(endpoint: &str) -> String {
     let e = endpoint.trim().to_lowercase();
@@ -78,10 +97,8 @@ fn normalize_endpoint(endpoint: &str) -> String {
     }
 }
 
-/// Read the server info file to auto-discover host/port.
-/// This is used when the user doesn't specify --host/--port.
+/// Read the last published bind address, including stale discovery records.
 #[must_use]
-#[allow(dead_code)]
 pub fn read_server_info() -> Option<(String, u16)> {
     let paths = AppPaths::new();
     let info_path = paths.data.join("caut-server.json");
@@ -99,6 +116,23 @@ pub fn read_server_info() -> Option<(String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn query_discovers_live_wildcard_and_honors_direct_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("monitor.json");
+        let args = QueryArgs::parse_from(["query", "--pid-file", path.to_str().unwrap()]);
+        assert!(server_authority(&args).is_err());
+        let _owner =
+            crate::cli::daemon::Registration::publish(Some(&path), "[::]:4321".parse().unwrap())
+                .unwrap();
+        assert_eq!(server_authority(&args).unwrap(), "[::1]:4321");
+        let direct = QueryArgs::parse_from(["query", "--host", "::1"]);
+        assert_eq!(server_authority(&direct).unwrap(), "[::1]:19485");
+        let direct = QueryArgs::parse_from(["query", "--port", "9876"]);
+        assert_eq!(server_authority(&direct).unwrap(), "127.0.0.1:9876");
+    }
 
     #[test]
     fn normalize_endpoint_adds_slash() {
