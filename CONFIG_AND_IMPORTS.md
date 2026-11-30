@@ -76,31 +76,36 @@ fetch.web_timeout_seconds = 60
 
 ## 4) CodexBar Import
 
-### Command
-```
+```sh
 caut config import codexbar
+caut config import codexbar --file /path/to/config.json --json
 ```
 
-### What it reads (macOS only)
-From UserDefaults domains:
-1) `com.steipete.codexbar`
-2) `com.steipete.codexbar.debug` (used if the first is empty)
+On all platforms, the importer reads CodexBar's version 1 JSON. An explicit
+`--file` takes priority over `CODEXBAR_CONFIG`. Otherwise it looks for
+`codexbar/config.json` under an absolute `XDG_CONFIG_HOME` (or
+`~/.config`), then `~/.codexbar/config.json`. A missing explicit source or
+invalid JSON leaves the destination untouched.
 
-Keys:
-- `providerToggles`: dictionary of `cliName -> Bool`
-- `resetTimesShowAbsolute`: Bool
+Each supported `providers[].id` goes into `[providers].default_providers` in
+source order, with its effective toggle in `[providers.<id>].enabled`.
+CodexBar enables Codex by default, and appends it when omitted from a
+handwritten config. Other supported entries without an explicit toggle are
+disabled. Keeping disabled entries in the ordered list lets a future edit turn
+them back on in their original position. The `opencodego` ID selects caut's
+`opencode` subscription adapter. Unsupported services, including OpenCode Zen
+(`opencode`) and Moonshot API (`moonshot`), count as skipped.
 
-### Mapping → `caut` config
+When no JSON file exists, macOS also reads the legacy UserDefaults domains
+`com.steipete.codexbar` and `com.steipete.codexbar.debug`. The legacy
+`providerToggles` dictionary lacks order, so caut uses its provider registry
+order. `resetTimesShowAbsolute` maps to `[display].reset_time`
+(`absolute` or `countdown`) for human usage output.
 
-| CodexBar Key | `caut` Field | Mapping |
-| --- | --- | --- |
-| `providerToggles` | `providers.enabled` / `providers.disabled` | `true` → enabled, `false` → disabled |
-| `resetTimesShowAbsolute` | `display.reset_time` | `true` → `absolute`, `false` → `countdown` |
-
-### Behavior
-- Import **writes** `~/.config/caut/config.toml` (or the overridden path).
-- If the file already exists, import **merges** (does not erase unrelated config keys).
-- On non‑macOS, the command exits with a clear message: import not supported.
+The destination is the same TOML used by `caut config path`, including a
+`CAUT_CONFIG` file override. The importer merges only recognized preferences
+and validates the result before atomic replacement. Accounts, credentials,
+service URLs and hook settings are never imported. The source file is read only.
 
 ---
 

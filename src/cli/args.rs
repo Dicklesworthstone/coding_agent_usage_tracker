@@ -213,6 +213,9 @@ pub enum AccountsCommand {
 /// Config subcommands.
 #[derive(Subcommand, Debug)]
 pub enum ConfigCommand {
+    /// Import preferences from another application
+    #[command(subcommand)]
+    Import(ConfigImportCommand),
     /// Print the config file path
     Path,
     /// Print the effective configuration (file contents merged with defaults)
@@ -222,6 +225,17 @@ pub enum ConfigCommand {
         /// Overwrite an existing config file
         #[arg(long)]
         force: bool,
+    },
+}
+
+/// Supported configuration import sources.
+#[derive(Subcommand, Debug)]
+pub enum ConfigImportCommand {
+    /// Import ordered provider preferences from CodexBar
+    Codexbar {
+        /// Read this CodexBar config.json instead of discovering it
+        #[arg(long, value_name = "PATH")]
+        file: Option<std::path::PathBuf>,
     },
 }
 

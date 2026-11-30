@@ -1301,6 +1301,26 @@ Each nonempty override is the exact directory to use; caut does not append a
 caches or history. For example, `CAUT_CONFIG=./monitor.toml caut serve` uses that
 file while retaining the configured storage directories.
 
+### Import CodexBar provider preferences
+
+```bash
+caut config import codexbar
+caut config import codexbar --file ./config.json --json
+```
+
+The importer reads `CODEXBAR_CONFIG`, then the CodexBar XDG or legacy JSON
+location. It transfers the order and enabled state of supported providers.
+CodexBar's `opencodego` maps to caut's `opencode`. The separate Zen service
+is skipped. When every imported provider is disabled, an explicit
+`caut usage --provider <name>` still works. The JSON report lists the enabled
+and disabled providers and counts unsupported entries.
+
+On macOS, when the JSON file is absent, caut also supports legacy CodexBar
+UserDefaults provider toggles and reset-time preferences. In human usage
+output, `[display] reset_time = "absolute"` shows reset timestamps in UTC.
+Import updates the native TOML in place, preserving unrelated settings and
+comments. It copies no accounts, keys, cookies, hooks or source overrides.
+
 ### Example Config
 
 ```toml

@@ -1,8 +1,10 @@
 //! `caut config` command: locate, show and create the config file.
 
+mod codexbar;
+
 use std::path::{Path, PathBuf};
 
-use crate::cli::args::{ConfigCommand, OutputFormat};
+use crate::cli::args::{ConfigCommand, ConfigImportCommand, OutputFormat};
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::storage::config::{Config, ENV_CONFIG};
@@ -15,6 +17,9 @@ use crate::storage::config::{Config, ENV_CONFIG};
 pub fn execute(cmd: &ConfigCommand, format: OutputFormat, pretty: bool) -> Result<()> {
     let path = config_path();
     let output = match cmd {
+        ConfigCommand::Import(ConfigImportCommand::Codexbar { file }) => {
+            codexbar::import(&path, file.as_deref(), format, pretty)?
+        }
         ConfigCommand::Path => path.display().to_string(),
         ConfigCommand::Show => render_show(&path, format, pretty)?,
         ConfigCommand::Init { force } => {

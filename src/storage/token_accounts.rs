@@ -396,7 +396,7 @@ pub(crate) fn write_private(path: &Path, content: &str) -> Result<()> {
     })
 }
 
-fn with_writer_lock<T>(path: &Path, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+pub(crate) fn with_writer_lock<T>(path: &Path, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     // Keep an existing symlink pointing at its target across atomic replacements.
     let resolved;
     let target = if path.is_symlink() {

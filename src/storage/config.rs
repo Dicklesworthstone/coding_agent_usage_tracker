@@ -413,12 +413,30 @@ pub struct Config {
     pub providers: ProvidersConfig,
     /// Output settings.
     pub output: OutputConfig,
+    /// Human-readable quota reset times.
+    pub display: DisplayConfig,
     /// History retention and optional compaction settings.
     pub storage: StorageConfig,
     /// Opt-in quota warnings for continuous monitoring.
     pub notifications: crate::core::quota_alerts::QuotaAlertConfig,
     /// HTTP monitor request limits.
     pub api: ApiConfig,
+}
+
+/// Preferences for human-readable usage display.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayConfig {
+    pub reset_time: ResetTime,
+}
+
+/// How to display a known reset timestamp.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResetTime {
+    #[default]
+    Countdown,
+    Absolute,
 }
 
 /// Settings for the HTTP monitor.

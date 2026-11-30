@@ -8,6 +8,7 @@ use crate::core::models::{
 use crate::core::prediction::{ForecastStatus, UsageForecast, UsagePace};
 use crate::core::provider::Provider;
 use crate::error::Result;
+use crate::storage::config::ResetTime;
 use crate::util::time::format_countdown;
 use rich_rust::prelude::*;
 use rich_rust::{Color, ColorSystem, Segment, Style};
@@ -53,11 +54,19 @@ fn percentage_color(percent: f64) -> Color {
 /// # Errors
 /// Returns an error if rendering fails (infallible in practice).
 pub fn render_usage(results: &[ProviderPayload], no_color: bool) -> Result<String> {
+    render_usage_with_resets(results, no_color, ResetTime::Countdown)
+}
+
+pub(crate) fn render_usage_with_resets(
+    results: &[ProviderPayload],
+    no_color: bool,
+    reset_time: ResetTime,
+) -> Result<String> {
     let _theme = crate::rich::get_theme();
     let mut output = String::new();
 
     for payload in results {
-        output.push_str(&render_provider_usage(payload, no_color));
+        output.push_str(&render_provider_usage(payload, no_color, reset_time));
         output.push('\n');
     }
 
@@ -65,7 +74,7 @@ pub fn render_usage(results: &[ProviderPayload], no_color: bool) -> Result<Strin
 }
 
 /// Render a single provider's usage.
-fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
+fn render_provider_usage(payload: &ProviderPayload, no_color: bool, reset_time: ResetTime) -> String {
     let start = if tracing::enabled!(Level::DEBUG) {
         Some(Instant::now())
     } else {
@@ -77,13 +86,13 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
     // Primary window
     if let Some(primary) = &payload.usage.primary {
         let label = provider.map_or("Session", Provider::session_label);
-        content_lines.push(format_rate_window_segments(label, primary, no_color));
+        content_lines.push(format_rate_window_segments(label, primary, no_color, reset_time));
     }
 
     // Secondary window, with CodexBar's pace line for weekly windows
     if let Some(secondary) = &payload.usage.secondary {
         let label = provider.map_or("Weekly", Provider::weekly_label);
-        content_lines.push(format_rate_window_segments(label, secondary, no_color));
+        content_lines.push(format_rate_window_segments(label, secondary, no_color, reset_time));
         if payload.cache.is_none()
             && let Some(pace) = weekly_pace_line(secondary)
         {
@@ -96,7 +105,7 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
         let label = provider
             .and_then(Provider::tertiary_label)
             .unwrap_or("Tier 3");
-        content_lines.push(format_rate_window_segments(label, tertiary, no_color));
+        content_lines.push(format_rate_window_segments(label, tertiary, no_color, reset_time));
     }
 
     // Model-scoped quotas (Claude's weekly Fable/Opus allowances), worst
@@ -107,6 +116,7 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
             &scoped.label,
             &scoped.window,
             no_color,
+            reset_time,
         ));
     }
 
@@ -132,7 +142,7 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
 
     // Money / credit budget (Cursor on-demand, Codex monthly cap, Amp, ...)
     if let Some(cost) = &payload.usage.provider_cost {
-        content_lines.push(vec![Segment::plain(format_provider_cost(cost))]);
+        content_lines.push(vec![Segment::plain(format_provider_cost(cost, reset_time))]);
     }
 
     content_lines.extend(provider_forecast_lines(payload, provider, no_color));
@@ -295,9 +305,10 @@ fn format_rate_window_segments<'a>(
     label: &'a str,
     window: &'a RateWindow,
     no_color: bool,
+    reset_time: ResetTime,
 ) -> Vec<Segment<'a>> {
     let remaining = window.remaining_percent();
-    let reset = reset_text(window);
+    let reset = reset_text(window, reset_time);
 
     let mut segments = Vec::new();
 
@@ -385,7 +396,10 @@ fn identity_lines(payload: &ProviderPayload) -> Vec<String> {
 
 /// The reset text for a window: the provider's own description, else a
 /// countdown to `resets_at`.
-fn reset_text(window: &RateWindow) -> String {
+fn reset_text(window: &RateWindow, mode: ResetTime) -> String {
+    if mode == ResetTime::Absolute && let Some(at) = window.resets_at {
+        return format!("resets {}", format_reset(at, mode));
+    }
     if let Some(description) = window.reset_description.as_deref() {
         return description.to_string();
     }
@@ -393,6 +407,13 @@ fn reset_text(window: &RateWindow) -> String {
         || "unknown reset".to_string(),
         |at| format!("resets {}", format_countdown(at)),
     )
+}
+
+fn format_reset(at: chrono::DateTime<chrono::Utc>, mode: ResetTime) -> String {
+    match mode {
+        ResetTime::Countdown => format_countdown(at),
+        ResetTime::Absolute => at.format("at %Y-%m-%d %H:%M UTC").to_string(),
+    }
 }
 
 /// An amount in the snapshot's currency: `$12.30` for USD, `12.3 credits`
@@ -415,7 +436,7 @@ fn format_amount(amount: f64, currency_code: &str) -> String {
 
 /// One line for a money or credit budget, e.g.
 /// `Spend (Monthly): $12.30 / $20.00 (62%) · resets in 3 days`.
-fn format_provider_cost(cost: &ProviderCostSnapshot) -> String {
+fn format_provider_cost(cost: &ProviderCostSnapshot, reset_time: ResetTime) -> String {
     let label = cost
         .period
         .as_deref()
@@ -433,7 +454,7 @@ fn format_provider_cost(cost: &ProviderCostSnapshot) -> String {
         let _ = write!(line, " ({percent:.0}%)");
     }
     if let Some(resets_at) = cost.resets_at {
-        let _ = write!(line, " · resets {}", format_countdown(resets_at));
+        let _ = write!(line, " · resets {}", format_reset(resets_at, reset_time));
     }
     line
 }
@@ -954,9 +975,18 @@ mod tests {
             resets_at: Some(chrono::Utc::now() + chrono::Duration::minutes(90)),
             reset_description: None,
         };
-        let text = reset_text(&window);
+        let text = reset_text(&window, ResetTime::Countdown);
         assert!(text.starts_with("resets in 1h"), "{text}");
-        assert_eq!(reset_text(&RateWindow::new(5.0)), "unknown reset");
+        assert_eq!(reset_text(&RateWindow::new(5.0), ResetTime::Countdown), "unknown reset");
+    }
+
+    #[test]
+    fn absolute_reset_uses_a_timestamp_even_with_a_provider_countdown() {
+        let mut window = RateWindow::new(10.0);
+        window.resets_at = Some("2026-09-03T13:15:00Z".parse().unwrap());
+        window.reset_description = Some("tomorrow".into());
+        assert_eq!(reset_text(&window, ResetTime::Absolute), "resets at 2026-09-03 13:15 UTC");
+        assert_eq!(reset_text(&window, ResetTime::Countdown), "tomorrow");
     }
 
     #[test]
@@ -971,7 +1001,7 @@ mod tests {
             updated_at: now,
         };
         assert_eq!(
-            format_provider_cost(&usd),
+            format_provider_cost(&usd, ResetTime::Countdown),
             "Spend (Monthly): $12.30 / $20.00 (62%)"
         );
         let credits = ProviderCostSnapshot {
@@ -982,7 +1012,7 @@ mod tests {
             resets_at: Some(now + chrono::Duration::hours(30)),
             updated_at: now,
         };
-        let line = format_provider_cost(&credits);
+        let line = format_provider_cost(&credits, ResetTime::Countdown);
         assert!(line.starts_with("Spend: 250 credits · resets in"), "{line}");
     }
 
@@ -1113,7 +1143,7 @@ mod tests {
         let mut payload = make_test_provider_payload("claude", "oauth");
         payload.usage = make_test_usage_snapshot_with_tertiary();
 
-        let result = render_provider_usage(&payload, false);
+        let result = render_provider_usage(&payload, false, ResetTime::Countdown);
 
         assert_contains!(&result, "Session");
         assert_contains!(&result, "Weekly");
@@ -1127,7 +1157,7 @@ mod tests {
         payload.usage.secondary = None;
         payload.usage.tertiary = None;
 
-        let result = render_provider_usage(&payload, false);
+        let result = render_provider_usage(&payload, false, ResetTime::Countdown);
 
         assert_contains!(&result, "Session");
         assert_not_contains!(&result, "Weekly");
@@ -1137,7 +1167,7 @@ mod tests {
     #[test]
     fn render_provider_usage_with_credits() {
         let payload = make_test_provider_payload("codex", "cli");
-        let result = render_provider_usage(&payload, false);
+        let result = render_provider_usage(&payload, false, ResetTime::Countdown);
 
         assert_contains!(&result, "Credits:");
     }
@@ -1145,7 +1175,7 @@ mod tests {
     #[test]
     fn render_provider_usage_without_credits() {
         let payload = make_test_provider_payload("claude", "oauth");
-        let result = render_provider_usage(&payload, false);
+        let result = render_provider_usage(&payload, false, ResetTime::Countdown);
 
         assert_not_contains!(&result, "Credits:");
     }
@@ -1153,7 +1183,7 @@ mod tests {
     #[test]
     fn render_provider_usage_with_account_identity() {
         let payload = make_test_provider_payload("claude", "oauth");
-        let result = render_provider_usage(&payload, false);
+        let result = render_provider_usage(&payload, false, ResetTime::Countdown);
 
         assert_contains!(&result, "Account:");
         assert_contains!(&result, "test@example.com");
@@ -1176,7 +1206,7 @@ mod tests {
             ..payload
         };
 
-        let result = render_provider_usage(&empty_payload, true);
+        let result = render_provider_usage(&empty_payload, true, ResetTime::Countdown);
         assert_contains!(&result, "No usage data available");
     }
 
@@ -1188,7 +1218,7 @@ mod tests {
     fn format_rate_window_shows_label_and_percentage() {
         let window = make_test_rate_window(30.0); // 30% used = 70% remaining
 
-        let segments = format_rate_window_segments("Session", &window, true);
+        let segments = format_rate_window_segments("Session", &window, true, ResetTime::Countdown);
         let text: String = segments.iter().map(|s| s.text.clone()).collect();
 
         assert_contains!(&text, "Session:");
@@ -1199,7 +1229,7 @@ mod tests {
     fn format_rate_window_shows_reset_description() {
         let window = make_test_rate_window(30.0);
 
-        let segments = format_rate_window_segments("Session", &window, true);
+        let segments = format_rate_window_segments("Session", &window, true, ResetTime::Countdown);
         let text: String = segments.iter().map(|s| s.text.clone()).collect();
 
         assert_contains!(&text, "resets in");
@@ -1209,7 +1239,7 @@ mod tests {
     fn format_rate_window_handles_missing_reset_description() {
         let window = RateWindow::new(30.0); // Minimal window without reset_description
 
-        let segments = format_rate_window_segments("Session", &window, true);
+        let segments = format_rate_window_segments("Session", &window, true, ResetTime::Countdown);
         let text: String = segments.iter().map(|s| s.text.clone()).collect();
 
         assert_contains!(&text, "unknown reset");

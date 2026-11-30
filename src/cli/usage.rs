@@ -981,7 +981,8 @@ pub(crate) fn render_usage_results(
 ) -> Result<()> {
     match format {
         OutputFormat::Human => {
-            let output = human::render_usage(&results.payloads, no_color)?;
+            let reset_time = Config::load_for_invocation()?.display.reset_time;
+            let output = human::render_usage_with_resets(&results.payloads, no_color, reset_time)?;
             println!("{output}");
 
             for error in &results.errors {
