@@ -377,6 +377,31 @@ Slow or unavailable supplemental endpoints therefore do not discard a valid
 usage summary. The dashboard endpoints are internal and can change independently
 of Cursor's public API.
 
+### Kimi Code subscription quotas
+
+Kimi supports saved token accounts, `--all-accounts`, `KIMI_CODE_API_KEY`,
+`KIMI_API_KEY`, and the caut keyring entry, in that order. Use a **Kimi Code**
+credential, rather than a Moonshot Platform pay-as-you-go key:
+
+```bash
+caut token-accounts add --provider kimi --label work --activate
+caut usage --provider kimi --source api --json
+```
+
+The current [official Kimi Code quota contract](https://github.com/MoonshotAI/kimi-code/blob/main/packages/oauth/src/managed-usage.ts)
+supplies independent seven-day and five-hour ratios, plus monthly total and
+monthly coding allowances when included in the subscription. All reported
+windows retain their own reset times; missing limits stay unknown. Monthly
+allowances appear in `usage.scoped` without an invented thirty-day duration.
+Explicit monthly extra-usage spending and a positive enabled spending cap appear
+in `providerCost` in the currency reported by Kimi. A disabled cap is represented
+as uncapped spending. No account identity is inferred from another local login.
+
+The default endpoint is `https://api.kimi.com/coding/v1/usages`. For the global
+region, set `KIMI_CODE_BASE_URL=https://api.kimi.ai/coding/v1` or configure
+`providers.kimi.api_base` with that base URL. The config setting takes precedence.
+Offline observations are scoped to the exact credential and effective endpoint.
+
 ### `caut history export`
 
 Export recorded observations for analysis or backups:

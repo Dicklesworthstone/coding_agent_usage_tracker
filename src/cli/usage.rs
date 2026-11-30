@@ -504,6 +504,11 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
             "cookie".to_string(),
             crate::providers::cursor::credential_fingerprint(&request.ctx)?,
         ));
+    } else if request.provider == Provider::Kimi {
+        material.push((
+            "credentials".to_string(),
+            crate::providers::kimi::credential_fingerprint(&request.ctx)?,
+        ));
     } else if let Some(token) = request.ctx.account_token() {
         material.push(("selected-token".to_string(), token.to_string()));
     } else {
