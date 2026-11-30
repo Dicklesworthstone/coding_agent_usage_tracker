@@ -505,6 +505,8 @@ impl CostConfidence {
 pub struct SessionCost {
     /// Total cost in USD.
     pub total_usd: f64,
+    /// Portion of the total priced with fallback rates for unknown models.
+    pub fallback_cost_usd: f64,
     /// Cost breakdown by token type.
     pub breakdown: TokenCostBreakdown,
     /// Primary model used (most expensive or most tokens).
@@ -567,6 +569,7 @@ impl SessionCostCalculator {
 
         SessionCost {
             total_usd: breakdown.total_cost_usd,
+            fallback_cost_usd: if model_known { 0.0 } else { breakdown.total_cost_usd },
             breakdown,
             model: primary_model,
             confidence,
@@ -577,6 +580,7 @@ impl SessionCostCalculator {
     fn calculate_responses(&self, usage: &SessionUsage) -> SessionCost {
         let mut breakdown = TokenCostBreakdown::default();
         let mut model_known = true;
+        let mut fallback_cost_usd = 0.0;
         for response in &usage.responses {
             let cost = self
                 .pricing
@@ -584,7 +588,9 @@ impl SessionCostCalculator {
                 .unwrap_or_else(|| {
                     model_known = false;
                     let (estimate, _) = self.pricing.get_or_estimate(&response.model);
-                    response_breakdown(&estimate, &response.tokens)
+                    let cost = response_breakdown(&estimate, &response.tokens);
+                    fallback_cost_usd += cost.total_cost_usd;
+                    cost
                 });
             breakdown.input_cost_usd += cost.input_cost_usd;
             breakdown.output_cost_usd += cost.output_cost_usd;
@@ -603,6 +609,7 @@ impl SessionCostCalculator {
         };
         SessionCost {
             total_usd: breakdown.total_cost_usd,
+            fallback_cost_usd,
             breakdown,
             model: self.select_primary_model(usage),
             confidence,

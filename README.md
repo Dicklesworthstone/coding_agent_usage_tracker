@@ -309,7 +309,9 @@ cost of their Claude and Codex sessions. By default it includes sessions last
 active in the most recent 30 local calendar days. `--since YYYY-MM-DD` and
 `--today` filter by recorded session activity. Each matching session contributes
 its full cost and duration, including work before the selected date. Use
-`session --id <id>` to look up an older session across local history.
+`session --id <id>` to look up an older session across local history. Project
+reports flag totals that include unknown-model pricing. Their JSON field
+`fallbackCostUsd` gives the portion calculated at fallback rates.
 
 ### API providers: z.ai and Copilot
 

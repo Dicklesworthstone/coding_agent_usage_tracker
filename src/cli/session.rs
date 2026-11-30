@@ -25,6 +25,8 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_minutes: Option<i64>,
     pub total_cost_usd: f64,
+    /// Portion of the estimated total attributable to unknown model prices.
+    pub fallback_cost_usd: f64,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
@@ -56,6 +58,7 @@ impl SessionSummary {
             ended_at: usage.ended_at,
             duration_minutes,
             total_cost_usd: cost.total_usd,
+            fallback_cost_usd: cost.fallback_cost_usd,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,
@@ -99,6 +102,8 @@ pub struct ProjectSummary {
 pub struct SessionTotals {
     pub session_count: usize,
     pub total_cost_usd: f64,
+    /// Portion of the estimated total attributable to unknown model prices.
+    pub fallback_cost_usd: f64,
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
     pub total_cache_read_tokens: i64,
@@ -302,6 +307,7 @@ fn calculate_totals(sessions: &[SessionSummary]) -> SessionTotals {
     SessionTotals {
         session_count: sessions.len(),
         total_cost_usd,
+        fallback_cost_usd: sessions.iter().map(|s| s.fallback_cost_usd).sum(),
         total_input_tokens,
         total_output_tokens,
         total_cache_read_tokens: sessions.iter().map(|s| s.cache_read_tokens).sum(),
@@ -382,11 +388,16 @@ fn render_projects(projects: &[ProjectSummary], output: &SessionOutput, markdown
             .as_deref()
             .unwrap_or("(unknown project)");
         let totals = &project.totals;
+        let qualifier = if totals.fallback_cost_usd > 0.0 {
+            " (includes fallback pricing)"
+        } else {
+            ""
+        };
         let path = path.replace(['\n', '\r'], " ");
         if markdown {
             writeln!(
                 buf,
-                "| {} | {} | {} | ${:.2} |",
+                "| {} | {} | {} | ${:.2}{qualifier} |",
                 path.replace('|', "\\|"),
                 totals.session_count,
                 totals.total_duration_minutes,
@@ -396,7 +407,7 @@ fn render_projects(projects: &[ProjectSummary], output: &SessionOutput, markdown
         } else {
             writeln!(
                 buf,
-                "${:.2}  {} sessions  {} min  {}",
+                "${:.2}{qualifier}  {} sessions  {} min  {}",
                 totals.total_cost_usd, totals.session_count, totals.total_duration_minutes, path
             )
             .ok();
@@ -714,23 +725,31 @@ mod tests {
                     "input_tokens": tokens, "cache_read_input_tokens": 20
                 }}
             });
-            fs::write(project_dir.join(format!("{id}.jsonl")), entry.to_string()).unwrap();
+            let path = project_dir.join(format!("{id}.jsonl"));
+            fs::write(&path, entry.to_string()).unwrap();
+            if id == "old" {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified((now - Duration::days(days)).into())
+                    .unwrap();
+            }
         }
-        let codex_log = serde_json::json!({
-            "cwd": "/work/repo", "timestamp": now, "model": "gpt-4o",
-            "usage": {"input_tokens": 100, "output_tokens": 50}
-        });
-        for (name, entry) in [
-            ("codex", codex_log),
-            (
-                "unknown-project",
-                serde_json::json!({
-                    "timestamp": now, "model": "gpt-4o", "usage": {"input_tokens": 1}
-                }),
-            ),
-        ] {
-            fs::write(archive.join(format!("{name}.jsonl")), entry.to_string()).unwrap();
-        }
+        let response = |cwd, model, input, output| {
+            serde_json::json!({
+                "cwd": cwd, "timestamp": now, "model": model,
+                "usage": {"input_tokens": input, "output_tokens": output}
+            })
+        };
+        let known = response(Some("/work/repo"), "gpt-4o", 100, 50);
+        let mixed = response(Some("/work/repo"), "unpriced-test-model", 0, 100_000);
+        fs::write(archive.join("codex.jsonl"), format!("{known}\n{mixed}")).unwrap();
+        fs::write(
+            archive.join("unknown-project.jsonl"),
+            response(None, "gpt-4o", 1, 0).to_string(),
+        )
+        .unwrap();
         let finder = SessionLogFinder::with_paths(claude, codex);
         let mut args = SessionArgs {
             by_project: true,
@@ -743,13 +762,20 @@ mod tests {
         assert_eq!(projects[0].totals.session_count, 2);
         assert_eq!(projects[0].totals.total_input_tokens, 1_100);
         assert_eq!(projects[0].totals.total_cache_read_tokens, 20);
+        // 100k output tokens at the $15/M fallback rate. Known-model responses in
+        // this same session contribute to the total but not the fallback portion.
+        assert!((projects[0].totals.fallback_cost_usd - 1.5).abs() < 1e-9);
+        assert!(projects[0].totals.total_cost_usd > projects[0].totals.fallback_cost_usd);
+        assert!((report.totals.as_ref().unwrap().fallback_cost_usd - 1.5).abs() < 1e-9);
+        assert!(render_human(&report, true).contains("includes fallback pricing"));
+        assert!(render_markdown(&report).contains("includes fallback pricing"));
         assert_eq!(projects[1].project_path, None);
         assert_eq!(report.totals.as_ref().unwrap().session_count, 3);
         assert!(render_markdown(&report).contains("| /work/repo | 2 |"));
         assert!(render_human(&report, true).contains("/work/repo"));
         assert_eq!(
             serde_json::to_value(&report).unwrap()["projects"][0]["totalOutputTokens"],
-            50
+            100_050
         );
 
         args.by_project = false;
