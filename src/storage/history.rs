@@ -432,19 +432,22 @@ impl HistoryStore {
         let mut statement = self
             .conn
             .prepare_cached(
-                "SELECT id FROM accounts
+                "SELECT id,
+                 CASE WHEN id = ?2 THEN 0 WHEN email = ?2 THEN 1 ELSE 2 END AS match_priority
+             FROM accounts
              WHERE provider = ?1 AND (id = ?2 OR email = ?2 OR label = ?2)
+             ORDER BY match_priority
              LIMIT 2",
             )
             .map_err(|e| CautError::Other(anyhow::anyhow!("prepare history account: {e}")))?;
         let ids = statement
             .query_map(params![provider.cli_name(), account], |row| {
-                row.get::<_, String>(0)
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })
             .map_err(|e| CautError::Other(anyhow::anyhow!("query history account: {e}")))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| CautError::Other(anyhow::anyhow!("read history account: {e}")))?;
-        if ids.len() > 1 {
+        if ids.len() > 1 && ids[0].1 == ids[1].1 {
             return Err(CautError::Config(format!(
                 "History account '{account}' is ambiguous for {}; select its account ID",
                 provider.cli_name()
@@ -469,7 +472,7 @@ impl HistoryStore {
                 )));
             }
         }
-        Ok(ids.into_iter().next())
+        Ok(ids.into_iter().next().map(|(id, _)| id))
     }
 
     /// Get the latest snapshot for each provider.
@@ -1239,12 +1242,12 @@ impl StatsPeriod {
     }
 }
 
-/// Resolve an observation into a stable, non-secret registry identity.
-fn observed_account(
-    provider: Provider,
+/// The stable, non-secret identity shared by persistence and live forecasts.
+/// Display labels can change independently of provider logins and token IDs.
+pub(crate) fn observed_account_key(
     payload: &ProviderPayload,
     token_account_id: Option<&str>,
-) -> Option<Account> {
+) -> Option<String> {
     let identity = payload.usage.identity.as_ref();
     let email = identity
         .and_then(|i| i.account_email.as_deref())
@@ -1260,7 +1263,7 @@ fn observed_account(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let token_account_id = token_account_id.filter(|value| !value.trim().is_empty());
-    let key = if let Some(id) = token_account_id {
+    Some(if let Some(id) = token_account_id {
         format!("token:{id}")
     } else if let Some(email) = email {
         // JSON encoding avoids delimiter collisions and distinguishes the
@@ -1268,7 +1271,31 @@ fn observed_account(
         format!("identity:{}", serde_json::json!([email, organization]))
     } else {
         format!("label:{}", label?)
-    };
+    })
+}
+
+/// Resolve an observation into a stable, non-secret registry identity.
+fn observed_account(
+    provider: Provider,
+    payload: &ProviderPayload,
+    token_account_id: Option<&str>,
+) -> Option<Account> {
+    let key = observed_account_key(payload, token_account_id)?;
+    let identity = payload.usage.identity.as_ref();
+    let email = identity
+        .and_then(|i| i.account_email.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let organization = identity
+        .and_then(|i| i.account_organization.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let label = payload
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let token_account_id = token_account_id.filter(|value| !value.trim().is_empty());
     let mut account = Account::new(provider.cli_name(), &key);
     account.label = label.or(email).map(String::from);
     account.last_seen_at = Some(payload.usage.updated_at);
@@ -1409,6 +1436,116 @@ mod tests {
         assert_eq!(stored.provider, Provider::Codex);
         assert_eq!(stored.primary_used_pct, Some(42.0));
         assert_eq!(stored.source, "unknown");
+    }
+
+    #[test]
+    fn renamed_local_accounts_keep_their_forecast_history() {
+        use crate::core::prediction::{ForecastMethod, forecast_from_store};
+        use crate::test_utils::make_test_provider_payload_minimal;
+
+        let store = open_temp_store();
+        let now = Utc::now();
+        let mut payload = make_test_provider_payload_minimal("codex", "oauth");
+        payload.account = Some("user@example.com".to_string());
+        payload.usage = make_snapshot(now - Duration::hours(1), 10.0);
+        payload.usage.primary.as_mut().unwrap().resets_at = Some(now + Duration::hours(2));
+        store
+            .record_fetch(&payload, SnapshotTrigger::Manual, None, None)
+            .unwrap();
+        let key = observed_account_key(&payload, None).unwrap();
+        let db = MultiAccountDb::new(&store.conn);
+        let account = db.find_account("codex", &key).unwrap().unwrap();
+        db.update_label(&account.id, Some("Personal laptop"))
+            .unwrap();
+
+        payload.usage.updated_at = now;
+        payload.usage.primary.as_mut().unwrap().used_percent = 30.0;
+        store
+            .record_fetch(&payload, SnapshotTrigger::Manual, None, None)
+            .unwrap();
+        assert_eq!(
+            db.get_account(&account.id)
+                .unwrap()
+                .unwrap()
+                .label
+                .as_deref(),
+            Some("Personal laptop")
+        );
+        assert_eq!(
+            observed_account_key(&payload, None).as_deref(),
+            Some(key.as_str())
+        );
+        let forecasts = forecast_from_store(&payload, Some(&store), Some(&key), now).unwrap();
+        assert!(forecasts.history_error.is_none());
+        let primary = forecasts.primary_forecast.unwrap();
+        assert_eq!(primary.method, Some(ForecastMethod::RecentHistory));
+        assert!((primary.velocity_percent_per_hour.unwrap() - 20.0).abs() < 0.001);
+
+        payload
+            .usage
+            .identity
+            .as_mut()
+            .unwrap()
+            .account_organization = Some("different organization".to_string());
+        let other_key = observed_account_key(&payload, None).unwrap();
+        assert_ne!(other_key, key);
+        assert!(
+            store
+                .get_snapshots_for_account(
+                    &Provider::Codex,
+                    Some(&other_key),
+                    now - Duration::hours(6),
+                    now,
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn exact_account_ids_and_stable_keys_take_precedence_over_labels() {
+        use crate::test_utils::make_test_provider_payload_minimal;
+
+        let store = open_temp_store();
+        let now = Utc::now();
+        let mut payload = make_test_provider_payload_minimal("codex", "oauth");
+        payload.account = Some("shared".to_string());
+        payload.usage = make_snapshot(now, 25.0);
+        let expected = store
+            .record_fetch(&payload, SnapshotTrigger::Manual, Some("personal"), None)
+            .unwrap();
+        let db = MultiAccountDb::new(&store.conn);
+        let account = db.find_account("codex", "token:personal").unwrap().unwrap();
+        db.insert_account(&Account::new("codex", "token:other-key").with_label("token:personal"))
+            .unwrap();
+        db.insert_account(&Account::new("codex", "token:other-id").with_label(&account.id))
+            .unwrap();
+
+        for selector in ["token:personal", account.id.as_str()] {
+            let snapshots = store
+                .get_snapshots_for_account(
+                    &Provider::Codex,
+                    Some(selector),
+                    now - Duration::hours(1),
+                    now,
+                )
+                .unwrap();
+            assert_eq!(snapshots.len(), 1);
+            assert_eq!(snapshots[0].id, expected);
+            assert_eq!(snapshots[0].primary_used_pct, Some(25.0));
+        }
+
+        db.insert_account(&Account::new("codex", "token:shared-label").with_label("shared"))
+            .unwrap();
+        let error = store
+            .get_snapshots_for_account(
+                &Provider::Codex,
+                Some("shared"),
+                now - Duration::hours(1),
+                now,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("ambiguous"));
     }
 
     #[test]

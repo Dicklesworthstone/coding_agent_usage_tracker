@@ -32,8 +32,11 @@ use crate::cli::usage::{UsageResults, fetch_usage};
 use crate::core::cost_scanner::CostScanner;
 use crate::core::models::{ProviderPayload, RateWindow, UsageSnapshot};
 use crate::core::prediction::{
-    UsageHistorySample, UsagePace, forecast_additional_quotas, forecast_primary,
+    UsageForecasts, UsagePace, forecast_additional_quotas,
+    forecast_from_store as shared_forecast_from_store, forecast_primary, load_usage_history,
 };
+#[cfg(test)]
+use crate::core::prediction::{UsageHistorySample, forecast_payload as shared_forecast_payload};
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::error::{CautError, Result};
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
@@ -41,7 +44,7 @@ use crate::storage::history::AccountUsageSummary;
 use crate::storage::multi_account::{MultiAccountDb, UsageSnapshotRecord};
 use crate::storage::paths::AppPaths;
 use crate::storage::token_accounts::TokenAccountStore;
-use crate::storage::{HistoryStore, StoredSnapshot, StoredUsageSnapshot};
+use crate::storage::{HistoryStore, StoredSnapshot};
 
 /// Protocol revisions this server speaks, newest first.
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -60,9 +63,6 @@ const MAX_SUBSCRIPTIONS: usize = 128;
 const MAX_TOOL_CALLS: usize = 8;
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const RESOURCE_POLL_INTERVAL: Duration = Duration::from_secs(1);
-
-/// Bound JSON decoding while retaining existing primary-window history behavior.
-const MAX_ADDITIONAL_HISTORY_SAMPLES: usize = 512;
 
 type ProtocolResult<T> = std::result::Result<T, (i64, String)>;
 
@@ -879,79 +879,37 @@ fn forecast_from_store(
     store: Option<&HistoryStore>,
     now: DateTime<Utc>,
 ) -> Value {
-    let mut history_error = None;
-    // Never borrow provider-wide history when the current identity is unknown.
-    let snapshots = payload
-        .account
-        .as_deref()
-        .filter(|account| !account.trim().is_empty())
-        .and_then(|account| {
-            let store = store?;
-            let provider = Provider::from_cli_name(&payload.provider).ok()?;
-            match store.get_snapshots_for_account(
-                &provider,
-                Some(account),
-                now - chrono::Duration::hours(6),
-                now,
-            ) {
-                Ok(snapshots) => Some(snapshots),
-                Err(error) => {
-                    tracing::warn!(%error, "Could not load account history for forecast");
-                    history_error = Some(error.to_string());
-                    None
-                }
-            }
-        });
-    let mut usage_history = Vec::new();
-    if payload.cache.is_none()
-        && let (Some(store), Some(snapshots)) = (store, snapshots.as_deref())
-    {
-        match load_usage_history(snapshots, |id| store.get_usage_snapshot(id)) {
-            Ok(loaded) => usage_history = loaded,
-            Err(error) => {
-                tracing::warn!(%error, "Could not load complete forecast observations");
-                history_error = Some(error.to_string());
-            }
-        }
-    }
-    let mut result = forecast_payload(payload, snapshots.as_deref(), &usage_history, now);
-    if let Some(error) = history_error {
-        result["historyError"] = json!(error);
-    }
-    result
-}
-
-/// Decode only the latest bounded set of already account-selected documents.
-fn load_usage_history(
-    snapshots: &[StoredSnapshot],
-    mut read: impl FnMut(i64) -> Result<Option<StoredUsageSnapshot>>,
-) -> Result<Vec<UsageHistorySample>> {
-    let mut recent: Vec<_> = snapshots.iter().collect();
-    recent.sort_by_key(|snapshot| (snapshot.fetched_at, snapshot.id));
-    recent
-        .into_iter()
-        .rev()
-        .take(MAX_ADDITIONAL_HISTORY_SAMPLES)
-        .map(|record| {
-            let usage = read(record.id)?.ok_or_else(|| {
-                CautError::Config(format!(
-                    "History observation {} disappeared while loading forecast",
-                    record.id,
-                ))
-            })?;
-            Ok(UsageHistorySample {
-                record: record.clone(),
-                usage,
-            })
+    // The usage pipeline already forecast with the exact selected token ID.
+    // Keep that result rather than resolving its potentially ambiguous label.
+    let forecast = payload
+        .cache
+        .is_none()
+        .then(|| {
+            payload
+                .forecasts
+                .clone()
+                .or_else(|| shared_forecast_from_store(payload, store, None, now))
         })
-        .collect()
+        .flatten();
+    forecast_output(payload, forecast.as_ref(), now)
 }
 
 /// Forecast primary, model-specific, and budget quotas using their own evidence.
+#[cfg(test)]
 fn forecast_payload(
     payload: &ProviderPayload,
     history: Option<&[StoredSnapshot]>,
     usage_history: &[UsageHistorySample],
+    now: DateTime<Utc>,
+) -> Value {
+    let forecast = shared_forecast_payload(payload, history, usage_history, now);
+    forecast_output(payload, forecast.as_ref(), now)
+}
+
+/// Preserve the MCP response contract while using the shared typed forecast.
+fn forecast_output(
+    payload: &ProviderPayload,
+    forecast: Option<&UsageForecasts>,
     now: DateTime<Utc>,
 ) -> Value {
     let windows: Vec<Value> = named_windows(payload)
@@ -971,32 +929,15 @@ fn forecast_payload(
             })
         })
         .collect();
-    let primary_forecast = payload
-        .usage
-        .primary
-        .as_ref()
-        .filter(|_| payload.cache.is_none())
-        .map(|primary| {
-            forecast_primary(
-                primary,
-                history.unwrap_or_default(),
-                chrono::Duration::hours(6),
-                now,
-            )
-        });
-    let additional = payload.cache.is_none().then(|| {
-        forecast_additional_quotas(
-            &payload.usage,
-            usage_history,
-            chrono::Duration::hours(6),
-            now,
-        )
-    });
+    let primary_forecast = forecast.and_then(|value| value.primary_forecast);
     let velocity = primary_forecast.and_then(|forecast| forecast.velocity_percent_per_hour);
     let hours_to_limit = primary_forecast
         .and_then(|forecast| forecast.time_to_limit_seconds)
         .map(|seconds| round1(seconds / 3600.0));
-    json!({
+    let scoped_forecasts = forecast
+        .map(|value| value.scoped_forecasts.as_slice())
+        .or_else(|| payload.cache.is_none().then_some(&[]));
+    let mut result = json!({
         "provider": payload.provider,
         "account": payload.account,
         "windows": windows,
@@ -1005,9 +946,13 @@ fn forecast_payload(
         "primaryVelocityPercentPerHour": velocity.map(round1),
         "primaryHoursToLimit": hours_to_limit,
         "primaryForecast": primary_forecast,
-        "scopedForecasts": additional.as_ref().map(|value| &value.scoped_forecasts),
-        "providerCostForecast": additional.as_ref().and_then(|value| value.provider_cost_forecast.as_ref()),
-    })
+        "scopedForecasts": scoped_forecasts,
+        "providerCostForecast": forecast.and_then(|value| value.provider_cost_forecast.as_ref()),
+    });
+    if let Some(error) = forecast.and_then(|value| value.history_error.as_ref()) {
+        result["historyError"] = json!(error);
+    }
+    result
 }
 
 fn round1(value: f64) -> f64 {
@@ -1739,8 +1684,9 @@ fn add_observation_age(value: &mut Value, now: DateTime<Utc>) {
 mod tests {
     use super::*;
     use crate::core::models::{ProviderCostSnapshot, ScopedWindow, UsageSnapshot};
-    use crate::storage::SnapshotTrigger;
+    use crate::core::prediction::MAX_ADDITIONAL_HISTORY_SAMPLES;
     use crate::storage::token_accounts::TokenAccount;
+    use crate::storage::{SnapshotTrigger, StoredUsageSnapshot};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     fn server() -> (McpServer, tempfile::TempDir) {
@@ -1771,6 +1717,7 @@ mod tests {
             version: None,
             source: "api".to_string(),
             cache: None,
+            forecasts: None,
             status: None,
             usage: UsageSnapshot {
                 primary: Some(window(primary)),
@@ -2091,6 +2038,12 @@ mod tests {
             "20% in deficit · Runs out in 1d 12h"
         );
         assert!(value["primaryVelocityPercentPerHour"].is_null());
+
+        p.usage = UsageSnapshot::empty();
+        let empty = forecast_payload(&p, None, &[], now);
+        assert_eq!(empty["scopedForecasts"], json!([]));
+        assert!(empty["primaryForecast"].is_null());
+        assert!(empty["providerCostForecast"].is_null());
     }
 
     #[tokio::test]

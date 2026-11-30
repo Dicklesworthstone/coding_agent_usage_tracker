@@ -103,6 +103,7 @@ fn make_payload(account: Option<&str>, at: chrono::DateTime<Utc>, used: f64) -> 
         version: None,
         source: "oauth".to_string(),
         cache: None,
+        forecasts: None,
         status: None,
         usage: make_full_snapshot(at, used, 25.0, 30.0),
         credits: Some(CreditsSnapshot {

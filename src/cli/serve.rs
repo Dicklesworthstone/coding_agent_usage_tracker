@@ -379,6 +379,7 @@ fn update_polling_state(
             .and_then(|provider| errors.get(&provider))
             .or(refresh_error);
         if let Some(error) = error {
+            payload.forecasts = None;
             let cached_at = payload
                 .cache
                 .as_ref()
@@ -702,6 +703,7 @@ mod tests {
             version: None,
             source: "api".to_string(),
             cache: None,
+            forecasts: None,
             status: None,
             usage: crate::core::models::UsageSnapshot {
                 updated_at: at,
@@ -747,8 +749,11 @@ mod tests {
         use crate::storage::CircuitState;
 
         let observed = chrono::Utc::now() - chrono::Duration::hours(2);
+        let mut saved = observation(Provider::Codex, observed);
+        saved.forecasts = crate::core::prediction::forecast_payload(&saved, None, &[], observed);
+        assert!(saved.forecasts.is_some());
         let state = Arc::new(RwLock::new(ServerState {
-            payloads: vec![observation(Provider::Codex, observed)],
+            payloads: vec![saved],
             ..ServerState::default()
         }));
         let mut circuits = HashMap::new();
@@ -798,6 +803,7 @@ mod tests {
             .unwrap();
         assert_eq!(retained.usage.updated_at, observed);
         assert_eq!(retained.source, "api");
+        assert!(retained.forecasts.is_none());
         let cache = retained.cache.as_ref().unwrap();
         assert_eq!(cache.cached_at, observed);
         assert!(cache.age_seconds >= 7200);

@@ -266,6 +266,36 @@ original error and nonzero exit status remain available to automation. Use
 Cached observations retain their original timestamps and do not create new
 history samples, renew the shell-prompt cache or drive account recommendations.
 
+Fresh usage observations automatically include time-to-limit forecasts in human,
+JSON and Markdown output, including repeated `--watch` refreshes:
+
+```bash
+caut usage --provider codex --watch
+caut usage --provider claude --json --pretty
+caut usage --provider codex --account work --format md
+```
+
+The optional JSON `forecasts` object contains `forecastAsOf`, `primaryForecast`,
+`scopedForecasts` for individual model quotas, and `providerCostForecast` for a
+provider spending cap. Each forecast reports whether the limit is reached,
+likely to be reached before reset, or sustainable until reset. Human and Markdown
+output explain the evidence as **recent history** or **window pace**. Secondary
+and tertiary usage windows remain visible, and the human view retains its weekly
+pace line.
+
+Recent-history estimates use only the selected account's observations from the
+last six hours. Stable token IDs or the provider's email and organization keep
+accounts separate even when display labels coincide or change. Ambiguous account
+labels and history failures remain visible through `historyError`; they never
+cause histories from different accounts to be combined.
+
+With insufficient history, a primary quota can use window pace when its duration
+and reset are known; otherwise it reports `insufficientData`. Scoped and spending
+forecasts also include sample counts and reasons when an estimate is unavailable.
+Spending uses its counter's own observation timestamp and reported currency or
+credit units. Offline observations and failed-refresh fallbacks omit `forecasts`,
+so an old estimate is never presented as newly calculated live usage.
+
 Gemini usage reads the Google sign-in created by `gemini`, including a relocated
 `GEMINI_CLI_HOME`, and refreshes expired OAuth credentials when a refresh token is
 available. It reports model-specific Code Assist quotas and supports named token

@@ -502,7 +502,10 @@ impl OfflineCache {
     pub fn get(&self, provider: &str) -> Option<OfflineCacheEntry> {
         let path = self.cache_path(provider);
         let content = std::fs::read_to_string(&path).ok()?;
-        serde_json::from_str(&content).ok()
+        let mut entry: OfflineCacheEntry = serde_json::from_str(&content).ok()?;
+        // Predictions are tied to a live fetch, even when reading a raw entry.
+        entry.payload.forecasts = None;
+        Some(entry)
     }
 
     /// Read cached entry with computed staleness.
@@ -965,7 +968,10 @@ mod tests {
     fn scoped_observations_preserve_age_and_isolate_accounts() {
         let tmp = TempDir::new().unwrap();
         let cache = OfflineCache::with_dir(tmp.path().to_path_buf(), OfflineCacheConfig::default());
-        let payload = make_test_provider_payload("codex", "oauth");
+        let mut payload = make_test_provider_payload("codex", "oauth");
+        payload.forecasts =
+            crate::core::prediction::forecast_payload(&payload, None, &[], Utc::now());
+        assert!(payload.forecasts.is_some());
         let observed_at = payload.usage.updated_at;
         let entry = OfflineCacheEntry {
             payload,
@@ -994,16 +1000,16 @@ mod tests {
             .unwrap();
         assert_eq!(saved.usage.updated_at, observed_at);
         assert_eq!(saved.source, "oauth");
+        assert!(saved.forecasts.is_none());
         let metadata = saved.cache.as_ref().unwrap();
         assert!(metadata.stale);
         assert!(metadata.age_seconds >= 7200);
         assert_eq!(metadata.fetch_error.as_deref(), Some("connection refused"));
         // Feeding a fallback through a writer cannot renew the observation.
         cache.set_scoped("account-a", &saved).unwrap();
-        assert_eq!(
-            cache.get("codex-account-a").unwrap().cached_at,
-            entry.cached_at
-        );
+        let raw = cache.get("codex-account-a").unwrap();
+        assert_eq!(raw.cached_at, entry.cached_at);
+        assert!(raw.payload.forecasts.is_none());
     }
 
     #[test]

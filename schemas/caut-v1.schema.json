@@ -191,6 +191,66 @@
         }
       }
     },
+    "UsageForecast": {
+      "type": "object",
+      "required": ["status", "method", "velocityPercentPerHour", "timeToLimitSeconds", "willLastToReset"],
+      "properties": {
+        "status": {
+          "enum": ["insufficientData", "resetPassed", "limitReached", "exhausting", "sustainable"]
+        },
+        "method": {
+          "enum": ["recentHistory", "windowPace", "currentUsage", null]
+        },
+        "velocityPercentPerHour": { "type": ["number", "null"], "minimum": 0 },
+        "timeToLimitSeconds": { "type": ["number", "null"], "minimum": 0 },
+        "willLastToReset": { "type": ["boolean", "null"] }
+      }
+    },
+    "AdditionalForecastReason": {
+      "enum": ["insufficientHistory", "unknownReset", "ambiguousScope", "invalidQuota", "uncapped", "invalidBudget", "futureObservation", null]
+    },
+    "ScopedQuotaForecast": {
+      "allOf": [{ "$ref": "#/$defs/ScopedWindow" }],
+      "type": "object",
+      "required": ["forecastAsOf", "sampleCount", "forecast", "reason"],
+      "properties": {
+        "forecastAsOf": { "type": "string", "format": "date-time" },
+        "sampleCount": { "type": "integer", "minimum": 0 },
+        "forecast": { "$ref": "#/$defs/UsageForecast" },
+        "reason": { "$ref": "#/$defs/AdditionalForecastReason" }
+      }
+    },
+    "ProviderCostForecast": {
+      "allOf": [{ "$ref": "#/$defs/ProviderCostSnapshot" }],
+      "type": "object",
+      "required": ["forecastAsOf", "sampleCount", "velocityUnitsPerHour", "forecast", "reason"],
+      "properties": {
+        "forecastAsOf": { "type": "string", "format": "date-time" },
+        "sampleCount": { "type": "integer", "minimum": 0 },
+        "velocityUnitsPerHour": { "type": ["number", "null"], "minimum": 0 },
+        "forecast": { "$ref": "#/$defs/UsageForecast" },
+        "reason": { "$ref": "#/$defs/AdditionalForecastReason" }
+      }
+    },
+    "UsageForecasts": {
+      "type": "object",
+      "description": "Forecasts for a fresh observation; omitted for offline and fallback data",
+      "required": ["forecastAsOf", "primaryForecast", "scopedForecasts", "providerCostForecast"],
+      "properties": {
+        "forecastAsOf": { "type": "string", "format": "date-time" },
+        "primaryForecast": {
+          "anyOf": [{ "$ref": "#/$defs/UsageForecast" }, { "type": "null" }]
+        },
+        "scopedForecasts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ScopedQuotaForecast" }
+        },
+        "providerCostForecast": {
+          "anyOf": [{ "$ref": "#/$defs/ProviderCostForecast" }, { "type": "null" }]
+        },
+        "historyError": { "type": "string" }
+      }
+    },
     "CreditEvent": {
       "type": "object",
       "required": ["amount", "eventType", "timestamp"],
@@ -257,6 +317,10 @@
     "ProviderPayload": {
       "type": "object",
       "required": ["provider", "source", "usage"],
+      "allOf": [{
+        "if": { "required": ["cache"] },
+        "then": { "not": { "required": ["forecasts"] } }
+      }],
       "properties": {
         "provider": {
           "type": "string",
@@ -276,6 +340,9 @@
         },
         "cache": {
           "$ref": "#/$defs/UsageCacheInfo"
+        },
+        "forecasts": {
+          "$ref": "#/$defs/UsageForecasts"
         },
         "status": {
           "$ref": "#/$defs/StatusPayload"

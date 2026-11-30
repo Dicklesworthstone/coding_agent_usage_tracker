@@ -7,7 +7,9 @@ use tokio::time::{Duration, interval};
 
 use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::usage::{UsageResults, fetch_usage, render_usage_results};
+use crate::core::models::UsageCacheInfo;
 use crate::error::{CautError, Result};
+use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 
 /// State tracking across watch iterations.
 #[derive(Debug, Default)]
@@ -46,8 +48,25 @@ impl WatchState {
             }
             Err(e) => {
                 self.error_count += 1;
+                self.last_errors = vec![e.to_string()];
+                let now = Utc::now();
+                for payload in self.last_results.get_or_insert_with(Vec::new) {
+                    let observed_at = payload
+                        .cache
+                        .as_ref()
+                        .map_or(payload.usage.updated_at, |cache| cache.cached_at);
+                    let age_seconds =
+                        u64::try_from((now - observed_at).num_seconds().max(0)).unwrap_or(u64::MAX);
+                    payload.forecasts = None;
+                    payload.cache = Some(UsageCacheInfo {
+                        cached_at: observed_at,
+                        age_seconds,
+                        stale: observed_at > now || age_seconds > DEFAULT_OFFLINE_TTL_SECS,
+                        reason: "fallback".to_string(),
+                        fetch_error: Some(e.to_string()),
+                    });
+                }
                 self.last_error = Some(e);
-                // Preserve last_results/last_errors for stale display.
             }
         }
     }
@@ -151,8 +170,13 @@ mod tests {
     #[test]
     fn watch_state_preserves_results_on_error() {
         let mut state = WatchState::new();
+        let mut payload = make_test_provider_payload("codex", "cli");
+        payload.forecasts =
+            crate::core::prediction::forecast_payload(&payload, None, &[], Utc::now());
+        assert!(payload.forecasts.is_some());
+        let observed_at = payload.usage.updated_at;
         let results = UsageResults {
-            payloads: vec![make_test_provider_payload("codex", "cli")],
+            payloads: vec![payload],
             errors: Vec::new(),
         };
 
@@ -168,5 +192,9 @@ mod tests {
             state.last_results.as_ref().map(std::vec::Vec::len),
             Some(before_len)
         );
+        let retained = &state.last_results.as_ref().unwrap()[0];
+        assert!(retained.forecasts.is_none());
+        assert_eq!(retained.cache.as_ref().unwrap().cached_at, observed_at);
+        assert_eq!(state.last_errors, vec!["configuration error: boom"]);
     }
 }

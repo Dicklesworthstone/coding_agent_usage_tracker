@@ -480,6 +480,11 @@ pub struct ProviderPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<UsageCacheInfo>,
 
+    /// Predictions computed from this fresh observation and its account history.
+    /// Cached observations omit forecasts rather than extending an old estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecasts: Option<crate::core::prediction::UsageForecasts>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusPayload>,
 

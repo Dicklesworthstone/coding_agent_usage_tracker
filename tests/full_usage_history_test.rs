@@ -83,6 +83,7 @@ fn payload(usage: UsageSnapshot) -> ProviderPayload {
         version: None,
         source: "oauth".to_string(),
         cache: None,
+        forecasts: None,
         status: None,
         usage,
         credits: Some(CreditsSnapshot {

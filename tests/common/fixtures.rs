@@ -200,6 +200,7 @@ pub fn provider_payload(provider: &str, source: &str, usage: UsageSnapshot) -> P
         version: Some("0.1.0-fixture".to_string()),
         source: source.to_string(),
         cache: None,
+        forecasts: None,
         status: Some(status_payload(
             StatusIndicator::None,
             "All Systems Operational",

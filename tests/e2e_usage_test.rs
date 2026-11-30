@@ -229,6 +229,10 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     let live: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
     assert_eq!(live["data"][0]["usage"]["primary"]["usedPercent"], 42.0);
     assert!(live["data"][0].get("cache").is_none());
+    assert_eq!(
+        live["data"][0]["forecasts"]["primaryForecast"]["status"],
+        "insufficientData"
+    );
     let observed_at = live["data"][0]["usage"]["updatedAt"].clone();
     let history =
         rusqlite::Connection::open(temp.path().join("data/caut/usage-history.sqlite")).unwrap();
@@ -256,6 +260,7 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     let fallback: serde_json::Value = serde_json::from_slice(&fallback.stdout).unwrap();
     assert_eq!(fallback["data"][0]["cache"]["reason"], "fallback");
     assert_eq!(fallback["data"][0]["usage"]["updatedAt"], observed_at);
+    assert!(fallback["data"][0].get("forecasts").is_none());
     assert_ne!(fallback["errors"].as_array().unwrap().as_slice(), empty);
     assert_eq!(count(), 1);
     assert_eq!(fs::read(&prompt_path).unwrap(), prompt_before);
@@ -270,6 +275,7 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     let offline: serde_json::Value = serde_json::from_slice(&offline.stdout).unwrap();
     assert_eq!(offline["data"][0]["cache"]["reason"], "offline");
     assert_eq!(offline["data"][0]["usage"]["updatedAt"], observed_at);
+    assert!(offline["data"][0].get("forecasts").is_none());
     assert_eq!(
         server.received_requests().await.unwrap().len(),
         requests_before
@@ -307,6 +313,152 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     let data = changed_endpoint["data"].as_array().unwrap();
     assert_eq!(data.as_slice(), empty);
     assert_eq!(count(), 1);
+}
+
+/// Real CLI forecasts use the selected token's history in every output format.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_history() {
+    use caut::core::models::{RateWindow, UsageSnapshot};
+    use caut::storage::token_accounts::{TokenAccount, TokenAccountStore};
+    use caut::storage::{HistoryStore, SnapshotTrigger};
+    use chrono::{Duration, Utc};
+    use serde_json::json;
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let (temp, server, codex_home, config_path) = setup_offline_usage().await;
+    let mut tokens =
+        TokenAccountStore::load(&temp.path().join("config/caut/token-accounts.json")).unwrap();
+    let account = TokenAccount::new("work", "selected-bearer-token");
+    let token_id = account.id.clone();
+    tokens.add(Provider::Codex, account).unwrap();
+    tokens.save().unwrap();
+
+    let now = Utc::now();
+    let reset = now + Duration::hours(2);
+    let store = HistoryStore::open(&temp.path().join("data/caut/usage-history.sqlite")).unwrap();
+    let mut previous = caut::test_utils::make_test_provider_payload_minimal("codex", "oauth");
+    previous.account = Some("work".to_string());
+    previous.usage = UsageSnapshot {
+        primary: Some(RateWindow {
+            used_percent: 40.0,
+            window_minutes: Some(300),
+            resets_at: Some(reset),
+            reset_description: None,
+        }),
+        updated_at: now - Duration::hours(1),
+        ..UsageSnapshot::empty()
+    };
+    store
+        .record_fetch(&previous, SnapshotTrigger::Manual, Some(&token_id), None)
+        .unwrap();
+    // Historical accounts can share display labels. Selecting this token must
+    // not borrow a different account's substantially different consumption.
+    previous.usage.primary.as_mut().unwrap().used_percent = 99.0;
+    store
+        .record_fetch(
+            &previous,
+            SnapshotTrigger::Manual,
+            Some("other-account"),
+            None,
+        )
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .and(header("authorization", "Bearer selected-bearer-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "rate_limit": {"primary_window": {
+                "used_percent": 80, "limit_window_seconds": 18000,
+                "reset_at": reset.timestamp()
+            }},
+            "additional_rate_limits": [{
+                "limit_name": "Codex Spark",
+                "metered_feature": "codex-spark",
+                "rate_limit": {"primary_window": {
+                    "used_percent": 100, "limit_window_seconds": 18000,
+                    "reset_at": reset.timestamp()
+                }}
+            }],
+            "individual_limit": {"used": 100, "limit": 100, "reset_at": reset.timestamp()}
+        })))
+        .mount(&server)
+        .await;
+
+    let run = |format| {
+        caut_cmd()
+            .args([
+                "usage",
+                "--provider",
+                "codex",
+                "--source",
+                "oauth",
+                "--account",
+                "work",
+                "--format",
+                format,
+                "--no-color",
+            ])
+            .env("CAUT_CONFIG", &config_path)
+            .env("CODEX_HOME", &codex_home)
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("XDG_CACHE_HOME", temp.path().join("cache"))
+            .env("XDG_DATA_HOME", temp.path().join("data"))
+            .output()
+            .unwrap()
+    };
+    let output = run("json");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let forecasts = &document["data"][0]["forecasts"];
+    assert!(forecasts.get("historyError").is_none());
+    assert_eq!(forecasts["primaryForecast"]["method"], "recentHistory");
+    assert_eq!(forecasts["primaryForecast"]["status"], "exhausting");
+    assert_eq!(forecasts["primaryForecast"]["willLastToReset"], false);
+    let velocity = forecasts["primaryForecast"]["velocityPercentPerHour"]
+        .as_f64()
+        .unwrap();
+    assert!((39.0..=41.0).contains(&velocity));
+    let eta = forecasts["primaryForecast"]["timeToLimitSeconds"]
+        .as_f64()
+        .unwrap();
+    assert!((1700.0..=1900.0).contains(&eta));
+    assert_eq!(
+        forecasts["scopedForecasts"][0]["forecast"]["status"],
+        "limitReached"
+    );
+    assert_eq!(
+        forecasts["providerCostForecast"]["forecast"]["status"],
+        "limitReached"
+    );
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../schemas/caut-v1.schema.json")).unwrap();
+    jsonschema::validator_for(&schema)
+        .unwrap()
+        .validate(&document)
+        .unwrap();
+
+    for format in ["human", "md"] {
+        let output = run(format);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("until limit"), "{format}: {text}");
+        assert!(text.contains("recent history"), "{format}: {text}");
+        assert!(text.contains("Codex Spark"), "{format}: {text}");
+        assert!(text.contains("Limit reached"), "{format}: {text}");
+        assert!(!text.contains('\u{1b}'));
+    }
 }
 
 /// Setup a test environment with a temporary directory.

@@ -5,7 +5,7 @@
 use crate::core::models::{
     CostPayload, ProviderCostSnapshot, ProviderPayload, RateWindow, StatusIndicator,
 };
-use crate::core::prediction::UsagePace;
+use crate::core::prediction::{ForecastStatus, UsageForecast, UsagePace};
 use crate::core::provider::Provider;
 use crate::error::Result;
 use crate::util::time::format_countdown;
@@ -133,6 +133,28 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
         content_lines.push(vec![Segment::plain(format_provider_cost(cost))]);
     }
 
+    if payload.cache.is_none()
+        && let Some(forecasts) = &payload.forecasts
+    {
+        if let Some(primary) = &forecasts.primary_forecast {
+            let label = provider.map_or("Session", Provider::session_label);
+            content_lines.extend(format_forecast_lines(label, primary, no_color));
+        }
+        for scoped in &forecasts.scoped_forecasts {
+            let label = scoped.scope.kind.as_ref().map_or_else(
+                || scoped.scope.label.clone(),
+                |kind| format!("{} ({kind})", scoped.scope.label),
+            );
+            content_lines.extend(format_forecast_lines(&label, &scoped.forecast, no_color));
+        }
+        if let Some(cost) = &forecasts.provider_cost_forecast {
+            content_lines.extend(format_forecast_lines("Spend cap", &cost.forecast, no_color));
+        }
+        if let Some(error) = &forecasts.history_error {
+            content_lines.push(vec![Segment::plain(format!("Forecast history: {error}"))]);
+        }
+    }
+
     // Credits
     if let Some(credits) = &payload.credits {
         content_lines.push(vec![Segment::plain(format!(
@@ -213,6 +235,29 @@ fn cache_notice_lines(payload: &ProviderPayload) -> Vec<Vec<Segment<'_>>> {
         }
     }
     content_lines
+}
+
+/// Keep the forecast and its evidence readable within a narrow provider panel.
+fn format_forecast_lines(
+    label: &str,
+    forecast: &UsageForecast,
+    no_color: bool,
+) -> Vec<Vec<Segment<'static>>> {
+    let color = match forecast.status {
+        ForecastStatus::LimitReached => "red",
+        ForecastStatus::Exhausting => "yellow",
+        ForecastStatus::Sustainable => "green",
+        ForecastStatus::InsufficientData | ForecastStatus::ResetPassed => "white",
+    };
+    let style = if no_color {
+        Style::new()
+    } else {
+        Style::new().color(Color::parse(color).unwrap())
+    };
+    vec![
+        vec![Segment::plain(format!("Forecast {label}:"))],
+        vec![Segment::styled(format!("  {}", forecast.summary()), style)],
+    ]
 }
 
 /// Format rate window as styled segments with progress bar.

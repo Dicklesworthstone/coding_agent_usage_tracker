@@ -7,6 +7,7 @@ use crate::core::credential_health::{AuthHealthAggregator, OverallHealth};
 use crate::core::fetch_plan::{FetchAttempt, FetchContext, SourceMode};
 use crate::core::models::{CreditsSnapshot, ProviderPayload, RobotOutput, UsageSnapshot};
 use crate::core::pipeline::{FetchRequest, fetch_requests};
+use crate::core::prediction::forecast_from_store;
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::core::status::StatusFetcher;
 use crate::error::{CautError, Result};
@@ -313,7 +314,7 @@ async fn fetch_usage_context(
         let duration_ms = total_fetch_duration_ms(&outcome.attempts);
         match outcome.result {
             Ok(snapshot) => {
-                let payload = build_payload(
+                let mut payload = build_payload(
                     request,
                     snapshot,
                     outcome.source_label,
@@ -340,6 +341,18 @@ async fn fetch_usage_context(
                 {
                     tracing::warn!("Failed to record snapshot: {}", e);
                 }
+                // Reuse persistence's stable token or provider identity, which
+                // survives custom labels and separates shared-email logins.
+                let account_key = crate::storage::history::observed_account_key(
+                    &payload,
+                    request.ctx.account_id.as_deref(),
+                );
+                payload.forecasts = forecast_from_store(
+                    &payload,
+                    history.as_ref(),
+                    account_key.as_deref(),
+                    chrono::Utc::now(),
+                );
                 payloads.push(payload);
                 outcomes.push(ProviderFetchResult {
                     provider: request.provider,
@@ -621,6 +634,7 @@ async fn build_payload(
         version: None,
         source,
         cache: None,
+        forecasts: None,
         status,
         usage: snapshot,
         credits,

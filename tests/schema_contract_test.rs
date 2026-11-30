@@ -611,6 +611,34 @@ fn cached_usage_provenance_is_a_valid_typed_contract() {
 }
 
 #[test]
+fn live_forecasts_have_typed_fields_and_cannot_accompany_cached_usage() {
+    use caut::core::models::{ProviderPayload, RobotOutput};
+    let now = chrono::Utc::now();
+    let mut payload = caut::test_utils::make_test_provider_payload("codex", "oauth");
+    payload.forecasts = caut::core::prediction::forecast_payload(&payload, None, &[], now);
+    let output = RobotOutput::usage(vec![payload], vec![]);
+    let mut value = serde_json::to_value(&output).unwrap();
+    let schema = load_schema();
+    assert!(schema.is_valid(&value));
+    let round_trip: RobotOutput<Vec<ProviderPayload>> =
+        serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(round_trip.data[0].forecasts.as_ref().unwrap()).unwrap(),
+        value["data"][0]["forecasts"]
+    );
+    value["data"][0]["forecasts"]["primaryForecast"]["timeToLimitSeconds"] = json!(-1);
+    assert!(!schema.is_valid(&value));
+    value["data"][0]["forecasts"]["primaryForecast"]["timeToLimitSeconds"] = json!(null);
+    value["data"][0]["cache"] = json!({
+        "cachedAt": now, "ageSeconds": 0, "stale": false, "reason": "offline"
+    });
+    assert!(
+        !schema.is_valid(&value),
+        "Saved observations must omit live forecasts"
+    );
+}
+
+#[test]
 fn test_provider_payload_full() {
     let schema = load_schema();
 

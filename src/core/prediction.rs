@@ -6,10 +6,139 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::core::models::{ProviderCostSnapshot, RateWindow, ScopedWindow, UsageSnapshot};
-use crate::storage::{StoredSnapshot, StoredUsageSnapshot};
+use crate::core::models::{
+    ProviderCostSnapshot, ProviderPayload, RateWindow, ScopedWindow, UsageSnapshot,
+};
+use crate::core::provider::Provider;
+use crate::error::{CautError, Result};
+use crate::storage::{HistoryStore, StoredSnapshot, StoredUsageSnapshot};
+
+/// Bound document decoding for scoped and spending-cap forecasts.
+pub(crate) const MAX_ADDITIONAL_HISTORY_SAMPLES: usize = 512;
+const FORECAST_LOOKBACK_HOURS: i64 = 6;
+
+/// Forecasts for one fresh provider observation, shared by CLI and MCP output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageForecasts {
+    pub forecast_as_of: DateTime<Utc>,
+    pub primary_forecast: Option<UsageForecast>,
+    pub scoped_forecasts: Vec<ScopedQuotaForecast>,
+    pub provider_cost_forecast: Option<ProviderCostForecast>,
+    /// A history failure must remain visible even if window pace is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_error: Option<String>,
+}
+
+/// Load only the selected account's history and forecast a fresh observation.
+///
+/// `account_key` is an optional exact registry ID or stable key (for example
+/// `token:<token-account-id>`). Without it, the payload's label is resolved
+/// conservatively: ambiguous labels report an error and never combine accounts.
+/// Cached observations never produce forecasts, nor cause history reads.
+#[must_use]
+pub fn forecast_from_store(
+    payload: &ProviderPayload,
+    store: Option<&HistoryStore>,
+    account_key: Option<&str>,
+    now: DateTime<Utc>,
+) -> Option<UsageForecasts> {
+    if payload.cache.is_some() || !payload.usage.has_quota() {
+        return None;
+    }
+    let mut history_error = None;
+    let account = account_key
+        .or(payload.account.as_deref())
+        .filter(|account| !account.trim().is_empty());
+    let snapshots = account.and_then(|account| {
+        let store = store?;
+        let provider = Provider::from_cli_name(&payload.provider).ok()?;
+        match store.get_snapshots_for_account(
+            &provider,
+            Some(account),
+            now - Duration::hours(FORECAST_LOOKBACK_HOURS),
+            now,
+        ) {
+            Ok(snapshots) => Some(snapshots),
+            Err(error) => {
+                tracing::warn!(%error, "Could not load account history for forecast");
+                history_error = Some(error.to_string());
+                None
+            }
+        }
+    });
+    let usage_history = if let (Some(store), Some(snapshots)) = (store, snapshots.as_deref()) {
+        match load_usage_history(snapshots, |id| store.get_usage_snapshot(id)) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                tracing::warn!(%error, "Could not load complete forecast observations");
+                history_error = Some(error.to_string());
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let mut forecast = forecast_payload(payload, snapshots.as_deref(), &usage_history, now)?;
+    forecast.history_error = history_error;
+    Some(forecast)
+}
+
+/// Decode the latest bounded set of already account-selected documents.
+pub(crate) fn load_usage_history(
+    snapshots: &[StoredSnapshot],
+    mut read: impl FnMut(i64) -> Result<Option<StoredUsageSnapshot>>,
+) -> Result<Vec<UsageHistorySample>> {
+    let mut recent: Vec<_> = snapshots.iter().collect();
+    recent.sort_by_key(|snapshot| (snapshot.fetched_at, snapshot.id));
+    recent
+        .into_iter()
+        .rev()
+        .take(MAX_ADDITIONAL_HISTORY_SAMPLES)
+        .map(|record| {
+            let usage = read(record.id)?.ok_or_else(|| {
+                CautError::Config(format!(
+                    "History observation {} disappeared while loading forecast",
+                    record.id,
+                ))
+            })?;
+            Ok(UsageHistorySample {
+                record: record.clone(),
+                usage,
+            })
+        })
+        .collect()
+}
+
+/// Forecast each quota from its own account-selected observations.
+#[must_use]
+pub fn forecast_payload(
+    payload: &ProviderPayload,
+    history: Option<&[StoredSnapshot]>,
+    usage_history: &[UsageHistorySample],
+    now: DateTime<Utc>,
+) -> Option<UsageForecasts> {
+    if payload.cache.is_some() || !payload.usage.has_quota() {
+        return None;
+    }
+    let lookback = Duration::hours(FORECAST_LOOKBACK_HOURS);
+    let additional = forecast_additional_quotas(&payload.usage, usage_history, lookback, now);
+    Some(UsageForecasts {
+        forecast_as_of: now,
+        primary_forecast: payload.usage.primary.as_ref().map(|primary| {
+            if payload.usage.updated_at > now {
+                insufficient_forecast()
+            } else {
+                forecast_primary(primary, history.unwrap_or_default(), lookback, now)
+            }
+        }),
+        scoped_forecasts: additional.scoped_forecasts,
+        provider_cost_forecast: additional.provider_cost_forecast,
+        history_error: None,
+    })
+}
 
 /// Calculate usage velocity over a time window.
 ///
@@ -62,7 +191,7 @@ pub fn smoothed_velocity(history: &[StoredSnapshot], window: Duration, alpha: f6
 // =============================================================================
 
 /// What a quota forecast can establish from the available evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ForecastStatus {
     InsufficientData,
@@ -73,7 +202,7 @@ pub enum ForecastStatus {
 }
 
 /// Evidence used to estimate a quota's future usage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ForecastMethod {
     RecentHistory,
@@ -82,7 +211,7 @@ pub enum ForecastMethod {
 }
 
 /// Reset-aware forecast for the primary quota window.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageForecast {
     pub status: ForecastStatus,
@@ -90,6 +219,38 @@ pub struct UsageForecast {
     pub velocity_percent_per_hour: Option<f64>,
     pub time_to_limit_seconds: Option<f64>,
     pub will_last_to_reset: Option<bool>,
+}
+
+impl UsageForecast {
+    /// A concise explanation with the evidence source kept explicit.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let status = match self.status {
+            ForecastStatus::InsufficientData => "Insufficient data".to_string(),
+            ForecastStatus::ResetPassed => "Reset passed; refresh usage".to_string(),
+            ForecastStatus::LimitReached => "Limit reached".to_string(),
+            ForecastStatus::Sustainable => "Sustainable until reset".to_string(),
+            ForecastStatus::Exhausting => self.time_to_limit_seconds.map_or_else(
+                || "Approaching limit".to_string(),
+                |seconds| {
+                    let before_reset = if self.will_last_to_reset == Some(false) {
+                        " before reset"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "~{} until limit{before_reset}",
+                        format_duration_secs(seconds)
+                    )
+                },
+            ),
+        };
+        match self.method {
+            Some(ForecastMethod::RecentHistory) => format!("{status} (recent history)"),
+            Some(ForecastMethod::WindowPace) => format!("{status} (window pace)"),
+            Some(ForecastMethod::CurrentUsage) | None => status,
+        }
+    }
 }
 
 /// Forecast one account's primary window.
@@ -234,7 +395,7 @@ pub struct UsageHistorySample {
 }
 
 /// Why an additional quota cannot currently produce a useful estimate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AdditionalForecastReason {
     InsufficientHistory,
@@ -247,7 +408,7 @@ pub enum AdditionalForecastReason {
 }
 
 /// A forecast for one exact provider model/window key.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScopedQuotaForecast {
     #[serde(flatten)]
@@ -260,7 +421,7 @@ pub struct ScopedQuotaForecast {
 }
 
 /// A spending-cap forecast in the provider's own currency or credit units.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderCostForecast {
     #[serde(flatten)]
@@ -273,7 +434,7 @@ pub struct ProviderCostForecast {
     pub reason: Option<AdditionalForecastReason>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdditionalQuotaForecasts {
     pub scoped_forecasts: Vec<ScopedQuotaForecast>,
@@ -1179,6 +1340,144 @@ mod tests {
             updated_at: at,
             ..UsageSnapshot::empty()
         }
+    }
+
+    #[test]
+    fn primary_forecasts_reject_future_observations_with_or_without_history() {
+        use crate::test_utils::make_test_provider_payload_minimal;
+
+        let now = Utc::now();
+        let reset = now + Duration::hours(2);
+        let mut payload = make_test_provider_payload_minimal("claude", "oauth");
+        payload.usage.updated_at = now + Duration::minutes(10);
+        payload.usage.primary = Some(RateWindow {
+            used_percent: 50.0,
+            window_minutes: Some(300),
+            resets_at: Some(reset),
+            reset_description: None,
+        });
+        let history = [
+            make_snapshot_at(now - Duration::hours(1), 20.0),
+            make_snapshot_at(now, 50.0),
+        ];
+        for samples in [None, Some(history.as_slice())] {
+            let forecast = forecast_payload(&payload, samples, &[], now).unwrap();
+            assert_eq!(forecast.forecast_as_of, now);
+            let primary = forecast.primary_forecast.unwrap();
+            assert_eq!(primary.status, ForecastStatus::InsufficientData);
+            assert!(primary.method.is_none());
+            assert!(primary.velocity_percent_per_hour.is_none());
+            assert!(primary.time_to_limit_seconds.is_none());
+            assert!(primary.will_last_to_reset.is_none());
+        }
+
+        // The same observation is usable once its timestamp has been reached.
+        payload.usage.updated_at = now;
+        let pace = forecast_payload(&payload, None, &[], now).unwrap();
+        assert_eq!(
+            pace.primary_forecast.unwrap().method,
+            Some(ForecastMethod::WindowPace)
+        );
+        let recent = forecast_payload(&payload, Some(&history), &[], now).unwrap();
+        assert_eq!(
+            recent.primary_forecast.unwrap().method,
+            Some(ForecastMethod::RecentHistory)
+        );
+    }
+
+    #[test]
+    fn shared_forecasts_keep_exact_token_histories_and_report_ambiguous_labels() {
+        use crate::storage::SnapshotTrigger;
+        use crate::test_utils::make_test_provider_payload_minimal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(&dir.path().join("history.db")).unwrap();
+        let now = Utc::now();
+        let mut current = make_test_provider_payload_minimal("claude", "oauth");
+        current.account = Some("shared".to_string());
+        current.usage = additional_usage(now - Duration::hours(1), 10.0, 20.0);
+        current.usage.primary = Some(RateWindow::new(10.0));
+        store
+            .record_fetch(&current, SnapshotTrigger::Manual, Some("personal"), None)
+            .unwrap();
+        let mut other = current.clone();
+        other.usage.primary = Some(RateWindow::new(70.0));
+        other.usage.scoped[0].window.used_percent = 70.0;
+        other.usage.provider_cost.as_mut().unwrap().used = 180.0;
+        store
+            .record_fetch(&other, SnapshotTrigger::Manual, Some("team"), None)
+            .unwrap();
+        current.usage = additional_usage(now, 30.0, 40.0);
+        current.usage.primary = Some(RateWindow::new(30.0));
+        store
+            .record_fetch(&current, SnapshotTrigger::Manual, Some("personal"), None)
+            .unwrap();
+
+        let forecast =
+            forecast_from_store(&current, Some(&store), Some("token:personal"), now).unwrap();
+        assert!(forecast.history_error.is_none());
+        let primary = forecast.primary_forecast.unwrap();
+        assert_eq!(primary.status, ForecastStatus::Exhausting);
+        assert_float_eq!(primary.velocity_percent_per_hour.unwrap(), 20.0, 0.01);
+        assert_float_eq!(primary.time_to_limit_seconds.unwrap(), 12_600.0, 0.01);
+        assert_eq!(forecast.scoped_forecasts[0].sample_count, 2);
+        assert_float_eq!(
+            forecast.scoped_forecasts[0]
+                .forecast
+                .velocity_percent_per_hour
+                .unwrap(),
+            20.0,
+            0.01
+        );
+        let cost = forecast.provider_cost_forecast.unwrap();
+        assert_float_eq!(cost.velocity_units_per_hour.unwrap(), 20.0, 0.01);
+        assert_eq!(cost.forecast_as_of, now);
+
+        let ambiguous = forecast_from_store(&current, Some(&store), None, now).unwrap();
+        assert!(ambiguous.history_error.unwrap().contains("ambiguous"));
+        assert!(
+            ambiguous
+                .primary_forecast
+                .unwrap()
+                .velocity_percent_per_hour
+                .is_none()
+        );
+        assert_eq!(ambiguous.scoped_forecasts[0].sample_count, 1);
+
+        current.cache = Some(crate::core::models::UsageCacheInfo {
+            cached_at: now,
+            age_seconds: 0,
+            stale: false,
+            reason: "offline".to_string(),
+            fetch_error: None,
+        });
+        assert!(forecast_from_store(&current, Some(&store), None, now).is_none());
+    }
+
+    #[test]
+    fn forecast_summaries_explain_evidence_and_all_outcomes() {
+        let mut forecast = UsageForecast {
+            status: ForecastStatus::Exhausting,
+            method: Some(ForecastMethod::RecentHistory),
+            velocity_percent_per_hour: Some(20.0),
+            time_to_limit_seconds: Some(6300.0),
+            will_last_to_reset: Some(false),
+        };
+        assert_eq!(
+            forecast.summary(),
+            "~1h 45m until limit before reset (recent history)"
+        );
+        forecast.status = ForecastStatus::Sustainable;
+        forecast.method = Some(ForecastMethod::WindowPace);
+        assert_eq!(forecast.summary(), "Sustainable until reset (window pace)");
+        forecast.status = ForecastStatus::LimitReached;
+        forecast.method = Some(ForecastMethod::CurrentUsage);
+        assert_eq!(forecast.summary(), "Limit reached");
+        forecast.status = ForecastStatus::ResetPassed;
+        assert_eq!(forecast.summary(), "Reset passed; refresh usage");
+        forecast.status = ForecastStatus::InsufficientData;
+        forecast.method = None;
+        assert_eq!(forecast.summary(), "Insufficient data");
     }
 
     fn additional_sample(usage: UsageSnapshot, id: i64) -> UsageHistorySample {
