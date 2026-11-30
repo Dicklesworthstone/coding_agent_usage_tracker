@@ -5,7 +5,9 @@ use crate::cli::prompt::{ProviderPromptData, update_cache as update_prompt_cache
 use crate::cli::watch;
 use crate::core::credential_health::AuthHealthAggregator;
 use crate::core::fetch_plan::{FetchAttempt, FetchContext, SourceMode};
-use crate::core::models::{CreditsSnapshot, ProviderPayload, RobotOutput, UsageSnapshot};
+use crate::core::models::{
+    CreditsSnapshot, ProviderPayload, RobotOutput, StatusIndicator, StatusPayload, UsageSnapshot,
+};
 use crate::core::pipeline::{FetchRequest, fetch_requests};
 use crate::core::prediction::forecast_from_store;
 use crate::core::provider::{Provider, ProviderSelection};
@@ -17,11 +19,15 @@ use crate::storage::config::{Config, ENV_PROVIDERS, ENV_TIMEOUT};
 use crate::storage::token_accounts::{AccountSelection, TokenAccountStore};
 use crate::storage::{AppPaths, HistoryStore, SnapshotTrigger};
 use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
 use tokio::time::Duration;
 
 /// The general timeout `Config::default()` writes; a config file that keeps
 /// it has not asked for a global override.
 const DEFAULT_CONFIG_TIMEOUT_SECS: u64 = 30;
+
+/// Share the public feed cache across watch, daemon and MCP polling cycles.
+static STATUS: LazyLock<StatusFetcher> = LazyLock::new(StatusFetcher::new);
 
 /// Load and validate the config file, honoring `CAUT_CONFIG`.
 ///
@@ -303,8 +309,23 @@ async fn fetch_usage_context(
     // outcomes after a request was made.
     let history = maintained_usage_history(&config)?;
     let timeout_override = args.effective_timeout_override().map(Duration::from_secs);
-    let fetched = fetch_requests(&requests, source_mode, timeout_override).await;
-    let status_fetcher = (args.status || config.general.include_status).then(StatusFetcher::new);
+    let (fetched, statuses) = tokio::join!(
+        fetch_requests(&requests, source_mode, timeout_override),
+        async {
+            if args.status || config.general.include_status {
+                STATUS
+                    .fetch_many(
+                        requests
+                            .iter()
+                            .filter_map(|r| r.provider.status_page_url())
+                            .collect(),
+                    )
+                    .await
+            } else {
+                Default::default()
+            }
+        }
+    );
     let auth_checker = AuthHealthAggregator::new();
     let mut payloads = Vec::new();
     let mut errors = Vec::new();
@@ -312,6 +333,10 @@ async fn fetch_usage_context(
 
     for ((request, outcome), scope) in requests.iter().zip(fetched).zip(&cache_scopes) {
         let duration_ms = total_fetch_duration_ms(&outcome.attempts);
+        let status = request
+            .provider
+            .status_page_url()
+            .and_then(|url| statuses.get(url));
         match outcome.result {
             Ok(snapshot) => {
                 let mut payload = build_payload(
@@ -319,10 +344,9 @@ async fn fetch_usage_context(
                     snapshot,
                     outcome.source_label,
                     outcome.credits,
-                    status_fetcher.as_ref(),
+                    status.cloned(),
                     &auth_checker,
-                )
-                .await;
+                );
                 let current_scope = cache_scope(request, source_mode);
                 if let Some(scope) = guard_observation_scope(
                     request,
@@ -352,17 +376,19 @@ async fn fetch_usage_context(
                 if permits_cache_fallback(&error)
                     && let Some(scope) = scope.as_deref()
                     && cache_scope(request, source_mode).as_deref() == Some(scope)
-                    && let Some(payload) = cache.get_scoped(
+                    && let Some(mut payload) = cache.get_scoped(
                         request.provider.cli_name(),
                         scope,
                         "fallback",
                         Some(error.to_string()),
                     )
                 {
+                    if let Some(status) = status {
+                        payload.status = Some(status.clone());
+                    }
                     payloads.push(payload);
                 }
-                let name = request_name(request);
-                errors.push(format!("{name}: {error}"));
+                errors.push(fetch_error_message(request, &error, status));
                 outcomes.push(ProviderFetchResult {
                     provider: request.provider,
                     error: Some(error),
@@ -503,6 +529,31 @@ fn request_name(request: &FetchRequest) -> String {
         || request.provider.cli_name().to_string(),
         |label| format!("{} [{label}]", request.provider.cli_name()),
     )
+}
+
+fn fetch_error_message(
+    request: &FetchRequest,
+    error: &CautError,
+    status: Option<&StatusPayload>,
+) -> String {
+    let message = format!("{}: {error}", request_name(request));
+    if let Some(status) = status
+        && permits_cache_fallback(error)
+        && matches!(
+            status.indicator,
+            StatusIndicator::Minor
+                | StatusIndicator::Major
+                | StatusIndicator::Critical
+                | StatusIndicator::Maintenance
+        )
+    {
+        let description = status
+            .description
+            .as_deref()
+            .unwrap_or(status.indicator.label());
+        return format!("{message} (provider status: {description}; {})", status.url);
+    }
+    message
 }
 
 /// Only transient transport/service failures can use stale fallback. Invalid
@@ -666,22 +717,14 @@ fn observation_account_label(request: &FetchRequest, snapshot: &UsageSnapshot) -
 }
 
 /// Construct the result once for rendering, history, the daemon and MCP.
-async fn build_payload(
+fn build_payload(
     request: &FetchRequest,
     snapshot: UsageSnapshot,
     source: String,
     credits: Option<CreditsSnapshot>,
-    status_fetcher: Option<&StatusFetcher>,
+    status: Option<StatusPayload>,
     auth_checker: &AuthHealthAggregator,
 ) -> ProviderPayload {
-    let status = if let Some(fetcher) = status_fetcher
-        && let Some(url) = request.provider.status_page_url()
-    {
-        fetcher.fetch(url).await.ok()
-    } else {
-        None
-    };
-
     let auth_warning = auth_checker.warning_for_fetch(request.provider, &request.ctx, &source);
 
     ProviderPayload {
@@ -770,8 +813,35 @@ mod tests {
     use super::*;
     use crate::storage::token_accounts::TokenAccount;
 
-    #[tokio::test]
-    async fn payload_auth_warning_tracks_the_selected_token_and_successful_source() {
+    #[test]
+    fn service_errors_preserve_the_original_failure_and_include_active_incidents() {
+        let request = FetchRequest::new(Provider::Claude);
+        let error = CautError::Timeout(5);
+        let mut status = StatusPayload {
+            indicator: StatusIndicator::Major,
+            description: Some("Elevated error rate".to_string()),
+            updated_at: None,
+            url: "https://status.example".to_string(),
+        };
+        let original = fetch_error_message(&request, &error, None);
+        let message = fetch_error_message(&request, &error, Some(&status));
+        assert!(message.starts_with(&original));
+        assert!(message.contains("Elevated error rate"));
+        assert!(message.contains(&status.url));
+        let config_error = CautError::Config("invalid source".to_string());
+        assert_eq!(
+            fetch_error_message(&request, &config_error, Some(&status)),
+            fetch_error_message(&request, &config_error, None)
+        );
+        status.indicator = StatusIndicator::None;
+        assert_eq!(
+            fetch_error_message(&request, &error, Some(&status)),
+            original
+        );
+    }
+
+    #[test]
+    fn payload_auth_warning_tracks_the_selected_token_and_successful_source() {
         use base64::Engine as _;
 
         let claims = serde_json::json!({
@@ -792,8 +862,7 @@ mod tests {
                 None,
                 None,
                 &AuthHealthAggregator::new(),
-            )
-            .await;
+            );
             assert_eq!(payload.auth_warning.is_some(), should_warn);
             assert!(
                 payload
@@ -804,8 +873,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn local_login_switch_does_not_attach_new_accounts_expiry_to_old_usage() {
+    #[test]
+    fn local_login_switch_does_not_attach_new_accounts_expiry_to_old_usage() {
         use base64::Engine as _;
 
         let _lock = crate::test_utils::lock_env();
@@ -844,8 +913,7 @@ mod tests {
             None,
             None,
             &AuthHealthAggregator::new(),
-        )
-        .await;
+        );
         assert!(
             payload.auth_warning.is_some(),
             "B's metadata would otherwise warn"
