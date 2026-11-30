@@ -338,6 +338,26 @@ invented percentages. GitHub's internal quota endpoint can change independently
 of its public API; rejected credentials and malformed quota responses remain
 explicit errors.
 
+### `caut history export`
+
+Export recorded observations for analysis or backups:
+
+```bash
+caut history export --provider claude --format json --output usage.json
+caut history export --format csv --limit 1000 --output usage.csv
+```
+
+Use `--since` and `--until` with a date or RFC3339 timestamp to select a period.
+Exports keep the existing summary fields and include the full stored observation:
+JSON adds `usage` and `usage_complete`; CSV appends `usage_complete` and a quoted
+`usage_json` column. Model-specific quotas, spending limits, reset descriptions
+and identity metadata survive either format. Older records are explicitly marked
+incomplete because those fields were not retained when they were captured.
+
+Only selected rows are validated. If one is corrupt or disappears during export,
+the command fails before opening the output file, preserving any existing file.
+Rows excluded by the provider, date or row limit do not block the export.
+
 ### `caut token-accounts`
 
 Save named credentials for providers that support token accounts.

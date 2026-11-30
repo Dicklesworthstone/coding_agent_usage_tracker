@@ -18,7 +18,7 @@ use crate::error::{CautError, Result};
 use crate::render::human::{HistoryDay, HistoryRenderOptions, render_history_chart};
 use crate::storage::{
     AppPaths, Config, DEFAULT_AGGREGATE_RETENTION_DAYS, DEFAULT_DETAILED_RETENTION_DAYS,
-    DEFAULT_MAX_SIZE_BYTES, HistoryStore, RetentionPolicy, StoredSnapshot,
+    DEFAULT_MAX_SIZE_BYTES, HistoryStore, RetentionPolicy, StoredSnapshot, StoredUsageSnapshot,
 };
 
 /// Execute history commands.
@@ -622,20 +622,67 @@ fn execute_export(args: &HistoryExportArgs) -> Result<()> {
         Provider::ALL.to_vec()
     };
 
-    // Collect snapshots from all selected providers
+    let count = export_selected_history(&store, &providers, from, to, args)?;
+
+    // Print summary to stderr if writing to file
+    if let Some(ref output_path) = args.output {
+        eprintln!("Exported {count} snapshots to {}", output_path.display());
+    }
+
+    Ok(())
+}
+
+/// A history row paired with its complete observation or explicit legacy fallback.
+#[derive(Debug)]
+struct ExportSnapshot {
+    snapshot: StoredSnapshot,
+    usage: StoredUsageSnapshot,
+}
+
+fn load_export_snapshots(
+    store: &HistoryStore,
+    providers: &[Provider],
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    limit: Option<usize>,
+) -> Result<Vec<ExportSnapshot>> {
     let mut all_snapshots: Vec<StoredSnapshot> = Vec::new();
-    for provider in &providers {
+    for provider in providers {
         let mut snapshots = store.get_snapshots(provider, from, to)?;
         all_snapshots.append(&mut snapshots);
     }
 
-    // Sort by timestamp (most recent first)
-    all_snapshots.sort_by_key(|b| std::cmp::Reverse(b.fetched_at));
+    // A repeated provider timestamp still has a stable, newest-insertion-first order.
+    all_snapshots.sort_by_key(|snapshot| std::cmp::Reverse((snapshot.fetched_at, snapshot.id)));
 
-    // Apply limit if specified
-    if let Some(limit) = args.limit {
+    if let Some(limit) = limit {
         all_snapshots.truncate(limit);
     }
+
+    all_snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let usage = store.get_usage_snapshot(snapshot.id)?.ok_or_else(|| {
+                CautError::Other(anyhow::anyhow!(
+                    "History snapshot {} disappeared during export; retry the export",
+                    snapshot.id
+                ))
+            })?;
+            Ok(ExportSnapshot { snapshot, usage })
+        })
+        .collect()
+}
+
+fn export_selected_history(
+    store: &HistoryStore,
+    providers: &[Provider],
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    args: &HistoryExportArgs,
+) -> Result<usize> {
+    // Validate every selected document before opening or truncating the output.
+    // Corrupt rows outside the requested filter or limit do not block an export.
+    let snapshots = load_export_snapshots(store, providers, from, to, args.limit)?;
 
     // Create writer (file or stdout)
     let writer: Box<dyn Write> = if let Some(ref path) = args.output {
@@ -652,20 +699,11 @@ fn execute_export(args: &HistoryExportArgs) -> Result<()> {
 
     // Export in the requested format
     match args.format {
-        ExportFormat::Json => export_json(writer, &all_snapshots, from, to)?,
-        ExportFormat::Csv => export_csv(writer, &all_snapshots)?,
+        ExportFormat::Json => export_json(writer, &snapshots, from, to)?,
+        ExportFormat::Csv => export_csv(writer, &snapshots)?,
     }
 
-    // Print summary to stderr if writing to file
-    if let Some(ref output_path) = args.output {
-        eprintln!(
-            "Exported {} snapshots to {}",
-            all_snapshots.len(),
-            output_path.display()
-        );
-    }
-
-    Ok(())
+    Ok(snapshots.len())
 }
 
 /// Parse a date argument (RFC3339 or YYYY-MM-DD format).
@@ -690,15 +728,15 @@ fn parse_date_arg(s: &str) -> Result<DateTime<Utc>> {
 
 /// Export snapshots to JSON format.
 fn export_json(
-    mut writer: Box<dyn Write>,
-    snapshots: &[StoredSnapshot],
+    mut writer: impl Write,
+    snapshots: &[ExportSnapshot],
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<()> {
     // Collect unique providers
     let mut providers: Vec<String> = snapshots
         .iter()
-        .map(|s| s.provider.cli_name().to_string())
+        .map(|entry| entry.snapshot.provider.cli_name().to_string())
         .collect();
     providers.sort();
     providers.dedup();
@@ -709,7 +747,8 @@ fn export_json(
     // Build snapshot data
     let snapshot_data: Vec<serde_json::Value> = snapshots
         .iter()
-        .map(|s| {
+        .map(|entry| {
+            let s = &entry.snapshot;
             serde_json::json!({
                 "id": s.id,
                 "provider": s.provider.cli_name(),
@@ -730,6 +769,8 @@ fn export_json(
                 "account_email": s.account_email,
                 "account_org": s.account_org,
                 "fetch_duration_ms": s.fetch_duration_ms,
+                "usage": entry.usage.usage,
+                "usage_complete": entry.usage.complete,
             })
         })
         .collect();
@@ -753,27 +794,33 @@ fn export_json(
         .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to write JSON: {e}")))?;
     writeln!(writer)
         .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to write newline: {e}")))?;
+    writer
+        .flush()
+        .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to flush JSON export: {e}")))?;
 
     Ok(())
 }
 
 /// Export snapshots to CSV format.
-fn export_csv(mut writer: Box<dyn Write>, snapshots: &[StoredSnapshot]) -> Result<()> {
+fn export_csv(mut writer: impl Write, snapshots: &[ExportSnapshot]) -> Result<()> {
     // Write CSV header
     writeln!(
         writer,
         "id,provider,fetched_at,source,primary_used_pct,primary_window_minutes,primary_resets_at,\
          secondary_used_pct,secondary_window_minutes,secondary_resets_at,\
          tertiary_used_pct,tertiary_window_minutes,tertiary_resets_at,\
-         cost_today_usd,cost_mtd_usd,credits_remaining,account_email,account_org,fetch_duration_ms"
+         cost_today_usd,cost_mtd_usd,credits_remaining,account_email,account_org,fetch_duration_ms,\
+         usage_complete,usage_json"
     )
     .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to write CSV header: {e}")))?;
 
     // Write data rows
-    for s in snapshots {
+    for entry in snapshots {
+        let s = &entry.snapshot;
+        let usage_json = serde_json::to_string(&entry.usage.usage)?;
         writeln!(
             writer,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             s.id,
             csv_escape(s.provider.cli_name()),
             s.fetched_at.to_rfc3339(),
@@ -793,16 +840,21 @@ fn export_csv(mut writer: Box<dyn Write>, snapshots: &[StoredSnapshot]) -> Resul
             csv_opt_str(s.account_email.as_ref()),
             csv_opt_str(s.account_org.as_ref()),
             csv_opt_i64(s.fetch_duration_ms),
+            entry.usage.complete,
+            csv_escape(&usage_json),
         )
         .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to write CSV row: {e}")))?;
     }
+    writer
+        .flush()
+        .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to flush CSV export: {e}")))?;
 
     Ok(())
 }
 
 /// Escape a string for CSV (quote if contains comma, quote, or newline).
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -862,5 +914,382 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.2} KB", bytes as f64 / KB as f64)
     } else {
         format!("{bytes} bytes")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::models::{
+        ProviderCostSnapshot, ProviderIdentity, RateWindow, ScopedWindow, UsageSnapshot,
+    };
+    use crate::storage::{MultiAccountDb, NewUsageSnapshot};
+    use rusqlite::{Connection, params};
+    use tempfile::TempDir;
+
+    fn observed_at() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn scoped_usage() -> UsageSnapshot {
+        UsageSnapshot {
+            primary: None,
+            secondary: None,
+            tertiary: None,
+            scoped: vec![ScopedWindow {
+                label: "Opus, \"experimental\"".to_string(),
+                kind: Some("weekly_scoped".to_string()),
+                severity: Some("critical".to_string()),
+                is_active: true,
+                window: RateWindow {
+                    used_percent: 100.0,
+                    window_minutes: Some(10_080),
+                    resets_at: Some(observed_at() + Duration::days(7)),
+                    reset_description: Some("Resets \"soon\", Monday\nUTC".to_string()),
+                },
+            }],
+            provider_cost: None,
+            updated_at: observed_at(),
+            identity: Some(ProviderIdentity {
+                account_email: Some("test@example.com".to_string()),
+                account_organization: Some("Research, \"North\"\r\nTeam".to_string()),
+                login_method: Some("oauth".to_string()),
+            }),
+        }
+    }
+
+    fn budget_usage() -> UsageSnapshot {
+        UsageSnapshot {
+            scoped: Vec::new(),
+            provider_cost: Some(ProviderCostSnapshot {
+                used: 27.5,
+                limit: 125.0,
+                currency_code: "credits".to_string(),
+                period: Some("Monthly, \"team\" allowance".to_string()),
+                resets_at: Some(observed_at() + Duration::days(30)),
+                updated_at: observed_at() - Duration::seconds(2),
+            }),
+            updated_at: observed_at() + Duration::minutes(1),
+            ..scoped_usage()
+        }
+    }
+
+    fn sample_exports() -> (Vec<ExportSnapshot>, [UsageSnapshot; 2]) {
+        let store = HistoryStore::open_in_memory().unwrap();
+        let scoped = scoped_usage();
+        let budget = budget_usage();
+        store.record_snapshot(&scoped, &Provider::Claude).unwrap();
+        store.record_snapshot(&budget, &Provider::Codex).unwrap();
+        let snapshots = load_export_snapshots(
+            &store,
+            &[Provider::Claude, Provider::Codex],
+            observed_at() - Duration::hours(1),
+            observed_at() + Duration::hours(1),
+            None,
+        )
+        .unwrap();
+        (snapshots, [budget, scoped])
+    }
+
+    fn parse_csv_records(csv: &str) -> Vec<Vec<String>> {
+        let mut characters = csv.chars().peekable();
+        let mut records = Vec::new();
+        let mut row = Vec::new();
+        let mut field = String::new();
+        let mut quoted = false;
+        while let Some(character) = characters.next() {
+            match character {
+                '"' if quoted && characters.peek() == Some(&'"') => {
+                    characters.next();
+                    field.push('"');
+                }
+                '"' => quoted = !quoted,
+                ',' if !quoted => row.push(std::mem::take(&mut field)),
+                '\n' if !quoted => {
+                    row.push(std::mem::take(&mut field));
+                    records.push(std::mem::take(&mut row));
+                }
+                other => field.push(other),
+            }
+        }
+        assert!(!quoted, "CSV has an unterminated quoted field");
+        assert!(
+            field.is_empty() && row.is_empty(),
+            "CSV row lacks a terminator"
+        );
+        records
+    }
+
+    fn csv_column(header: &[String], name: &str) -> usize {
+        header
+            .iter()
+            .position(|column| column == name)
+            .unwrap_or_else(|| panic!("missing CSV column {name}"))
+    }
+
+    #[test]
+    fn json_export_round_trips_scoped_and_budget_only_snapshots() {
+        let (snapshots, expected) = sample_exports();
+        let mut output = Vec::new();
+        export_json(
+            &mut output,
+            &snapshots,
+            observed_at() - Duration::hours(1),
+            observed_at() + Duration::hours(1),
+        )
+        .unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(document["schemaVersion"], "caut.export.v1");
+        assert_eq!(document["summary"]["total_snapshots"], 2);
+        assert_eq!(
+            document["summary"]["providers"],
+            serde_json::json!(["claude", "codex"])
+        );
+        for (row, usage) in document["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&expected)
+        {
+            assert_eq!(row["usage_complete"], true);
+            assert_eq!(row["usage"], serde_json::to_value(usage).unwrap());
+            assert_eq!(row["source"], "unknown");
+            assert!(row["id"].as_i64().unwrap() > 0);
+            for field in [
+                "primary_used_pct",
+                "primary_window_minutes",
+                "primary_resets_at",
+                "secondary_used_pct",
+                "secondary_window_minutes",
+                "secondary_resets_at",
+                "tertiary_used_pct",
+                "tertiary_window_minutes",
+                "tertiary_resets_at",
+                "cost_today_usd",
+                "cost_mtd_usd",
+                "credits_remaining",
+                "fetch_duration_ms",
+            ] {
+                assert_eq!(row.get(field), Some(&serde_json::Value::Null));
+            }
+            let restored: UsageSnapshot = serde_json::from_value(row["usage"].clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(restored).unwrap(),
+                serde_json::to_value(usage).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn csv_export_round_trips_json_quotes_commas_and_embedded_line_breaks() {
+        let (snapshots, expected) = sample_exports();
+        let mut output = Vec::new();
+        export_csv(&mut output, &snapshots).unwrap();
+        let records = parse_csv_records(&String::from_utf8(output).unwrap());
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records[0],
+            [
+                "id",
+                "provider",
+                "fetched_at",
+                "source",
+                "primary_used_pct",
+                "primary_window_minutes",
+                "primary_resets_at",
+                "secondary_used_pct",
+                "secondary_window_minutes",
+                "secondary_resets_at",
+                "tertiary_used_pct",
+                "tertiary_window_minutes",
+                "tertiary_resets_at",
+                "cost_today_usd",
+                "cost_mtd_usd",
+                "credits_remaining",
+                "account_email",
+                "account_org",
+                "fetch_duration_ms",
+                "usage_complete",
+                "usage_json",
+            ]
+        );
+        for (row, usage) in records[1..].iter().zip(&expected) {
+            assert_eq!(row.len(), records[0].len());
+            assert_eq!(row[csv_column(&records[0], "usage_complete")], "true");
+            assert_eq!(
+                row[csv_column(&records[0], "account_org")],
+                "Research, \"North\"\r\nTeam"
+            );
+            let restored: UsageSnapshot =
+                serde_json::from_str(&row[csv_column(&records[0], "usage_json")]).unwrap();
+            assert_eq!(
+                serde_json::to_value(restored).unwrap(),
+                serde_json::to_value(usage).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn exports_mark_legacy_snapshots_partial_without_inventing_missing_fields() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let store = HistoryStore::open(&path).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        let indexed = NewUsageSnapshot {
+            provider: "claude".to_string(),
+            fetched_at: observed_at(),
+            source: "legacy".to_string(),
+            ..NewUsageSnapshot::default()
+        }
+        .with_primary(40.0, Some(180), Some(observed_at() + Duration::hours(1)))
+        .with_identity(Some("legacy@example.com"), None);
+        MultiAccountDb::new(&connection)
+            .insert_snapshot(&indexed)
+            .unwrap();
+        let rows = load_export_snapshots(
+            &store,
+            &[Provider::Claude],
+            observed_at() - Duration::hours(1),
+            observed_at() + Duration::hours(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].usage.complete);
+
+        let mut json = Vec::new();
+        export_json(&mut json, &rows, observed_at(), observed_at()).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let row = &document["snapshots"][0];
+        assert_eq!(row["usage_complete"], false);
+        assert_eq!(row["primary_used_pct"], 40.0);
+        assert_eq!(row["usage"]["primary"]["usedPercent"], 40.0);
+        assert!(row["usage"]["primary"].get("resetDescription").is_none());
+        assert!(row["usage"].get("scoped").is_none());
+        assert!(row["usage"].get("providerCost").is_none());
+        assert!(row["usage"]["identity"].get("loginMethod").is_none());
+
+        let mut csv = Vec::new();
+        export_csv(&mut csv, &rows).unwrap();
+        let records = parse_csv_records(&String::from_utf8(csv).unwrap());
+        assert_eq!(
+            records[1][csv_column(&records[0], "usage_complete")],
+            "false"
+        );
+        let usage: serde_json::Value =
+            serde_json::from_str(&records[1][csv_column(&records[0], "usage_json")]).unwrap();
+        assert_eq!(usage, row["usage"]);
+    }
+
+    #[test]
+    fn corrupt_selected_documents_leave_output_intact_and_unselected_rows_do_not_block() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let output_path = directory.path().join("export.json");
+        let store = HistoryStore::open(&path).unwrap();
+        let mut old = scoped_usage();
+        old.updated_at -= Duration::minutes(1);
+        let old_id = store.record_snapshot(&old, &Provider::Claude).unwrap();
+        let valid_id = store
+            .record_snapshot(&scoped_usage(), &Provider::Claude)
+            .unwrap();
+        let other_id = store
+            .record_snapshot(&budget_usage(), &Provider::Codex)
+            .unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE usage_snapshots SET usage_json = 'corrupt' WHERE id IN (?1, ?2)",
+                params![old_id, other_id],
+            )
+            .unwrap();
+        let sentinel = "previous export must survive";
+        std::fs::write(&output_path, sentinel).unwrap();
+        let mut args = HistoryExportArgs {
+            format: ExportFormat::Json,
+            output: Some(output_path.clone()),
+            since: None,
+            until: None,
+            provider: Some("claude".to_string()),
+            limit: None,
+        };
+        let from = observed_at() - Duration::hours(1);
+        let to = observed_at() + Duration::hours(1);
+        for format in [ExportFormat::Json, ExportFormat::Csv] {
+            args.format = format;
+            assert!(export_selected_history(&store, &[Provider::Claude], from, to, &args).is_err());
+            assert_eq!(std::fs::read_to_string(&output_path).unwrap(), sentinel);
+        }
+
+        let missing_path = directory.path().join("must-not-be-created.json");
+        args.output = Some(missing_path.clone());
+        assert!(export_selected_history(&store, &[Provider::Claude], from, to, &args).is_err());
+        assert!(!missing_path.exists());
+
+        args.output = Some(output_path.clone());
+        args.format = ExportFormat::Json;
+        args.limit = Some(1);
+        assert_eq!(
+            export_selected_history(&store, &[Provider::Claude], from, to, &args).unwrap(),
+            1
+        );
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&output_path).unwrap()).unwrap();
+        assert_eq!(document["snapshots"][0]["id"], valid_id);
+
+        let filtered =
+            load_export_snapshots(&store, &[Provider::Claude], observed_at(), to, None).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].snapshot.id, valid_id);
+        assert!(
+            load_export_snapshots(&store, &[Provider::Codex], from, to, Some(0))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn export_limit_uses_latest_insertion_when_provider_timestamps_match() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        store
+            .record_snapshot(&scoped_usage(), &Provider::Claude)
+            .unwrap();
+        let mut latest = scoped_usage();
+        latest.scoped[0].window.used_percent = 75.0;
+        let id = store.record_snapshot(&latest, &Provider::Claude).unwrap();
+        let rows = load_export_snapshots(
+            &store,
+            &[Provider::Claude],
+            observed_at(),
+            observed_at(),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].snapshot.id, id);
+        assert_eq!(
+            serde_json::to_value(&rows[0].usage.usage).unwrap(),
+            serde_json::to_value(latest).unwrap()
+        );
+    }
+
+    struct FailsOnFlush;
+
+    impl Write for FailsOnFlush {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("simulated output failure"))
+        }
+    }
+
+    #[test]
+    fn exports_report_buffer_flush_failures() {
+        assert!(export_json(FailsOnFlush, &[], observed_at(), observed_at()).is_err());
+        assert!(export_csv(FailsOnFlush, &[]).is_err());
     }
 }
