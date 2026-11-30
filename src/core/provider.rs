@@ -150,6 +150,7 @@ impl Provider {
                 | Self::Copilot
                 | Self::Amp
                 | Self::Kiro
+                | Self::VertexAI
         )
     }
 
@@ -237,9 +238,8 @@ impl Provider {
             Self::Gemini => "Pro",
             Self::Antigravity => "Gemini Models",
             Self::Cursor => "Total",
-            Self::OpenCode | Self::Zai => "5-hour",
+            Self::OpenCode | Self::Zai | Self::MiniMax => "5-hour",
             Self::Factory => "Standard",
-            Self::MiniMax => "Prompts",
             Self::Kimi => "7-day usage",
             Self::Copilot => "Premium",
             Self::KimiK2 | Self::Kiro => "Credits",
@@ -253,12 +253,16 @@ impl Provider {
     #[must_use]
     pub const fn weekly_label(self) -> &'static str {
         match self {
-            Self::Codex | Self::Claude | Self::OpenCode | Self::Zai | Self::KimiK2 => "Weekly",
+            Self::Codex
+            | Self::Claude
+            | Self::OpenCode
+            | Self::Zai
+            | Self::KimiK2
+            | Self::MiniMax => "Weekly",
             Self::Gemini => "Flash",
             Self::Antigravity => "Claude and GPT",
             Self::Cursor => "Cursor",
             Self::Factory => "Premium",
-            Self::MiniMax => "Window",
             Self::Kimi => "5-hour usage",
             Self::Copilot => "Chat",
             Self::Kiro => "Bonus",

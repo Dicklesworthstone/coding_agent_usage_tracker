@@ -110,9 +110,11 @@ impl ProviderIdentity {
 #[serde(rename_all = "camelCase")]
 pub struct UsageSnapshot {
     /// Primary rate window (usually session-based).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub primary: Option<RateWindow>,
 
     /// Secondary rate window (usually weekly).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary: Option<RateWindow>,
 
     /// Tertiary rate window (Opus/Sonnet tier for Claude).

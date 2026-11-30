@@ -330,7 +330,7 @@ pub async fn run_watch(
                 };
                 emit_budget_messages(messages);
             }
-            _ = sleep_until(budget_due), if budget_enabled => {
+            () = sleep_until(budget_due), if budget_enabled => {
                 if let Some(path) = &budget_path {
                     match start_budget_check(path.clone()) {
                         Ok(check) => budget_check = Some(check),
@@ -469,10 +469,9 @@ mod tests {
 
         current.known_cost_usd = 60.0;
         current.spent_usd = Some(60.0);
-        assert!(
-            alerts
-                .record_report(&report(vec![current.clone()]))
-                .is_empty()
+        assert_eq!(
+            alerts.record_report(&report(vec![current.clone()])),
+            Vec::<String>::new()
         );
 
         current.health = BudgetHealth::Warning;
@@ -490,7 +489,10 @@ mod tests {
         assert_eq!(exceeded.len(), 1);
         assert!(exceeded[0].contains("budget exceeded"));
         current.known_cost_usd = 120.0;
-        assert!(alerts.record_report(&report(vec![current])).is_empty());
+        assert_eq!(
+            alerts.record_report(&report(vec![current])),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -508,7 +510,10 @@ mod tests {
             1
         );
         let recovered = budget("2026-11-30T00:00:00Z", BudgetHealth::Ok, None, true, 20.0);
-        assert!(alerts.record_report(&report(vec![recovered])).is_empty());
+        assert_eq!(
+            alerts.record_report(&report(vec![recovered])),
+            Vec::<String>::new()
+        );
         assert_eq!(alerts.record_report(&report(vec![warning])).len(), 1);
 
         let next_day = budget(
@@ -522,7 +527,10 @@ mod tests {
             alerts.record_report(&report(vec![next_day.clone()])).len(),
             1
         );
-        assert!(alerts.record_report(&report(vec![next_day])).is_empty());
+        assert_eq!(
+            alerts.record_report(&report(vec![next_day])),
+            Vec::<String>::new()
+        );
         assert_eq!(alerts.windows.len(), 1);
     }
 
@@ -538,7 +546,10 @@ mod tests {
         assert!(messages[0].contains("coverage incomplete"));
 
         let unknown = budget(start, BudgetHealth::Unknown, None, false, 20.0);
-        assert!(alerts.record_report(&report(vec![unknown])).is_empty());
+        assert_eq!(
+            alerts.record_report(&report(vec![unknown])),
+            Vec::<String>::new()
+        );
         let warning = budget(start, BudgetHealth::Warning, Some(50), false, 55.0);
         let messages = alerts.record_report(&report(vec![warning]));
         assert_eq!(messages.len(), 1);
@@ -555,7 +566,10 @@ mod tests {
         let messages = alerts.record_report(&report(vec![complete.clone()]));
         assert_eq!(messages.len(), 1);
         assert!(!messages[0].contains("coverage incomplete"));
-        assert!(alerts.record_report(&report(vec![complete])).is_empty());
+        assert_eq!(
+            alerts.record_report(&report(vec![complete])),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -577,7 +591,7 @@ mod tests {
         let mut alerts = BudgetAlerts::default();
         assert_eq!(alerts.record_report(&current).len(), 4);
         assert_eq!(alerts.windows.len(), 4);
-        assert!(alerts.record_report(&current).is_empty());
+        assert_eq!(alerts.record_report(&current), Vec::<String>::new());
     }
 
     #[test]
@@ -590,10 +604,13 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert!(messages[0].contains("does not exist"));
         assert!(messages[0].contains("spending is unknown"));
-        assert!(alerts.record_report(&missing).is_empty());
+        assert_eq!(alerts.record_report(&missing), Vec::<String>::new());
 
         assert_eq!(alerts.record_failure("invalid configuration").len(), 1);
-        assert!(alerts.record_failure("invalid configuration").is_empty());
+        assert_eq!(
+            alerts.record_failure("invalid configuration"),
+            Vec::<String>::new()
+        );
         let warning = report(vec![budget(
             "2026-11-30T00:00:00Z",
             BudgetHealth::Warning,
@@ -602,7 +619,7 @@ mod tests {
             55.0,
         )]);
         assert_eq!(alerts.record_report(&warning).len(), 1);
-        assert!(alerts.record_report(&warning).is_empty());
+        assert_eq!(alerts.record_report(&warning), Vec::<String>::new());
         assert_eq!(alerts.record_failure("invalid configuration").len(), 1);
         assert_eq!(alerts.record_report(&warning).len(), 1);
     }
@@ -611,14 +628,14 @@ mod tests {
     fn unconfigured_reports_are_quiet_and_unsupported_limits_remain_unknown() {
         let mut alerts = BudgetAlerts::default();
         let mut current = report(Vec::new());
-        assert!(alerts.record_report(&current).is_empty());
+        assert_eq!(alerts.record_report(&current), Vec::<String>::new());
         current.providers[0].unsupported_limits = vec!["daily_credits".to_string()];
         let messages = alerts.record_report(&current);
         assert_eq!(messages.len(), 1);
         assert!(messages[0].contains("coverage is unknown"));
-        assert!(alerts.record_report(&current).is_empty());
+        assert_eq!(alerts.record_report(&current), Vec::<String>::new());
         current.providers[0].unsupported_limits.clear();
-        assert!(alerts.record_report(&current).is_empty());
+        assert_eq!(alerts.record_report(&current), Vec::<String>::new());
         current.providers[0].unsupported_limits = vec!["daily_credits".to_string()];
         assert_eq!(alerts.record_report(&current).len(), 1);
     }

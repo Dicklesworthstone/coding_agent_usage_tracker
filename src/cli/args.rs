@@ -451,7 +451,7 @@ pub struct BudgetArgs {
     #[arg(short, long, value_name = "PROVIDER", global = true)]
     pub provider: Option<String>,
 
-    /// Budget file (default: CAUT_BUDGETS or the config directory's budgets.toml)
+    /// Budget file (default: `CAUT_BUDGETS` or the config directory's budgets.toml)
     #[arg(long, value_name = "PATH", global = true)]
     pub config: Option<std::path::PathBuf>,
 

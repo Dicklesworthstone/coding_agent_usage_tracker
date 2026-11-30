@@ -915,9 +915,7 @@ fn forecast_output(
     let windows: Vec<Value> = named_windows(payload)
         .iter()
         .map(|(name, window)| {
-            let pace = payload
-                .cache
-                .is_none()
+            let pace = (payload.cache.is_none() && payload.provider != "vertexai")
                 .then(|| UsagePace::of(window, now))
                 .flatten();
             json!({
@@ -2046,6 +2044,53 @@ mod tests {
         assert!(empty["providerCostForecast"].is_null());
     }
 
+    #[test]
+    fn vertex_rate_gauges_never_claim_pace_or_exhaustion_forecasts() {
+        let now = DateTime::parse_from_rfc3339("2026-11-30T12:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let window = RateWindow {
+            used_percent: 80.0,
+            window_minutes: Some(60),
+            resets_at: Some(now + chrono::Duration::minutes(30)),
+            reset_description: None,
+        };
+        // The numbers alone resemble a cumulative quota. Vertex reports a
+        // sampled rate gauge, so extrapolating them would invent exhaustion.
+        assert!(UsagePace::of(&window, now).is_some());
+        let mut observation = payload("vertexai", Some("project-a"), 0.0, 0.0);
+        observation.usage = UsageSnapshot {
+            scoped: vec![ScopedWindow {
+                label: "Requests per hour".to_string(),
+                kind: Some("vertexai_rate_v2".to_string()),
+                severity: None,
+                is_active: true,
+                window,
+            }],
+            updated_at: now,
+            ..UsageSnapshot::empty()
+        };
+
+        for forecast in [
+            forecast_payload(&observation, None, &[], now),
+            forecast_from_store(&observation, None, now),
+        ] {
+            assert_eq!(forecast["windows"].as_array().unwrap().len(), 1);
+            assert_eq!(forecast["windows"][0]["usedPercent"], 80.0);
+            assert_eq!(
+                forecast["windows"][0]["resetsAt"],
+                json!(now + chrono::Duration::minutes(30))
+            );
+            assert!(forecast["windows"][0]["pace"].is_null());
+            assert!(forecast["windows"][0]["summary"].is_null());
+            assert!(forecast["primaryForecast"].is_null());
+            assert!(forecast["primaryVelocityPercentPerHour"].is_null());
+            assert!(forecast["primaryHoursToLimit"].is_null());
+            assert_eq!(forecast["scopedForecasts"], json!([]));
+            assert!(forecast["providerCostForecast"].is_null());
+        }
+    }
+
     #[tokio::test]
     async fn malformed_arguments_fail_before_fetching_usage() {
         let (server, _dir) = server();
@@ -2187,17 +2232,24 @@ mod tests {
             }
         }
 
-        let personal = payload("codex", Some("personal"), 50.0, 0.0);
-        let team = payload("codex", Some("team"), 80.0, 0.0);
+        // The fixtures must be observed at the forecast's reference time;
+        // payload() otherwise timestamps them after the captured `now`.
+        let mut personal = payload("codex", Some("personal"), 50.0, 0.0);
+        personal.usage.updated_at = now;
+        let mut team = payload("codex", Some("team"), 80.0, 0.0);
+        team.usage.updated_at = now;
         let value = forecast_from_store(&personal, Some(&store), now);
         assert_eq!(value["primaryVelocityPercentPerHour"], 10.0);
         assert_eq!(value["primaryHoursToLimit"], 5.0);
+        assert_eq!(value["primaryForecast"]["method"], "recentHistory");
         let value = forecast_from_store(&team, Some(&store), now);
         assert_eq!(value["primaryVelocityPercentPerHour"], 24.0);
         assert_eq!(value["primaryHoursToLimit"], 0.8);
+        assert_eq!(value["primaryForecast"]["method"], "recentHistory");
 
         for account in [Some("unknown"), None] {
-            let current = payload("codex", account, 50.0, 0.0);
+            let mut current = payload("codex", account, 50.0, 0.0);
+            current.usage.updated_at = now;
             let value = forecast_from_store(&current, Some(&store), now);
             assert!(value["primaryVelocityPercentPerHour"].is_null());
             assert!(value["primaryHoursToLimit"].is_null());

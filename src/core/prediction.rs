@@ -45,7 +45,7 @@ pub fn forecast_from_store(
     account_key: Option<&str>,
     now: DateTime<Utc>,
 ) -> Option<UsageForecasts> {
-    if payload.cache.is_some() || !payload.usage.has_quota() {
+    if payload.cache.is_some() || payload.provider == "vertexai" || !payload.usage.has_quota() {
         return None;
     }
     let mut history_error = None;
@@ -120,7 +120,7 @@ pub fn forecast_payload(
     usage_history: &[UsageHistorySample],
     now: DateTime<Utc>,
 ) -> Option<UsageForecasts> {
-    if payload.cache.is_some() || !payload.usage.has_quota() {
+    if payload.cache.is_some() || payload.provider == "vertexai" || !payload.usage.has_quota() {
         return None;
     }
     let lookback = Duration::hours(FORECAST_LOOKBACK_HOURS);
@@ -458,6 +458,15 @@ pub fn forecast_additional_quotas(
         scoped_forecasts: usage
             .scoped
             .iter()
+            // Monitoring gauges are occupancy/rate measurements, not cumulative
+            // consumption. Do not project them with the quota-burn model, even
+            // when reading stored observations without a provider payload.
+            .filter(|scope| {
+                !matches!(
+                    scope.kind.as_deref(),
+                    Some("vertexai_allocation" | "vertexai_rate_v2")
+                )
+            })
             .map(|scope| forecast_scope(scope, usage, history, lookback, reference_time))
             .collect(),
         provider_cost_forecast: usage
@@ -1502,6 +1511,55 @@ mod tests {
     }
 
     #[test]
+    fn vertex_gauges_never_receive_cumulative_consumption_forecasts() {
+        use crate::test_utils::make_test_provider_payload_minimal;
+
+        let now = Utc::now();
+        for kind in ["vertexai_allocation", "vertexai_rate_v2"] {
+            let mut previous = additional_usage(now - Duration::hours(1), 10.0, 0.0);
+            let mut current = additional_usage(now, 30.0, 0.0);
+            for usage in [&mut previous, &mut current] {
+                usage.provider_cost = None;
+                usage.scoped[0].kind = Some(kind.to_string());
+                usage.scoped[0].window.window_minutes = Some(180);
+                usage.scoped[0].window.resets_at = Some(now + Duration::hours(1));
+            }
+            let history = [additional_sample(previous.clone(), 1)];
+            let result = forecast_additional_quotas(&current, &history, Duration::hours(6), now);
+            assert!(result.scoped_forecasts.is_empty(), "{kind}");
+            assert!(result.provider_cost_forecast.is_none());
+
+            let mut payload = make_test_provider_payload_minimal("vertexai", "oauth");
+            payload.usage = current.clone();
+            assert!(forecast_payload(&payload, None, &history, now).is_none());
+            assert!(forecast_from_store(&payload, None, None, now).is_none());
+
+            // The same increasing history still forecasts cumulative quotas.
+            previous.scoped[0].kind = Some("weekly_scoped".to_string());
+            current.scoped[0].kind = Some("weekly_scoped".to_string());
+            let result = forecast_additional_quotas(
+                &current,
+                &[additional_sample(previous, 1)],
+                Duration::hours(6),
+                now,
+            );
+            assert_eq!(result.scoped_forecasts.len(), 1);
+            assert_eq!(
+                result.scoped_forecasts[0].forecast.method,
+                Some(ForecastMethod::RecentHistory)
+            );
+            assert_float_eq!(
+                result.scoped_forecasts[0]
+                    .forecast
+                    .velocity_percent_per_hour
+                    .unwrap(),
+                20.0,
+                0.01
+            );
+        }
+    }
+
+    #[test]
     fn additional_forecasts_cover_inactive_scoped_and_budget_only_usage() {
         let now = Utc::now();
         let previous = additional_usage(now - Duration::hours(1), 10.0, 20.0);
@@ -1600,7 +1658,7 @@ mod tests {
         let first = additional_sample(additional_usage(now - Duration::hours(2), 10.0, 20.0), 1);
         let current = additional_usage(now, 30.0, 40.0);
         let middle = additional_sample(additional_usage(now - Duration::hours(1), 20.0, 30.0), 2);
-        let mut discontinuities = vec![middle.clone(); 6];
+        let mut discontinuities = vec![middle; 6];
         discontinuities[0].usage.usage.scoped.clear();
         discontinuities[1].usage.usage.scoped[0].kind = Some("daily_scoped".to_string());
         discontinuities[2].usage.usage.scoped[0]
@@ -1631,7 +1689,7 @@ mod tests {
         let first = additional_sample(additional_usage(now - Duration::hours(2), 10.0, 20.0), 1);
         let current = additional_usage(now, 30.0, 40.0);
         let middle = additional_sample(additional_usage(now - Duration::hours(1), 20.0, 30.0), 2);
-        let mut discontinuities = vec![middle.clone(); 6];
+        let mut discontinuities = vec![middle; 6];
         discontinuities[0]
             .usage
             .usage

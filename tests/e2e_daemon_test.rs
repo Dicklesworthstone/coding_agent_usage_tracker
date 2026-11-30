@@ -54,7 +54,10 @@ fn manage_background_monitor_through_cli() {
     assert!(json(&status)["server"]["port"].as_u64().unwrap() > 0);
     assert!(!duplicate.status.success());
     let lines = json(&logs);
-    assert!(!lines.as_array().unwrap().is_empty());
+    assert_ne!(
+        lines.as_array().unwrap().as_slice(),
+        [] as [serde_json::Value; 0]
+    );
     assert!(lines.as_array().unwrap().len() <= 5);
     assert_eq!(json(&after_stop)["status"], "stopped");
     assert!(!discovery.exists());

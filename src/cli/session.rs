@@ -1181,7 +1181,7 @@ mod tests {
         assert_eq!(output.sessions.len(), 1);
         assert_eq!(output.sessions[0].input_tokens, 5_000);
         assert_eq!(output.period.start_inclusive, Some(start));
-        assert!(output.errors.is_empty());
+        assert_eq!(output.errors, [] as [String; 0]);
     }
 
     #[test]

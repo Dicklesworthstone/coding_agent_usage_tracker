@@ -138,7 +138,7 @@ fn ambiguous_and_invalid_account_commands_make_no_changes() {
         let output = home.command(&args);
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("ambiguous"));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
     }
     for args in [
         vec!["accounts", "show", "shared", "--limit", "0"],

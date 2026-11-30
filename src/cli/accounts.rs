@@ -62,7 +62,8 @@ struct Observation {
     stale: bool,
     stale_after_seconds: u64,
     usage_complete: bool,
-    health_at_observation: &'static str,
+    #[serde(rename = "healthAtObservation")]
+    health: &'static str,
     credits_remaining: Option<f64>,
     usage: UsageSnapshot,
 }
@@ -90,7 +91,7 @@ pub fn execute(command: &AccountsCommand, format: OutputFormat, pretty: bool) ->
     Ok(())
 }
 
-fn command_name(command: &AccountsCommand) -> &'static str {
+const fn command_name(command: &AccountsCommand) -> &'static str {
     match command {
         AccountsCommand::List { .. } => "accounts list",
         AccountsCommand::Show { .. } => "accounts show",
@@ -181,7 +182,7 @@ fn build_output(
         return Ok(output);
     }
     let db = MultiAccountDb::new(&transaction);
-    let accounts = db.list_all_accounts(provider.map(|value| value.cli_name()))?;
+    let accounts = db.list_all_accounts(provider.map(Provider::cli_name))?;
 
     if let Some(selector) = selector {
         let selected = resolve_account(&db, &accounts, selector)?;
@@ -272,13 +273,13 @@ fn resolve_account<'a>(
         // Name resolution needs indexed identity fields, never a full usage
         // document. A damaged unrelated document cannot block an exact ID or
         // disguise another account with the same email or label.
-        let matches = if account.label.as_deref() == Some(selector) {
+        let identity_matches = if account.label.as_deref() == Some(selector) {
             true
         } else {
             let latest = db.get_latest_snapshot(&account.id)?;
             display_identity(account, latest.as_ref()).0.as_deref() == Some(selector)
         };
-        if matches {
+        if identity_matches {
             if matched.is_some() {
                 return Err(CautError::Config(format!(
                     "Account '{selector}' is ambiguous. Specify --provider or use the exact accountId from `caut accounts list --all --json`."
@@ -371,7 +372,7 @@ fn observation(
             || u64::try_from(age_seconds).unwrap_or(u64::MAX) > DEFAULT_OFFLINE_TTL_SECS,
         stale_after_seconds: DEFAULT_OFFLINE_TTL_SECS,
         usage_complete: stored.complete,
-        health_at_observation: observation_health(&stored.usage, stored.complete),
+        health: observation_health(&stored.usage, stored.complete),
         credits_remaining: record.credits_remaining,
         usage: stored.usage,
     })
@@ -503,11 +504,7 @@ fn render_observation(out: &mut String, observation: &Observation, markdown: boo
         display_text(&observation.source, markdown),
         observation.trigger.as_str()
     );
-    let _ = writeln!(
-        out,
-        "- health_at_observation: {}",
-        observation.health_at_observation
-    );
+    let _ = writeln!(out, "- health_at_observation: {}", observation.health);
     let _ = writeln!(
         out,
         "- coverage: {}",
@@ -686,7 +683,18 @@ mod tests {
             Some(r#"{"privateToken":"never-display-this-token","email":"same@example.com"}"#),
         )
         .unwrap();
-        let output = build_output(&show(&id), &path, fixed_now()).unwrap();
+        let observed_at = fixed_now() - chrono::Duration::hours(1);
+        let ttl_seconds = i64::try_from(DEFAULT_OFFLINE_TTL_SECS).unwrap();
+        let at_ttl = observed_at + chrono::Duration::seconds(ttl_seconds);
+        // The cache freshness contract includes the TTL boundary. Verify both
+        // sides while keeping the persisted observation timestamp unchanged.
+        let at_boundary = build_output(&show(&id), &path, at_ttl).unwrap();
+        let boundary_latest = at_boundary.accounts[0].latest.as_ref().unwrap();
+        assert!(!boundary_latest.stale);
+        assert_eq!(boundary_latest.age_seconds, ttl_seconds);
+        assert_eq!(boundary_latest.observed_at, observed_at);
+        let output =
+            build_output(&show(&id), &path, at_ttl + chrono::Duration::seconds(1)).unwrap();
         let view = &output.accounts[0];
         assert_eq!(view.account_id, id);
         assert_eq!(view.email.as_deref(), Some("same@example.com"));
@@ -694,15 +702,22 @@ mod tests {
         let latest = view.latest.as_ref().unwrap();
         assert!(latest.usage_complete);
         assert!(latest.stale);
-        assert_eq!(latest.age_seconds, 3600);
-        assert_eq!(latest.health_at_observation, "exhausted");
+        assert_eq!(latest.age_seconds, ttl_seconds + 1);
+        assert_eq!(latest.observed_at, observed_at);
+        assert_eq!(latest.health, "exhausted");
         assert_eq!(latest.usage.scoped[0].label, "Opus");
         assert!((latest.usage.provider_cost.as_ref().unwrap().used - 5.5).abs() < f64::EPSILON);
         let history = view.history.as_ref().unwrap();
         assert_eq!(history.len(), 2);
         assert!(history[0].snapshot_id > history[1].snapshot_id);
+        let json = serde_json::to_value(&output).unwrap();
+        assert_eq!(
+            json["accounts"][0]["latest"]["healthAtObservation"],
+            "exhausted"
+        );
+        assert!(json["accounts"][0]["latest"].get("health").is_none());
         for text in [
-            serde_json::to_string(&output).unwrap(),
+            json.to_string(),
             render_text(&output, false),
             render_text(&output, true),
         ] {
@@ -906,7 +921,7 @@ mod tests {
             1
         );
         let reactivate = AccountsCommand::Reactivate {
-            account: id.clone(),
+            account: id,
             provider: None,
         };
         let restored = build_output(&reactivate, &path, fixed_now()).unwrap();
@@ -947,7 +962,7 @@ mod tests {
         let output = build_output(&show(&account.id), &path, fixed_now()).unwrap();
         let latest = output.accounts[0].latest.as_ref().unwrap();
         assert!(!latest.usage_complete);
-        assert_eq!(latest.health_at_observation, "unknown");
+        assert_eq!(latest.health, "unknown");
         assert!(latest.stale);
         assert_eq!(latest.age_seconds, 0);
         assert!(render_text(&output, true).contains("partial legacy record"));

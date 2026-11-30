@@ -145,37 +145,41 @@ pub fn render_usage_md(results: &[ProviderPayload]) -> Result<String> {
             let _ = writeln!(output, "- status: {:?}", status.indicator);
         }
 
-        if payload.cache.is_none()
-            && let Some(forecasts) = &payload.forecasts
-        {
-            let _ = writeln!(output, "- forecast_as_of: {}", forecasts.forecast_as_of);
-            if let Some(primary) = &forecasts.primary_forecast {
-                let _ = writeln!(output, "- forecast_primary: {}", primary.summary());
-            }
-            for scoped in &forecasts.scoped_forecasts {
-                let label = scoped.scope.kind.as_ref().map_or_else(
-                    || scoped.scope.label.clone(),
-                    |kind| format!("{} ({kind})", scoped.scope.label),
-                );
-                let _ = writeln!(
-                    output,
-                    "- forecast_scoped[{label}]: {}",
-                    scoped.forecast.summary()
-                );
-            }
-            if let Some(cost) = &forecasts.provider_cost_forecast {
-                let _ = writeln!(output, "- forecast_spend_cap: {}", cost.forecast.summary());
-                let _ = writeln!(output, "- forecast_spend_as_of: {}", cost.forecast_as_of);
-            }
-            if let Some(error) = &forecasts.history_error {
-                let _ = writeln!(output, "- forecast_history_error: {error}");
-            }
-        }
+        write_usage_forecasts(&mut output, payload);
 
         output.push('\n');
     }
 
     Ok(output)
+}
+
+fn write_usage_forecasts(output: &mut String, payload: &ProviderPayload) {
+    if payload.cache.is_none()
+        && let Some(forecasts) = &payload.forecasts
+    {
+        let _ = writeln!(output, "- forecast_as_of: {}", forecasts.forecast_as_of);
+        if let Some(primary) = &forecasts.primary_forecast {
+            let _ = writeln!(output, "- forecast_primary: {}", primary.summary());
+        }
+        for scoped in &forecasts.scoped_forecasts {
+            let label = scoped.scope.kind.as_ref().map_or_else(
+                || scoped.scope.label.clone(),
+                |kind| format!("{} ({kind})", scoped.scope.label),
+            );
+            let _ = writeln!(
+                output,
+                "- forecast_scoped[{label}]: {}",
+                scoped.forecast.summary()
+            );
+        }
+        if let Some(cost) = &forecasts.provider_cost_forecast {
+            let _ = writeln!(output, "- forecast_spend_cap: {}", cost.forecast.summary());
+            let _ = writeln!(output, "- forecast_spend_as_of: {}", cost.forecast_as_of);
+        }
+        if let Some(error) = &forecasts.history_error {
+            let _ = writeln!(output, "- forecast_history_error: {error}");
+        }
+    }
 }
 
 /// Render cost as JSON.

@@ -373,7 +373,7 @@ mod tests {
         assert_ne!(current.stop_path, info.stop_path(&path));
         fs::write(info.stop_path(&path), b"").unwrap();
         assert!(!current.stop_path.exists());
-        let (_, stopped) = tokio::join!(
+        let ((), stopped) = tokio::join!(
             async {
                 current.shutdown_requested().await;
                 drop(current);
@@ -389,11 +389,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("monitor.json");
         let log = sidecar(&path, ".log");
-        let long = "x".repeat(9000);
-        fs::write(&log, format!("first\n{long}\nlast")).unwrap();
-        assert_eq!(recent_logs(&path, 2).unwrap(), [long, "last".to_string()]);
+        let extended_line = "x".repeat(9000);
+        fs::write(&log, format!("first\n{extended_line}\nlast")).unwrap();
+        assert_eq!(
+            recent_logs(&path, 2).unwrap(),
+            [extended_line, "last".to_string()]
+        );
         fs::write(&log, b"first\n\nlast\n").unwrap();
         assert_eq!(recent_logs(&path, 2).unwrap(), ["", "last"]);
-        assert!(recent_logs(&path, 0).unwrap().is_empty());
+        assert_eq!(recent_logs(&path, 0).unwrap(), [] as [String; 0]);
     }
 }

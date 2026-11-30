@@ -126,7 +126,7 @@ where
                 credits,
             }) => {
                 // Differentiate "fetched rate-limit data" from "fetched identity
-                // only" so users understand why `primary`/`secondary` may be null
+                // only" so users understand why `primary`/`secondary` may be absent
                 // on platforms where the CLI doesn't expose quota (see #7).
                 if snapshot.has_quota() {
                     tracing::info!(

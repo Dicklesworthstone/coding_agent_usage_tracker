@@ -331,27 +331,12 @@ async fn fetch_usage_context(
                 {
                     tracing::warn!("Failed to save offline observation: {error}");
                 }
-                if let Some(store) = &history
-                    && let Err(e) = store.record_fetch(
-                        &payload,
-                        trigger,
-                        request.ctx.account_id.as_deref(),
-                        duration_ms,
-                    )
-                {
-                    tracing::warn!("Failed to record snapshot: {}", e);
-                }
-                // Reuse persistence's stable token or provider identity, which
-                // survives custom labels and separates shared-email logins.
-                let account_key = crate::storage::history::observed_account_key(
-                    &payload,
-                    request.ctx.account_id.as_deref(),
-                );
-                payload.forecasts = forecast_from_store(
-                    &payload,
+                record_observation_and_forecast(
+                    &mut payload,
+                    request,
                     history.as_ref(),
-                    account_key.as_deref(),
-                    chrono::Utc::now(),
+                    trigger,
+                    duration_ms,
                 );
                 payloads.push(payload);
                 outcomes.push(ProviderFetchResult {
@@ -389,6 +374,30 @@ async fn fetch_usage_context(
         results: UsageResults { payloads, errors },
         outcomes,
     })
+}
+
+fn record_observation_and_forecast(
+    payload: &mut ProviderPayload,
+    request: &FetchRequest,
+    history: Option<&HistoryStore>,
+    trigger: SnapshotTrigger,
+    duration_ms: Option<i64>,
+) {
+    let token_account_id = observation_token_account_id(request);
+    if let Some(store) = history
+        && let Err(error) = store.record_fetch(payload, trigger, token_account_id, duration_ms)
+    {
+        tracing::warn!("Failed to record snapshot: {error}");
+    }
+    // Reuse persistence's stable token or provider identity, which survives
+    // custom labels and separates shared-email logins.
+    let account_key = crate::storage::history::observed_account_key(payload, token_account_id);
+    // Vertex reports allocation and rate gauges, not cumulative spending
+    // windows. These measurements can rise or fall without exhausting a quota.
+    if request.provider != Provider::VertexAI {
+        payload.forecasts =
+            forecast_from_store(payload, history, account_key.as_deref(), chrono::Utc::now());
+    }
 }
 
 /// Total attempt duration representable in history's signed integer column.
@@ -522,6 +531,16 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
             "credentials".to_string(),
             crate::providers::kimi::credential_fingerprint(&request.ctx)?,
         ));
+    } else if request.provider == Provider::MiniMax {
+        material.push((
+            "credentials".to_string(),
+            crate::providers::minimax::credential_fingerprint(&request.ctx)?,
+        ));
+    } else if request.provider == Provider::VertexAI {
+        material.push((
+            "credentials".to_string(),
+            crate::providers::vertexai::credential_fingerprint(&request.ctx)?,
+        ));
     } else if let Some(token) = request.ctx.account_token() {
         material.push(("selected-token".to_string(), token.to_string()));
     } else {
@@ -599,6 +618,34 @@ fn scope_fingerprint(
     hex::encode(Sha256::digest(scope.to_string().as_bytes()))
 }
 
+/// Project quotas are shared resources. A saved credential reused for another
+/// project must not make that project's observations inherit the first one's ID.
+fn observation_token_account_id(request: &FetchRequest) -> Option<&str> {
+    if request.provider == Provider::VertexAI {
+        None
+    } else {
+        request.ctx.account_id.as_deref()
+    }
+}
+
+fn observation_account_label(request: &FetchRequest, snapshot: &UsageSnapshot) -> Option<String> {
+    if request.provider == Provider::VertexAI {
+        return snapshot
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.account_organization.as_deref())
+            .map(str::trim)
+            .filter(|project| !project.is_empty())
+            .map(|project| format!("project:{project}"));
+    }
+    request.ctx.account_label.clone().or_else(|| {
+        snapshot
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.account_email.clone())
+    })
+}
+
 /// Construct the result once for rendering, history, the daemon and MCP.
 async fn build_payload(
     request: &FetchRequest,
@@ -625,12 +672,7 @@ async fn build_payload(
 
     ProviderPayload {
         provider: request.provider.cli_name().to_string(),
-        account: request.ctx.account_label.clone().or_else(|| {
-            snapshot
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.account_email.clone())
-        }),
+        account: observation_account_label(request, &snapshot),
         version: None,
         source,
         cache: None,
@@ -758,7 +800,7 @@ mod tests {
     #[test]
     fn providers_without_token_accounts_do_not_load_the_store() {
         let requests = build_requests(
-            &[Provider::JetBrainsAI, Provider::VertexAI],
+            &[Provider::JetBrainsAI, Provider::Antigravity],
             &AccountSelection::default(),
             || panic!("local providers do not need the token store"),
         )
@@ -943,6 +985,81 @@ mod tests {
         assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), initial);
     }
 
+    #[test]
+    fn vertex_selected_credentials_keep_project_observation_identity() {
+        use crate::core::models::ProviderIdentity;
+
+        let mut store = TokenAccountStore::empty();
+        store
+            .add(
+                Provider::VertexAI,
+                TokenAccount::new("work", "selected-token"),
+            )
+            .unwrap();
+        let requests = build_requests(
+            &[Provider::VertexAI],
+            &AccountSelection {
+                label: Some("work".into()),
+                ..Default::default()
+            },
+            || Ok(store),
+        )
+        .unwrap();
+        let mut request = requests.into_iter().next().unwrap();
+        assert_eq!(request.ctx.account_token(), Some("selected-token"));
+        assert!(request.ctx.account_id.is_some());
+        assert!(observation_token_account_id(&request).is_none());
+
+        for email in [None, Some("same-user@example.com".to_string())] {
+            let mut payload = crate::test_utils::make_test_provider_payload("vertexai", "oauth");
+            payload.usage.identity = Some(ProviderIdentity {
+                account_email: email,
+                account_organization: Some("project-a".into()),
+                login_method: Some("Google Cloud ADC".into()),
+            });
+            payload.account = observation_account_label(&request, &payload.usage);
+            assert_eq!(payload.account.as_deref(), Some("project:project-a"));
+            let first = crate::storage::history::observed_account_key(
+                &payload,
+                observation_token_account_id(&request),
+            )
+            .unwrap();
+
+            request.ctx.account_label = Some("renamed-credential".into());
+            payload.account = observation_account_label(&request, &payload.usage);
+            assert_eq!(
+                crate::storage::history::observed_account_key(
+                    &payload,
+                    observation_token_account_id(&request),
+                )
+                .unwrap(),
+                first,
+            );
+
+            payload
+                .usage
+                .identity
+                .as_mut()
+                .unwrap()
+                .account_organization = Some("project-b".into());
+            payload.account = observation_account_label(&request, &payload.usage);
+            assert_ne!(
+                crate::storage::history::observed_account_key(
+                    &payload,
+                    observation_token_account_id(&request),
+                )
+                .unwrap(),
+                first,
+            );
+        }
+
+        request.provider = Provider::Codex;
+        assert_eq!(
+            observation_token_account_id(&request),
+            request.ctx.account_id.as_deref(),
+        );
+    }
+
     struct CursorEnvGuard {
         name: &'static str,
         previous: Option<std::ffi::OsString>,
@@ -972,6 +1089,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn minimax_cache_tracks_implicit_credentials_and_selected_account_precedence() {
+        let _env = crate::test_utils::lock_env();
+        let _key = CursorEnvGuard::set("MINIMAX_CODING_API_KEY", "implicit-minimax-token");
+        let mut request = FetchRequest::new(Provider::MiniMax);
+        let implicit_scope = cache_scope(&request, SourceMode::Auto).unwrap();
+        assert_eq!(implicit_scope.len(), 64);
+        assert!(!implicit_scope.contains("implicit-minimax-token"));
+        {
+            let _rotated = CursorEnvGuard::set("MINIMAX_CODING_API_KEY", "rotated-minimax-token");
+            assert_ne!(
+                cache_scope(&request, SourceMode::Auto).unwrap(),
+                implicit_scope,
+            );
+        }
+        request.ctx = FetchContext::with_account("selected", "selected-minimax-token");
+        let selected_scope = cache_scope(&request, SourceMode::Auto).unwrap();
+        let _rotated = CursorEnvGuard::set("MINIMAX_CODING_API_KEY", "unrelated-implicit-token");
+        assert_eq!(
+            cache_scope(&request, SourceMode::Auto).unwrap(),
+            selected_scope,
+        );
+        request.ctx.api_base = Some("http://localhost:8123/proxy".into());
+        assert_ne!(
+            cache_scope(&request, SourceMode::Auto).unwrap(),
+            selected_scope,
+        );
+        request.ctx.account_token = Some(" ".into());
+        assert!(cache_scope(&request, SourceMode::Auto).is_none());
     }
 
     #[test]

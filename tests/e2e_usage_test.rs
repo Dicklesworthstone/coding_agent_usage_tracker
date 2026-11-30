@@ -200,6 +200,16 @@ fn offline_usage_command(
     command
 }
 
+#[cfg(target_os = "linux")]
+fn assert_successful_json(output: &std::process::Output) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 /// Exercise the real command and persistence boundary: saved observations are
 /// visible during outages, but never become new history or prompt samples.
 #[cfg(target_os = "linux")]
@@ -221,12 +231,7 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
         .mount(&server)
         .await;
     let live = command(false).output().unwrap();
-    assert!(
-        live.status.success(),
-        "{}",
-        String::from_utf8_lossy(&live.stderr)
-    );
-    let live: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    let live = assert_successful_json(&live);
     assert_eq!(live["data"][0]["usage"]["primary"]["usedPercent"], 42.0);
     assert!(live["data"][0].get("cache").is_none());
     assert_eq!(
@@ -267,12 +272,7 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     let requests_before = server.received_requests().await.unwrap().len();
 
     let offline = command(true).output().unwrap();
-    assert!(
-        offline.status.success(),
-        "{}",
-        String::from_utf8_lossy(&offline.stderr)
-    );
-    let offline: serde_json::Value = serde_json::from_slice(&offline.stdout).unwrap();
+    let offline = assert_successful_json(&offline);
     assert_eq!(offline["data"][0]["cache"]["reason"], "offline");
     assert_eq!(offline["data"][0]["usage"]["updatedAt"], observed_at);
     assert!(offline["data"][0].get("forecasts").is_none());
@@ -315,21 +315,13 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     assert_eq!(count(), 1);
 }
 
-/// Real CLI forecasts use the selected token's history in every output format.
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_history() {
+fn seed_codex_forecast_accounts(temp: &TempDir) -> chrono::DateTime<chrono::Utc> {
     use caut::core::models::{RateWindow, UsageSnapshot};
     use caut::storage::token_accounts::{TokenAccount, TokenAccountStore};
     use caut::storage::{HistoryStore, SnapshotTrigger};
     use chrono::{Duration, Utc};
-    use serde_json::json;
-    use wiremock::{
-        Mock, ResponseTemplate,
-        matchers::{header, method, path},
-    };
 
-    let (temp, server, codex_home, config_path) = setup_offline_usage().await;
     let mut tokens =
         TokenAccountStore::load(&temp.path().join("config/caut/token-accounts.json")).unwrap();
     let account = TokenAccount::new("work", "selected-bearer-token");
@@ -366,6 +358,21 @@ async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_histor
             None,
         )
         .unwrap();
+    reset
+}
+
+/// Real CLI forecasts use the selected token's history in every output format.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_history() {
+    use serde_json::json;
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let (temp, server, codex_home, config_path) = setup_offline_usage().await;
+    let reset = seed_codex_forecast_accounts(&temp);
 
     Mock::given(method("GET"))
         .and(path("/api/codex/usage"))
@@ -411,12 +418,7 @@ async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_histor
             .unwrap()
     };
     let output = run("json");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let document = assert_successful_json(&output);
     let forecasts = &document["data"][0]["forecasts"];
     assert!(forecasts.get("historyError").is_none());
     assert_eq!(forecasts["primaryForecast"]["method"], "recentHistory");

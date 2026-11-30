@@ -539,6 +539,82 @@ region, set `KIMI_CODE_BASE_URL=https://api.kimi.ai/coding/v1` or configure
 `providers.kimi.api_base` with that base URL. The config setting takes precedence.
 Offline observations are scoped to the exact credential and effective endpoint.
 
+### MiniMax M Plan and Coding Plan quotas
+
+MiniMax supports saved subscription token accounts and `--all-accounts`. Add a
+key through stdin, then query the active account:
+
+```bash
+caut token-accounts add --provider minimax --label work --activate
+caut usage --provider minimax --source api --json
+```
+
+An explicitly selected or active token account takes precedence. Otherwise,
+credentials resolve from `MINIMAX_CODING_API_KEY`, then `MINIMAX_API_KEY`, then
+the caut keyring. Use a subscription key for the configured region.
+
+Reports preserve independent five-hour and weekly allowances, including current
+percentage-based responses and legacy remaining-count responses. Additional
+model and service limits appear as scoped windows, and explicit unlimited
+allowances are labeled. Missing or malformed quota data produces an error.
+This command reports quotas without estimating MiniMax dollar spending.
+
+The default endpoint is `https://api.minimax.io/v1/token_plan/remains`, following
+the [MiniMax subscription quota API](https://platform.minimax.io/docs/m-plan/faq).
+For mainland China:
+
+```toml
+[providers.minimax]
+api_base = "https://api.minimaxi.com"
+```
+
+Custom base prefixes are preserved; caut appends `/v1/token_plan/remains`.
+Only HTTP 404 or 405 triggers a retry at
+`/v1/api/openplatform/coding_plan/remains` on the same configured host.
+Authentication errors do not switch accounts or regions. Reset times use valid
+future absolute timestamps supplied by the API; missing timestamps or relative
+timers alone leave the reset unknown.
+
+### Vertex AI project quotas
+
+Vertex AI reads measured project quotas from Google Cloud Monitoring. Enable the
+Monitoring API and use an identity with `monitoring.timeSeries.list` access to
+the selected project.
+
+```bash
+# Use the authorized-user ADC created by gcloud
+gcloud auth application-default login
+GOOGLE_CLOUD_PROJECT=my-project caut usage --provider vertexai --source oauth
+
+# Or supply an OAuth access token explicitly
+GOOGLE_CLOUD_PROJECT=my-project \
+VERTEXAI_ACCESS_TOKEN='OAUTH_ACCESS_TOKEN' \
+caut usage --provider vertexai --source oauth --json
+```
+
+`GOOGLE_CLOUD_ACCESS_TOKEN` is also supported. ADC lookup honors
+`GOOGLE_APPLICATION_CREDENTIALS` and `CLOUDSDK_CONFIG`; authorized-user ADC can
+refresh tokens using its own client and refresh credentials. Selected token
+accounts accept an access token or authorized-user credential JSON. Include
+`project_id` in saved credential JSON to bind it to a project. Selected
+credentials never fall back to another local account.
+
+Raw access tokens must be replaced when they expire. Service-account/federated
+JSON and metadata-server authentication are not implemented directly, but an
+OAuth access token obtained for that identity can be supplied.
+
+Observations use the account label `project:<project-id>`. History and cache remain
+isolated by project even when the same saved credential accesses multiple projects.
+Allocation and rate-v2 gauges appear in `usage.scoped`, labeled by quota, limit,
+location and additional dimensions. Rate resets require explicit window metadata.
+
+[Google's allocation metrics](https://cloud.google.com/monitoring/api/metrics_gcp_p_z#serviceruntime)
+may repeat unchanged values only daily. Allocation usage and limits therefore
+allow a 25-hour lookback; rate-v2 usage requires a measurement within 15 minutes.
+`updatedAt` retains the actual observation time. Missing, stale, unlimited or
+ambiguous quotas stay unavailable. Dynamic Shared Quota has no fixed utilization
+percentage, and these gauges do not produce spending or depletion forecasts.
+
 ### `caut accounts`
 
 Inspect and manage accounts recorded by successful usage fetches and the monitor:
@@ -767,11 +843,11 @@ alone do not trigger notifications.
 | **Cursor** | `cursor` | web | Monthly and weekly allowances, legacy request quotas, on-demand spending |
 | **Copilot** | `copilot` | api | Premium requests/credits, chat and completions |
 | **z.ai** | `zai` | api | Five-hour, weekly and monthly MCP allowances |
-| **MiniMax** | `minimax` | api, web | Usage tracking |
-| **Kimi** | `kimi` | api | Token limits |
+| **MiniMax** | `minimax` | api | Five-hour, weekly and model/service quotas |
+| **Kimi** | `kimi` | api | Five-hour, weekly and monthly quotas; extra-usage spending |
 | **Kimi K2** | `kimik2` | api | Token limits |
 | **Kiro** | `kiro` | cli | Session limits |
-| **Vertex AI** | `vertexai` | oauth | Quota tracking |
+| **Vertex AI** | `vertexai` | oauth | Measured project allocation and rate-v2 quotas |
 | **JetBrains AI** | `jetbrains` | local | Local file |
 | **Antigravity** | `antigravity` | local | Local probe |
 | **OpenCode** | `opencode` | web | Cookie auth |
@@ -779,8 +855,9 @@ alone do not trigger notifications.
 | **Amp** | `amp` | web | Cookie auth |
 
 Working fetchers currently cover Codex, Claude, Gemini, Cursor, Copilot, z.ai,
-Kiro and JetBrains AI. The other entries have registry metadata but their fetch implementations remain
-pending; selecting one reports that no fetch strategy is available.
+Kimi, MiniMax, Vertex AI, Kiro and JetBrains AI. The other entries have registry
+metadata but their fetch implementations remain pending; selecting one reports
+that no fetch strategy is available.
 
 ---
 

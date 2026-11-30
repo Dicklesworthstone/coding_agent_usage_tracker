@@ -589,6 +589,65 @@ fn test_provider_payload_minimal() {
 }
 
 #[test]
+fn generated_partial_usage_omits_unknown_windows_and_preserves_the_strict_schema() {
+    use caut::core::models::{
+        ProviderIdentity, ProviderPayload, RateWindow, RobotOutput, ScopedWindow, UsageSnapshot,
+    };
+
+    let schema = load_schema();
+    let primary_only = UsageSnapshot::new(RateWindow::new(35.0));
+    let scoped_only = UsageSnapshot {
+        scoped: vec![ScopedWindow {
+            label: "requests / project-capacity (us-east1)".into(),
+            kind: Some("vertexai_allocation".into()),
+            severity: None,
+            is_active: true,
+            window: RateWindow::new(25.0),
+        }],
+        ..UsageSnapshot::empty()
+    };
+    let identity_only = UsageSnapshot {
+        identity: Some(ProviderIdentity {
+            account_organization: Some("project-a".into()),
+            ..ProviderIdentity::default()
+        }),
+        ..UsageSnapshot::empty()
+    };
+    for (case, provider, usage) in [
+        ("primary-only", "codex", primary_only),
+        ("scoped-only", "vertexai", scoped_only),
+        ("identity-only", "vertexai", identity_only),
+    ] {
+        let has_primary = usage.primary.is_some();
+        let mut payload = caut::test_utils::make_test_provider_payload_minimal(provider, "oauth");
+        payload.usage = usage;
+        let output = RobotOutput::usage(vec![payload], vec![]);
+        let value = serde_json::to_value(&output).unwrap();
+        assert!(schema.is_valid(&value), "{case}: {value}");
+        assert_eq!(
+            value["data"][0]["usage"].get("primary").is_some(),
+            has_primary
+        );
+        assert!(value["data"][0]["usage"].get("secondary").is_none());
+        let round_trip: RobotOutput<Vec<ProviderPayload>> =
+            serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(round_trip).unwrap(), value);
+
+        // Unknown windows may be absent; an invalid present value must still fail.
+        for field in ["primary", "secondary"] {
+            for malformed in [Value::Null, json!("unknown"), json!({})] {
+                let mut invalid = value.clone();
+                invalid["data"][0]["usage"][field] = malformed.clone();
+                assert!(
+                    !schema.is_valid(&invalid),
+                    "{case} must reject invalid {field}: {malformed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn cached_usage_provenance_is_a_valid_typed_contract() {
     use caut::core::models::{RobotOutput, UsageCacheInfo};
     let mut payload = caut::test_utils::make_test_provider_payload("codex", "oauth");

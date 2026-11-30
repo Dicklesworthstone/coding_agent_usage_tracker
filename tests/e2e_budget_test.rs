@@ -168,7 +168,7 @@ fn budget_init_preserves_existing_files_and_rejects_invalid_limits() {
     fs::write(home.config(), "[claude]\ndaily_cost_usd=-1\n").unwrap();
     let invalid = home.run(&["--provider", "claude", "--json"]);
     assert!(!invalid.status.success());
-    assert!(invalid.stdout.is_empty());
+    assert_eq!(invalid.stdout, Vec::<u8>::new());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("daily_cost_usd"));
 }
 
@@ -188,19 +188,23 @@ fn malformed_numeric_settings_are_rejected_and_all_thresholds_are_retained() {
     }
     fs::write(
         home.config(),
-        r#"
+        r"
+[settings]
+timezone = 'utc'
 [global]
 alert_at_percent = [10, 20, 30, 40, 50]
 [claude]
 daily_cost_usd = 0.0035
 alert_at_percent = [75, 90]
-"#,
+",
     )
     .unwrap();
     let warning = home.run(&["--provider", "claude", "--json"]);
     assert!(warning.status.success());
     let status = json(&warning);
+    assert_eq!(status["settings"]["timezone"], "utc");
     let budget = &status["providers"][0]["budgets"][0];
+    assert!((budget["knownCostUsd"].as_f64().unwrap() - 0.003).abs() < 1e-9);
     assert_eq!(budget["health"], "warning");
     assert_eq!(budget["reachedThresholdPercent"], 75);
     assert_eq!(budget["nextAlertPercent"], 90);

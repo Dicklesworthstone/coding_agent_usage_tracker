@@ -1029,13 +1029,13 @@ monthly_cost_usd = 40.0
     #[test]
     fn every_period_reports_its_highest_threshold_and_next_action() {
         let budget = resolved(
-            r#"
+            r"
 [claude]
 daily_cost_usd=1
 weekly_cost_usd=1
 monthly_cost_usd=1
 alert_at_percent=[90,50,75]
-"#,
+",
         );
         let observed = CostObservations {
             log_files: 1,
@@ -1163,7 +1163,7 @@ alert_at_percent=[90,50,75]
         let observed = scan_directories(Provider::Codex, &[active, archive]);
         assert_eq!(observed.log_files, 2);
         assert_eq!(observed.responses.len(), 3);
-        assert!(observed.issues.is_empty());
+        assert_eq!(observed.issues, Vec::<String>::new());
         let budget = resolve_budget(
             Provider::Codex,
             &BudgetConfiguration::parse("[codex]\ndaily_cost_usd=1\nmonthly_cost_usd=1")

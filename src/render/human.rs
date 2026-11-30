@@ -133,27 +133,7 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
         content_lines.push(vec![Segment::plain(format_provider_cost(cost))]);
     }
 
-    if payload.cache.is_none()
-        && let Some(forecasts) = &payload.forecasts
-    {
-        if let Some(primary) = &forecasts.primary_forecast {
-            let label = provider.map_or("Session", Provider::session_label);
-            content_lines.extend(format_forecast_lines(label, primary, no_color));
-        }
-        for scoped in &forecasts.scoped_forecasts {
-            let label = scoped.scope.kind.as_ref().map_or_else(
-                || scoped.scope.label.clone(),
-                |kind| format!("{} ({kind})", scoped.scope.label),
-            );
-            content_lines.extend(format_forecast_lines(&label, &scoped.forecast, no_color));
-        }
-        if let Some(cost) = &forecasts.provider_cost_forecast {
-            content_lines.extend(format_forecast_lines("Spend cap", &cost.forecast, no_color));
-        }
-        if let Some(error) = &forecasts.history_error {
-            content_lines.push(vec![Segment::plain(format!("Forecast history: {error}"))]);
-        }
-    }
+    content_lines.extend(provider_forecast_lines(payload, provider, no_color));
 
     // Credits
     if let Some(credits) = &payload.credits {
@@ -221,6 +201,36 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
     }
 
     rendered
+}
+
+fn provider_forecast_lines(
+    payload: &ProviderPayload,
+    provider: Option<Provider>,
+    no_color: bool,
+) -> Vec<Vec<Segment<'static>>> {
+    let mut lines = Vec::new();
+    if payload.cache.is_none()
+        && let Some(forecasts) = &payload.forecasts
+    {
+        if let Some(primary) = &forecasts.primary_forecast {
+            let label = provider.map_or("Session", Provider::session_label);
+            lines.extend(format_forecast_lines(label, primary, no_color));
+        }
+        for scoped in &forecasts.scoped_forecasts {
+            let label = scoped.scope.kind.as_ref().map_or_else(
+                || scoped.scope.label.clone(),
+                |kind| format!("{} ({kind})", scoped.scope.label),
+            );
+            lines.extend(format_forecast_lines(&label, &scoped.forecast, no_color));
+        }
+        if let Some(cost) = &forecasts.provider_cost_forecast {
+            lines.extend(format_forecast_lines("Spend cap", &cost.forecast, no_color));
+        }
+        if let Some(error) = &forecasts.history_error {
+            lines.push(vec![Segment::plain(format!("Forecast history: {error}"))]);
+        }
+    }
+    lines
 }
 
 /// Keep saved-observation notices together above the provider's quota windows.
