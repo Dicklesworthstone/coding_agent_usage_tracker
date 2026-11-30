@@ -49,6 +49,7 @@ fn scoped_usage() -> UsageSnapshot {
                 window: rate_window(12.5, "Fable renews next Monday"),
             },
         ],
+        balances: Vec::new(),
         provider_cost: None,
         updated_at: observed_at(),
         identity: Some(ProviderIdentity {

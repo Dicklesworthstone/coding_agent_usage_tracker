@@ -127,7 +127,7 @@ impl Provider {
     /// Whether this provider supports credits.
     #[must_use]
     pub const fn supports_credits(self) -> bool {
-        matches!(self, Self::Codex | Self::Factory | Self::KimiK2)
+        matches!(self, Self::Codex | Self::Factory | Self::KimiK2 | Self::Amp)
     }
 
     /// Whether this provider supports token accounts.
@@ -304,7 +304,7 @@ impl Provider {
             Self::Copilot => Some("https://github.com/settings/copilot"),
             Self::Kiro => Some("https://app.kiro.dev/account/usage"),
             Self::VertexAI => Some("https://console.cloud.google.com/vertex-ai"),
-            Self::Amp => Some("https://ampcode.com/settings/usage"),
+            Self::Amp => Some("https://ampcode.com/settings"),
             Self::KimiK2 => Some("https://kimrel.com/my-credits"),
             Self::Antigravity | Self::JetBrainsAI => None,
         }
@@ -331,6 +331,7 @@ impl Provider {
         match self {
             Self::Codex => "Run: codex login",
             Self::Claude => "Run: claude auth login",
+            Self::Amp => "Run: amp login, set AMP_API_KEY, or select an Amp token account",
             Self::Gemini => "Run: gemini and sign in with Google",
             Self::Cursor => {
                 "Sign in at cursor.com and set CURSOR_COOKIE_HEADER or add a Cursor cookie token account"

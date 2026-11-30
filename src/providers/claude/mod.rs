@@ -961,6 +961,7 @@ fn parse_oauth_usage_response(response: &ClaudeOauthUsageResponse) -> UsageSnaps
         secondary,
         tertiary,
         scoped,
+        balances: Vec::new(),
         provider_cost: None,
         updated_at: now,
         identity: Some(ProviderIdentity {

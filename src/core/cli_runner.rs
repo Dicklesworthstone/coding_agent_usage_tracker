@@ -62,7 +62,19 @@ pub async fn run_command(
     args: &[&str],
     timeout_duration: Duration,
 ) -> Result<CliOutput> {
+    run_command_with_env(program, args, timeout_duration, &[]).await
+}
+
+/// Run a provider command with child-only environment overrides.
+/// This keeps selected account credentials out of arguments and process-wide state.
+pub(crate) async fn run_command_with_env(
+    program: &str,
+    args: &[&str],
+    timeout_duration: Duration,
+    env_overrides: &[(&str, &str)],
+) -> Result<CliOutput> {
     let mut command = Command::new(program);
+    command.envs(env_overrides.iter().copied());
     command
         .args(args)
         // Provider probes are non-interactive. Inheriting stdin could consume

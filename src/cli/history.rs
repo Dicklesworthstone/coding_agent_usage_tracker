@@ -950,6 +950,7 @@ mod tests {
                     reset_description: Some("Resets \"soon\", Monday\nUTC".to_string()),
                 },
             }],
+            balances: Vec::new(),
             provider_cost: None,
             updated_at: observed_at(),
             identity: Some(ProviderIdentity {

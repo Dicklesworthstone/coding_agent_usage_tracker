@@ -128,6 +128,10 @@ pub struct UsageSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scoped: Vec<ScopedWindow>,
 
+    /// Independently owned prepaid balances. These amounts have no implied spending cap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub balances: Vec<CreditBalance>,
+
     /// Money-denominated spend against a budget or balance (Cursor on-demand
     /// spend, Amp credits, Kiro overages, ...), for providers whose limit is
     /// a currency amount rather than a percentage window.
@@ -161,6 +165,7 @@ impl UsageSnapshot {
             secondary: None,
             tertiary: None,
             scoped: Vec::new(),
+            balances: Vec::new(),
             provider_cost: None,
             updated_at: Utc::now(),
             identity: None,
@@ -292,6 +297,15 @@ impl ProviderCostSnapshot {
 // =============================================================================
 // Credits
 // =============================================================================
+
+/// Remaining prepaid funds in one provider-reported pool.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreditBalance {
+    pub scope: String,
+    pub remaining: f64,
+    pub currency_code: String,
+}
 
 /// A credit balance event (purchase, usage, etc.).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

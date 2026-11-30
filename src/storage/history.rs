@@ -1409,6 +1409,7 @@ mod tests {
             secondary: None,
             tertiary: None,
             scoped: Vec::new(),
+            balances: Vec::new(),
             provider_cost: None,
             updated_at: at,
             identity: Some(ProviderIdentity {

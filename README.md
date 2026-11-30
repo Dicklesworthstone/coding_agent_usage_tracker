@@ -1113,9 +1113,15 @@ alone do not trigger notifications.
 | **Antigravity** | `antigravity` | local | Per-bucket quotas and resets from the CLI status line hook |
 | **OpenCode Go** | `opencode` | api | Five-hour, weekly, and monthly Go usage with reset times. Set `OPENCODE_GO_API_KEY` or select a Go API key from token accounts. |
 | **Factory** | `factory` | web | Cookie auth |
-| **Amp** | `amp` | web | Cookie auth |
+| **Amp** | `amp` | cli | Amp Free daily usage, personal and workspace USD balances |
 
-Working fetchers currently cover Codex, Claude, Gemini, Cursor, Copilot, z.ai,
+Amp uses the installed `amp usage` command. An explicit token account supplies
+`AMP_API_KEY` to the child CLI process. Otherwise Amp uses its active login.
+The daily Free allowance reports its remaining percentage and daily cadence.
+Each personal or workspace USD balance appears separately in `usage.balances`.
+The CLI reports remaining funds without a spending cap or exact daily reset time.
+
+Working fetchers currently cover Amp, Codex, Claude, Gemini, Cursor, Copilot, z.ai,
 Kimi, Kimi K2 (Kimrel), MiniMax, Vertex AI, Kiro and JetBrains AI. The other entries have registry
 metadata but their fetch implementations remain pending; selecting one reports
 that no fetch strategy is available.

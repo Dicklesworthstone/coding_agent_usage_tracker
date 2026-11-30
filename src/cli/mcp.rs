@@ -789,6 +789,7 @@ fn payload_summary(payload: &ProviderPayload, now: DateTime<Utc>) -> Value {
         "worstUsedPercent": worst.map(round1),
         "windows": windows,
         "providerCost": payload.usage.provider_cost,
+        "balances": payload.usage.balances,
         "creditsRemaining": payload.credits.as_ref().map(|c| c.remaining),
         "status": payload.status.as_ref().map(|s| s.indicator),
         "authWarning": payload.auth_warning,

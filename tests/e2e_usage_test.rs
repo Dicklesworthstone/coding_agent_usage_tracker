@@ -430,6 +430,84 @@ async fn kimrel_wallet_flows_through_usage_and_the_account_scoped_cache() {
     assert!(!miss.status.success());
 }
 
+#[cfg(unix)]
+#[test]
+fn amp_cli_separates_paid_pools_and_uses_the_selected_account_key() {
+    use caut::core::provider::Provider;
+    use caut::storage::token_accounts::{TokenAccount, TokenAccountStore};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    let bin = temp.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    let executable = bin.join("amp");
+    fs::write(
+        &executable,
+        "#!/bin/sh\n\
+         [ \"$#\" = 1 ] && [ \"$1\" = usage ] && [ \"$NO_COLOR\" = 1 ] || exit 23\n\
+         [ \"$AMP_API_KEY\" = amp-selected-test-token ] || exit 24\n\
+         echo 'Signed in as member@example.test (member)'\n\
+         echo 'Amp Free: 25% remaining today (resets daily)'\n\
+         echo 'Individual credits: $0.42 remaining'\n\
+         echo 'Workspace alpha: $25.00 remaining'\n",
+    )
+    .unwrap();
+    fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut accounts = TokenAccountStore::load(&config.join("token-accounts.json")).unwrap();
+    accounts
+        .add(
+            Provider::Amp,
+            TokenAccount::new("selected", "amp-selected-test-token"),
+        )
+        .unwrap();
+    accounts.save().unwrap();
+
+    let run = |extra: &[&str]| {
+        let output = caut_cmd()
+            .args([
+                "usage",
+                "--provider",
+                "amp",
+                "--source",
+                "cli",
+                "--account",
+                "selected",
+            ])
+            .args(extra)
+            .env("PATH", &bin)
+            .env("AMP_API_KEY", "amp-different-account")
+            .env("CAUT_CONFIG_DIR", &config)
+            .env("CAUT_CACHE_DIR", temp.path().join("cache"))
+            .env("CAUT_DATA_DIR", temp.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let output: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    let payload = &output["data"][0];
+    assert_eq!(payload["source"], "cli");
+    assert_eq!(payload["account"], "selected");
+    let usage = &payload["usage"];
+    assert_eq!(usage["primary"]["usedPercent"], 75.0);
+    assert!(usage["primary"]["resetsAt"].is_null());
+    assert!(usage["providerCost"].is_null());
+    assert_eq!(usage["balances"][0]["remaining"], 0.42);
+    assert_eq!(usage["balances"][1]["scope"], "Workspace alpha");
+    assert_eq!(usage["balances"][1]["currencyCode"], "USD");
+    let hidden = run(&["--no-credits", "--format", "md"]);
+    assert!(hidden.contains("session_left: 25%"));
+    assert!(!hidden.contains("Workspace alpha"));
+    let md = run(&["--format", "md"]);
+    assert!(md.contains("balance_remaining[Workspace alpha]: 25.00 USD"));
+}
+
 #[cfg(target_os = "linux")]
 fn seed_codex_forecast_accounts(temp: &TempDir) -> chrono::DateTime<chrono::Utc> {
     use caut::core::models::{RateWindow, UsageSnapshot};

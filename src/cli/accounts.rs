@@ -546,6 +546,15 @@ fn render_observation(out: &mut String, observation: &Observation, markdown: boo
             let _ = writeln!(out, "  resets_at: {}", reset.to_rfc3339());
         }
     }
+    for balance in &observation.usage.balances {
+        let _ = writeln!(
+            out,
+            "- {}: {:.2} {} remaining",
+            display_text(&balance.scope, markdown),
+            balance.remaining,
+            display_text(&balance.currency_code, markdown)
+        );
+    }
     if let Some(credits) = observation.credits_remaining {
         let _ = writeln!(out, "- credits_remaining: {credits:.2}");
     }

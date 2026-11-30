@@ -1395,6 +1395,11 @@ fn validate_usage_snapshot(usage: &UsageSnapshot) -> Result<()> {
             )));
         }
     }
+    if usage.balances.iter().any(|b| !b.remaining.is_finite()) {
+        return Err(CautError::Other(anyhow::anyhow!(
+            "usage snapshot contains a non-finite prepaid balance"
+        )));
+    }
     if let Some(cost) = &usage.provider_cost
         && (!cost.used.is_finite() || !cost.limit.is_finite())
     {
@@ -1452,6 +1457,7 @@ fn map_legacy_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageSnapsh
         secondary: map_legacy_usage_window(row, 4)?,
         tertiary: map_legacy_usage_window(row, 7)?,
         scoped: Vec::new(),
+        balances: Vec::new(),
         provider_cost: None,
         updated_at: parse_usage_timestamp(&row.get::<_, String>(0)?, 0)?,
         identity,

@@ -117,9 +117,11 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
     // commands on Linux, so CLI strategies can only populate identity
     // (see #7). The truly-empty case ("No usage data available") is still
     // handled by the fallback below.
-    let has_any_ancillary =
-        payload.credits.is_some() || payload.usage.identity.is_some() || payload.status.is_some();
-    if !payload.usage.has_quota() && has_any_ancillary {
+    if !payload.usage.has_quota()
+        && payload.usage.balances.is_empty()
+        && payload.credits.is_none()
+        && payload.usage.identity.is_some()
+    {
         content_lines.insert(
             0,
             vec![Segment::plain(
@@ -134,6 +136,14 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool) -> String {
     }
 
     content_lines.extend(provider_forecast_lines(payload, provider, no_color));
+
+    for balance in &payload.usage.balances {
+        content_lines.push(vec![Segment::plain(format!(
+            "{}: {} remaining",
+            super::safe_text(&balance.scope, false),
+            format_amount(balance.remaining, &balance.currency_code)
+        ))]);
+    }
 
     // Credits
     if let Some(credits) = &payload.credits {
@@ -1152,6 +1162,7 @@ mod tests {
                 secondary: None,
                 tertiary: None,
                 scoped: Vec::new(),
+                balances: Vec::new(),
                 provider_cost: None,
                 updated_at: chrono::Utc::now(),
                 identity: None,

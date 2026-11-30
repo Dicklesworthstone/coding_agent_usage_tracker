@@ -133,6 +133,18 @@
             "$ref": "#/$defs/ScopedWindow"
           }
         },
+        "balances": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["scope", "remaining", "currencyCode"],
+            "properties": {
+              "scope": {"type": "string"},
+              "remaining": {"type": "number"},
+              "currencyCode": {"type": "string"}
+            }
+          }
+        },
         "providerCost": {
           "$ref": "#/$defs/ProviderCostSnapshot"
         },

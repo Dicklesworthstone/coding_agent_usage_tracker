@@ -137,6 +137,16 @@ pub fn render_usage_md(results: &[ProviderPayload]) -> Result<String> {
             }
         }
 
+        for balance in &payload.usage.balances {
+            let _ = writeln!(
+                output,
+                "- balance_remaining[{}]: {:.2} {}",
+                super::safe_text(&balance.scope, true),
+                balance.remaining,
+                super::safe_text(&balance.currency_code, true)
+            );
+        }
+
         if let Some(credits) = &payload.credits {
             let _ = writeln!(output, "- credits_left: {:.1}", credits.remaining);
         }

@@ -902,6 +902,7 @@ fn make_snapshot(
         secondary: None,
         tertiary: None,
         scoped: windows.into_iter().map(|(window, _)| window).collect(),
+        balances: Vec::new(),
         provider_cost: None,
         // Do not renew a Monitoring measurement's age just because it was fetched again.
         updated_at: observed_at,

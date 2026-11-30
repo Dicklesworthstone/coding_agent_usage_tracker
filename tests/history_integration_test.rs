@@ -41,6 +41,7 @@ fn make_snapshot(at: chrono::DateTime<Utc>, primary_pct: f64) -> UsageSnapshot {
         secondary: None,
         tertiary: None,
         scoped: Vec::new(),
+        balances: Vec::new(),
         provider_cost: None,
         updated_at: at,
         identity: Some(ProviderIdentity {
@@ -78,6 +79,7 @@ fn make_full_snapshot(
             reset_description: Some("Opus tier".to_string()),
         }),
         scoped: Vec::new(),
+        balances: Vec::new(),
         provider_cost: None,
         updated_at: at,
         identity: Some(ProviderIdentity {
@@ -1248,6 +1250,7 @@ fn test_snapshot_with_no_identity() {
         secondary: None,
         tertiary: None,
         scoped: Vec::new(),
+        balances: Vec::new(),
         provider_cost: None,
         updated_at: now,
         identity: None,
@@ -1280,6 +1283,7 @@ fn test_snapshot_with_no_rate_windows() {
         secondary: None,
         tertiary: None,
         scoped: Vec::new(),
+        balances: Vec::new(),
         provider_cost: None,
         updated_at: now,
         identity: Some(ProviderIdentity {

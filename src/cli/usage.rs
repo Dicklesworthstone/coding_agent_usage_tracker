@@ -184,6 +184,18 @@ pub(crate) struct UsageResults {
     pub errors: Vec<String>,
 }
 
+impl UsageResults {
+    /// Apply text-only visibility after recording and caching the full observation.
+    pub(super) fn apply_credit_visibility(&mut self, args: &UsageArgs, format: OutputFormat) {
+        if args.no_credits && format != OutputFormat::Json {
+            for payload in &mut self.payloads {
+                payload.credits = None;
+                payload.usage.balances.clear();
+            }
+        }
+    }
+}
+
 /// Typed outcomes for the daemon's polling policy. Cached fallback payloads
 /// still carry the failed live outcome, so they cannot close a circuit.
 #[derive(Debug)]
@@ -233,7 +245,8 @@ pub async fn execute(
         return watch::run_watch(args, format, pretty, no_color, interval).await;
     }
 
-    let results = fetch_usage(args).await?;
+    let mut results = fetch_usage(args).await?;
+    results.apply_credit_visibility(args, format);
     render_usage_results(&results, format, pretty, no_color)?;
 
     if !results.errors.is_empty() {
@@ -616,6 +629,18 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
             "credentials".to_string(),
             crate::providers::vertexai::credential_fingerprint(&request.ctx)?,
         ));
+    } else if request.provider == Provider::Amp {
+        // Amp manages its active CLI login. Without an explicit key its
+        // account can change independently between our observations.
+        let key = request
+            .ctx
+            .account_token()
+            .map(str::to_owned)
+            .or_else(|| crate::providers::common::env_secret(&["AMP_API_KEY"]))?;
+        material.push(("amp-api-key".to_string(), key));
+        if let Ok(server) = std::env::var("AMP_URL") {
+            material.push(("amp-server".to_string(), server));
+        }
     } else if let Some(token) = request.ctx.account_token() {
         material.push(("selected-token".to_string(), token.to_string()));
     } else {

@@ -323,7 +323,10 @@ pub async fn run_watch(
             }
             results = &mut usage_fetch, if fetching_usage => {
                 fetching_usage = false;
-                state.update(results);
+                state.update(results.map(|mut report| {
+                    report.apply_credit_visibility(args, format);
+                    report
+                }));
                 render_watch_frame(&state, format, pretty, no_color)?;
                 if let Some(payloads) = &state.last_results {
                     for alert in quota_alerts.observe(payloads, Utc::now()) {
