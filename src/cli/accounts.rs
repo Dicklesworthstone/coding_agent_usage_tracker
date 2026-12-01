@@ -379,24 +379,10 @@ fn observation(
 }
 
 fn observation_health(usage: &UsageSnapshot, complete: bool) -> &'static str {
-    let worst = [
-        usage.primary.as_ref(),
-        usage.secondary.as_ref(),
-        usage.tertiary.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(usage.scoped.iter().map(|scoped| &scoped.window))
-    .map(|window| window.used_percent)
-    .chain(
-        usage
-            .provider_cost
-            .as_ref()
-            .and_then(crate::core::models::ProviderCostSnapshot::used_percent),
-    )
-    .filter(|value| value.is_finite() && *value >= 0.0)
-    .reduce(f64::max);
-    match worst {
+    if usage.ordinary_usage_allowed == Some(false) {
+        return "blocked";
+    }
+    match usage.worst_used_percent() {
         Some(value) if value >= 100.0 => "exhausted",
         _ if !complete => "unknown",
         Some(value) if value >= 90.0 => "critical",
@@ -735,6 +721,36 @@ mod tests {
             assert!(text.contains("Opus"), "{text}");
             assert!(text.contains("stale"), "{text}");
         }
+    }
+
+    #[test]
+    fn account_list_and_history_preserve_an_explicit_block_with_quota_remaining() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite");
+        let store = HistoryStore::open(&path).unwrap();
+        let mut payload = make_test_provider_payload("codex", "oauth");
+        payload.account = Some("work".into());
+        payload.usage.updated_at = fixed_now();
+        payload.usage.ordinary_usage_allowed = Some(false);
+        store
+            .record_fetch(&payload, SnapshotTrigger::Manual, Some("work-id"), None)
+            .unwrap();
+
+        let listed = build_output(&list(), &path, fixed_now()).unwrap();
+        let account = &listed.accounts[0];
+        let latest = account.latest.as_ref().unwrap();
+        assert_eq!(latest.health, "blocked");
+        assert!(!latest.stale);
+        let shown = build_output(
+            &show(&account.account_id),
+            &path,
+            fixed_now() + chrono::Duration::days(1),
+        )
+        .unwrap();
+        let history = &shown.accounts[0].history.as_ref().unwrap()[0];
+        assert!(history.stale);
+        assert_eq!(history.health, "blocked");
+        assert_eq!(history.usage.ordinary_usage_allowed, Some(false));
     }
 
     #[test]
