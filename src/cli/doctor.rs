@@ -118,7 +118,7 @@ fn check_config() -> DiagnosticCheck {
         Err(_) => DiagnosticCheck {
             name: "Config".to_string(),
             status: CheckStatus::Fail {
-                reason: "Configuration could not be loaded or validated".into(),
+                reason: "Failed to load or validate the configuration file".into(),
                 suggestion: Some(format!("Check {}", config_path.display())),
             },
             duration: Some(start.elapsed()),
