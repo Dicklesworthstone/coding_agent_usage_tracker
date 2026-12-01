@@ -280,6 +280,25 @@ async fn source_status(provider: Provider, ctx: &FetchContext) -> CheckStatus {
 }
 
 fn available_plan_status(provider: Provider, ctx: &FetchContext, plan: &FetchPlan) -> CheckStatus {
+    if provider == Provider::Claude
+        && ctx.account_token().is_none()
+        && let Some(token) = claude::environment_oauth_token()
+    {
+        return if claude::oauth_token_is_well_formed(&token) {
+            pass(
+                "CLAUDE_CODE_OAUTH_TOKEN configured; provider access and token lifetime unverified",
+            )
+        } else {
+            CheckStatus::Fail {
+                reason: "CLAUDE_CODE_OAUTH_TOKEN is empty or contains invalid characters"
+                    .to_string(),
+                suggestion: Some(crate::core::credential_health::get_reauth_instructions(
+                    &provider,
+                    claude::OAUTH_TOKEN_ENV,
+                )),
+            }
+        };
+    }
     let sources: Vec<_> = plan
         .strategies
         .iter()
@@ -472,9 +491,12 @@ pub async fn check_provider_health(provider: Provider) -> ProviderHealth {
             let oauth = matches!(
                 provider,
                 Provider::Gemini | Provider::Claude | Provider::Codex
-            ) && !providers::fetch_plan(provider).strategies.iter().any(|s| {
-                matches!(s.kind, FetchKind::Web | FetchKind::WebDashboard) && (s.is_available)(&ctx)
-            });
+            ) && ((provider == Provider::Claude
+                && claude::environment_oauth_token().is_some())
+                || !providers::fetch_plan(provider).strategies.iter().any(|s| {
+                    matches!(s.kind, FetchKind::Web | FetchKind::WebDashboard)
+                        && (s.is_available)(&ctx)
+                }));
             oauth.then(|| check_credential_health(provider)).flatten()
         });
     ProviderHealth {

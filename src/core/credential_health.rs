@@ -927,7 +927,12 @@ impl AuthHealthAggregator {
         let recommended_action = if overall == OverallHealth::Healthy {
             None
         } else {
-            Some(get_reauth_instructions(&provider, "oauth"))
+            Some(get_reauth_instructions(
+                &provider,
+                sources
+                    .first()
+                    .map_or("oauth", |source| source.source_type.as_str()),
+            ))
         };
 
         ProviderAuthHealth {
@@ -1002,6 +1007,9 @@ impl AuthHealthAggregator {
     #[allow(clippy::unused_self)]
     fn find_and_check_sources(&self, provider: Provider) -> Vec<SourceHealth> {
         if provider == Provider::Claude {
+            if let Some(token) = crate::providers::claude::environment_oauth_token() {
+                return vec![claude_environment_health(&token)];
+            }
             let token = keyring::Entry::new("caut", "claude-oauth-token")
                 .ok()
                 .and_then(|entry| entry.get_password().ok())
@@ -1072,6 +1080,21 @@ impl AuthHealthAggregator {
     }
 }
 
+/// An environment override carries no refresh token or trusted local identity.
+fn claude_environment_health(token: &str) -> SourceHealth {
+    let access = if crate::providers::claude::oauth_token_is_well_formed(token) {
+        oauth_token_health(token)
+    } else {
+        JwtHealth::Invalid {
+            reason: "OAuth access token is empty or contains invalid characters".to_string(),
+        }
+    };
+    SourceHealth {
+        source_type: crate::providers::claude::OAUTH_TOKEN_ENV.to_string(),
+        health: CredentialHealth::OAuth(OAuthHealth::access_only(access)),
+    }
+}
+
 /// Match Claude's caut-keyring precedence, then diagnose the same payload
 /// format from the credentials file or the native macOS Keychain. The lazy
 /// reader prevents an unrelated local login from affecting a keyring token.
@@ -1108,7 +1131,10 @@ fn claude_source_health(
 
 /// Get re-authentication instructions for a provider and source type.
 #[must_use]
-pub fn get_reauth_instructions(provider: &Provider, _source: &str) -> String {
+pub fn get_reauth_instructions(provider: &Provider, source: &str) -> String {
+    if *provider == Provider::Claude && source == crate::providers::claude::OAUTH_TOKEN_ENV {
+        return "Replace CLAUDE_CODE_OAUTH_TOKEN with a fresh OAuth access token and restart caut, or unset it to use the local Claude Code login".to_string();
+    }
     provider.auth_suggestion().to_string()
 }
 
@@ -1637,6 +1663,45 @@ mod tests {
                 AuthHealthAggregator::new().aggregate_health(&[source]),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn claude_environment_credentials_have_no_local_refresh_or_expiry_metadata() {
+        let source = claude_environment_health("sk-ant-oat01-fixture");
+        assert_eq!(
+            source.source_type,
+            crate::providers::claude::OAUTH_TOKEN_ENV
+        );
+        let CredentialHealth::OAuth(oauth) = source.health else {
+            panic!("expected OAuth health");
+        };
+        assert_eq!(oauth.access, JwtHealth::NoExpiration);
+        assert!(!oauth.can_refresh);
+
+        let expired = claude_environment_health(&make_jwt_with_exp(-3_600));
+        let report =
+            AuthHealthAggregator::new().report_for_sources(Provider::Claude, vec![expired]);
+        assert_eq!(report.overall, OverallHealth::Expired);
+        assert!(
+            report
+                .recommended_action
+                .unwrap()
+                .contains("CLAUDE_CODE_OAUTH_TOKEN")
+        );
+    }
+
+    #[test]
+    fn malformed_claude_environment_credentials_do_not_disclose_their_value() {
+        for token in ["", "sk-ant-oat01-secret marker", "sk-ant-oat01-秘密"] {
+            let source = claude_environment_health(token);
+            let CredentialHealth::OAuth(oauth) = source.health else {
+                panic!("expected OAuth health");
+            };
+            assert!(matches!(oauth.access, JwtHealth::Invalid { .. }));
+            assert!(!oauth.can_refresh);
+            assert!(!oauth.description().contains("secret"));
+            assert!(!oauth.description().contains("秘密"));
         }
     }
 

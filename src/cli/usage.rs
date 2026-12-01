@@ -864,7 +864,7 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
         material.push(("selected-token".to_string(), token.to_string()));
     } else {
         match request.provider {
-            Provider::Claude => material = claude_cache_material(),
+            Provider::Claude => material = claude_cache_material(mode),
             Provider::Codex => {
                 if let Some(path) = request.provider.resolved_credentials_path()
                     && let Ok(content) = std::fs::read_to_string(&path)
@@ -917,7 +917,15 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
     Some(scope_fingerprint(request, mode, &material))
 }
 
-fn claude_cache_material() -> Vec<(String, String)> {
+fn claude_cache_material(mode: SourceMode) -> Vec<(String, String)> {
+    // In auto/OAuth mode the explicit environment token prevents fallback to
+    // unrelated local logins. CLI status also inherits this token. An explicit
+    // web selection instead uses its cookie and ignores the OAuth override.
+    if mode != SourceMode::Web
+        && let Some(token) = crate::providers::claude::environment_oauth_token()
+    {
+        return vec![(crate::providers::claude::OAUTH_TOKEN_ENV.to_string(), token)];
+    }
     let mut material = Vec::new();
     if let Some((_, content)) = crate::providers::claude::read_credentials_payload() {
         material.push(("credentials".to_string(), content));

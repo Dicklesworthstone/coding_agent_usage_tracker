@@ -1,8 +1,8 @@
 //! Claude (Anthropic) provider implementation.
 //!
 //! Supports:
-//! - OAuth API (token from the keyring, Claude Code's `.credentials.json`,
-//!   or the macOS Keychain)
+//! - OAuth API (token from the environment, keyring, Claude Code's
+//!   `.credentials.json`, or the macOS Keychain)
 //! - Web usage API with a session cookie
 //! - Read-only CLI authentication status and local identity fallback
 //!
@@ -37,6 +37,9 @@ const CLI_NAME: &str = "claude";
 /// Anthropic API base URL.
 const API_BASE: &str = "https://api.anthropic.com";
 
+/// Claude Code's access-token override for SDKs and headless environments.
+pub(crate) const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
 // =============================================================================
 // Fetch Plan
 // =============================================================================
@@ -50,10 +53,14 @@ pub fn fetch_plan() -> FetchPlan {
             FetchStrategy {
                 id: "claude-oauth",
                 kind: FetchKind::OAuth,
-                // OAuth requires a token from the selected token account, the
-                // keyring, Claude Code's credentials file, or the macOS Keychain.
+                // Explicit token accounts win over the environment, followed
+                // by the keyring and Claude Code's credential stores.
                 is_available: |ctx| oauth_credential_for(ctx).is_some(),
-                should_fallback: |_| true,
+                // The environment selects a specific login. Rejected or
+                // unavailable credentials must not silently become a cookie
+                // or CLI observation for an unrelated local account. Explicit
+                // --source web/cli still select those sources directly.
+                should_fallback: |_| environment_oauth_token().is_none(),
             },
             FetchStrategy {
                 id: "claude-web",
@@ -84,7 +91,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
         "claude-oauth" => {
             let credential = oauth_credential_for(ctx).ok_or_else(|| {
                 CautError::Config(
-                    "No Claude OAuth token found (checked token accounts, keyring, \
+                    "No Claude OAuth token found (checked token accounts, CLAUDE_CODE_OAUTH_TOKEN, keyring, \
                      <claude_dir>/.credentials.json, and macOS Keychain)"
                         .to_string(),
                 )
@@ -121,8 +128,8 @@ fn is_oauth_access_token(token: &str) -> bool {
 
 /// A token and identity obtained from the same credential source.
 ///
-/// Selected accounts and the caut keyring contain only a token. Their
-/// identity must remain unknown because the OAuth usage endpoint does not
+/// Selected accounts, environment tokens and the caut keyring contain only a
+/// token. Their identity must remain unknown because the OAuth usage endpoint does not
 /// identify the account, and local Claude Code config may belong to someone
 /// else. Local identity is captured before the HTTP request so a concurrent
 /// account switch cannot relabel the response after it arrives.
@@ -158,6 +165,12 @@ impl OauthCredential {
     }
 
     async fn fetch(self, api_base: Option<&str>) -> Result<UsageSnapshot> {
+        if !oauth_token_is_well_formed(&self.token) {
+            return Err(CautError::AuthInvalid {
+                provider: Provider::Claude.cli_name().to_string(),
+                reason: "OAuth access token is empty or contains invalid characters".to_string(),
+            });
+        }
         let mut snapshot = fetch_oauth(&self.token, api_base).await?;
         if let Some(identity) = self.identity {
             snapshot.identity = Some(identity);
@@ -170,14 +183,30 @@ impl OauthCredential {
 ///
 /// A selected token account wins when it holds an OAuth token; a selected
 /// session-cookie account disables OAuth so the fetch reports that account
-/// rather than the locally logged-in one. Without a selection, only local
-/// credential discovery is used. The pipeline owns active-account selection.
+/// rather than the locally logged-in one. Without a selection, the environment
+/// override wins over local credential discovery. The pipeline owns
+/// active-account selection.
 fn oauth_credential_for(ctx: &FetchContext) -> Option<OauthCredential> {
     if let Some(token) = ctx.account_token() {
         return is_oauth_access_token(token)
             .then(|| OauthCredential::from_token(common::strip_bearer(token).to_string()));
     }
     get_oauth_credential()
+}
+
+/// Read the same headless credential used by Claude Code. Preserve a present
+/// but malformed token (including a bare `Bearer` scheme) so it cannot fall
+/// through to another login. An unset or whitespace-only variable is ignored.
+pub(crate) fn environment_oauth_token() -> Option<String> {
+    common::env_secret(&[OAUTH_TOKEN_ENV]).map(|raw| common::strip_bearer(&raw).to_string())
+}
+
+/// Validate the bearer-token wire shape without claiming server-side validity.
+pub(crate) fn oauth_token_is_well_formed(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
 }
 
 /// The claude.ai `sessionKey` cookie to use for this fetch.
@@ -204,18 +233,20 @@ fn session_key_from_credential(raw: &str) -> Option<String> {
 /// Get an OAuth credential for the Anthropic API, preserving its identity source.
 ///
 /// Tries, in order:
-/// 1. The system keyring entry (`caut` / `claude-oauth-token`).
-/// 2. Claude Code's credentials file (`<claude_dir>/.credentials.json`, key
+/// 1. `CLAUDE_CODE_OAUTH_TOKEN`, without identity from unrelated local files.
+/// 2. The system keyring entry (`caut` / `claude-oauth-token`).
+/// 3. Claude Code's credentials file (`<claude_dir>/.credentials.json`, key
 ///    `claudeAiOauth.accessToken`) — `<claude_dir>` honors `CLAUDE_CONFIG_DIR`
 ///    via [`get_claude_dir`].
-/// 3. On macOS, the `Claude Code-credentials` Keychain entry (which holds the
+/// 4. On macOS, the `Claude Code-credentials` Keychain entry (which holds the
 ///    same JSON payload as the credentials file).
 ///
 /// Tokens whose `claudeAiOauth.expiresAt` (epoch milliseconds) is in the past
 /// are skipped; a missing, zero, or negative `expiresAt` is a "no expiry
 /// recorded" sentinel and the token is used. See issues #8 and #10.
 fn get_oauth_credential() -> Option<OauthCredential> {
-    get_keyring_token()
+    environment_oauth_token()
+        .or_else(get_keyring_token)
         .map(OauthCredential::from_token)
         .or_else(|| {
             read_credentials_file()

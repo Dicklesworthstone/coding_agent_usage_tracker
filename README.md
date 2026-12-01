@@ -341,6 +341,23 @@ Gemini usage reads the Google sign-in created by `gemini`, including a relocated
 available. It reports model-specific Code Assist quotas and supports named token
 accounts. Gemini API keys do not expose Code Assist subscription quotas.
 
+Claude OAuth also accepts `CLAUDE_CODE_OAUTH_TOKEN` for headless monitoring:
+
+```bash
+caut usage --provider claude --source oauth --json
+```
+
+Set the token in the process environment before starting caut. A selected saved
+account takes precedence; otherwise this override wins over the keyring and
+Claude Code's credential files. Account identity stays unknown, and an opaque
+token has no locally readable expiration. Doctor reports this source without
+borrowing metadata from a local login. Automatic fetching stops if this token
+fails; an explicit `--source web` or `--source cli` still selects that source.
+Offline results and the shell prompt are isolated by the token. Environment
+tokens carry no refresh credential: replace an expired token and restart caut,
+or unset the variable to return to the local Claude Code login. See the
+[Claude Code environment reference](https://code.claude.com/docs/en/env-vars).
+
 Claude's CLI source reads authentication status without starting a conversation.
 caut checks `claude --help` and `claude auth --help` before invoking the supported
 `claude auth status` command; older CLIs fall back to local identity metadata.
@@ -1102,9 +1119,9 @@ recommendation preserves the shell prompt. A completed switch updates that
 provider's prompt with the new account's measured quota.
 
 Claude's OAuth quota endpoint does not identify the account. Usage fetched with
-a selected token account or a standalone caut keyring token therefore leaves
-email and organization unknown instead of borrowing another local login's
-identity. The selected account label is still preserved.
+a selected token account, environment token or standalone caut keyring token
+therefore leaves email and organization unknown instead of borrowing another
+local login's identity. The selected account label is still preserved.
 
 ### `caut serve` and `caut query`
 

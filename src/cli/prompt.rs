@@ -44,7 +44,7 @@ pub struct PromptCache {
 pub struct ProviderPromptData {
     /// Provider name (`cli_name`).
     pub provider: String,
-    /// Digest of the measured saved credential, or "local" for the provider's own login.
+    /// Digest of a saved/environment credential, or "local" for the provider's own login.
     /// Older caches did not record which account supplied an observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_key: Option<String>,
@@ -72,6 +72,15 @@ fn account_key(id: &str, token: &str) -> String {
     hex::encode(Sha256::digest(framed.to_string().as_bytes()))
 }
 
+fn local_account_key(provider: Provider) -> String {
+    if provider == Provider::Claude
+        && let Some(token) = crate::providers::claude::environment_oauth_token()
+    {
+        return account_key(crate::providers::claude::OAUTH_TOKEN_ENV, &token);
+    }
+    LOCAL_LOGIN.to_owned()
+}
+
 impl ProviderPromptData {
     pub(super) fn from_observation(
         payload: &ProviderPayload,
@@ -80,7 +89,14 @@ impl ProviderPromptData {
         Self {
             provider: payload.provider.clone(),
             account_key: Some(account.map_or_else(
-                || LOCAL_LOGIN.to_owned(),
+                || {
+                    if payload.source == "oauth"
+                        && let Ok(provider) = Provider::from_cli_name(&payload.provider)
+                    {
+                        return local_account_key(provider);
+                    }
+                    LOCAL_LOGIN.to_owned()
+                },
                 |(id, token)| account_key(id, token),
             )),
             observed_at: Some(payload.usage.updated_at),
@@ -163,7 +179,7 @@ fn read_active_cache(path: &Path, account_path: &Path) -> Result<Option<PromptCa
                 return Some(LOCAL_LOGIN.to_owned());
             }
             Some(store.as_ref()?.get_active(provider).map_or_else(
-                || LOCAL_LOGIN.to_owned(),
+                || local_account_key(provider),
                 |active| account_key(&active.id, &active.token),
             ))
         });
