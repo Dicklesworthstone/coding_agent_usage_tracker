@@ -49,6 +49,12 @@ pub struct ProviderPromptData {
     pub primary_pct: Option<f64>,
     /// Secondary usage percentage (weekly window).
     pub secondary_pct: Option<f64>,
+    /// Highest measured utilization including model-specific quotas and capped spending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limiting_pct: Option<f64>,
+    /// The provider's explicit permission for ordinary requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary_usage_allowed: Option<bool>,
     /// Credits remaining (if applicable).
     pub credits_remaining: Option<f64>,
     /// Today's cost in USD (if applicable).
@@ -189,16 +195,10 @@ fn format_prompt_with_staleness(
 
 /// Minimal format: "45%"
 fn format_minimal(providers: &[&ProviderPromptData], use_color: bool) -> String {
-    let Some(pct) = providers.iter().find_map(|provider| provider.primary_pct) else {
-        return String::new();
-    };
-    let pct_str = format!("{pct:.0}%");
-
-    if use_color {
-        colorize_by_percent(&pct_str, pct)
-    } else {
-        pct_str
-    }
+    providers
+        .iter()
+        .find_map(|provider| quota_indicator(provider, use_color, false))
+        .unwrap_or_default()
 }
 
 /// Compact format: "claude:45%|$12"
@@ -225,38 +225,53 @@ fn format_full(providers: &[&ProviderPromptData], use_color: bool) -> String {
 
 /// Icon format: "⚡45%"
 fn format_icon(providers: &[&ProviderPromptData], use_color: bool) -> String {
-    let Some(pct) = providers.iter().find_map(|provider| provider.primary_pct) else {
-        return String::new();
-    };
-    let icon = if pct >= 90.0 {
-        "⚠️"
-    } else if pct >= 70.0 {
-        "⚡"
-    } else {
-        "✓"
-    };
+    providers
+        .iter()
+        .find_map(|provider| quota_indicator(provider, use_color, true))
+        .unwrap_or_default()
+}
 
-    let pct_str = format!("{icon}{pct:.0}%");
+fn limiting_percent(provider: &ProviderPromptData) -> Option<f64> {
+    [
+        provider.primary_pct,
+        provider.secondary_pct,
+        provider.limiting_pct,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|pct| pct.is_finite() && *pct >= 0.0)
+    .reduce(f64::max)
+}
 
-    if use_color {
-        colorize_by_percent(&pct_str, pct)
+fn quota_indicator(provider: &ProviderPromptData, use_color: bool, icon: bool) -> Option<String> {
+    let (text, color_pct) = if provider.ordinary_usage_allowed == Some(false) {
+        (if icon { "⛔blocked" } else { "blocked" }.to_owned(), 100.0)
     } else {
-        pct_str
-    }
+        let pct = limiting_percent(provider)?;
+        let prefix = if !icon {
+            ""
+        } else if pct >= 90.0 {
+            "⚠️"
+        } else if pct >= 70.0 {
+            "⚡"
+        } else {
+            "✓"
+        };
+        (format!("{prefix}{pct:.0}%"), pct)
+    };
+    Some(if use_color {
+        colorize_by_percent(&text, color_pct)
+    } else {
+        text
+    })
 }
 
 /// Format a single provider in compact format.
 fn format_provider_compact(provider: &ProviderPromptData, use_color: bool) -> String {
     let mut parts = Vec::new();
 
-    // Add usage percentage
-    if let Some(pct) = provider.primary_pct {
-        let pct_str = format!("{pct:.0}%");
-        parts.push(if use_color {
-            colorize_by_percent(&pct_str, pct)
-        } else {
-            pct_str
-        });
+    if let Some(indicator) = quota_indicator(provider, use_color, false) {
+        parts.push(indicator);
     }
 
     // Add cost if available
@@ -297,16 +312,39 @@ fn format_provider_compact(provider: &ProviderPromptData, use_color: bool) -> St
 fn format_provider_full(provider: &ProviderPromptData, use_color: bool) -> String {
     let mut parts = Vec::new();
 
-    // Add primary/secondary usage percentages
-    if let Some(pct) = provider.primary_pct {
-        let pct_str = provider.secondary_pct.map_or_else(
-            || format!("{pct:.0}%"),
-            |secondary| format!("{pct:.0}%/{secondary:.0}%"),
-        );
+    if provider.ordinary_usage_allowed == Some(false) {
+        parts.push(quota_indicator(provider, use_color, false).unwrap_or_default());
+    }
+    let windows = match (provider.primary_pct, provider.secondary_pct) {
+        (Some(primary), Some(secondary)) => Some(format!("{primary:.0}%/{secondary:.0}%")),
+        (Some(primary), None) => Some(format!("{primary:.0}%")),
+        (None, Some(secondary)) => Some(format!("secondary:{secondary:.0}%")),
+        (None, None) => None,
+    };
+    if let Some(windows) = windows {
+        let color_pct = provider
+            .primary_pct
+            .into_iter()
+            .chain(provider.secondary_pct)
+            .reduce(f64::max)
+            .unwrap_or_default();
         parts.push(if use_color {
-            colorize_by_percent(&pct_str, pct)
+            colorize_by_percent(&windows, color_pct)
         } else {
-            pct_str
+            windows
+        });
+    }
+    if let Some(pct) = provider.limiting_pct
+        && [provider.primary_pct, provider.secondary_pct]
+            .into_iter()
+            .flatten()
+            .all(|value| value < pct)
+    {
+        let limit = format!("limit:{pct:.0}%");
+        parts.push(if use_color {
+            colorize_by_percent(&limit, pct)
+        } else {
+            limit
         });
     }
 
@@ -618,6 +656,8 @@ mod tests {
             observed_at: None,
             primary_pct: Some(45.5),
             secondary_pct: Some(32.0),
+            limiting_pct: None,
+            ordinary_usage_allowed: None,
             credits_remaining: None,
             cost_today_usd: Some(12.34),
         }
@@ -655,6 +695,8 @@ mod tests {
             observed_at: None,
             primary_pct: Some(30.0),
             secondary_pct: None,
+            limiting_pct: None,
+            ordinary_usage_allowed: None,
             credits_remaining: None,
             cost_today_usd: None,
         };
@@ -673,6 +715,8 @@ mod tests {
     fn wallet_credits_are_distinct_from_dollar_spend() {
         let mut data = ProviderPromptData {
             provider: "kimik2".into(),
+            limiting_pct: None,
+            ordinary_usage_allowed: None,
             credits_remaining: Some(4523.0),
             primary_pct: None,
             secondary_pct: None,
@@ -688,6 +732,31 @@ mod tests {
         data.credits_remaining = Some(12.5);
         assert_eq!(format_provider_compact(&data, false), "fa:$12.5");
         assert_eq!(format_provider_full(&data, false), "fa:cr:$12.50");
+    }
+
+    #[test]
+    fn formats_include_the_tightest_quota_and_an_explicit_provider_block() {
+        let mut entry = make_test_data();
+        entry.limiting_pct = Some(97.0);
+        assert_eq!(format_minimal(&[&entry], false), "97%");
+        assert_eq!(format_icon(&[&entry], false), "⚠️97%");
+        assert_eq!(format_provider_compact(&entry, false), "cl:97%|$12.3");
+        assert_eq!(
+            format_provider_full(&entry, false),
+            "cl:46%/32%|limit:97%|$12.34"
+        );
+
+        entry.ordinary_usage_allowed = Some(false);
+        assert_eq!(format_minimal(&[&entry], false), "blocked");
+        assert_eq!(format_icon(&[&entry], false), "⛔blocked");
+        assert!(format_provider_compact(&entry, false).starts_with("cl:blocked"));
+        assert!(format_provider_full(&entry, false).starts_with("cl:blocked"));
+
+        let legacy: ProviderPromptData = serde_json::from_value(serde_json::json!({
+            "provider": "claude", "primary_pct": 4, "secondary_pct": 92
+        }))
+        .unwrap();
+        assert_eq!(format_minimal(&[&legacy], false), "92%");
     }
 
     #[test]
@@ -786,6 +855,8 @@ mod tests {
             observed_at,
             primary_pct,
             secondary_pct: None,
+            limiting_pct: None,
+            ordinary_usage_allowed: None,
             credits_remaining: None,
             cost_today_usd: None,
         }

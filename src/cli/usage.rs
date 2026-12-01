@@ -1013,6 +1013,8 @@ pub(super) fn refresh_prompt_cache(payloads: &[ProviderPayload]) {
         .map(|p| ProviderPromptData {
             provider: p.provider.clone(),
             observed_at: Some(p.usage.updated_at),
+            limiting_pct: p.usage.worst_used_percent(),
+            ordinary_usage_allowed: p.usage.ordinary_usage_allowed,
             primary_pct: p.usage.primary.as_ref().map(|w| w.used_percent),
             secondary_pct: p.usage.secondary.as_ref().map(|w| w.used_percent),
             credits_remaining: p.credits.as_ref().map(|c| c.remaining),
