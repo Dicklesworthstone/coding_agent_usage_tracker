@@ -899,10 +899,13 @@ impl HistoryStore {
         let cutoff = cutoff.to_rfc3339();
         if dry_run {
             let sql = format!("SELECT COUNT(*) FROM (SELECT 1{GROUPS})");
-            return self
+            let count: i64 = self
                 .conn
                 .query_row(&sql, [cutoff], |row| row.get(0))
-                .map_err(|e| CautError::Other(anyhow::anyhow!("count daily summaries: {e}")));
+                .map_err(|e| CautError::Other(anyhow::anyhow!("count daily summaries: {e}")))?;
+            return usize::try_from(count).map_err(|e| {
+                CautError::Other(anyhow::anyhow!("daily summary count out of range: {e}"))
+            });
         }
 
         let sql = format!(
