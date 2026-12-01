@@ -1952,21 +1952,78 @@ mod tests {
 
     #[test]
     fn selection_errors_propagate_from_the_store() {
-        let selection = AccountSelection {
-            label: Some("missing".into()),
-            ..Default::default()
-        };
-        assert!(build_requests(&[Provider::Zai], &selection, store_with_zai_accounts).is_err());
+        for (selection, expected) in [
+            (
+                AccountSelection {
+                    label: Some("missing".into()),
+                    ..Default::default()
+                },
+                "missing",
+            ),
+            (
+                AccountSelection {
+                    index: Some(2),
+                    ..Default::default()
+                },
+                "out of range",
+            ),
+        ] {
+            let error =
+                build_requests(&[Provider::Zai], &selection, store_with_zai_accounts).unwrap_err();
+            assert!(error.to_string().contains(expected));
+            let empty = build_requests(&[Provider::Zai], &selection, || {
+                Ok(TokenAccountStore::empty())
+            })
+            .unwrap_err();
+            assert!(empty.to_string().contains("No token accounts configured"));
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let malformed = directory.path().join("token-accounts.json");
+        std::fs::write(&malformed, "not valid JSON").unwrap();
+        for selection in [
+            AccountSelection::default(),
+            AccountSelection {
+                all: true,
+                ..Default::default()
+            },
+            AccountSelection {
+                label: Some("personal".into()),
+                ..Default::default()
+            },
+            AccountSelection {
+                index: Some(0),
+                ..Default::default()
+            },
+        ] {
+            let parse_error = build_requests(&[Provider::Zai], &selection, || {
+                TokenAccountStore::load(&malformed)
+            })
+            .unwrap_err();
+            assert!(matches!(parse_error, CautError::ConfigParse { .. }));
+            let read_error = build_requests(&[Provider::Zai], &selection, || {
+                TokenAccountStore::load(directory.path())
+            })
+            .unwrap_err();
+            assert!(matches!(read_error, CautError::Io(_)));
+        }
+    }
+
+    #[test]
+    fn all_accounts_with_an_empty_registry_yields_a_local_request() {
         let selection = AccountSelection {
             all: true,
             ..Default::default()
         };
-        assert!(
-            build_requests(&[Provider::Zai], &selection, || Ok(
-                TokenAccountStore::empty()
-            ))
-            .is_err()
-        );
+        let requests = build_requests(&[Provider::Zai], &selection, || {
+            Ok(TokenAccountStore::empty())
+        })
+        .unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].provider, Provider::Zai);
+        assert_eq!(requests[0].ctx.account_label, None);
+        assert_eq!(requests[0].ctx.account_id, None);
+        assert_eq!(requests[0].ctx.account_token(), None);
     }
 
     #[test]

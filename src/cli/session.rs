@@ -1077,7 +1077,7 @@ mod tests {
         fs::write(path, format!("{first}\n{second}\n")).unwrap();
         let repaired = build_session_output_with(&args, &finder, now).unwrap();
         assert!(repaired.coverage_complete);
-        assert!(repaired.errors.is_empty());
+        assert_eq!(repaired.errors, Vec::<String>::new());
         assert_eq!(
             repaired.sessions[0].total_cost_usd,
             partial.sessions[0].total_cost_usd
@@ -1093,6 +1093,7 @@ mod tests {
         let mut args = SessionArgs {
             provider: Some("claude".into()),
             list: true,
+            limit: 10,
             ..SessionArgs::default()
         };
         let output = build_session_output_with(&args, &finder, now).unwrap();
@@ -1126,6 +1127,7 @@ mod tests {
             &SessionArgs {
                 provider: Some("claude".into()),
                 list: true,
+                limit: 10,
                 ..SessionArgs::default()
             },
             &fixture_finder(temp.path()),

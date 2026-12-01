@@ -919,7 +919,7 @@ fn cost_separates_undated_usage_from_dated_and_compatibility_totals() {
     assert_eq!(undated["totalTokens"], 1_500);
     assert_eq!(undated["unpricedTokens"], 500);
     assert_json_cost(&undated["knownCostUsd"], 0.003);
-    assert!(data["daily"].as_array().unwrap().is_empty());
+    assert_eq!(data["daily"], serde_json::json!([]));
     for key in [
         "totals",
         "sessionTokens",
@@ -1050,7 +1050,7 @@ fn unreadable_cost_periods_are_unknown_instead_of_zero() {
     let result = isolated_local_json("cost", "codex", root);
     let data = &result["data"][0];
     assert_eq!(data["sourceIssues"].as_array().unwrap().len(), 1);
-    assert!(data["daily"].as_array().unwrap().is_empty());
+    assert_eq!(data["daily"], serde_json::json!([]));
     for key in [
         "sessionTokens",
         "sessionCostUsd",

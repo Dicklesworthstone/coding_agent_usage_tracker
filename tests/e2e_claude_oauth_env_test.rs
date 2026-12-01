@@ -151,7 +151,7 @@ async fn environment_token_controls_live_usage_offline_cache_and_prompt_without_
         let miss = usage(home, token, true);
         assert!(!miss.status.success());
         assert_eq!(document(&miss)["data"], json!([]));
-        assert!(prompt(home, token).is_empty());
+        assert_eq!(prompt(home, token), "");
     }
 
     let second = successful(&usage(home, Some(TOKEN_B), false));

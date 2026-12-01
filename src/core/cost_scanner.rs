@@ -1217,7 +1217,7 @@ mod tests {
         let current = scanner
             .scan_cached(Provider::Claude, &roots, false, now)
             .unwrap();
-        assert!(current.source_issues.is_empty());
+        assert_eq!(current.source_issues, Vec::<String>::new());
         assert_eq!(current.session_tokens, Some(0));
         assert_eq!(current.last_30_days_tokens, Some(1_000));
     }
@@ -1264,7 +1264,7 @@ mod tests {
         ]);
         std::fs::write(&path, stats.to_string()).unwrap();
         let complete = scan();
-        assert!(complete.source_issues.is_empty());
+        assert_eq!(complete.source_issues, Vec::<String>::new());
         assert_eq!(complete.session_tokens, Some(2_000));
         assert_eq!(complete.last_30_days_tokens, Some(3_000));
         assert_eq!(complete.last_30_days_cost_usd, None);
@@ -1500,7 +1500,7 @@ mod tests {
 
         write_lines(&path, &[first, second]);
         let complete = scan();
-        assert!(complete.source_issues.is_empty());
+        assert_eq!(complete.source_issues, Vec::<String>::new());
         assert_eq!(complete.session_tokens, Some(0));
         assert_eq!(complete.last_30_days_tokens, Some(3_000));
         assert_cost(complete.last_30_days_cost_usd, 0.009);
@@ -1526,7 +1526,7 @@ mod tests {
                 .scan_cached(Provider::Codex, &roots, false, now)
                 .unwrap()
         };
-        assert!(scan().source_issues.is_empty());
+        assert_eq!(scan().source_issues, Vec::<String>::new());
 
         // Deterministic read_dir failure, including when tests run as root.
         let moved = dir.path().join("moved");
@@ -1540,7 +1540,7 @@ mod tests {
 
         std::fs::rename(&sessions, dir.path().join("blocker")).unwrap();
         std::fs::rename(&moved, &sessions).unwrap();
-        assert!(scan().source_issues.is_empty());
+        assert_eq!(scan().source_issues, Vec::<String>::new());
     }
 
     #[test]

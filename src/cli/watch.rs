@@ -541,7 +541,7 @@ mod tests {
         let first = alerts.record_report(&current);
         assert_eq!(first.len(), 1);
         assert!(first[0].contains("aggregate (claude + codex)"));
-        assert!(alerts.record_report(&current).is_empty());
+        assert_eq!(alerts.record_report(&current), Vec::<String>::new());
 
         let aggregate = current.aggregate.as_mut().unwrap();
         aggregate.budgets[0].coverage_complete = false;
@@ -549,7 +549,7 @@ mod tests {
         let partial = alerts.record_report(&current);
         assert_eq!(partial.len(), 1);
         assert!(partial[0].contains("incomplete"));
-        assert!(alerts.record_report(&current).is_empty());
+        assert_eq!(alerts.record_report(&current), Vec::<String>::new());
 
         current.aggregate.as_mut().unwrap().providers = vec!["claude".into()];
         let changed_members = alerts.record_report(&current);
@@ -564,7 +564,7 @@ mod tests {
             55.0,
         );
         assert_eq!(alerts.record_report(&current).len(), 1);
-        assert!(alerts.record_report(&current).is_empty());
+        assert_eq!(alerts.record_report(&current), Vec::<String>::new());
     }
 
     #[test]
@@ -740,7 +740,7 @@ mod tests {
         assert_eq!(warnings.len(), 2);
         assert!(warnings[0].contains("account-a"));
         assert!(warnings[1].contains("account-b"));
-        assert!(alerts.record_report(&current).is_empty());
+        assert_eq!(alerts.record_report(&current), Vec::<String>::new());
         let first = &mut current.providers[0].quota_budgets[0];
         first.evidence = QuotaEvidence::Stale;
         first.health = BudgetHealth::Unknown;

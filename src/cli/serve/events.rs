@@ -234,15 +234,32 @@ mod tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
+        let slots = Arc::clone(&state.read().await.events.slots);
+        assert_eq!(slots.available_permits(), MAX_STREAMS);
         let mut streams = Vec::new();
         for _ in 0..MAX_STREAMS {
             streams.push(response(Arc::clone(&state), None).await);
         }
+        assert_eq!(streams.len(), MAX_STREAMS);
+        assert!(
+            streams
+                .iter()
+                .all(|stream| stream.status() == StatusCode::OK)
+        );
+        assert_eq!(slots.available_permits(), 0);
         assert_eq!(
             response(Arc::clone(&state), None).await.status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        streams.pop();
-        assert_eq!(response(state, None).await.status(), StatusCode::OK);
+        drop(streams.pop().unwrap());
+        assert_eq!(streams.len(), MAX_STREAMS - 1);
+        assert_eq!(slots.available_permits(), 1);
+        let replacement = response(state, None).await;
+        assert_eq!(replacement.status(), StatusCode::OK);
+        assert_eq!(slots.available_permits(), 0);
+        drop(replacement);
+        assert_eq!(slots.available_permits(), 1);
+        drop(streams);
+        assert_eq!(slots.available_permits(), MAX_STREAMS);
     }
 }
