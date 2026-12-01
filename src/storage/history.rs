@@ -17,7 +17,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, Row, params};
 use serde::Serialize;
 
 use crate::core::models::{ProviderPayload, UsageSnapshot};
@@ -854,181 +854,37 @@ impl HistoryStore {
 
     /// Aggregate old snapshots into daily summaries.
     fn aggregate_old_snapshots(&self, cutoff: &DateTime<Utc>, dry_run: bool) -> Result<usize> {
-        self.validate_compaction_range(cutoff)?;
-        // Find all days with snapshots older than cutoff that don't have aggregates yet
-        let days_to_aggregate: Vec<(String, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare_cached(
-                    "SELECT DISTINCT provider, date(fetched_at) as day \
-                 FROM usage_snapshots \
-                 WHERE fetched_at < ?1 \
-                 AND NOT EXISTS (\
-                     SELECT 1 FROM daily_aggregates \
-                     WHERE daily_aggregates.provider = usage_snapshots.provider \
-                     AND daily_aggregates.date = date(fetched_at)\
-                 )",
-                )
-                .map_err(|e| CautError::Other(anyhow::anyhow!("prepare aggregate query: {e}")))?;
-
-            let rows = stmt
-                .query_map([cutoff.to_rfc3339()], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|e| CautError::Other(anyhow::anyhow!("query days: {e}")))?;
-
-            let mut days = Vec::new();
-            for row in rows {
-                days.push(row.map_err(|e| CautError::Other(anyhow::anyhow!("map day: {e}")))?);
-            }
-            days
-        };
-
+        // Keep registry accounts distinct, including accounts sharing a display
+        // email. Older rows without IDs retain their exact email/org identity.
+        // Append batches: their raw rows are deleted in this same transaction,
+        // so a retry is idempotent and late observations cannot replace history.
+        const GROUPS: &str = " FROM usage_snapshots WHERE fetched_at < ?1
+            GROUP BY provider, date(fetched_at), account_id, account_email, account_org";
+        let cutoff = cutoff.to_rfc3339();
         if dry_run {
-            return Ok(days_to_aggregate.len());
+            let sql = format!("SELECT COUNT(*) FROM (SELECT 1{GROUPS})");
+            return self
+                .conn
+                .query_row(&sql, [cutoff], |row| row.get(0))
+                .map_err(|e| CautError::Other(anyhow::anyhow!("count daily summaries: {e}")));
         }
 
-        // Create aggregates for each day/provider combo
-        let mut created = 0;
-        for (provider, day) in days_to_aggregate {
-            if self.create_daily_aggregate(&provider, &day)? {
-                created += 1;
-            }
-        }
-
-        Ok(created)
-    }
-
-    /// The legacy summaries are keyed only by provider/day. Refuse to discard
-    /// account identity or late-arriving observations until those summaries can
-    /// represent them, rather than silently merging or dropping their data.
-    fn validate_compaction_range(&self, cutoff: &DateTime<Utc>) -> Result<()> {
-        let overlapping: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM usage_snapshots AS snapshots
-                    JOIN daily_aggregates AS summaries
-                      ON summaries.provider = snapshots.provider
-                     AND summaries.date = date(snapshots.fetched_at)
-                    WHERE snapshots.fetched_at < ?1
-                 )",
-                [cutoff.to_rfc3339()],
-                |row| row.get(0),
-            )
-            .map_err(|e| CautError::Other(anyhow::anyhow!("check compaction overlap: {e}")))?;
-        if overlapping {
-            return Err(CautError::Config(
-                "History compaction found raw observations overlapping an existing daily summary; \
-                 disable compaction to retain them until daily summaries can be merged safely"
-                    .to_string(),
-            ));
-        }
-
-        let multiple_accounts: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS (
-                    SELECT provider, day FROM (
-                        SELECT provider, date(fetched_at) AS day, account_id,
-                               CASE WHEN account_id IS NULL THEN account_email END AS email,
-                               CASE WHEN account_id IS NULL THEN account_org END AS org
-                        FROM usage_snapshots WHERE fetched_at < ?1
-                        GROUP BY provider, day, account_id, email, org
-                    )
-                    GROUP BY provider, day HAVING COUNT(*) > 1
-                 )",
-                [cutoff.to_rfc3339()],
-                |row| row.get(0),
-            )
-            .map_err(|e| CautError::Other(anyhow::anyhow!("check compaction accounts: {e}")))?;
-        if multiple_accounts {
-            return Err(CautError::Config(
-                "History compaction cannot combine multiple accounts on the same provider/day; \
-                 disable compaction to retain account history until account-aware summaries are available"
-                    .to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Create a daily aggregate from snapshots for a specific provider/day.
-    fn create_daily_aggregate(&self, provider: &str, day: &str) -> Result<bool> {
-        // Calculate aggregate stats
-        let stats: Option<AggregateStats> = self
-            .conn
-            .query_row(
-                "SELECT \
-                AVG(primary_used_pct), MAX(primary_used_pct), MIN(primary_used_pct), \
-                AVG(secondary_used_pct), MAX(secondary_used_pct), MIN(secondary_used_pct), \
-                AVG(tertiary_used_pct), MAX(tertiary_used_pct), MIN(tertiary_used_pct), \
-                SUM(cost_today_usd), COUNT(*), MIN(fetched_at), MAX(fetched_at), \
-                account_email, account_org \
-             FROM usage_snapshots \
-             WHERE provider = ?1 AND date(fetched_at) = ?2 \
-             GROUP BY provider, date(fetched_at)",
-                params![provider, day],
-                |row| {
-                    Ok(AggregateStats {
-                        primary_avg: row.get(0)?,
-                        primary_max: row.get(1)?,
-                        primary_min: row.get(2)?,
-                        secondary_avg: row.get(3)?,
-                        secondary_max: row.get(4)?,
-                        secondary_min: row.get(5)?,
-                        tertiary_avg: row.get(6)?,
-                        tertiary_max: row.get(7)?,
-                        tertiary_min: row.get(8)?,
-                        total_cost: row.get(9)?,
-                        sample_count: row.get(10)?,
-                        first_fetch: row.get(11)?,
-                        last_fetch: row.get(12)?,
-                        account_email: row.get(13)?,
-                        account_org: row.get(14)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| CautError::Other(anyhow::anyhow!("calculate daily aggregate: {e}")))?;
-
-        let Some(stats) = stats else {
-            return Ok(false);
-        };
-
-        // Insert the aggregate
+        let sql = format!(
+            "INSERT INTO daily_aggregates (
+                provider, date, account_id, account_email, account_org,
+                primary_avg_used_pct, primary_max_used_pct, primary_min_used_pct, primary_samples,
+                secondary_avg_used_pct, secondary_max_used_pct, secondary_min_used_pct, secondary_samples,
+                tertiary_avg_used_pct, tertiary_max_used_pct, tertiary_min_used_pct, tertiary_samples,
+                total_cost_usd, sample_count, first_fetch, last_fetch
+             ) SELECT provider, date(fetched_at), account_id, account_email, account_org,
+                AVG(primary_used_pct), MAX(primary_used_pct), MIN(primary_used_pct), COUNT(primary_used_pct),
+                AVG(secondary_used_pct), MAX(secondary_used_pct), MIN(secondary_used_pct), COUNT(secondary_used_pct),
+                AVG(tertiary_used_pct), MAX(tertiary_used_pct), MIN(tertiary_used_pct), COUNT(tertiary_used_pct),
+                MAX(cost_today_usd), COUNT(*), MIN(fetched_at), MAX(fetched_at){GROUPS}"
+        );
         self.conn
-            .execute(
-                "INSERT OR REPLACE INTO daily_aggregates (\
-                provider, date, \
-                primary_avg_used_pct, primary_max_used_pct, primary_min_used_pct, \
-                secondary_avg_used_pct, secondary_max_used_pct, secondary_min_used_pct, \
-                tertiary_avg_used_pct, tertiary_max_used_pct, tertiary_min_used_pct, \
-                total_cost_usd, sample_count, first_fetch, last_fetch, \
-                account_email, account_org\
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-                params![
-                    provider,
-                    day,
-                    stats.primary_avg,
-                    stats.primary_max,
-                    stats.primary_min,
-                    stats.secondary_avg,
-                    stats.secondary_max,
-                    stats.secondary_min,
-                    stats.tertiary_avg,
-                    stats.tertiary_max,
-                    stats.tertiary_min,
-                    stats.total_cost,
-                    stats.sample_count,
-                    stats.first_fetch,
-                    stats.last_fetch,
-                    stats.account_email,
-                    stats.account_org,
-                ],
-            )
-            .map_err(|e| CautError::Other(anyhow::anyhow!("insert aggregate: {e}")))?;
-
-        Ok(true)
+            .execute(&sql, [cutoff])
+            .map_err(|e| CautError::Other(anyhow::anyhow!("write daily summaries: {e}")))
     }
 
     /// Delete old snapshots (after aggregation).
@@ -1131,26 +987,6 @@ impl HistoryStore {
 
         Ok((detailed_deleted, aggregates_deleted))
     }
-}
-
-/// Helper struct for aggregate calculation.
-#[derive(Debug)]
-struct AggregateStats {
-    primary_avg: Option<f64>,
-    primary_max: Option<f64>,
-    primary_min: Option<f64>,
-    secondary_avg: Option<f64>,
-    secondary_max: Option<f64>,
-    secondary_min: Option<f64>,
-    tertiary_avg: Option<f64>,
-    tertiary_max: Option<f64>,
-    tertiary_min: Option<f64>,
-    total_cost: Option<f64>,
-    sample_count: i64,
-    first_fetch: Option<String>,
-    last_fetch: Option<String>,
-    account_email: Option<String>,
-    account_org: Option<String>,
 }
 
 /// Stored snapshot record.
@@ -1865,7 +1701,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_rejects_mixed_accounts_without_discarding_history() {
+    fn compaction_preserves_separate_accounts_on_the_same_day() {
         for different_organization in [false, true] {
             let store = open_temp_store();
             let old = start_of_day((Utc::now() - Duration::days(10)).date_naive());
@@ -1884,15 +1720,31 @@ mod tests {
                 .expect("second account");
             let policy = RetentionPolicy::default().with_detailed_days(5);
 
-            for dry_run in [true, false] {
-                let error = store
-                    .prune(&policy, dry_run)
-                    .expect_err("reject mixed accounts");
-                assert!(error.to_string().contains("multiple accounts"));
-                assert_eq!(store.count_rows("usage_snapshots").expect("snapshots"), 2);
-                assert_eq!(store.count_rows("daily_aggregates").expect("aggregates"), 0);
-                assert_eq!(store.count_rows("prune_history").expect("prune audit"), 0);
-            }
+            let preview = store.prune(&policy, true).expect("preview");
+            assert_eq!(
+                (preview.aggregates_created, preview.detailed_deleted),
+                (2, 2)
+            );
+            let result = store.prune(&policy, false).expect("compact");
+            assert_eq!((result.aggregates_created, result.detailed_deleted), (2, 2));
+            let mut stmt = store
+                .conn
+                .prepare(
+                    "SELECT account_email, account_org, primary_avg_used_pct, primary_samples
+                 FROM daily_aggregates ORDER BY primary_avg_used_pct",
+                )
+                .expect("query summaries");
+            let rows: Vec<(String, Option<String>, f64, i64)> = stmt
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_ne!((&rows[0].0, &rows[0].1), (&rows[1].0, &rows[1].1));
+            assert_eq!((rows[0].2, rows[0].3), (20.0, 1));
+            assert_eq!((rows[1].2, rows[1].3), (80.0, 1));
         }
     }
 
@@ -1912,24 +1764,23 @@ mod tests {
             )
             .expect("late observation");
 
-        let error = store
+        let result = store
             .prune(&policy, false)
-            .expect_err("reject overlapping summary");
-        assert!(error.to_string().contains("overlapping"));
-        assert_eq!(
-            store
-                .count_rows("usage_snapshots")
-                .expect("raw observations"),
-            1
-        );
-        assert_eq!(store.count_rows("daily_aggregates").expect("summaries"), 1);
-        let summarized: i64 = store
+            .expect("compact late observations");
+        assert_eq!((result.aggregates_created, result.detailed_deleted), (1, 1));
+        let retry = store.prune(&policy, false).expect("retry");
+        assert_eq!((retry.aggregates_created, retry.detailed_deleted), (0, 0));
+        let (count, weighted): (i64, f64) = store
             .conn
-            .query_row("SELECT sample_count FROM daily_aggregates", [], |row| {
-                row.get(0)
-            })
-            .expect("unchanged summary");
-        assert_eq!(summarized, 1);
+            .query_row(
+                "SELECT SUM(primary_samples), SUM(primary_avg_used_pct * primary_samples)
+             FROM daily_aggregates",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("unaltered original and late sample");
+        assert_eq!(count, 2);
+        assert!((weighted - 100.0).abs() < f64::EPSILON);
     }
 
     #[test]

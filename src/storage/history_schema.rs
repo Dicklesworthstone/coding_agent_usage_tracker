@@ -30,6 +30,10 @@ const HISTORY_MIGRATIONS: &[Migration] = &[
         version: 5,
         sql: include_str!("../../migrations/005_quota_alert_history.sql"),
     },
+    Migration {
+        version: 6,
+        sql: include_str!("../../migrations/006_account_daily_aggregates.sql"),
+    },
 ];
 
 /// Default retention window for usage history.
@@ -163,7 +167,7 @@ mod tests {
         let mut conn = open_in_memory();
         let version = run_migrations(&mut conn).expect("run migrations");
 
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
 
         let table_exists: i32 = conn
             .query_row(
@@ -190,15 +194,15 @@ mod tests {
         let version_first = run_migrations(&mut conn).expect("first run");
         let version_second = run_migrations(&mut conn).expect("second run");
 
-        assert_eq!(version_first, 5);
-        assert_eq!(version_second, 5);
+        assert_eq!(version_first, 6);
+        assert_eq!(version_second, 6);
 
         let count: i32 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .expect("count migrations");
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
     }
 
     #[test]
@@ -219,8 +223,8 @@ mod tests {
             )
             .unwrap();
         let id = connection.last_insert_rowid();
-        assert_eq!(run_migrations(&mut connection).unwrap(), 5);
-        assert_eq!(run_migrations(&mut connection).unwrap(), 5);
+        assert_eq!(run_migrations(&mut connection).unwrap(), 6);
+        assert_eq!(run_migrations(&mut connection).unwrap(), 6);
         let preserved: String = connection
             .query_row(
                 "SELECT usage_json FROM usage_snapshots WHERE id = ?1",
@@ -239,6 +243,33 @@ mod tests {
                 .unwrap();
             assert!(exists);
         }
+    }
+
+    #[test]
+    fn account_summary_migration_keeps_legacy_values_and_unknown_sample_counts() {
+        let mut conn = open_in_memory();
+        ensure_schema_migrations_table(&conn).unwrap();
+        for migration in &HISTORY_MIGRATIONS[..5] {
+            apply_migration(&mut conn, migration).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO daily_aggregates (id, provider, date, sample_count, primary_avg_used_pct,
+                total_cost_usd, account_email, created_at)
+             VALUES (17, 'codex', '2026-01-15', 10, 23.4, 12.0, 'a@example.com', 'old')",
+        )
+        .unwrap();
+        run_migrations(&mut conn).unwrap();
+        let preserved: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM daily_aggregates
+             WHERE id=17 AND provider='codex' AND date='2026-01-15' AND sample_count=10
+             AND primary_avg_used_pct=23.4 AND total_cost_usd=12.0 AND account_email='a@example.com'
+             AND created_at='old' AND account_id IS NULL AND primary_samples IS NULL)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(preserved);
     }
 
     #[test]
