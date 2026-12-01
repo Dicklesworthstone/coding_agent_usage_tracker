@@ -316,7 +316,10 @@ is healthy. Model-specific Claude limits use named scoped forecasts so switching
 between Opus and Sonnet cannot mix their consumption histories.
 
 Recent-history estimates use only the selected account's observations from the
-last six hours. Stable token IDs or the provider's email and organization keep
+six hours before the provider observation. `forecastAsOf` is that observation's
+timestamp; reading it later does not invent another sample, change its pace or
+renew its freshness. Repeated observations at the same timestamp count once.
+Stable token IDs or the provider's email and organization keep
 accounts separate even when display labels coincide or change. Ambiguous account
 labels and history failures remain visible through `historyError`; they never
 cause histories from different accounts to be combined.

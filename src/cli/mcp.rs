@@ -889,8 +889,10 @@ fn forecast_output(
     let windows: Vec<Value> = named_windows(payload)
         .iter()
         .map(|(name, window)| {
-            let pace = (payload.cache.is_none() && payload.provider != "vertexai")
-                .then(|| UsagePace::of(window, now))
+            let pace = (payload.cache.is_none()
+                && payload.provider != "vertexai"
+                && payload.usage.updated_at <= now)
+                .then(|| UsagePace::of(window, payload.usage.updated_at))
                 .flatten();
             json!({
                 "name": name,
@@ -915,6 +917,7 @@ fn forecast_output(
         "windows": windows,
         "cache": payload.cache,
         "updatedAt": payload.usage.updated_at,
+        "forecastAsOf": forecast.map(|value| value.forecast_as_of),
         "ordinaryUsageAllowed": payload.usage.ordinary_usage_allowed,
         "primaryVelocityPercentPerHour": velocity.map(round1),
         "primaryHoursToLimit": hours_to_limit,
@@ -2064,6 +2067,7 @@ mod tests {
     fn forecast_reports_pace_and_history_velocity() {
         let now = Utc::now();
         let mut p = payload("codex", None, 50.0, 70.0);
+        p.usage.updated_at = now;
         p.usage.secondary = Some(RateWindow {
             used_percent: 70.0,
             window_minutes: Some(10_080),
@@ -2076,6 +2080,14 @@ mod tests {
             "20% in deficit · Runs out in 1d 12h"
         );
         assert!(value["primaryVelocityPercentPerHour"].is_null());
+        assert_eq!(value["forecastAsOf"], json!(now));
+        let delayed = forecast_payload(&p, None, &[], now + chrono::Duration::days(5));
+        assert_eq!(value, delayed);
+
+        p.usage.updated_at = now + chrono::Duration::minutes(1);
+        let future = forecast_payload(&p, None, &[], now);
+        assert!(future["windows"][1]["pace"].is_null());
+        assert!(future["windows"][1]["summary"].is_null());
 
         p.usage = UsageSnapshot::empty();
         let empty = forecast_payload(&p, None, &[], now);

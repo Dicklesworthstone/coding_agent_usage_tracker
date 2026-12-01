@@ -111,7 +111,7 @@ fn render_provider_usage(
             label, secondary, no_color, reset_time,
         ));
         if payload.cache.is_none()
-            && let Some(pace) = weekly_pace_line(secondary)
+            && let Some(pace) = weekly_pace_line(secondary, payload.usage.updated_at)
         {
             content_lines.push(vec![Segment::plain(pace)]);
         }
@@ -257,6 +257,10 @@ fn provider_forecast_lines(
     if payload.cache.is_none()
         && let Some(forecasts) = &payload.forecasts
     {
+        lines.push(vec![Segment::plain(format!(
+            "Forecast as of: {}",
+            forecasts.forecast_as_of.format("%Y-%m-%d %H:%M:%S UTC")
+        ))]);
         if let Some(primary) = &forecasts.primary_forecast {
             let label = provider.map_or("Session", Provider::session_label);
             lines.extend(format_forecast_lines(label, primary, no_color));
@@ -378,11 +382,14 @@ fn format_rate_window_segments<'a>(
 }
 
 /// `Pace: …` for a weekly window whose reset time is known.
-fn weekly_pace_line(window: &RateWindow) -> Option<String> {
-    if window.window_minutes != Some(10_080) {
+fn weekly_pace_line(
+    window: &RateWindow,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    if window.window_minutes != Some(10_080) || observed_at > chrono::Utc::now() {
         return None;
     }
-    UsagePace::of(window, chrono::Utc::now()).map(|pace| format!("Pace: {}", pace.summary()))
+    UsagePace::of(window, observed_at).map(|pace| format!("Pace: {}", pace.summary()))
 }
 
 /// Panel title: `<Display name> [version] (<source>)`.
@@ -1015,6 +1022,35 @@ mod tests {
         let markdown = crate::render::robot::render_usage_md(&[payload]).unwrap();
         assert_contains!(&markdown, "cache: stale: 2h ago (fallback)");
         assert_contains!(&markdown, "observed_at:");
+    }
+
+    #[test]
+    fn weekly_pace_uses_observation_time_and_rejects_future_data() {
+        let observed = chrono::Utc::now() - chrono::Duration::days(5);
+        let mut payload = make_test_provider_payload_minimal("codex", "oauth");
+        payload.usage.updated_at = observed;
+        payload.usage.secondary = Some(RateWindow {
+            used_percent: 70.0,
+            window_minutes: Some(10_080),
+            resets_at: Some(observed + chrono::Duration::hours(84)),
+            reset_description: None,
+        });
+        payload.forecasts =
+            crate::core::prediction::forecast_payload(&payload, None, &[], chrono::Utc::now());
+        let rendered = render_usage(&[payload.clone()], true).unwrap();
+        assert_contains!(&rendered, "Pace: 20% in deficit");
+        assert_contains!(&rendered, "Runs out in 1d 12h");
+        assert_contains!(
+            &rendered,
+            &format!(
+                "Forecast as of: {}",
+                observed.format("%Y-%m-%d %H:%M:%S UTC")
+            )
+        );
+
+        payload.usage.updated_at = chrono::Utc::now() + chrono::Duration::hours(1);
+        let future = render_usage(&[payload], true).unwrap();
+        assert_not_contains!(&future, "Pace:");
     }
 
     #[test]

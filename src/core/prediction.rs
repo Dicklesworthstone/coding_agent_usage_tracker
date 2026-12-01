@@ -23,6 +23,8 @@ const FORECAST_LOOKBACK_HOURS: i64 = 6;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageForecasts {
+    /// Provider observation time used by the ordinary quota forecasts.
+    /// Reading the same observation later never renews its evidence.
     pub forecast_as_of: DateTime<Utc>,
     pub primary_forecast: Option<UsageForecast>,
     /// Independent account-wide secondary limit, when the provider exposes one.
@@ -60,14 +62,15 @@ pub fn forecast_from_store(
         .or(payload.account.as_deref())
         .filter(|account| !account.trim().is_empty())
         .or(observed_key.as_deref());
-    let snapshots = account.and_then(|account| {
+    let as_of = payload.usage.updated_at;
+    let snapshots = account.filter(|_| as_of <= now).and_then(|account| {
         let store = store?;
         let provider = Provider::from_cli_name(&payload.provider).ok()?;
         match store.get_snapshots_for_account(
             &provider,
             Some(account),
-            now - Duration::hours(FORECAST_LOOKBACK_HOURS),
-            now,
+            as_of - Duration::hours(FORECAST_LOOKBACK_HOURS),
+            as_of,
         ) {
             Ok(snapshots) => Some(snapshots),
             Err(error) => {
@@ -132,14 +135,15 @@ pub fn forecast_payload(
         return None;
     }
     let lookback = Duration::hours(FORECAST_LOOKBACK_HOURS);
+    let as_of = payload.usage.updated_at;
     let additional = forecast_additional_quotas(&payload.usage, usage_history, lookback, now);
     Some(UsageForecasts {
-        forecast_as_of: now,
+        forecast_as_of: as_of,
         primary_forecast: payload.usage.primary.as_ref().map(|primary| {
-            if payload.usage.updated_at > now {
+            if as_of > now {
                 insufficient_forecast()
             } else {
-                forecast_primary(primary, history.unwrap_or_default(), lookback, now)
+                forecast_primary(primary, history.unwrap_or_default(), lookback, as_of)
             }
         }),
         secondary_forecast: forecast_account_secondary(
@@ -314,6 +318,7 @@ impl UsageForecast {
 ///
 /// The caller must supply history belonging to this account only. Unknown
 /// identities should pass an empty history rather than provider-wide samples.
+/// `now` must be the current quota's observation time, not the time it is read.
 #[must_use]
 pub fn forecast_primary(
     primary: &RateWindow,
@@ -1023,12 +1028,20 @@ fn recent_points(
         .filter(|s| s.fetched_at >= cutoff && s.fetched_at <= now)
         .collect();
     ordered.sort_by_key(|point| (point.fetched_at, point.id));
-    let mut points = Vec::new();
+    let mut points: Vec<&StoredSnapshot> = Vec::new();
     for point in ordered {
         if point
             .primary_used_pct
             .is_some_and(|used| used.is_finite() && used >= 0.0)
         {
+            // A provider can return the same observation on many polls. Keep
+            // its latest stored version without giving it extra regression weight.
+            if points
+                .last()
+                .is_some_and(|previous| previous.fetched_at == point.fetched_at)
+            {
+                points.pop();
+            }
             points.push(point);
         } else {
             // An omitted/invalid quota is a continuity barrier, not evidence
@@ -1602,6 +1615,9 @@ mod tests {
         let mut current = three_window_usage(now, now, [40.0, 90.0, 30.0]);
         let first = factory_forecasts(&current, &samples, now);
         let later = factory_forecasts(&current, &samples, now + Duration::hours(48));
+        assert_eq!(first.forecast_as_of, current.updated_at);
+        assert_eq!(first.forecast_as_of, later.forecast_as_of);
+        assert_eq!(first.primary_forecast, later.primary_forecast);
         assert_eq!(first.secondary_forecast, later.secondary_forecast);
         assert_eq!(first.tertiary_forecast, later.tertiary_forecast);
         assert_float_eq!(
@@ -1616,7 +1632,11 @@ mod tests {
 
         current.updated_at = now + Duration::minutes(1);
         let future = factory_forecasts(&current, &samples, now);
-        for forecast in [future.secondary_forecast, future.tertiary_forecast] {
+        for forecast in [
+            future.primary_forecast,
+            future.secondary_forecast,
+            future.tertiary_forecast,
+        ] {
             assert_eq!(forecast, Some(insufficient_forecast()));
         }
         current.updated_at = now;
@@ -1625,6 +1645,67 @@ mod tests {
         let unknown = factory_forecasts(&current, &samples, now);
         assert!(unknown.secondary_forecast.is_none());
         assert_eq!(unknown.tertiary_forecast, Some(insufficient_forecast()));
+    }
+
+    #[test]
+    fn primary_forecast_uses_only_evidence_available_at_the_observation() {
+        let observed = Utc::now() - Duration::hours(24);
+        let mut payload = crate::test_utils::make_test_provider_payload_minimal("claude", "oauth");
+        payload.usage.updated_at = observed;
+        payload.usage.primary = Some(RateWindow::new(50.0));
+        let history = [
+            make_snapshot_at(observed - Duration::hours(2), 10.0),
+            make_snapshot_at(observed - Duration::hours(1), 30.0),
+            make_snapshot_at(observed + Duration::minutes(1), 99.0),
+        ];
+        let at_observation = forecast_payload(&payload, Some(&history), &[], observed).unwrap();
+        let delayed = forecast_payload(
+            &payload,
+            Some(&history),
+            &[],
+            observed + Duration::hours(24),
+        )
+        .unwrap();
+        assert_eq!(delayed.forecast_as_of, observed);
+        assert_eq!(at_observation.primary_forecast, delayed.primary_forecast);
+        let primary = delayed.primary_forecast.unwrap();
+        assert_eq!(primary.method, Some(ForecastMethod::RecentHistory));
+        assert_float_eq!(primary.velocity_percent_per_hour.unwrap(), 20.0, 0.01);
+        assert_float_eq!(primary.time_to_limit_seconds.unwrap(), 9_000.0, 0.01);
+    }
+
+    #[test]
+    fn repeated_primary_observations_do_not_reweight_velocity() {
+        let observed = Utc::now();
+        let history = [
+            make_snapshot_at(observed - Duration::hours(2), 10.0),
+            make_snapshot_at(observed - Duration::hours(1), 60.0),
+            make_snapshot_at(observed, 70.0),
+        ];
+        let primary = RateWindow::new(70.0);
+        let expected = forecast_primary(&primary, &history, Duration::hours(6), observed);
+        assert_float_eq!(expected.velocity_percent_per_hour.unwrap(), 30.0, 0.01);
+        let mut repeated = history.to_vec();
+        for id in 1..=20 {
+            let mut repeat = history[0].clone();
+            repeat.id = id;
+            repeated.push(repeat);
+        }
+        repeated.reverse();
+        assert_eq!(
+            forecast_primary(&primary, &repeated, Duration::hours(6), observed),
+            expected
+        );
+
+        // A later correction replaces the prior value at that exact timestamp.
+        let mut original = history[0].clone();
+        original.id = -1;
+        original.primary_used_pct = Some(0.0);
+        repeated.push(original);
+        assert_eq!(
+            forecast_primary(&primary, &repeated, Duration::hours(6), observed),
+            expected
+        );
     }
 
     #[test]
@@ -1765,7 +1846,7 @@ mod tests {
         ];
         for samples in [None, Some(history.as_slice())] {
             let forecast = forecast_payload(&payload, samples, &[], now).unwrap();
-            assert_eq!(forecast.forecast_as_of, now);
+            assert_eq!(forecast.forecast_as_of, payload.usage.updated_at);
             let primary = forecast.primary_forecast.unwrap();
             assert_eq!(primary.status, ForecastStatus::InsufficientData);
             assert!(primary.method.is_none());
@@ -1823,6 +1904,49 @@ mod tests {
         let primary = forecast.primary_forecast.unwrap();
         assert_eq!(primary.method, Some(ForecastMethod::RecentHistory));
         assert_float_eq!(primary.velocity_percent_per_hour.unwrap(), 25.0, 0.01);
+    }
+
+    #[test]
+    fn delayed_forecasts_load_history_before_the_provider_observation() {
+        use crate::storage::SnapshotTrigger;
+
+        let store = HistoryStore::open_in_memory().unwrap();
+        let observed = Utc::now() - Duration::hours(24);
+        let mut current = crate::test_utils::make_test_provider_payload_minimal("factory", "api");
+        current.usage =
+            three_window_usage(observed - Duration::hours(1), observed, [10.0, 20.0, 30.0]);
+        store
+            .record_fetch(&current, SnapshotTrigger::Periodic, Some("personal"), None)
+            .unwrap();
+        current.usage = three_window_usage(observed, observed, [30.0, 50.0, 70.0]);
+        store
+            .record_fetch(&current, SnapshotTrigger::Periodic, Some("personal"), None)
+            .unwrap();
+
+        let at_observation =
+            forecast_from_store(&current, Some(&store), Some("token:personal"), observed).unwrap();
+        let delayed = forecast_from_store(
+            &current,
+            Some(&store),
+            Some("token:personal"),
+            observed + Duration::hours(24),
+        )
+        .unwrap();
+        assert!(delayed.history_error.is_none());
+        assert_eq!(delayed.forecast_as_of, observed);
+        assert_eq!(
+            serde_json::to_value(at_observation).unwrap(),
+            serde_json::to_value(&delayed).unwrap()
+        );
+        for (forecast, velocity) in [
+            (delayed.primary_forecast, 20.0),
+            (delayed.secondary_forecast, 30.0),
+            (delayed.tertiary_forecast, 40.0),
+        ] {
+            let forecast = forecast.unwrap();
+            assert_eq!(forecast.method, Some(ForecastMethod::RecentHistory));
+            assert_float_eq!(forecast.velocity_percent_per_hour.unwrap(), velocity, 0.01);
+        }
     }
 
     #[test]
