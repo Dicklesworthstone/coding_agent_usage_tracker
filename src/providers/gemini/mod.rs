@@ -25,7 +25,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::core::fetch_plan::{FetchContext, FetchKind, FetchPlan, FetchStrategy};
-use crate::core::models::{ProviderIdentity, RateWindow, ScopedWindow, UsageSnapshot};
+use crate::core::models::{
+    CreditBalance, ProviderIdentity, RateWindow, ScopedWindow, UsageSnapshot,
+};
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::providers::common;
@@ -619,9 +621,38 @@ struct CodeAssistResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Tier {
     id: Option<String>,
     name: Option<String>,
+    // An optional or unrecognized balance must not invalidate the quota response.
+    #[serde(default)]
+    available_credits: Value,
+}
+
+impl Tier {
+    fn google_one_credits(&self) -> Option<CreditBalance> {
+        let mut amounts = self
+            .available_credits
+            .as_array()?
+            .iter()
+            .filter(|entry| entry["creditType"] == "GOOGLE_ONE_AI")
+            .map(|entry| entry["creditAmount"].as_str()?.parse::<u64>().ok());
+        // Matching entries are components of one wallet. A malformed component
+        // makes the total unknown rather than a partially reported balance.
+        let first = amounts.next()??;
+        let total = amounts.try_fold(first, |sum, amount| sum.checked_add(amount?))?;
+        if total > 1 << 53 {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)] // integer range checked above
+        let remaining = total as f64;
+        Some(CreditBalance {
+            scope: "Google One AI".to_owned(),
+            remaining,
+            currency_code: "credits".to_owned(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -669,11 +700,12 @@ async fn fetch_quota(
         "metadata": {
             "ideType": "IDE_UNSPECIFIED",
             "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "PLUGIN_UNSPECIFIED"
+            "pluginType": "GEMINI"
         }
     });
     if let Some(project) = &requested_project {
         request["cloudaicompanionProject"] = json!(project);
+        request["metadata"]["duetProject"] = json!(project);
     }
     let account: CodeAssistResponse = common::send_json(
         Provider::Gemini,
@@ -683,8 +715,9 @@ async fn fetch_quota(
             .json(&request),
     )
     .await?;
-    let project = requested_project
-        .or_else(|| nonempty(account.cloudaicompanion_project))
+    // Code Assist may assign a managed project even when the caller supplied one.
+    let project = nonempty(account.cloudaicompanion_project)
+        .or(requested_project)
         .ok_or_else(|| {
             common::fetch_failed(
                 Provider::Gemini,
@@ -699,6 +732,10 @@ async fn fetch_quota(
             .json(&json!({"project": project})),
     )
     .await?;
+    let balance = account
+        .paid_tier
+        .as_ref()
+        .and_then(Tier::google_one_credits);
     let tier = account.paid_tier.or(account.current_tier);
     let plan = tier.and_then(|tier| nonempty(tier.name).or_else(|| nonempty(tier.id)));
     normalize_quota(
@@ -708,12 +745,18 @@ async fn fetch_quota(
             account_organization: Some(project),
             login_method: Some(plan.unwrap_or_else(|| "oauth".to_owned())),
         },
+        balance,
     )
 }
 
-fn normalize_quota(quota: QuotaResponse, identity: ProviderIdentity) -> Result<UsageSnapshot> {
+fn normalize_quota(
+    quota: QuotaResponse,
+    identity: ProviderIdentity,
+    balance: Option<CreditBalance>,
+) -> Result<UsageSnapshot> {
     let mut snapshot = UsageSnapshot {
         identity: Some(identity),
+        balances: balance.into_iter().collect(),
         ..UsageSnapshot::empty()
     };
     for bucket in quota.buckets {
@@ -766,7 +809,7 @@ fn normalize_quota(quota: QuotaResponse, identity: ProviderIdentity) -> Result<U
             .cmp(&right.label)
             .then(left.kind.cmp(&right.kind))
     });
-    if snapshot.scoped.is_empty() {
+    if snapshot.scoped.is_empty() && snapshot.balances.is_empty() {
         return Err(CautError::ParseResponse(
             "Gemini returned no usable quota buckets (remainingFraction is required)".to_owned(),
         ));
@@ -1184,7 +1227,7 @@ mod tests {
     #[test]
     fn quota_fixture_preserves_scopes_and_the_strictest_model_family_limit() {
         let quota = serde_json::from_str(QUOTA_FIXTURE).unwrap();
-        let snapshot = normalize_quota(quota, ProviderIdentity::default()).unwrap();
+        let snapshot = normalize_quota(quota, ProviderIdentity::default(), None).unwrap();
         assert_eq!(snapshot.scoped.len(), 5);
         assert!((snapshot.primary.as_ref().unwrap().used_percent - 75.0).abs() < f64::EPSILON);
         assert!(snapshot.secondary.as_ref().unwrap().used_percent.abs() < f64::EPSILON);
@@ -1215,7 +1258,7 @@ mod tests {
             "resetTime": "invalid-timestamp"
         }]}))
         .unwrap();
-        let snapshot = normalize_quota(quota, ProviderIdentity::default()).unwrap();
+        let snapshot = normalize_quota(quota, ProviderIdentity::default(), None).unwrap();
         assert!(snapshot.has_quota());
         assert!(snapshot.primary.is_none());
         assert!(snapshot.secondary.is_none());
@@ -1234,7 +1277,7 @@ mod tests {
         ] {
             let quota = serde_json::from_value(value).unwrap();
             assert!(matches!(
-                normalize_quota(quota, ProviderIdentity::default()),
+                normalize_quota(quota, ProviderIdentity::default(), None),
                 Err(CautError::ParseResponse(_))
             ));
         }
@@ -1275,6 +1318,87 @@ mod tests {
                 .unwrap()
                 .starts_with("caut/")
         }));
+    }
+
+    #[tokio::test]
+    async fn managed_project_routing_keeps_paid_credits_without_quota_buckets() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1internal:loadCodeAssist"))
+            .and(body_json(json!({
+                "cloudaicompanionProject": "requested",
+                "metadata": {
+                    "duetProject": "requested",
+                    "ideType": "IDE_UNSPECIFIED",
+                    "platform": "PLATFORM_UNSPECIFIED",
+                    "pluginType": "GEMINI"
+                }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "cloudaicompanionProject": "managed",
+                "paidTier": {"name": "Pro", "availableCredits": [
+                    {"creditType": "GOOGLE_ONE_AI", "creditAmount": "100"},
+                    {"creditType": "GOOGLE_ONE_AI", "creditAmount": "25"},
+                    {"creditType": "CREDIT_TYPE_UNSPECIFIED", "creditAmount": "300"}
+                ]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1internal:retrieveUserQuota"))
+            .and(body_json(json!({"project": "managed"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"buckets": []})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let credentials = credentials(&json!({"access_token": "token", "project_id": "requested"}));
+        let snapshot = fetch_quota(&test_client(), &credentials, &server.uri(), "token")
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .identity
+                .as_ref()
+                .unwrap()
+                .account_organization
+                .as_deref(),
+            Some("managed")
+        );
+        assert_eq!(
+            snapshot.balances,
+            [CreditBalance {
+                scope: "Google One AI".to_owned(),
+                remaining: 125.0,
+                currency_code: "credits".to_owned(),
+            }]
+        );
+        assert!(snapshot.worst_used_percent().is_none());
+    }
+
+    #[test]
+    fn invalid_or_missing_credit_amount_is_distinct_from_an_empty_wallet() {
+        for (entries, expected) in [
+            (json!(null), None),
+            (json!([]), None),
+            (
+                json!([{"creditType": "GOOGLE_ONE_AI", "creditAmount": "0"}]),
+                Some(0.0),
+            ),
+            (
+                json!([
+                    {"creditType": "GOOGLE_ONE_AI", "creditAmount": "10"},
+                    {"creditType": "GOOGLE_ONE_AI", "creditAmount": "unknown"}
+                ]),
+                None,
+            ),
+        ] {
+            let tier: Tier = serde_json::from_value(json!({"availableCredits": entries})).unwrap();
+            assert_eq!(
+                tier.google_one_credits().map(|balance| balance.remaining),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

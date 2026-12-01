@@ -127,7 +127,10 @@ impl Provider {
     /// Whether this provider supports credits.
     #[must_use]
     pub const fn supports_credits(self) -> bool {
-        matches!(self, Self::Codex | Self::Factory | Self::KimiK2 | Self::Amp)
+        matches!(
+            self,
+            Self::Codex | Self::Gemini | Self::Factory | Self::KimiK2 | Self::Amp
+        )
     }
 
     /// Whether this provider supports token accounts.
