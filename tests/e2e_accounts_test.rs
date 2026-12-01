@@ -206,13 +206,7 @@ fn account_output(output: &Output) -> Value {
     })
 }
 
-async fn account_quota(
-    server: &MockServer,
-    provider: Provider,
-    token: &str,
-    used: u8,
-    calls: u64,
-) {
+async fn account_quota(server: &MockServer, provider: Provider, token: &str, used: u8, calls: u64) {
     let (endpoint, body) = match provider {
         Provider::Codex => (
             "/api/codex/usage",
@@ -306,7 +300,9 @@ async fn multi_provider_accounts(server: &MockServer) -> TempDir {
         (Provider::Claude, "personal", "sk-ant-oat01-personal", 20, 1),
         (Provider::Claude, "team", "sk-ant-oat01-team", 70, 2),
     ] {
-        store.add(provider, TokenAccount::new(label, token)).unwrap();
+        store
+            .add(provider, TokenAccount::new(label, token))
+            .unwrap();
         account_quota(server, provider, token, used, calls).await;
     }
     store
@@ -383,7 +379,12 @@ async fn all_accounts_across_providers_preserves_failures_cache_history_and_prom
     assert_eq!(before.len(), 4);
     let offline = isolated_account_command(home)
         .args([
-            "usage", "--provider", "both", "--all-accounts", "--offline", "--json",
+            "usage",
+            "--provider",
+            "both",
+            "--all-accounts",
+            "--offline",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -449,17 +450,13 @@ async fn all_accounts_uses_local_login_for_a_provider_without_saved_accounts() {
     assert!(output.status.success(), "{output:?}");
     let report = account_output(&output);
     assert_eq!(report["data"].as_array().unwrap().len(), 2);
-    assert!(
-        report["data"].as_array().unwrap().iter().any(|row| {
-            row["provider"] == "codex" && row["usage"]["primary"]["usedPercent"] == 15.0
-        })
-    );
-    assert!(
-        report["data"].as_array().unwrap().iter().any(|row| {
-            row["provider"] == "claude"
-                && row["account"] == "saved"
-                && row["usage"]["primary"]["usedPercent"] == 45.0
-        })
-    );
+    assert!(report["data"].as_array().unwrap().iter().any(|row| {
+        row["provider"] == "codex" && row["usage"]["primary"]["usedPercent"] == 15.0
+    }));
+    assert!(report["data"].as_array().unwrap().iter().any(|row| {
+        row["provider"] == "claude"
+            && row["account"] == "saved"
+            && row["usage"]["primary"]["usedPercent"] == 45.0
+    }));
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }

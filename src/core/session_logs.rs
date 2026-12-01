@@ -80,6 +80,44 @@ impl SessionLogFinder {
         }
     }
 
+    /// Read every available fragment, retaining valid records and reporting
+    /// discovery or syntax problems instead of discarding an entire session.
+    pub(crate) fn scan_sessions(&self, provider: Provider) -> (Vec<SessionUsage>, Vec<String>) {
+        let directories: Vec<_> = match provider {
+            Provider::Claude => self
+                .claude_bases
+                .iter()
+                .map(|base| base.join("projects"))
+                .collect(),
+            Provider::Codex => ["sessions", "archived_sessions"]
+                .iter()
+                .map(|directory| self.codex_base.join(directory))
+                .collect(),
+            _ => return (Vec::new(), Vec::new()),
+        };
+        let mut sessions = Vec::new();
+        let mut projects = BTreeMap::new();
+        let coverage = scan_directory_sessions(provider, &directories, |path, parsed| {
+            if provider == Provider::Claude
+                && let Some(project) = extract_claude_project_path(path)
+            {
+                for usage in &parsed {
+                    projects
+                        .entry(usage.session_id.clone())
+                        .or_insert_with(|| project.clone());
+                }
+            }
+            sessions.extend(parsed);
+        });
+        let mut sessions = merge_session_usages(sessions);
+        for usage in &mut sessions {
+            if usage.project_path.is_none() {
+                usage.project_path = projects.remove(&usage.session_id);
+            }
+        }
+        (sessions, coverage.issues)
+    }
+
     fn find_claude_sessions(
         &self,
         since: Option<DateTime<Utc>>,
@@ -935,13 +973,41 @@ pub(super) struct CostObservations {
 }
 
 pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> CostObservations {
-    let mut observed = CostObservations::default();
+    let mut responses = SessionResponses::default();
+    let coverage = scan_directory_sessions(provider, directories, |_, sessions| {
+        for usage in sessions {
+            responses.extend(usage.responses);
+        }
+    });
+    // Deduplicate complete records before clipping calendar windows. Replays
+    // can live in archives or copied logs with unrelated modification dates.
+    CostObservations {
+        responses: responses.into_records(),
+        log_files: coverage.log_files,
+        issues: coverage.issues,
+    }
+}
+
+#[derive(Default)]
+struct ScanCoverage {
+    log_files: usize,
+    issues: Vec<String>,
+}
+
+/// Keep discovery and read diagnostics identical for costs, budgets and
+/// sessions. Each caller consumes records as files are read, so cost scans
+/// still deduplicate incrementally without retaining every archive copy.
+fn scan_directory_sessions(
+    provider: Provider,
+    directories: &[PathBuf],
+    mut consume: impl FnMut(&Path, Vec<SessionUsage>),
+) -> ScanCoverage {
+    let mut observed = ScanCoverage::default();
     let mut paths = BTreeSet::new();
     for directory in directories {
         collect_logs(directory, &mut paths, &mut observed.issues);
     }
     observed.log_files = paths.len();
-    let mut responses = SessionResponses::default();
     for path in paths {
         let before = fs::metadata(&path)
             .ok()
@@ -955,9 +1021,7 @@ pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> C
                         parsed.malformed_lines
                     ));
                 }
-                for usage in parsed.sessions {
-                    responses.extend(usage.responses);
-                }
+                consume(&path, parsed.sessions);
             }
             Err(error) => observed
                 .issues
@@ -973,9 +1037,6 @@ pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> C
             ));
         }
     }
-    // Deduplicate complete records before clipping calendar windows. Replays
-    // can live in archives or copied logs with unrelated modification dates.
-    observed.responses = responses.into_records();
     observed.issues.sort();
     observed
 }

@@ -1345,6 +1345,58 @@ fn session_cli_rejects_invalid_ranges_and_unsupported_providers() {
 }
 
 #[test]
+fn session_reports_recover_damaged_transcripts_and_expose_partial_coverage() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("projects/recovery");
+    fs::create_dir_all(&project).unwrap();
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let line = |id: &str, input: i64| {
+        serde_json::json!({
+            "type": "assistant", "sessionId": "recoverable", "requestId": id,
+            "timestamp": timestamp, "cwd": "/work/recovery",
+            "message": {"id": id, "model": "claude-sonnet-4-6", "usage": {
+                "input_tokens": input, "output_tokens": 200
+            }}
+        })
+        .to_string()
+    };
+    let first = line("first", 1_000);
+    let second = line("second", 2_000);
+    let complete = format!("{first}\n{second}\n");
+    let path = project.join("live.jsonl");
+    fs::write(project.join("archive.jsonl"), &complete).unwrap();
+    let mut damaged = format!("{first}\ninvalid-json\n").into_bytes();
+    damaged.extend_from_slice(&[0xff, b'\n']);
+    damaged.extend_from_slice(second.as_bytes());
+    fs::write(&path, damaged).unwrap();
+
+    let session = isolated_local_json_with("session", "claude", temp.path(), &["--list"]);
+    assert_eq!(session["coverageComplete"], false);
+    assert_eq!(session["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(session["totals"]["totalInputTokens"], 3_000);
+    assert_eq!(session["totals"]["totalOutputTokens"], 400);
+    assert_eq!(session["errors"].as_array().unwrap().len(), 1);
+    let cost = isolated_local_json("cost", "claude", temp.path());
+    assert_json_cost(
+        &session["totals"]["totalCostUsd"],
+        cost["data"][0]["last30DaysCostUsd"].as_f64().unwrap(),
+    );
+    for format in ["human", "md"] {
+        isolated_local_command("session", "claude", temp.path())
+            .args(["--list", "--format", format, "--no-color"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("observed subtotals"));
+    }
+
+    fs::write(path, complete).unwrap();
+    let repaired = isolated_local_json_with("session", "claude", temp.path(), &["--list"]);
+    assert_eq!(repaired["coverageComplete"], true);
+    assert!(repaired["errors"].is_null());
+    assert_eq!(repaired["totals"], session["totals"]);
+}
+
+#[test]
 fn modern_claude_local_cost_and_session_merge_complete_usage() {
     let temp = tempfile::TempDir::new().unwrap();
     let project = temp.path().join("projects/-work-project");

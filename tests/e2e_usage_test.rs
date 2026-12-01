@@ -2078,16 +2078,44 @@ async fn token_rotation_previews_applies_and_excludes_cached_candidates() {
 #[cfg(target_os = "linux")]
 fn assert_explicit_query_preserves_active_prompt(command: impl Fn() -> Command) {
     let prompt = || {
-        let output = command().args(["prompt", "--prompt-format", "minimal", "--no-color"]).output().unwrap();
+        let output = command()
+            .args(["prompt", "--prompt-format", "minimal", "--no-color"])
+            .output()
+            .unwrap();
         assert!(output.status.success());
         String::from_utf8(output.stdout).unwrap()
     };
     assert_eq!(prompt(), "15%");
-    let explicit = command().args(["usage", "--provider", "codex", "--account", "blocked", "--source", "oauth", "--json"]).output().unwrap();
-    assert_eq!(assert_successful_json(&explicit)["data"][0]["usage"]["ordinaryUsageAllowed"], false);
+    let explicit = command()
+        .args([
+            "usage",
+            "--provider",
+            "codex",
+            "--account",
+            "blocked",
+            "--source",
+            "oauth",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        assert_successful_json(&explicit)["data"][0]["usage"]["ordinaryUsageAllowed"],
+        false
+    );
     assert_eq!(prompt(), "15%");
     for (account, expected) in [("blocked", "blocked"), ("team", "15%")] {
-        command().args(["token-accounts", "use", "--provider", "codex", "--label", account]).assert().success();
+        command()
+            .args([
+                "token-accounts",
+                "use",
+                "--provider",
+                "codex",
+                "--label",
+                account,
+            ])
+            .assert()
+            .success();
         assert_eq!(prompt(), expected);
     }
 }

@@ -6,10 +6,7 @@
 use crate::cli::args::{OutputFormat, SessionArgs};
 use crate::core::pricing::{PricingTable, SessionCostCalculator, SessionModelCost};
 use crate::core::provider::Provider;
-use crate::core::session_logs::{
-    ClaudeSessionParser, CodexSessionParser, SessionLogFinder, SessionLogPath, SessionUsage,
-    merge_session_usages,
-};
+use crate::core::session_logs::{SessionLogFinder, SessionUsage};
 use crate::error::{CautError, Result};
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde::Serialize;
@@ -182,6 +179,9 @@ pub struct SessionOutput {
     pub generated_at: DateTime<Utc>,
     pub command: &'static str,
     pub period: SessionPeriod,
+    /// False when discovery, damaged records or undated responses hide usage.
+    /// Numeric values then describe observed subtotals, not complete totals.
+    pub coverage_complete: bool,
     pub sessions: Vec<SessionSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<ProjectSummary>,
@@ -224,8 +224,8 @@ pub struct ProjectSummary {
 /// command) and `serve` (the background daemon).
 ///
 /// # Errors
-/// Returns an error if session log discovery fails or log parsing fails
-/// for all sessions.
+/// Returns an error for invalid dates, session selection or pricing settings.
+/// Source failures remain in the report with incomplete coverage.
 pub fn build_session_output(args: &SessionArgs) -> Result<SessionOutput> {
     let finder = SessionLogFinder::new()?;
     build_session_output_with(args, &finder, Utc::now())
@@ -274,7 +274,16 @@ fn build_session_output_with(
         usages.extend(collect_provider_sessions(provider, finder, &mut errors));
     }
 
-    select_session_id(&mut usages, args.id.as_deref())?;
+    select_session_id(&mut usages, args.id.as_deref()).map_err(|error| {
+        if errors.is_empty() {
+            error
+        } else {
+            CautError::Config(format!(
+                "{error}; source coverage is incomplete: {}",
+                errors.join("; ")
+            ))
+        }
+    })?;
 
     let mut sessions = Vec::new();
     let mut undated_by_provider = BTreeMap::new();
@@ -300,7 +309,7 @@ fn build_session_output_with(
     }
     for (provider, undated) in undated_by_provider {
         errors.push(format!(
-            "{provider}: omitted {undated} response(s) without timestamps from the selected period; use --list or --id without dates to inspect complete sessions"
+            "{provider}: omitted {undated} response(s) without timestamps from the selected period; use --list or --id without dates to inspect all available responses"
         ));
     }
     if let Some(id) = args.id.as_deref()
@@ -346,6 +355,7 @@ fn build_session_output_with(
         generated_at: now,
         command: "session",
         period,
+        coverage_complete: errors.is_empty(),
         sessions,
         projects,
         totals,
@@ -360,15 +370,13 @@ fn collect_provider_sessions(
 ) -> Vec<(Provider, SessionUsage)> {
     // A file's mtime says when it was copied or resumed, not when its tokens
     // were consumed. Read all fragments before deduplication and filtering.
-    let logs = finder.find_sessions(provider, None, None);
-    let mut usages = Vec::new();
-    for log in logs {
-        match parse_log(&log) {
-            Ok(log_sessions) => usages.extend(log_sessions),
-            Err(error) => errors.push(format!("{}: {error}", log.path.display())),
-        }
-    }
-    merge_session_usages(usages)
+    let (sessions, issues) = finder.scan_sessions(provider);
+    errors.extend(
+        issues
+            .into_iter()
+            .map(|issue| format!("{}: {issue}", provider.cli_name())),
+    );
+    sessions
         .into_iter()
         .map(|usage| (provider, usage))
         .collect()
@@ -433,8 +441,8 @@ fn aggregate_projects(sessions: &[SessionSummary]) -> Vec<ProjectSummary> {
 /// Execute the session command.
 ///
 /// # Errors
-/// Returns an error if session log discovery fails, log parsing fails for all
-/// sessions, or output serialization fails.
+/// Returns an error for invalid report arguments or output serialization.
+/// Source failures remain visible alongside any successfully read sessions.
 pub async fn execute(
     args: &SessionArgs,
     format: OutputFormat,
@@ -462,18 +470,6 @@ pub async fn execute(
     }
 
     Ok(())
-}
-
-/// Parse a session log file.
-fn parse_log(log: &SessionLogPath) -> Result<Vec<SessionUsage>> {
-    match log.provider {
-        Provider::Claude => ClaudeSessionParser.parse_sessions(&log.path),
-        Provider::Codex => CodexSessionParser.parse_sessions(&log.path),
-        _ => Err(CautError::Config(format!(
-            "Session logs not supported for provider: {}",
-            log.provider.cli_name()
-        ))),
-    }
 }
 
 /// Calculate aggregate totals.
@@ -521,6 +517,7 @@ fn calculate_totals(sessions: &[SessionSummary]) -> SessionTotals {
 fn render_human(output: &SessionOutput, no_color: bool) -> String {
     use std::fmt::Write;
     let mut buf = String::new();
+    render_coverage(&mut buf, output);
 
     if output.sessions.is_empty() {
         writeln!(buf, "No sessions found in the specified time range.").ok();
@@ -607,7 +604,18 @@ fn render_period(buf: &mut String, period: &SessionPeriod) {
         );
         writeln!(buf, "Usage period: {start} to {end} (end exclusive).\nCosts and durations describe the included responses.\n").ok();
     } else {
-        writeln!(buf, "Complete sessions across all recorded history.\n").ok();
+        writeln!(buf, "Recorded sessions across all available history.\n").ok();
+    }
+}
+
+fn render_coverage(buf: &mut String, output: &SessionOutput) {
+    use std::fmt::Write;
+    if !output.coverage_complete {
+        writeln!(
+            buf,
+            "Partial source coverage: costs and tokens are observed subtotals; additional usage may be missing.\n"
+        )
+        .ok();
     }
 }
 
@@ -793,6 +801,7 @@ fn render_markdown(output: &SessionOutput) -> String {
     let mut buf = String::new();
 
     writeln!(buf, "# Session Summary\n").ok();
+    render_coverage(&mut buf, output);
     writeln!(
         buf,
         "Generated: {}\n",
@@ -1001,6 +1010,171 @@ mod tests {
 
     fn fixture_finder(root: &Path) -> SessionLogFinder {
         SessionLogFinder::with_paths(root.to_path_buf(), root.to_path_buf())
+    }
+
+    #[test]
+    fn damaged_session_records_preserve_costs_projects_and_replay_deduplication() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = claude_record("recoverable", "first", Some("2026-11-20T10:00:00Z"), 1_000);
+        let second = claude_record("recoverable", "second", Some("2026-11-20T10:30:00Z"), 2_000);
+        write_claude_log(
+            temp.path(),
+            "archive.jsonl",
+            &[first.clone(), second.clone()],
+        );
+        let path = temp.path().join("projects/project/live.jsonl");
+        let mut damaged = format!("{first}\nnot-json\n").into_bytes();
+        damaged.extend_from_slice(&[0xff, b'\n']);
+        damaged.extend_from_slice(second.as_bytes());
+        fs::write(&path, damaged).unwrap();
+        let args = SessionArgs {
+            provider: Some("claude".into()),
+            by_project: true,
+            since: Some("2026-11-20T00:00:00Z".into()),
+            ..SessionArgs::default()
+        };
+        let finder = fixture_finder(temp.path());
+        let now = timestamp("2026-11-20T12:00:00Z");
+        let partial = build_session_output_with(&args, &finder, now).unwrap();
+        assert!(!partial.coverage_complete);
+        assert_eq!(partial.sessions.len(), 1);
+        assert_eq!(partial.sessions[0].input_tokens, 3_000);
+        assert_eq!(partial.sessions[0].output_tokens, 200);
+        assert_eq!(partial.projects.len(), 1);
+        assert_eq!(partial.projects[0].totals.total_input_tokens, 3_000);
+        assert_eq!(partial.errors.len(), 1);
+        assert!(partial.errors[0].contains("2 malformed JSON lines"));
+        assert!(partial.sessions[0].total_cost_usd > 0.0);
+        assert_eq!(
+            serde_json::to_value(&partial).unwrap()["coverageComplete"],
+            false
+        );
+        assert!(render_human(&partial, true).contains("observed subtotals"));
+        assert!(render_markdown(&partial).contains("observed subtotals"));
+
+        let lookup = build_session_output_with(
+            &SessionArgs {
+                provider: Some("claude".into()),
+                id: Some("recoverable".into()),
+                ..SessionArgs::default()
+            },
+            &finder,
+            now,
+        )
+        .unwrap();
+        assert_eq!(lookup.sessions[0].input_tokens, 3_000);
+        assert!(!lookup.coverage_complete);
+        assert!(!lookup.sessions[0].model_breakdown.is_empty());
+
+        fs::write(path, format!("{first}\n{second}\n")).unwrap();
+        let repaired = build_session_output_with(&args, &finder, now).unwrap();
+        assert!(repaired.coverage_complete);
+        assert!(repaired.errors.is_empty());
+        assert_eq!(
+            repaired.sessions[0].total_cost_usd,
+            partial.sessions[0].total_cost_usd
+        );
+    }
+
+    #[test]
+    fn failed_session_discovery_cannot_report_complete_empty_usage() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("projects"), "not a directory").unwrap();
+        let finder = fixture_finder(temp.path());
+        let now = timestamp("2026-11-20T12:00:00Z");
+        let mut args = SessionArgs {
+            provider: Some("claude".into()),
+            list: true,
+            ..SessionArgs::default()
+        };
+        let output = build_session_output_with(&args, &finder, now).unwrap();
+        assert!(!output.coverage_complete);
+        assert!(output.sessions.is_empty());
+        assert_eq!(output.errors.len(), 1);
+        assert!(output.errors[0].contains("Cannot inspect"));
+        assert!(render_human(&output, true).contains("Partial source coverage"));
+        assert!(render_markdown(&output).contains("Partial source coverage"));
+
+        args.list = false;
+        args.id = Some("hidden-session".into());
+        let error = build_session_output_with(&args, &finder, now).unwrap_err();
+        assert!(error.to_string().contains("source coverage is incomplete"));
+        assert!(error.to_string().contains("Cannot inspect"));
+    }
+
+    #[test]
+    fn diagnostic_session_scan_preserves_project_path_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut record: serde_json::Value = serde_json::from_str(&claude_record(
+            "without-cwd",
+            "response",
+            Some("2026-11-20T10:00:00Z"),
+            1_000,
+        ))
+        .unwrap();
+        record.as_object_mut().unwrap().remove("cwd");
+        write_claude_log(temp.path(), "session.jsonl", &[record.to_string()]);
+        let output = build_session_output_with(
+            &SessionArgs {
+                provider: Some("claude".into()),
+                list: true,
+                ..SessionArgs::default()
+            },
+            &fixture_finder(temp.path()),
+            timestamp("2026-11-20T12:00:00Z"),
+        )
+        .unwrap();
+        assert!(output.coverage_complete);
+        assert_eq!(
+            output.sessions[0].project_path.as_deref(),
+            temp.path().join("projects/project").to_str()
+        );
+    }
+
+    #[test]
+    fn explicit_project_metadata_wins_over_an_archive_path_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut archive: serde_json::Value = serde_json::from_str(&claude_record(
+            "shared-session",
+            "old-response",
+            Some("2026-11-20T09:00:00Z"),
+            1_000,
+        ))
+        .unwrap();
+        archive.as_object_mut().unwrap().remove("cwd");
+        write_claude_log(temp.path(), "a-archive.jsonl", &[archive.to_string()]);
+        write_claude_log(
+            temp.path(),
+            "z-live.jsonl",
+            &[claude_record(
+                "shared-session",
+                "new-response",
+                Some("2026-11-20T10:00:00Z"),
+                2_000,
+            )],
+        );
+        let output = build_session_output_with(
+            &SessionArgs {
+                provider: Some("claude".into()),
+                by_project: true,
+                ..SessionArgs::default()
+            },
+            &fixture_finder(temp.path()),
+            timestamp("2026-11-20T12:00:00Z"),
+        )
+        .unwrap();
+        assert!(output.coverage_complete);
+        assert_eq!(output.sessions.len(), 1);
+        assert_eq!(
+            output.sessions[0].project_path.as_deref(),
+            Some("/work/project")
+        );
+        assert_eq!(output.projects.len(), 1);
+        assert_eq!(
+            output.projects[0].project_path.as_deref(),
+            Some("/work/project")
+        );
+        assert_eq!(output.projects[0].totals.total_input_tokens, 3_000);
     }
 
     #[test]
@@ -1535,6 +1709,7 @@ mod tests {
             generated_at: Utc::now(),
             command: "session",
             period: SessionPeriod::default(),
+            coverage_complete: true,
             sessions: vec![],
             projects: vec![],
             totals: None,
@@ -1563,6 +1738,7 @@ mod tests {
             generated_at: Utc::now(),
             command: "session",
             period: SessionPeriod::default(),
+            coverage_complete: true,
             sessions: vec![summary],
             projects: vec![],
             totals: Some(totals),

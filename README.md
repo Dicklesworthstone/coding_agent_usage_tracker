@@ -772,10 +772,10 @@ Invalid or reversed ranges are rejected, and `--today` cannot be combined with
 `--since` or `--until`. JSON reports expose the resolved `period.startInclusive`
 and `period.endExclusive` bounds.
 
-Without date filters, `--id` searches all local history and reports the complete
-matching session; an exact ID takes precedence over a unique partial match.
+Without date filters, `--id` searches all local history and reports the available
+responses in the matching session; an exact ID takes precedence over a unique partial match.
 Missing or ambiguous matches are errors. `--list` likewise searches all history,
-showing the newest 10 complete sessions by default (`--limit` changes the count).
+showing the newest 10 recorded sessions by default (`--limit` changes the count).
 Explicit date filters also work with ID and list queries. Records without a
 usable timestamp are excluded from bounded reports with a warning; unrestricted
 `--id` and `--list` retain them.
@@ -790,6 +790,15 @@ Project reports combine matching working directories across providers and keep
 sessions with unknown project paths in a separate group. Reports flag project
 totals that include unknown-model pricing; `fallbackCostUsd` in JSON totals and
 project summaries identifies the portion calculated at fallback rates.
+
+Session and project reports share the same transcript reader as cost and budget
+reports. Readable records survive malformed JSON or invalid UTF-8, and replayed
+records remain deduplicated across active files and archives. JSON exposes
+`coverageComplete: false` when discovery failures, damaged records or omitted
+undated responses may hide usage; `errors` describes the gaps. Human and Markdown
+reports label the amounts as observed subtotals. The daemon's `/sessions`
+response exposes the same coverage information. Repairing source files clears
+the diagnostics on the next scan.
 
 ### API providers: z.ai and Copilot
 
