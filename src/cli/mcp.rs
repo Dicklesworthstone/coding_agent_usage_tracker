@@ -1090,26 +1090,8 @@ fn tool_definitions() -> Value {
                         "description": "One provider, 'both' (Codex and Claude), or 'all'. Omit to use the budget command's configured provider selection." }
                 }
             },
-            "outputSchema": {
-                "type": "object",
-                "required": ["checkPasses", "configurationPresent", "health", "providers"],
-                "properties": {
-                    "checkPasses": { "type": "boolean", "description": "True if at least one budget is configured and every evaluated limit has complete, current evidence below its thresholds." },
-                    "configurationPresent": { "type": "boolean" },
-                    "health": { "enum": ["ok", "warning", "exceeded", "unknown", "unconfigured"] },
-                    "providers": {
-                        "type": "array",
-                        "items": {
-                            "type": "object", "required": ["provider", "budgets"],
-                            "properties": {
-                                "provider": { "type": "string" },
-                                "budgets": { "type": "array", "description": "Reconciled calendar cost budgets with coverage and remaining dollars." },
-                                "quotaBudgets": { "type": "array", "description": "Daily and weekly quota thresholds with observed usage, account, scope and evidence." }
-                            }
-                        }
-                    }
-                }
-            }
+            "outputSchema": serde_json::from_str::<Value>(include_str!("../../schemas/mcp-budget-output.schema.json"))
+                .expect("the embedded budget tool schema is valid JSON")
         }
     ])
 }

@@ -1,0 +1,99 @@
+{
+  "type": "object",
+  "required": ["checkPasses", "configurationPresent", "health", "providers"],
+  "properties": {
+    "checkPasses": {
+      "type": "boolean",
+      "description": "Whether at least one budget is configured and each applicable limit is below its thresholds with complete, current evidence."
+    },
+    "configurationPresent": { "type": "boolean" },
+    "health": { "$ref": "#/$defs/health" },
+    "providers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["provider", "budgets"],
+        "properties": {
+          "provider": { "type": "string" },
+          "health": { "$ref": "#/$defs/health" },
+          "budgets": {
+            "type": "array",
+            "description": "Reconciled calendar cost budgets.",
+            "items": { "$ref": "#/$defs/costBudget" }
+          },
+          "quotaBudgets": {
+            "type": "array",
+            "description": "Account and model quota thresholds with their latest evidence.",
+            "items": { "$ref": "#/$defs/quotaBudget" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "health": { "enum": ["ok", "warning", "exceeded", "unknown", "unconfigured"] },
+    "limitSource": { "enum": ["Global", "ProviderDefault", "ProviderSpecific", "Override"] },
+    "nullableNumber": { "type": ["number", "null"] },
+    "nullableString": { "type": ["string", "null"] },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "nullableTimestamp": { "type": ["string", "null"], "format": "date-time" },
+    "costBudget": {
+      "type": "object",
+      "required": [
+        "period", "limitUsd", "limitSource", "knownCostUsd", "spentUsd", "remainingUsd",
+        "coverageComplete", "health"
+      ],
+      "properties": {
+        "period": { "enum": ["daily", "weekly", "monthly"] },
+        "startInclusive": { "$ref": "#/$defs/timestamp" },
+        "resetsAt": { "$ref": "#/$defs/timestamp" },
+        "limitUsd": { "type": "number" },
+        "limitSource": { "$ref": "#/$defs/limitSource" },
+        "knownCostUsd": { "type": "number" },
+        "spentUsd": { "$ref": "#/$defs/nullableNumber" },
+        "remainingUsd": { "$ref": "#/$defs/nullableNumber" },
+        "percentUsed": { "$ref": "#/$defs/nullableNumber" },
+        "knownPercentUsed": { "$ref": "#/$defs/nullableNumber" },
+        "health": { "$ref": "#/$defs/health" },
+        "coverageComplete": { "type": "boolean" },
+        "pricedResponses": { "type": "integer", "minimum": 0 },
+        "unpricedResponses": { "type": "integer", "minimum": 0 },
+        "unpricedModels": { "type": "array", "items": { "type": "string" } },
+        "reachedThresholdPercent": { "type": ["integer", "null"] },
+        "nextAlertPercent": { "type": ["integer", "null"] },
+        "nextAlertCostUsd": { "$ref": "#/$defs/nullableNumber" },
+        "remainingToNextAlertUsd": { "$ref": "#/$defs/nullableNumber" }
+      }
+    },
+    "quotaBudget": {
+      "type": "object",
+      "required": [
+        "period", "limitPercent", "limitSource", "accountId", "windowMinutes",
+        "observedUsedPercent", "evidence", "health"
+      ],
+      "properties": {
+        "period": { "enum": ["daily", "weekly"] },
+        "limitPercent": { "type": "number" },
+        "limitSource": { "$ref": "#/$defs/limitSource" },
+        "accountId": { "$ref": "#/$defs/nullableString" },
+        "accountLabel": { "$ref": "#/$defs/nullableString" },
+        "source": { "$ref": "#/$defs/nullableString" },
+        "observedAt": { "$ref": "#/$defs/nullableTimestamp" },
+        "windowMinutes": { "type": "integer" },
+        "window": { "$ref": "#/$defs/nullableString" },
+        "scope": { "$ref": "#/$defs/nullableString" },
+        "kind": { "$ref": "#/$defs/nullableString" },
+        "resetsAt": { "$ref": "#/$defs/nullableTimestamp" },
+        "observedUsedPercent": { "$ref": "#/$defs/nullableNumber" },
+        "reachedThresholdPercent": { "type": ["integer", "null"] },
+        "evidence": {
+          "enum": [
+            "current", "missingObservation", "missingWindow", "incompleteObservation",
+            "stale", "resetPassed", "futureObservation", "invalidMeasurement", "historyUnavailable"
+          ]
+        },
+        "health": { "$ref": "#/$defs/health" }
+      }
+    }
+  }
+}

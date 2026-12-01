@@ -83,7 +83,18 @@ impl BudgetHome {
         let response = &messages.iter().find(|r| r["id"] == 1).unwrap()["result"];
         assert_eq!(response["isError"], false, "{response}");
         let report = &response["structuredContent"];
-        assert!(jsonschema::validator_for(&tool["outputSchema"]).unwrap().is_valid(report));
+        let schema = jsonschema::validator_for(&tool["outputSchema"]).unwrap();
+        assert!(schema.is_valid(report));
+        if !report["providers"][0]["budgets"].as_array().unwrap().is_empty() {
+            let mut invalid = report.clone();
+            invalid["providers"][0]["budgets"][0]["spentUsd"] = serde_json::json!("unknown");
+            assert!(!schema.is_valid(&invalid));
+        }
+        if report["providers"][0].get("quotaBudgets").is_some() {
+            let mut invalid = report.clone();
+            invalid["providers"][0]["quotaBudgets"][0] = serde_json::json!(42);
+            assert!(!schema.is_valid(&invalid));
+        }
         report.clone()
     }
 
