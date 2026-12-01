@@ -124,20 +124,20 @@ fn configured_timeout(
 /// Turn providers plus an account selection into fetch requests.
 ///
 /// Without a selection every provider is fetched once using its configured
-/// active token account, or local credentials when none exists. A selection
-/// (`--account`, `--account-index`,
-/// `--all-accounts`) needs exactly one provider that supports token accounts
-/// and yields one request per chosen account, as in `CodexBar`.
+/// active token account, or local credentials when none exists. All-account
+/// selection expands each provider independently, preserving local discovery
+/// for providers without saved accounts. A label or index selects exactly one
+/// account of a single provider.
 ///
 /// # Errors
-/// Returns an error for a selection over several providers, a provider
-/// without token-account support, or a selection that matches nothing.
+/// Returns an error for a label/index selection over several providers, a
+/// provider without token-account support, or a selection that matches nothing.
 fn build_requests(
     providers: &[Provider],
     selection: &AccountSelection,
     load_store: impl FnOnce() -> Result<TokenAccountStore>,
 ) -> Result<Vec<FetchRequest>> {
-    if !selection.is_explicit() {
+    if !selection.is_explicit() || selection.all {
         let store = if providers.iter().any(|p| p.supports_token_accounts()) {
             Some(load_store()?)
         } else {
@@ -145,21 +145,36 @@ fn build_requests(
         };
         return Ok(providers
             .iter()
-            .map(|&provider| {
-                let mut request = FetchRequest::new(provider);
-                if provider.supports_token_accounts()
-                    && let Some(account) = store.as_ref().and_then(|s| s.get_active(provider))
-                {
-                    request.ctx = FetchContext::with_account(&account.label, &account.token)
-                        .with_account_id(&account.id);
+            .flat_map(|&provider| {
+                let accounts = store
+                    .as_ref()
+                    .filter(|_| provider.supports_token_accounts())
+                    .map_or_else(Vec::new, |store| {
+                        if selection.all {
+                            store.get_all(provider)
+                        } else {
+                            store.get_active(provider).into_iter().collect()
+                        }
+                    });
+                if accounts.is_empty() {
+                    vec![FetchRequest::new(provider)]
+                } else {
+                    accounts
+                        .into_iter()
+                        .map(|account| FetchRequest {
+                            provider,
+                            ctx: FetchContext::with_account(&account.label, &account.token)
+                                .with_account_id(&account.id),
+                            timeout: None,
+                        })
+                        .collect()
                 }
-                request
             })
             .collect());
     }
     let [provider] = providers else {
         return Err(CautError::Config(
-            "Account selection (--account, --account-index, --all-accounts) needs a single provider: add --provider <name>".to_string(),
+            "Account selection (--account, --account-index) needs a single provider: add --provider <name>".to_string(),
         ));
     };
     if !provider.supports_token_accounts() {
@@ -1667,6 +1682,80 @@ mod tests {
     }
 
     #[test]
+    fn all_accounts_expands_each_provider_and_preserves_local_discovery() {
+        let mut store = store_with_zai_accounts().unwrap();
+        store
+            .add(
+                Provider::Claude,
+                TokenAccount::new("personal", "claude-personal"),
+            )
+            .unwrap();
+        store
+            .add(Provider::Claude, TokenAccount::new("team", "claude-team"))
+            .unwrap();
+        store.set_active(Provider::Claude, "team").unwrap();
+        let requests = build_requests(
+            &[
+                Provider::Zai,
+                Provider::Claude,
+                Provider::Codex,
+                Provider::Antigravity,
+            ],
+            &AccountSelection {
+                all: true,
+                ..Default::default()
+            },
+            || Ok(store),
+        )
+        .unwrap();
+        let selections: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                (
+                    request.provider,
+                    request.ctx.account_label.as_deref(),
+                    request.ctx.account_token(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            selections,
+            [
+                (Provider::Zai, Some("personal"), Some("tok-1")),
+                (Provider::Zai, Some("team"), Some("tok-2")),
+                (Provider::Claude, Some("personal"), Some("claude-personal")),
+                (Provider::Claude, Some("team"), Some("claude-team")),
+                (Provider::Codex, None, None),
+                (Provider::Antigravity, None, None),
+            ]
+        );
+        let ids: std::collections::HashSet<_> = requests
+            .iter()
+            .filter_map(|request| request.ctx.account_id.as_deref())
+            .collect();
+        assert_eq!(ids.len(), 4);
+    }
+
+    #[test]
+    fn all_accounts_for_local_providers_does_not_load_token_storage() {
+        let requests = build_requests(
+            &[Provider::JetBrainsAI, Provider::Antigravity],
+            &AccountSelection {
+                all: true,
+                ..Default::default()
+            },
+            || panic!("local providers must not read an unrelated token store"),
+        )
+        .unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.ctx.account_id.is_none())
+        );
+    }
+
+    #[test]
     fn imported_duplicate_labels_preserve_selected_ids_without_exporting_them() {
         let accounts = [
             TokenAccount::new("work", "factory-key-a"),
@@ -1740,9 +1829,9 @@ mod tests {
     }
 
     #[test]
-    fn selection_needs_one_supporting_provider() {
+    fn label_selection_needs_one_supporting_provider() {
         let selection = AccountSelection {
-            all: true,
+            label: Some("personal".into()),
             ..Default::default()
         };
         let err = build_requests(

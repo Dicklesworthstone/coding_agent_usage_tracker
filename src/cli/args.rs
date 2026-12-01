@@ -385,7 +385,8 @@ pub struct UsageArgs {
     #[arg(long, value_name = "N")]
     pub account_index: Option<usize>,
 
-    /// Query all accounts
+    /// Query every saved account of each selected provider.
+    /// Providers without saved accounts use their local credentials.
     #[arg(long)]
     pub all_accounts: bool,
 

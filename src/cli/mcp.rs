@@ -1021,7 +1021,7 @@ fn tool_definitions() -> Value {
                     "provider": { "type": "string", "enum": selection,
                         "description": "One provider, 'both' (codex+claude) or 'all'. Defaults to the configured providers." },
                     "account": { "type": "string", "description": "Token account label (needs a single provider)." },
-                    "all_accounts": { "type": "boolean", "description": "Report every token account of the provider." },
+                    "all_accounts": { "type": "boolean", "description": "Report every saved token account of each selected provider; providers without saved accounts use local credentials." },
                     "source": { "type": "string", "enum": ["auto", "web", "cli", "oauth", "api", "local"] },
                     "offline": { "type": "boolean", "description": "Use saved observations without contacting providers" },
                     "status": { "type": "boolean", "description": "Also fetch the provider status page." }
@@ -1065,7 +1065,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "provider": { "type": "string", "enum": selection },
                     "account": { "type": "string", "description": "Token account label (needs a single provider)." },
-                    "all_accounts": { "type": "boolean", "description": "Forecast every token account separately." }
+                    "all_accounts": { "type": "boolean", "description": "Forecast every saved token account of each selected provider separately; providers without saved accounts use local credentials." }
                 }
             }
         },
@@ -2226,11 +2226,14 @@ mod tests {
             }))
             .is_err()
         );
-        let args = usage_args_from_tool(&json!({
-            "provider": "zai", "all_accounts": true,
-        }))
-        .unwrap();
-        assert!(args.all_accounts);
+        for provider in ["zai", "both", "all"] {
+            let args = usage_args_from_tool(&json!({
+                "provider": provider, "all_accounts": true,
+            }))
+            .unwrap();
+            assert_eq!(args.provider.as_deref(), Some(provider));
+            assert!(args.all_accounts);
+        }
     }
 
     #[test]

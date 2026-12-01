@@ -367,7 +367,7 @@ authentication status alone leaves usage unknown.
 ### `caut dashboard` and `caut usage --tui`
 
 Monitor providers in an interactive terminal, or use the usage command's account
-selectors to show every saved login for one provider:
+selectors to show saved logins across providers:
 
 ```bash
 caut dashboard --provider both --interval 30
@@ -1105,17 +1105,22 @@ caut token-accounts add --provider zai --label team --activate
 caut token-accounts list --provider zai
 caut token-accounts use --provider zai --label team
 
-# Select one account or query all saved accounts of a single provider
+# Select one account or query saved accounts across providers
 caut usage --provider zai --account team
 caut usage --provider zai --all-accounts --json
+caut usage --provider both --all-accounts --json
+caut usage --provider all --all-accounts --offline --json
 ```
 
 Ordinary usage and MCP queries use the provider's saved active account by default,
-falling back to local credential discovery when none is configured. Explicit
-`--account` or `--all-accounts` selection requires a single provider. `--source cli`
-and `--source local` use the installed login unless an account is explicitly
-selected. Activating an account changes caut's default; the provider's own CLI
-login remains independent.
+falling back to local credential discovery when none is configured.
+`--all-accounts` expands each selected provider independently, including
+configured provider lists. Providers without saved accounts or token-account
+support use local credentials. Successful accounts remain in the output alongside
+errors from failed accounts. `--account` and `--account-index` require a single
+provider. `--source cli` and `--source local` use the installed login unless an
+account is explicitly selected. Activating an account changes caut's default;
+the provider's own CLI login remains independent.
 
 Preview a quota-based rotation or apply it to caut's saved default:
 
@@ -1296,8 +1301,9 @@ the same `CAUT_BUDGETS` or configuration-directory `budgets.toml` as
 and coverage. An exceeded threshold, missing evidence or an unconfigured
 budget returns a report with `checkPasses: false`.
 
-Usage and forecast tools accept either `account` or `all_accounts` for a single
-provider. Forecasts use that account's recent history within the current quota
+Usage and forecast tools accept `account` for a single provider, or
+`all_accounts: true` with a single provider, `both`, `all`, or the configured
+provider selection. Forecasts use each account's recent history within the current quota
 window, excluding resets and usage discontinuities. Without usable history they
 can report window pace or insufficient data. Recommendations exclude exhausted
 accounts and accounts without known quota; switching requires a separate tool
