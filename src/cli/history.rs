@@ -4,10 +4,11 @@
 //! displaying usage trends with ASCII/Unicode visualizations, and exporting
 //! historical data to JSON or CSV formats.
 
+mod files;
 pub mod patterns;
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
+use std::path::Path;
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 
@@ -40,6 +41,11 @@ pub fn execute(
         HistoryCommand::Prune(args) => execute_prune(args, format, pretty),
         HistoryCommand::Stats => execute_stats(format, pretty),
         HistoryCommand::Export(args) => execute_export(args),
+        HistoryCommand::Backup { output } => {
+            files::backup(&AppPaths::new().history_db_file(), output)?;
+            eprintln!("Saved history database to {}", output.display());
+            Ok(())
+        }
     }
 }
 
@@ -566,6 +572,11 @@ fn execute_export(args: &HistoryExportArgs) -> Result<()> {
         ));
     }
 
+    let destination = args
+        .output
+        .as_deref()
+        .map(|output| files::export_destination(&history_path, output))
+        .transpose()?;
     let store = HistoryStore::open(&history_path)?;
 
     // Parse time range
@@ -595,7 +606,8 @@ fn execute_export(args: &HistoryExportArgs) -> Result<()> {
         Provider::ALL.to_vec()
     };
 
-    let count = export_selected_history(&store, &providers, from, to, args)?;
+    let count =
+        export_selected_history(&store, &providers, from, to, args, destination.as_deref())?;
 
     // Print summary to stderr if writing to file
     if let Some(ref output_path) = args.output {
@@ -652,28 +664,20 @@ fn export_selected_history(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     args: &HistoryExportArgs,
+    destination: Option<&Path>,
 ) -> Result<usize> {
     // Validate every selected document before opening or truncating the output.
     // Corrupt rows outside the requested filter or limit do not block an export.
     let snapshots = load_export_snapshots(store, providers, from, to, args.limit)?;
 
-    // Create writer (file or stdout)
-    let writer: Box<dyn Write> = if let Some(ref path) = args.output {
-        let file = File::create(path).map_err(|e| {
-            CautError::Config(format!(
-                "Failed to create output file '{}': {e}",
-                path.display()
-            ))
-        })?;
-        Box::new(BufWriter::new(file))
-    } else {
-        Box::new(std::io::stdout())
+    let write = |writer: &mut dyn Write| match args.format {
+        ExportFormat::Json => export_json(writer, &snapshots, from, to),
+        ExportFormat::Csv => export_csv(writer, &snapshots),
     };
-
-    // Export in the requested format
-    match args.format {
-        ExportFormat::Json => export_json(writer, &snapshots, from, to)?,
-        ExportFormat::Csv => export_csv(writer, &snapshots)?,
+    if let Some(path) = destination {
+        files::write_export(path, write)?;
+    } else {
+        write(&mut std::io::stdout().lock())?;
     }
 
     Ok(snapshots.len())
@@ -1194,20 +1198,48 @@ mod tests {
         let to = observed_at() + Duration::hours(1);
         for format in [ExportFormat::Json, ExportFormat::Csv] {
             args.format = format;
-            assert!(export_selected_history(&store, &[Provider::Claude], from, to, &args).is_err());
+            assert!(
+                export_selected_history(
+                    &store,
+                    &[Provider::Claude],
+                    from,
+                    to,
+                    &args,
+                    args.output.as_deref()
+                )
+                .is_err()
+            );
             assert_eq!(std::fs::read_to_string(&output_path).unwrap(), sentinel);
         }
 
         let missing_path = directory.path().join("must-not-be-created.json");
         args.output = Some(missing_path.clone());
-        assert!(export_selected_history(&store, &[Provider::Claude], from, to, &args).is_err());
+        assert!(
+            export_selected_history(
+                &store,
+                &[Provider::Claude],
+                from,
+                to,
+                &args,
+                args.output.as_deref()
+            )
+            .is_err()
+        );
         assert!(!missing_path.exists());
 
         args.output = Some(output_path.clone());
         args.format = ExportFormat::Json;
         args.limit = Some(1);
         assert_eq!(
-            export_selected_history(&store, &[Provider::Claude], from, to, &args).unwrap(),
+            export_selected_history(
+                &store,
+                &[Provider::Claude],
+                from,
+                to,
+                &args,
+                args.output.as_deref()
+            )
+            .unwrap(),
             1
         );
         let document: serde_json::Value =

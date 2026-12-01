@@ -1019,7 +1019,7 @@ on average when sampled during that UTC hour.
 
 ### `caut history export`
 
-Export recorded observations for analysis or backups:
+Export detailed observations for analysis. The default interval is the last 365 days.
 
 ```bash
 caut history export --provider claude --format json --output usage.json
@@ -1036,6 +1036,20 @@ incomplete because those fields were not retained when they were captured.
 Only selected rows are validated. If one is corrupt or disappears during export,
 the command fails before opening the output file, preserving any existing file.
 Rows excluded by the provider, date or row limit do not block the export.
+
+### `caut history backup`
+
+Create a standalone SQLite copy of the complete history database while caut is
+running. The copy includes all retained observations, account identities, daily
+summaries, alert history and schema metadata. Use a fresh destination filename.
+
+```bash
+caut history backup --output usage-history-backup.sqlite
+```
+
+SQLite includes committed observations from the live write-ahead log. The command
+checks the copy before publishing it. JSON and CSV exports contain detailed
+observations only.
 
 ### `caut token-accounts`
 

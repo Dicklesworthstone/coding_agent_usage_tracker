@@ -250,8 +250,14 @@ pub enum HistoryCommand {
     Prune(HistoryPruneArgs),
     /// Show history database statistics
     Stats,
-    /// Export history data to JSON or CSV
+    /// Export detailed observations to JSON or CSV
     Export(HistoryExportArgs),
+    /// Copy the entire history database, including compacted data, to a new SQLite file
+    Backup {
+        /// New backup file path
+        #[arg(short, long, value_name = "PATH")]
+        output: std::path::PathBuf,
+    },
 }
 
 /// Arguments for `history show`.

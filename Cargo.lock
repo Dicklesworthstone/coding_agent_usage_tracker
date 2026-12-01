@@ -401,6 +401,7 @@ dependencies = [
  "reqwest",
  "rich_rust",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.11.1",
