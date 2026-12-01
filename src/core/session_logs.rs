@@ -440,6 +440,9 @@ fn parse_session_logs(path: &Path, provider: Provider) -> Result<Vec<SessionUsag
         } else {
             claude_response(&value)
         };
+        if let Some(timestamp) = response.as_ref().and_then(|r| r.timestamp) {
+            usage.record_timestamp(timestamp);
+        }
         responses.extend(response);
     }
     Ok(sessions
@@ -641,20 +644,66 @@ impl CodexUsageParser {
                 dedup_key: Some(key),
             });
         }
-        // Older direct response records use the regular usage object.
-        let usage = extract_usage_candidates(value)
-            .into_iter()
-            .find(|v| v.is_object())?;
-        let tokens = if usage.get("cached_input_tokens").is_some() {
-            CodexTokenTotals::parse(usage)?.tokens()
-        } else {
-            response_tokens(usage)
-        };
+        Self::direct_response(value, &model)
+    }
+
+    fn direct_response(event: &Value, context_model: &str) -> Option<SessionResponse> {
+        let payload = event.get("payload");
+        let (record, usage) = [
+            Some(event),
+            event.get("message"),
+            event.get("response"),
+            payload,
+            payload.and_then(|p| p.get("response")),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|record| {
+            ["usage", "token_usage", "usage_stats", "tokens"]
+                .iter()
+                .find_map(|key| record.get(key).filter(|usage| usage.is_object()))
+                .map(|usage| (record, usage))
+        })?;
+
+        // The Responses and Chat Completions APIs both include cache hits in
+        // their input counters and reasoning in their output counters. Legacy
+        // records with explicit disjoint cache_read_tokens keep that convention.
+        let mut tokens = response_tokens(usage);
+        let cached = first_i64(usage, &["cached_input_tokens"]).or_else(|| {
+            ["input_tokens_details", "prompt_tokens_details"]
+                .iter()
+                .find_map(|key| first_i64(usage.get(key)?, &["cached_tokens"]))
+        });
+        if cached.is_some() || usage.get("cache_write_input_tokens").is_some() {
+            tokens = CodexTokenTotals {
+                input: tokens.input,
+                output: tokens.output,
+                cached: cached.unwrap_or_default().max(0),
+                cache_write: first_i64(usage, &["cache_write_input_tokens"])
+                    .unwrap_or_default()
+                    .max(0),
+            }
+            .tokens();
+        }
+        let response_id = record.get("id").and_then(Value::as_str).filter(|id| {
+            id.starts_with("resp_")
+                || id.starts_with("chatcmpl-")
+                || matches!(
+                    record.get("object").and_then(Value::as_str),
+                    Some("response" | "chat.completion" | "chat.completion.chunk")
+                )
+        });
         Some(SessionResponse {
-            timestamp: extract_timestamp(value),
-            model,
+            timestamp: extract_timestamp(event)
+                .or_else(|| extract_timestamp(record))
+                .or_else(|| record.get("created").and_then(parse_timestamp)),
+            model: record
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(context_model)
+                .to_string(),
             tokens,
-            dedup_key: None,
+            dedup_key: response_id.map(|id| format!("codex:response:{id}")),
         })
     }
 }

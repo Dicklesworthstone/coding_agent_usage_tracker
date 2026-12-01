@@ -883,6 +883,41 @@ fn configured_prices_agree_across_cost_session_and_budget_and_invalidate_cache()
 }
 
 #[test]
+fn direct_codex_api_responses_charge_cache_hits_once_across_archive_copies() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let meta = serde_json::json!({"type": "session_meta", "payload": {"id": "direct"}});
+    let response = serde_json::json!({"type": "response.completed", "payload": {"response": {
+        "object": "response", "id": "resp_one", "model": "gpt-4o", "created_at": now,
+        "usage": {"input_tokens": 1000, "output_tokens": 200,
+            "input_tokens_details": {"cached_tokens": 800},
+            "output_tokens_details": {"reasoning_tokens": 50}}
+    }}});
+    let chat = serde_json::json!({"object": "chat.completion", "id": "chatcmpl-two",
+        "model": "gpt-4o", "created": now, "usage": {"prompt_tokens": 500,
+            "prompt_tokens_details": {"cached_tokens": 300}, "completion_tokens": 100}});
+    let lines = [meta.to_string(), response.to_string(), chat.to_string()].join("\n");
+    for directory in ["sessions", "archived_sessions"] {
+        let dir = temp.path().join(directory);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("rollout.jsonl"), &lines).unwrap();
+    }
+
+    let cost = isolated_local_json("cost", "codex", temp.path());
+    let data = &cost["data"][0];
+    assert_eq!(data["last30DaysTokens"], 1_800);
+    // 400 ordinary input at $2.50/M, 1,100 cached at $1.25/M, 300 output at $10/M.
+    assert_json_cost(&data["last30DaysCostUsd"], 0.005_375);
+    let session = isolated_local_json_with("session", "codex", temp.path(), &["--id", "direct"]);
+    let row = &session["sessions"][0];
+    assert_eq!(row["input_tokens"], 400);
+    assert_eq!(row["cache_read_tokens"], 1_100);
+    assert_eq!(row["output_tokens"], 300);
+    assert!(row["started_at"].is_string());
+    assert_json_cost(&row["total_cost_usd"], 0.005_375);
+}
+
+#[test]
 fn codex_local_cost_and_session_agree_with_archived_replays() {
     let temp = tempfile::TempDir::new().unwrap();
     let sessions = temp.path().join("sessions");
