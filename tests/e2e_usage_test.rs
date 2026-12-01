@@ -242,7 +242,7 @@ fn assert_codexbar_fallback(failure: &std::process::Output) {
 fn assert_no_cached_account(output: &std::process::Output) {
     assert!(!output.status.success());
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report["data"].as_array().unwrap().is_empty());
+    assert_eq!(report["data"], serde_json::json!([]));
 }
 
 /// Exercise the real command and persistence boundary: saved observations are
@@ -1983,15 +1983,20 @@ async fn token_rotation_previews_applies_and_excludes_cached_candidates() {
     let accounts = temp.path().join("token-accounts.json");
     TokenAccountStore::update(&accounts, |store| {
         store.add(Provider::Codex, TokenAccount::new("work", "work-key"))?;
-        store.add(Provider::Codex, TokenAccount::new("team", "team-key"))
+        store.add(Provider::Codex, TokenAccount::new("team", "team-key"))?;
+        store.add(Provider::Codex, TokenAccount::new("blocked", "blocked-key"))
     })
     .unwrap();
-    for (token, used) in [("work-key", 96), ("team-key", 15)] {
+    for (token, used, allowed) in [
+        ("work-key", 96, true),
+        ("team-key", 15, true),
+        ("blocked-key", 0, false),
+    ] {
         Mock::given(method("GET"))
             .and(path("/api/codex/usage"))
             .and(header("authorization", format!("Bearer {token}").as_str()))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "rate_limit": {"primary_window": {"used_percent": used, "limit_window_seconds": 18000}}
+                "rate_limit": {"allowed": allowed, "primary_window": {"used_percent": used, "limit_window_seconds": 18000}}
             })))
             .mount(&server)
             .await;
@@ -2032,6 +2037,7 @@ async fn token_rotation_previews_applies_and_excludes_cached_candidates() {
     let preview = assert_successful_json(&run(false));
     assert_eq!(fs::read(&prompt_path).unwrap(), original_prompt);
     assert_eq!(preview["selectedAccount"], "team");
+    assert_eq!(preview["candidates"].as_array().unwrap().len(), 2);
     assert_eq!(preview["applied"], false);
     assert_eq!(active(), "work");
     let applied = assert_successful_json(&run(true));
