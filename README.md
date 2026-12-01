@@ -549,6 +549,16 @@ counts and dollar amounts are unknown. Human and Markdown reports flag this
 coverage gap. The CodexBar compatibility format cannot express it and omits
 the affected provider with a diagnostic and a nonzero exit status.
 
+Readable responses survive damaged or unreadable transcripts. Native JSON,
+daemon, and MCP cost payloads report `sourceIssues` for malformed lines, skipped
+links, discovery or read failures, and files that change during scanning.
+Amounts then cover only the observed records; a period without readable usage
+is unknown, rather than zero. Human reports mark these subtotals with ≥, and
+Markdown includes `period_coverage: observed_subtotals_only`. CodexBar output
+omits an affected provider and exits with a diagnostic because its format
+cannot represent incomplete source coverage. Repairing or replacing a damaged
+log invalidates the cost cache automatically.
+
 Each daily JSON entry includes `modelBreakdowns` when the log supplies model
 usage. Each row has `modelName`, `totalTokens`, and an estimated `cost` in USD
 when it can be calculated. The 30-day `totals.unpricedTokens` gives the number

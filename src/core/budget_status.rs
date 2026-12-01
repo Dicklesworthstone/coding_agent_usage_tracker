@@ -9,7 +9,7 @@ pub use quota::{QuotaBudgetStatus, QuotaEvidence};
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use crate::core::budgets::{
 use crate::core::pricing::PricingTable;
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
-    SessionResponse, SessionResponses, claude_config_dirs, codex_config_dir, parse_session_logs,
+    CostObservations, claude_config_dirs, codex_config_dir, scan_directories,
 };
 use crate::error::{CautError, Result};
 
@@ -508,13 +508,6 @@ const fn has_cost_limits(limits: &BudgetLimits) -> bool {
         || limits.monthly_cost_usd.is_some()
 }
 
-#[derive(Debug, Default)]
-struct CostObservations {
-    responses: Vec<SessionResponse>,
-    log_files: usize,
-    issues: Vec<String>,
-}
-
 fn read_provider_observations(provider: Provider) -> CostObservations {
     let roots = match provider {
         Provider::Claude => claude_config_dirs().map(|roots| {
@@ -536,96 +529,20 @@ fn read_provider_observations(provider: Provider) -> CostObservations {
         }
     };
     match roots {
-        Ok(roots) => scan_directories(provider, &roots),
+        Ok(roots) => {
+            let mut observed = scan_directories(provider, &roots);
+            if observed.log_files == 0 {
+                observed
+                    .issues
+                    .push("No local session logs found; spending is unknown".into());
+            }
+            observed
+        }
         Err(error) => CostObservations {
             issues: vec![error.to_string()],
             ..CostObservations::default()
         },
     }
-}
-
-fn collect_logs(directory: &Path, paths: &mut BTreeSet<PathBuf>, issues: &mut Vec<String>) {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(error) => {
-            issues.push(format!("Cannot inspect {}: {error}", directory.display()));
-            return;
-        }
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                issues.push(format!("Cannot inspect {}: {error}", directory.display()));
-                continue;
-            }
-        };
-        let path = entry.path();
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => collect_logs(&path, paths, issues),
-            Ok(kind) if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") => {
-                paths.insert(path);
-            }
-            Ok(kind) if kind.is_symlink() => issues.push(format!(
-                "Skipped symlink {}; linked transcripts may be missing",
-                path.display()
-            )),
-            Ok(_) => {}
-            Err(error) => issues.push(format!("Cannot inspect {}: {error}", path.display())),
-        }
-    }
-}
-
-fn scan_directories(provider: Provider, directories: &[PathBuf]) -> CostObservations {
-    let mut observed = CostObservations::default();
-    let mut paths = BTreeSet::new();
-    for directory in directories {
-        collect_logs(directory, &mut paths, &mut observed.issues);
-    }
-    observed.log_files = paths.len();
-    if paths.is_empty() {
-        observed
-            .issues
-            .push("No local session logs found; spending is unknown".into());
-        return observed;
-    }
-    let mut responses = SessionResponses::default();
-    for path in paths {
-        let before = fs::metadata(&path)
-            .ok()
-            .map(|data| (data.len(), data.modified().ok()));
-        match parse_session_logs(&path, provider) {
-            Ok(parsed) => {
-                if parsed.malformed_lines > 0 {
-                    observed.issues.push(format!(
-                        "{} contains {} malformed JSON lines; totals are incomplete",
-                        path.display(),
-                        parsed.malformed_lines
-                    ));
-                }
-                for usage in parsed.sessions {
-                    responses.extend(usage.responses);
-                }
-            }
-            Err(error) => observed
-                .issues
-                .push(format!("Cannot parse {}: {error}", path.display())),
-        }
-        let after = fs::metadata(&path)
-            .ok()
-            .map(|data| (data.len(), data.modified().ok()));
-        if before != after {
-            observed.issues.push(format!(
-                "{} changed during the scan; run budget again for a complete observation",
-                path.display()
-            ));
-        }
-    }
-    // Deduplicate complete records before clipping calendar windows. Replays
-    // can live in archives or copied logs with unrelated modification dates.
-    observed.responses = responses.into_records();
-    observed
 }
 
 fn evaluate_provider(
@@ -811,6 +728,7 @@ fn combine_health(values: impl IntoIterator<Item = BudgetHealth>) -> BudgetHealt
 mod tests {
     use super::*;
     use crate::core::pricing::ResponseTokens;
+    use crate::core::session_logs::SessionResponse;
 
     fn timestamp(value: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(value)

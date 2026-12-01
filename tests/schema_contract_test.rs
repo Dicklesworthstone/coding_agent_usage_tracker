@@ -849,6 +849,7 @@ fn test_cost_payload_full() {
             "provider": "claude",
             "source": "local",
             "updatedAt": "2026-01-18T10:30:00Z",
+            "sourceIssues": ["rollout.jsonl contains 1 malformed JSON line; totals are incomplete"],
             "sessionTokens": 12345,
             "sessionCostUsd": 0.15,
             "last30DaysTokens": 500_000,

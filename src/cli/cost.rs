@@ -62,10 +62,14 @@ pub async fn execute_codexbar(args: &CostArgs, pretty: bool) -> Result<()> {
                 "{}: {} tokens lack a billing timestamp; use native JSON for the dated subtotal and undated usage",
                 payload.provider, usage.total_tokens
             ));
-            false
-        } else {
-            true
         }
+        for issue in &payload.source_issues {
+            errors.push(format!(
+                "{}: {issue}; use native JSON for the observed subtotal and source issues",
+                payload.provider
+            ));
+        }
+        !payload.has_incomplete_source()
     });
     let output = crate::render::codexbar::cost(&results, pretty)?;
     println!("{output}");

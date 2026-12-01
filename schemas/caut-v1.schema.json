@@ -556,6 +556,11 @@
           "type": "string",
           "format": "date-time"
         },
+        "sourceIssues": {
+          "type": "array",
+          "description": "Read, discovery, syntax or concurrent-change problems; numeric amounts are observed subtotals and periods without evidence are unknown.",
+          "items": { "type": "string" }
+        },
         "undatedUsage": {
           "type": "object",
           "description": "Billable responses with no usable timestamp, excluded from every dated total.",

@@ -557,14 +557,14 @@ fn cost_period_text(
     tokens: Option<i64>,
     unpriced: i64,
     has_activity: bool,
-    has_undated: bool,
+    has_incomplete_source: bool,
 ) -> String {
-    let prefix = if unpriced > 0 || has_undated {
+    let prefix = if unpriced > 0 || has_incomplete_source {
         "≥"
     } else {
         ""
     };
-    let token_prefix = if has_undated { "≥" } else { "" };
+    let token_prefix = if has_incomplete_source { "≥" } else { "" };
     match (usd, tokens) {
         (Some(cost), Some(count)) => format!(
             "{label}: {prefix}${cost:.2} · {token_prefix}{} tokens",
@@ -572,7 +572,7 @@ fn cost_period_text(
         ),
         (Some(cost), None) => format!("{label}: {prefix}${cost:.2}"),
         (None, Some(count)) => format!("{label}: {token_prefix}{} tokens", format_number(count)),
-        (None, None) if has_undated => format!("{label}: unknown (undated usage)"),
+        (None, None) if has_incomplete_source => format!("{label}: unknown (incomplete source)"),
         (None, None) if has_activity => format!("{label}: activity recorded, tokens unknown"),
         (None, None) => format!("{label}: No activity"),
     }
@@ -612,7 +612,7 @@ pub fn render_cost(results: &[CostPayload], no_color: bool) -> Result<String> {
             payload.session_tokens,
             today_unpriced,
             today.is_some(),
-            payload.undated_usage.is_some(),
+            payload.has_incomplete_source(),
         ))]);
         content_lines.push(vec![Segment::plain(cost_period_text(
             "Last 30 days",
@@ -620,8 +620,14 @@ pub fn render_cost(results: &[CostPayload], no_color: bool) -> Result<String> {
             payload.last_30_days_tokens,
             unpriced,
             !payload.daily.is_empty(),
-            payload.undated_usage.is_some(),
+            payload.has_incomplete_source(),
         ))]);
+        for issue in &payload.source_issues {
+            content_lines.push(vec![Segment::plain(format!(
+                "Incomplete source: {}",
+                super::safe_text(issue, false)
+            ))]);
+        }
         if let Some(usage) = &payload.undated_usage {
             content_lines.push(vec![Segment::plain(format!(
                 "Undated: {} tokens in {} responses",

@@ -692,6 +692,10 @@ pub struct CostPayload {
     pub source: String,
     pub updated_at: DateTime<Utc>,
 
+    /// Read, discovery or syntax failures that may hide additional usage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_issues: Vec<String>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undated_usage: Option<UndatedCostUsage>,
 
@@ -712,6 +716,28 @@ pub struct CostPayload {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub totals: Option<CostTotals>,
+}
+
+impl CostPayload {
+    /// Whether some local usage could not be assigned to the dated totals.
+    #[must_use]
+    pub(crate) fn has_incomplete_source(&self) -> bool {
+        !self.source_issues.is_empty() || self.undated_usage.is_some()
+    }
+
+    pub(crate) fn add_source_issue(&mut self, issue: String) {
+        self.source_issues.push(issue);
+        let today = self.updated_at.date_naive().to_string();
+        if !self.daily.iter().any(|day| day.date == today) {
+            self.session_tokens = None;
+            self.session_cost_usd = None;
+        }
+        if self.daily.is_empty() {
+            self.last_30_days_tokens = None;
+            self.last_30_days_cost_usd = None;
+            self.totals = None;
+        }
+    }
 }
 
 // =============================================================================

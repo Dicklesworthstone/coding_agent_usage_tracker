@@ -707,17 +707,9 @@ fn isolated_local_json_with(
     root: &Path,
     args: &[&str],
 ) -> serde_json::Value {
-    let output = caut_cmd()
-        .args([command, "--provider", provider, "--json"])
+    let output = isolated_local_command(command, provider, root)
+        .arg("--json")
         .args(args)
-        .env("CODEX_HOME", root)
-        .env("CLAUDE_CONFIG_DIR", root)
-        .env("CAUT_CONFIG_DIR", root.join("caut-config"))
-        .env("CAUT_CACHE_DIR", root.join("caut-cache"))
-        .env("CAUT_DATA_DIR", root.join("caut-data"))
-        .env("XDG_CONFIG_HOME", root.join("caut-config"))
-        .env("XDG_CACHE_HOME", root.join("caut-cache"))
-        .env("XDG_DATA_HOME", root.join("caut-data"))
         .output()
         .expect("execute isolated local command");
     assert!(
@@ -726,6 +718,21 @@ fn isolated_local_json_with(
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).expect("valid command JSON")
+}
+
+fn isolated_local_command(command: &str, provider: &str, root: &Path) -> Command {
+    let mut result = caut_cmd();
+    result
+        .args([command, "--provider", provider])
+        .env("CODEX_HOME", root)
+        .env("CLAUDE_CONFIG_DIR", root)
+        .env("CAUT_CONFIG_DIR", root.join("caut-config"))
+        .env("CAUT_CACHE_DIR", root.join("caut-cache"))
+        .env("CAUT_DATA_DIR", root.join("caut-data"))
+        .env("XDG_CONFIG_HOME", root.join("caut-config"))
+        .env("XDG_CACHE_HOME", root.join("caut-cache"))
+        .env("XDG_DATA_HOME", root.join("caut-data"));
+    result
 }
 
 fn assert_json_cost(value: &serde_json::Value, expected: f64) {
@@ -956,6 +963,120 @@ fn cost_separates_undated_usage_from_dated_and_compatibility_totals() {
     let rows: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["provider"], "codex");
+}
+
+#[test]
+fn cost_reports_readable_subtotals_from_damaged_transcripts_in_every_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let now = chrono::Utc::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let yesterday = (now - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let clean = include_str!("fixtures/cost/codex/token_usage.jsonl")
+        .replace("2026-11-19", &yesterday)
+        .replace("2026-11-20", &today);
+    let mut damaged = Vec::new();
+    for (index, line) in clean.lines().enumerate() {
+        if index == 4 {
+            damaged.extend_from_slice(b"\xff\n{broken\n");
+        }
+        damaged.extend_from_slice(line.as_bytes());
+        damaged.push(b'\n');
+    }
+    for directory in ["sessions", "archived_sessions", "projects/empty"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    fs::write(root.join("sessions/damaged.jsonl"), damaged).unwrap();
+    fs::write(root.join("archived_sessions/copy.jsonl"), &clean).unwrap();
+    fs::write(root.join("projects/empty/empty.jsonl"), "{}").unwrap();
+
+    let native = isolated_local_json("cost", "codex", root);
+    assert_eq!(native["errors"], serde_json::json!([]));
+    let data = &native["data"][0];
+    assert_eq!(data["last30DaysTokens"], 3_350);
+    assert_json_cost(&data["last30DaysCostUsd"], 0.006_925);
+    assert_eq!(data["sessionTokens"], 2_150);
+    assert_eq!(data["sourceIssues"].as_array().unwrap().len(), 1);
+    assert!(
+        data["sourceIssues"][0]
+            .as_str()
+            .unwrap()
+            .contains("2 malformed JSON lines")
+    );
+    assert_eq!(isolated_local_json("cost", "codex", root)["data"][0], *data);
+
+    isolated_local_command("cost", "codex", root)
+        .args(["--format", "human", "--no-color"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Today: ≥$"))
+        .stdout(predicate::str::contains("Incomplete source:"));
+    isolated_local_command("cost", "codex", root)
+        .args(["--format", "md"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "period_coverage: observed_subtotals_only",
+        ))
+        .stdout(predicate::str::contains("2 malformed JSON lines"));
+    let compatibility = isolated_local_command("cost", "both", root)
+        .args(["--json", "--codexbar"])
+        .output()
+        .unwrap();
+    assert!(!compatibility.status.success());
+    let providers: serde_json::Value = serde_json::from_slice(&compatibility.stdout).unwrap();
+    assert_eq!(providers.as_array().unwrap().len(), 1);
+    assert_eq!(providers[0]["provider"], "claude");
+    assert!(String::from_utf8_lossy(&compatibility.stderr).contains("2 malformed JSON lines"));
+
+    fs::write(root.join("sessions/damaged.jsonl"), clean).unwrap();
+    let repaired = isolated_local_json("cost", "codex", root);
+    assert!(repaired["data"][0]["sourceIssues"].is_null());
+    assert_eq!(repaired["data"][0]["last30DaysTokens"], 3_350);
+    isolated_local_command("cost", "both", root)
+        .args(["--json", "--codexbar"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn unreadable_cost_periods_are_unknown_instead_of_zero() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("sessions")).unwrap();
+    fs::write(root.join("sessions/broken.jsonl"), b"\xff\n{broken\n").unwrap();
+    let result = isolated_local_json("cost", "codex", root);
+    let data = &result["data"][0];
+    assert_eq!(data["sourceIssues"].as_array().unwrap().len(), 1);
+    assert!(data["daily"].as_array().unwrap().is_empty());
+    for key in [
+        "sessionTokens",
+        "sessionCostUsd",
+        "last30DaysTokens",
+        "last30DaysCostUsd",
+        "totals",
+    ] {
+        assert!(data[key].is_null(), "{key} must be unknown");
+    }
+    isolated_local_command("cost", "codex", root)
+        .args(["--format", "human", "--no-color"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Today: unknown (incomplete source)",
+        ));
+    isolated_local_command("cost", "codex", root)
+        .args(["--format", "md"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "today: unknown_due_to_incomplete_source",
+        ))
+        .stdout(predicate::str::contains(
+            "last_30d: unknown_due_to_incomplete_source",
+        ));
 }
 
 #[test]

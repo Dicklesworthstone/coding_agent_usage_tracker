@@ -9,8 +9,7 @@ use crate::core::models::{
 use crate::core::pricing::{PricingTable, canonical_model_id};
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
-    ClaudeSessionParser, CodexSessionParser, SessionResponse, SessionResponses, claude_config_dirs,
-    codex_config_dir, collect_jsonl_files,
+    SessionResponse, claude_config_dirs, codex_config_dir, collect_logs, scan_directories,
 };
 use crate::error::{CautError, Result};
 use crate::storage::{cache, paths::AppPaths};
@@ -32,7 +31,7 @@ fn reporting_days(now: DateTime<Utc>) -> RangeInclusive<NaiveDate> {
 
 /// Version of the on-disk envelope. The build revision also invalidates cached
 /// prices and parser results when a new binary is installed.
-const COST_CACHE_VERSION: u32 = 3;
+const COST_CACHE_VERSION: u32 = 4;
 const COST_CACHE_BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     ":",
@@ -91,7 +90,8 @@ struct CachedCostScan {
 /// archive moves, and Claude's stats-cache fallback. Source roots are recorded
 /// separately so environment overrides cannot reuse another account's costs.
 fn cost_inputs(provider: Provider, roots: &[PathBuf]) -> std::io::Result<Vec<CostInputFile>> {
-    let mut files = Vec::new();
+    let mut files = BTreeSet::new();
+    let mut issues = Vec::new();
     for root in roots {
         let directories: &[&str] = match provider {
             Provider::Claude => &["projects"],
@@ -99,20 +99,23 @@ fn cost_inputs(provider: Provider, roots: &[PathBuf]) -> std::io::Result<Vec<Cos
             _ => &[],
         };
         for directory in directories {
-            files.extend(collect_jsonl_files(&root.join(directory)));
+            collect_logs(&root.join(directory), &mut files, &mut issues);
         }
         if provider == Provider::Claude {
             let stats = root.join("stats-cache.json");
             match stats.metadata() {
-                Ok(metadata) if metadata.is_file() => files.push(stats),
+                Ok(metadata) if metadata.is_file() => {
+                    files.insert(stats);
+                }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
     }
-    files.sort();
-    files.dedup();
+    if !issues.is_empty() {
+        return Err(std::io::Error::other(issues.join("; ")));
+    }
     files.into_iter().map(CostInputFile::read).collect()
 }
 
@@ -176,6 +179,7 @@ impl DailyUsage {
 struct SessionLogScan {
     /// Session log files found, inside the window or not.
     log_files: usize,
+    source_issues: Vec<String>,
     /// Usage per UTC date (`YYYY-MM-DD`).
     days: BTreeMap<String, DailyUsage>,
     /// Observed independently of the dated 30-day window.
@@ -282,7 +286,7 @@ impl CostScanner {
             return Ok(cached.payload);
         }
 
-        let payload = match provider {
+        let mut payload = match provider {
             Provider::Claude => self.scan_claude_dirs(&roots, now)?,
             Provider::Codex => {
                 let root = roots.first().ok_or_else(|| {
@@ -301,9 +305,23 @@ impl CostScanner {
         // A provider may append, replace, or archive a transcript while it is
         // being parsed. Return that observation, but never cache it against a
         // manifest captured after a change it may not have read.
-        if let Some(inputs) = inputs
-            && cost_inputs(provider, &roots).is_ok_and(|after| after == inputs)
-        {
+        if let Some(inputs) = inputs {
+            match cost_inputs(provider, &roots) {
+                Ok(after) if after == inputs => {}
+                Ok(_) => {
+                    payload.add_source_issue(
+                        "Source files changed during the scan; run again for complete totals"
+                            .into(),
+                    );
+                    return Ok(payload);
+                }
+                Err(error) => {
+                    payload.add_source_issue(format!(
+                        "Cannot verify source files after the scan: {error}"
+                    ));
+                    return Ok(payload);
+                }
+            }
             let cached = CachedCostScan {
                 version: COST_CACHE_VERSION,
                 build: COST_CACHE_BUILD.to_string(),
@@ -330,24 +348,11 @@ impl CostScanner {
     /// error, so a missing source is not reported as zero usage.
     fn scan_claude_dirs(&self, config_dirs: &[PathBuf], now: DateTime<Utc>) -> Result<CostPayload> {
         let window = reporting_days(now);
-        let projects_dirs: Vec<PathBuf> = config_dirs
-            .iter()
-            .map(|dir| dir.join("projects"))
-            .filter(|dir| dir.is_dir())
-            .collect();
-
-        if !projects_dirs.is_empty() {
-            let scan = scan_claude_session_logs(&projects_dirs, &window, &self.pricing)?;
-            if scan.log_files > 0 {
-                if !scan.unpriced_models.is_empty() {
-                    tracing::warn!(
-                        models = ?scan.unpriced_models,
-                        "No price for these Claude models: their tokens are counted, not costed"
-                    );
-                }
-                return Ok(payload_from_logs("claude", &scan, now));
-            }
-            tracing::debug!(?projects_dirs, "No Claude session logs found");
+        let projects_dirs: Vec<PathBuf> =
+            config_dirs.iter().map(|dir| dir.join("projects")).collect();
+        let scan = scan_session_logs(Provider::Claude, &projects_dirs, &window, &self.pricing);
+        if scan.log_files > 0 {
+            return Ok(payload_from_logs("claude", &scan, now));
         }
 
         if let Some(stats_path) = config_dirs
@@ -355,7 +360,14 @@ impl CostScanner {
             .map(|dir| dir.join("stats-cache.json"))
             .find(|path| path.is_file())
         {
-            return Self::scan_claude_stats_cache(&stats_path, &window, now);
+            let mut payload = Self::scan_claude_stats_cache(&stats_path, &window, now)?;
+            for issue in scan.source_issues {
+                payload.add_source_issue(issue);
+            }
+            return Ok(payload);
+        }
+        if !scan.source_issues.is_empty() {
+            return Ok(payload_from_logs("claude", &scan, now));
         }
 
         let searched: Vec<String> = config_dirs
@@ -446,6 +458,7 @@ impl CostScanner {
             provider: "claude".to_string(),
             source: "local".to_string(),
             updated_at: now,
+            source_issues: Vec::new(),
             undated_usage: None,
             session_tokens: daily_entries
                 .iter()
@@ -470,27 +483,16 @@ impl CostScanner {
     /// Scan Codex's local session files, including archived sessions.
     fn scan_codex_dir(&self, codex_dir: &Path, now: DateTime<Utc>) -> Result<CostPayload> {
         let window = reporting_days(now);
-        let mut scan = SessionLogScan::default();
-        let mut responses = SessionResponses::default();
-        for directory in ["sessions", "archived_sessions"] {
-            for path in collect_jsonl_files(&codex_dir.join(directory)) {
-                let usage = CodexSessionParser.parse(&path)?;
-                scan.log_files += 1;
-                responses.extend(usage.responses);
-            }
-        }
-        if scan.log_files == 0 {
+        let directories = [
+            codex_dir.join("sessions"),
+            codex_dir.join("archived_sessions"),
+        ];
+        let scan = scan_session_logs(Provider::Codex, &directories, &window, &self.pricing);
+        if scan.log_files == 0 && scan.source_issues.is_empty() {
             return Err(CautError::Config(format!(
                 "no Codex usage data found: no session logs under {} (sessions or archived_sessions)",
                 codex_dir.display()
             )));
-        }
-        add_responses(responses.into_records(), &window, &self.pricing, &mut scan);
-        if !scan.unpriced_models.is_empty() {
-            tracing::warn!(
-                models = ?scan.unpriced_models,
-                "No price for these Codex models: their tokens are counted, not costed"
-            );
         }
         Ok(payload_from_logs("codex", &scan, now))
     }
@@ -502,25 +504,28 @@ impl Default for CostScanner {
     }
 }
 
-/// Read Claude usage per UTC day from the same parser used by session reporting.
-fn scan_claude_session_logs(
-    projects_dirs: &[PathBuf],
+/// Use the same discovery, parsing and deduplication as calendar budgets.
+fn scan_session_logs(
+    provider: Provider,
+    directories: &[PathBuf],
     window: &RangeInclusive<NaiveDate>,
     pricing: &PricingTable,
-) -> Result<SessionLogScan> {
-    let mut scan = SessionLogScan::default();
-    let mut responses = SessionResponses::default();
-    // Copies, restored files, and undated records cannot be classified by mtime.
-    for projects_dir in projects_dirs {
-        for path in collect_jsonl_files(projects_dir) {
-            scan.log_files += 1;
-            responses.extend(ClaudeSessionParser.parse(&path)?.responses);
-        }
+) -> SessionLogScan {
+    let observed = scan_directories(provider, directories);
+    let mut scan = SessionLogScan {
+        log_files: observed.log_files,
+        source_issues: observed.issues,
+        ..SessionLogScan::default()
+    };
+    add_responses(observed.responses, window, pricing, &mut scan);
+    if !scan.unpriced_models.is_empty() {
+        tracing::warn!(
+            provider = provider.cli_name(),
+            models = ?scan.unpriced_models,
+            "No price for these models: their tokens are counted, not costed"
+        );
     }
-    // Deduplicate across all files before aggregation: a later copy can contain
-    // the completed response while the first file still has its streaming usage.
-    add_responses(responses.into_records(), window, pricing, &mut scan);
-    Ok(scan)
+    scan
 }
 
 fn add_responses(
@@ -623,7 +628,7 @@ fn payload_from_logs(provider: &str, scan: &SessionLogScan, now: DateTime<Utc>) 
         }
     };
     let today_usage = scan.days.get(&today);
-    let can_confirm_zero = scan.undated.is_none();
+    let can_confirm_zero = scan.undated.is_none() && scan.source_issues.is_empty();
     let period_observed = can_confirm_zero || !daily.is_empty();
     let unpriced_tokens = daily
         .iter()
@@ -634,6 +639,7 @@ fn payload_from_logs(provider: &str, scan: &SessionLogScan, now: DateTime<Utc>) 
         provider: provider.to_string(),
         source: "local".to_string(),
         updated_at: now,
+        source_issues: scan.source_issues.clone(),
         undated_usage: scan.undated.clone(),
         session_tokens: today_usage.map_or_else(
             || can_confirm_zero.then_some(0),
@@ -658,6 +664,7 @@ fn payload_from_logs(provider: &str, scan: &SessionLogScan, now: DateTime<Utc>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::session_logs::CodexSessionParser;
     use std::fmt::Write;
     use tempfile::TempDir;
 
@@ -1314,6 +1321,84 @@ mod tests {
             .unwrap();
         assert_eq!(refreshed.updated_at, now + Duration::minutes(10));
         assert_eq!(refreshed.last_30_days_tokens, cached.last_30_days_tokens);
+    }
+
+    #[test]
+    fn claude_damaged_logs_keep_readable_usage_and_recover_after_repair() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        let path = dir.path().join("projects/p/session.jsonl");
+        let first = cached_claude_line("m1", 1_000, now - Duration::days(1));
+        let second = cached_claude_line("m2", 2_000, now - Duration::days(1));
+        write_lines(&path, std::slice::from_ref(&first));
+        let mut damaged = format!("{first}\n").into_bytes();
+        damaged.extend_from_slice(b"\xff\n{broken\n");
+        damaged.extend_from_slice(second.as_bytes());
+        std::fs::write(&path, damaged).unwrap();
+        // A valid replay must not double count the first response.
+        write_lines(
+            &dir.path().join("projects/replay/copy.jsonl"),
+            std::slice::from_ref(&first),
+        );
+        let scanner = isolated_scanner(dir.path());
+        let scan = || {
+            scanner
+                .scan_cached(Provider::Claude, &roots, false, now)
+                .unwrap()
+        };
+        let partial = scan();
+        assert_eq!(partial.last_30_days_tokens, Some(3_000));
+        assert_cost(partial.last_30_days_cost_usd, 0.009);
+        assert_eq!(partial.session_tokens, None);
+        assert_eq!(partial.session_cost_usd, None);
+        assert_eq!(partial.source_issues.len(), 1);
+        assert!(partial.source_issues[0].contains("2 malformed JSON lines"));
+        assert_eq!(scan().source_issues, partial.source_issues);
+
+        write_lines(&path, &[first, second]);
+        let complete = scan();
+        assert!(complete.source_issues.is_empty());
+        assert_eq!(complete.session_tokens, Some(0));
+        assert_eq!(complete.last_30_days_tokens, Some(3_000));
+        assert_cost(complete.last_30_days_cost_usd, 0.009);
+    }
+
+    #[test]
+    fn discovery_failure_does_not_reuse_a_complete_cached_scan() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        let sessions = dir.path().join("sessions");
+        write_lines(
+            &sessions.join("original.jsonl"),
+            &[CODEX_ROLLOUT.to_string()],
+        );
+        write_lines(
+            &dir.path().join("archived_sessions/copy.jsonl"),
+            &[CODEX_ROLLOUT.to_string()],
+        );
+        let scanner = isolated_scanner(dir.path());
+        let scan = || {
+            scanner
+                .scan_cached(Provider::Codex, &roots, false, now)
+                .unwrap()
+        };
+        assert!(scan().source_issues.is_empty());
+
+        // Deterministic read_dir failure, including when tests run as root.
+        let moved = dir.path().join("moved");
+        std::fs::rename(&sessions, &moved).unwrap();
+        std::fs::write(&sessions, "this is not a transcript directory").unwrap();
+        let partial = scan();
+        assert_eq!(partial.source_issues.len(), 1);
+        assert!(partial.source_issues[0].contains("Cannot inspect"));
+        assert_eq!(partial.last_30_days_tokens, Some(3_350));
+        assert_cost(partial.last_30_days_cost_usd, 0.006_925);
+
+        std::fs::rename(&sessions, dir.path().join("blocker")).unwrap();
+        std::fs::rename(&moved, &sessions).unwrap();
+        assert!(scan().source_issues.is_empty());
     }
 
     #[test]

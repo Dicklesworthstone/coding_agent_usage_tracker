@@ -8,7 +8,7 @@ use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -428,8 +428,8 @@ pub(super) struct ParsedSessionLog {
 }
 
 impl ParsedSessionLog {
-    // Session and cost callers historically reject non-UTF-8 files. Budgets
-    // can retain valid records because their output describes partial coverage.
+    // Session callers reject non-UTF-8 files. Cost and budget reports use the
+    // diagnostics path so they can retain valid records with partial coverage.
     fn into_sessions(self) -> Result<Vec<SessionUsage>> {
         if self.invalid_utf8 {
             return Err(std::io::Error::new(
@@ -884,29 +884,100 @@ fn is_jsonl_file(path: &Path) -> bool {
 }
 
 pub(crate) fn collect_jsonl_files(root: &Path) -> Vec<PathBuf> {
-    let mut results = Vec::new();
+    let mut paths = BTreeSet::new();
+    collect_logs(root, &mut paths, &mut Vec::new());
+    paths.into_iter().collect()
+}
+
+/// Discover transcripts while recording anything that may hide billable usage.
+pub(super) fn collect_logs(root: &Path, paths: &mut BTreeSet<PathBuf>, issues: &mut Vec<String>) {
     let mut stack = vec![root.to_path_buf()];
-
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(kind) = entry.file_type() else {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                issues.push(format!("Cannot inspect {}: {error}", dir.display()));
                 continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    issues.push(format!("Cannot inspect {}: {error}", dir.display()));
+                    continue;
+                }
             };
-            if kind.is_dir() {
-                stack.push(path);
-            } else if kind.is_file() && is_jsonl_file(&path) {
-                results.push(path);
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => stack.push(path),
+                Ok(kind) if kind.is_file() && is_jsonl_file(&path) => {
+                    paths.insert(path);
+                }
+                Ok(kind) if kind.is_symlink() => issues.push(format!(
+                    "Skipped symlink {}; linked transcripts may be missing",
+                    path.display()
+                )),
+                Ok(_) => {}
+                Err(error) => issues.push(format!("Cannot inspect {}: {error}", path.display())),
             }
         }
     }
+}
 
-    results.sort();
-    results
+/// One deduplicated observation shared by local cost reporting and budgets.
+#[derive(Debug, Default)]
+pub(super) struct CostObservations {
+    pub responses: Vec<SessionResponse>,
+    pub log_files: usize,
+    pub issues: Vec<String>,
+}
+
+pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> CostObservations {
+    let mut observed = CostObservations::default();
+    let mut paths = BTreeSet::new();
+    for directory in directories {
+        collect_logs(directory, &mut paths, &mut observed.issues);
+    }
+    observed.log_files = paths.len();
+    let mut responses = SessionResponses::default();
+    for path in paths {
+        let before = fs::metadata(&path)
+            .ok()
+            .map(|data| (data.len(), data.modified().ok()));
+        match parse_session_logs(&path, provider) {
+            Ok(parsed) => {
+                if parsed.malformed_lines > 0 {
+                    observed.issues.push(format!(
+                        "{} contains {} malformed JSON lines; totals are incomplete",
+                        path.display(),
+                        parsed.malformed_lines
+                    ));
+                }
+                for usage in parsed.sessions {
+                    responses.extend(usage.responses);
+                }
+            }
+            Err(error) => observed
+                .issues
+                .push(format!("Cannot parse {}: {error}", path.display())),
+        }
+        let after = fs::metadata(&path)
+            .ok()
+            .map(|data| (data.len(), data.modified().ok()));
+        if before != after {
+            observed.issues.push(format!(
+                "{} changed during the scan; run again for a complete observation",
+                path.display()
+            ));
+        }
+    }
+    // Deduplicate complete records before clipping calendar windows. Replays
+    // can live in archives or copied logs with unrelated modification dates.
+    observed.responses = responses.into_records();
+    observed.issues.sort();
+    observed
 }
 
 fn session_id_from_path(path: &Path) -> String {
