@@ -590,7 +590,14 @@ async fn daemon_queries_share_the_completed_budget_scan() {
     command
         .env("CAUT_BUDGETS", &config)
         .env("CLAUDE_CONFIG_DIR", home.join("claude"))
-        .args(["serve", "--provider", "antigravity", "--port", "0", "--pid-file"])
+        .args([
+            "serve",
+            "--provider",
+            "antigravity",
+            "--port",
+            "0",
+            "--pid-file",
+        ])
         .arg(&discovery);
     let mut daemon = tokio::process::Command::from(command)
         .kill_on_drop(true)
@@ -598,7 +605,9 @@ async fn daemon_queries_share_the_completed_budget_scan() {
         .unwrap();
     let query = || {
         let mut query = isolated_command(home);
-        query.args(["query", "budget", "--pid-file"]).arg(&discovery);
+        query
+            .args(["query", "budget", "--pid-file"])
+            .arg(&discovery);
         tokio::process::Command::from(query)
     };
     let report = tokio::time::timeout(Duration::from_secs(15), async {
@@ -624,7 +633,10 @@ async fn daemon_queries_share_the_completed_budget_scan() {
     std::fs::write(&config, "invalid TOML").unwrap();
     let cached = query().output().await.unwrap();
     assert!(cached.status.success());
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&cached.stdout).unwrap(), report);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cached.stdout).unwrap(),
+        report
+    );
     daemon.kill().await.unwrap();
     daemon.wait().await.unwrap();
 }

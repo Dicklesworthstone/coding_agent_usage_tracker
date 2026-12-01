@@ -335,7 +335,7 @@ impl ClaudeSessionParser {
     /// # Errors
     /// Returns an error if the file cannot be opened or read.
     pub fn parse_sessions(&self, path: &Path) -> Result<Vec<SessionUsage>> {
-        let mut sessions = parse_session_logs(path, Provider::Claude)?;
+        let mut sessions = parse_session_logs(path, Provider::Claude)?.into_sessions()?;
         for usage in &mut sessions {
             if usage.project_path.is_none() {
                 usage.project_path = extract_claude_project_path(path);
@@ -362,7 +362,7 @@ impl CodexSessionParser {
     /// # Errors
     /// Returns an error if the file cannot be opened or read.
     pub fn parse_sessions(&self, path: &Path) -> Result<Vec<SessionUsage>> {
-        parse_session_logs(path, Provider::Codex)
+        parse_session_logs(path, Provider::Codex)?.into_sessions()
     }
 }
 
@@ -380,22 +380,55 @@ fn combine_log_sessions(sessions: Vec<SessionUsage>, path: &Path) -> SessionUsag
     usage
 }
 
-fn parse_session_logs(path: &Path, provider: Provider) -> Result<Vec<SessionUsage>> {
+/// Session records and syntax errors from the same pass over a transcript.
+#[derive(Default)]
+pub(super) struct ParsedSessionLog {
+    pub sessions: Vec<SessionUsage>,
+    pub malformed_lines: usize,
+    invalid_utf8: bool,
+}
+
+impl ParsedSessionLog {
+    // Session and cost callers historically reject non-UTF-8 files. Budgets
+    // can retain valid records because their output describes partial coverage.
+    fn into_sessions(self) -> Result<Vec<SessionUsage>> {
+        if self.invalid_utf8 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Session transcript contains invalid UTF-8",
+            )
+            .into());
+        }
+        Ok(self.sessions)
+    }
+}
+
+pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<ParsedSessionLog> {
     let file = File::open(path)
         .map_err(|e| CautError::Config(format!("Failed to open session log: {e}")))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
+    let mut parsed = ParsedSessionLog::default();
+    let mut bytes = Vec::new();
     let mut session_id = session_id_from_path(path);
     let mut codex = CodexUsageParser::new(session_id.clone());
     let mut sessions = BTreeMap::<String, (SessionUsage, SessionResponses)>::new();
 
-    for line in reader.lines() {
-        let line = line?;
+    loop {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&bytes) else {
+            parsed.invalid_utf8 = true;
+            parsed.malformed_lines += 1;
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let value: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(_) => continue,
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            parsed.malformed_lines += 1;
+            continue;
         };
         let metadata_id = if provider == Provider::Codex {
             if value.get("type").and_then(Value::as_str) == Some("session_meta") {
@@ -445,14 +478,15 @@ fn parse_session_logs(path: &Path, provider: Provider) -> Result<Vec<SessionUsag
         }
         responses.extend(response);
     }
-    Ok(sessions
+    parsed.sessions = sessions
         .into_values()
         .map(|(mut usage, responses)| {
             usage.responses = responses.into_records();
             usage.refresh_totals();
             usage
         })
-        .collect())
+        .collect();
+    Ok(parsed)
 }
 
 fn response_tokens(value: &Value) -> ResponseTokens {

@@ -8,8 +8,7 @@ mod quota;
 pub use quota::{QuotaBudgetStatus, QuotaEvidence};
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, TimeZone, Utc};
@@ -22,8 +21,7 @@ use crate::core::budgets::{
 use crate::core::pricing::PricingTable;
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
-    ClaudeSessionParser, CodexSessionParser, SessionResponse, SessionResponses, claude_config_dirs,
-    codex_config_dir,
+    SessionResponse, SessionResponses, claude_config_dirs, codex_config_dir, parse_session_logs,
 };
 use crate::error::{CautError, Result};
 
@@ -597,27 +595,16 @@ fn scan_directories(provider: Provider, directories: &[PathBuf]) -> CostObservat
         let before = fs::metadata(&path)
             .ok()
             .map(|data| (data.len(), data.modified().ok()));
-        match malformed_lines(&path) {
-            Ok(0) => {}
-            Ok(count) => observed.issues.push(format!(
-                "{} contains {count} malformed JSON lines; totals are incomplete",
-                path.display()
-            )),
-            Err(error) => {
-                observed
-                    .issues
-                    .push(format!("Cannot read {}: {error}", path.display()));
-                continue;
-            }
-        }
-        let parsed = match provider {
-            Provider::Claude => ClaudeSessionParser.parse_sessions(&path),
-            Provider::Codex => CodexSessionParser.parse_sessions(&path),
-            _ => unreachable!("only supported local providers are scanned"),
-        };
-        match parsed {
-            Ok(sessions) => {
-                for usage in sessions {
+        match parse_session_logs(&path, provider) {
+            Ok(parsed) => {
+                if parsed.malformed_lines > 0 {
+                    observed.issues.push(format!(
+                        "{} contains {} malformed JSON lines; totals are incomplete",
+                        path.display(),
+                        parsed.malformed_lines
+                    ));
+                }
+                for usage in parsed.sessions {
                     responses.extend(usage.responses);
                 }
             }
@@ -639,17 +626,6 @@ fn scan_directories(provider: Provider, directories: &[PathBuf]) -> CostObservat
     // can live in archives or copied logs with unrelated modification dates.
     observed.responses = responses.into_records();
     observed
-}
-
-fn malformed_lines(path: &Path) -> std::io::Result<usize> {
-    let mut count = 0;
-    for line in BufReader::new(File::open(path)?).lines() {
-        let line = line?;
-        if !line.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&line).is_err() {
-            count += 1;
-        }
-    }
-    Ok(count)
 }
 
 fn evaluate_provider(
@@ -1270,6 +1246,50 @@ alert_at_percent=[90,50,75]
         .unwrap();
         assert!((status.budgets[0].spent_usd.unwrap() - 0.002_675).abs() < 1e-9);
         assert!((status.budgets[1].spent_usd.unwrap() - 0.006_925).abs() < 1e-9);
+    }
+
+    #[test]
+    fn damaged_transcript_keeps_billable_records_on_both_sides_of_an_invalid_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = include_str!("../../tests/fixtures/cost/codex/token_usage.jsonl");
+        let mut bytes = Vec::new();
+        for (index, line) in fixture.lines().enumerate() {
+            if index == 4 {
+                bytes.extend_from_slice(b"\xff\n{broken\n");
+            }
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        let path = temp.path().join("damaged.jsonl");
+        fs::write(&path, bytes).unwrap();
+        let observed = scan_directories(Provider::Codex, &[temp.path().to_path_buf()]);
+        assert_eq!(observed.responses.len(), 3);
+        assert_eq!(observed.issues.len(), 1);
+        assert!(observed.issues[0].contains("2 malformed JSON lines"));
+
+        let budget = resolve_budget(
+            Provider::Codex,
+            &BudgetConfiguration::parse("[codex]\nmonthly_cost_usd=1")
+                .unwrap()
+                .budgets
+                .to_configs(),
+        );
+        let status = evaluate_provider(
+            &budget,
+            &settings(),
+            &observed,
+            &PricingTable::current(),
+            timestamp("2026-11-20T12:00:00Z"),
+        )
+        .unwrap();
+        assert!((status.budgets[0].known_cost_usd - 0.006_925).abs() < 1e-9);
+        assert!(status.budgets[0].spent_usd.is_none());
+        assert!(!report(status).check_passes());
+        assert!(
+            crate::core::session_logs::CodexSessionParser
+                .parse(&path)
+                .is_err()
+        );
     }
 
     #[test]
