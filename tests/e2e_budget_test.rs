@@ -32,6 +32,8 @@ impl BudgetHome {
             .arg("budget")
             .arg("--config")
             .arg(self.config())
+            .env("CAUT_CONFIG_DIR", self.root.path())
+            .env_remove("CAUT_PRICING_PATH")
             .env("CAUT_DATA_DIR", self.root.path().join("data"))
             .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
             .env("CODEX_HOME", self.root.path().join("codex"))
@@ -53,6 +55,7 @@ impl BudgetHome {
             .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
             .env("CODEX_HOME", self.root.path().join("codex"))
             .env_remove("CAUT_BUDGETS")
+            .env_remove("CAUT_PRICING_PATH")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -108,7 +111,46 @@ impl BudgetHome {
             invalid["providers"][0]["quotaBudgets"][0] = serde_json::json!(42);
             assert!(!schema.is_valid(&invalid));
         }
+        if report.get("aggregate").is_some() {
+            let mut invalid = report.clone();
+            invalid["aggregate"]["budgets"][0]["spentUsd"] = serde_json::json!("unknown");
+            assert!(!schema.is_valid(&invalid));
+        }
         report.clone()
+    }
+
+    fn write_codex_response(&self) {
+        let path = self.root.path().join("codex/sessions/session.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let at = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .to_rfc3339();
+        let records = [
+            serde_json::json!({
+                "timestamp": at, "type": "session_meta",
+                "payload": { "id": "budget-session", "cwd": "/project" }
+            }),
+            serde_json::json!({
+                "timestamp": at, "type": "turn_context",
+                "payload": { "model": "gpt-4o" }
+            }),
+            serde_json::json!({
+                "timestamp": at, "type": "event_msg",
+                "payload": { "type": "token_count", "info": {
+                    "total_token_usage": { "input_tokens": 1000, "output_tokens": 0 },
+                    "last_token_usage": { "input_tokens": 1000, "output_tokens": 0 }
+                }}
+            }),
+        ];
+        let contents = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(path, contents).unwrap();
     }
 
     fn observe(&self, label: &str, at: chrono::DateTime<Utc>, windows: Value) {
@@ -175,6 +217,125 @@ fn json(output: &Output) -> Value {
             String::from_utf8_lossy(&output.stderr)
         )
     })
+}
+
+#[test]
+fn aggregate_spending_cannot_be_bypassed_by_provider_filters_and_matches_mcp() {
+    let home = BudgetHome::new();
+    home.write_responses(false);
+    home.write_codex_response();
+    fs::write(
+        home.config(),
+        "[settings]\ntimezone='utc'\n[claude]\ndaily_cost_usd=0.01\n[codex]\ndaily_cost_usd=0.01\n[aggregate]\nproviders=['claude','codex']\ndaily_cost_usd=0.005\n",
+    )
+    .unwrap();
+    for provider in ["claude", "codex", "cursor"] {
+        let output = home.run(&["--provider", provider, "--check", "--json"]);
+        assert!(!output.status.success());
+        let report = json(&output);
+        assert_eq!(report["health"], "exceeded");
+        assert_eq!(report["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(report["providers"][0]["provider"], provider);
+        let aggregate = &report["aggregate"];
+        assert_eq!(
+            aggregate["providers"],
+            serde_json::json!(["claude", "codex"])
+        );
+        assert_eq!(aggregate["health"], "exceeded");
+        let budget = &aggregate["budgets"][0];
+        assert_eq!(budget["coverageComplete"], true);
+        assert_eq!(budget["pricedResponses"], 2);
+        assert!((budget["spentUsd"].as_f64().unwrap() - 0.0055).abs() < 1e-9);
+        let mcp = home.mcp_budget(Some(provider), true);
+        assert_eq!(mcp["checkPasses"], false);
+        assert_eq!(mcp["aggregate"]["budgets"], aggregate["budgets"]);
+        assert_eq!(mcp["aggregate"]["providers"], aggregate["providers"]);
+    }
+    for format in ["human", "md"] {
+        let output = home.run(&["--provider", "claude", "--format", format]);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Combined spending"));
+        assert!(text.contains("Providers: claude, codex"));
+        assert!(text.contains("USD 0.0055"));
+    }
+
+    // An aggregate-only configuration is itself an enforceable budget.
+    fs::write(
+        home.config(),
+        "[settings]\ntimezone='utc'\n[aggregate]\nproviders=['claude','codex']\ndaily_cost_usd=0.01\n",
+    )
+    .unwrap();
+    let healthy = home.run(&["--provider", "claude", "--check", "--json"]);
+    assert!(
+        healthy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&healthy.stderr)
+    );
+    let healthy = json(&healthy);
+    assert_eq!(healthy["health"], "ok");
+    assert!(
+        (healthy["aggregate"]["budgets"][0]["spentUsd"]
+            .as_f64()
+            .unwrap()
+            - 0.0055)
+            .abs()
+            < 1e-9
+    );
+}
+
+#[test]
+fn aggregate_missing_and_unpriced_members_never_establish_complete_spend() {
+    let home = BudgetHome::new();
+    home.write_responses(false);
+    fs::write(
+        home.config(),
+        "[settings]\ntimezone='utc'\n[aggregate]\nproviders=['claude','codex']\ndaily_cost_usd=0.01\n",
+    )
+    .unwrap();
+    let args = ["--provider", "claude", "--check", "--json"];
+    let missing = home.run(&args);
+    assert!(!missing.status.success());
+    let report = json(&missing);
+    assert_eq!(report["aggregate"]["health"], "unknown");
+    let budget = &report["aggregate"]["budgets"][0];
+    assert!(budget["spentUsd"].is_null());
+    assert!((budget["knownCostUsd"].as_f64().unwrap() - 0.003).abs() < 1e-9);
+    assert!(
+        report["aggregate"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue.as_str().unwrap().contains("codex"))
+    );
+
+    home.write_codex_response();
+    home.write_responses(true);
+    let partial = home.run(&args);
+    assert!(!partial.status.success());
+    let report = json(&partial);
+    let budget = &report["aggregate"]["budgets"][0];
+    assert_eq!(budget["health"], "unknown");
+    assert_eq!(budget["coverageComplete"], false);
+    assert!(budget["spentUsd"].is_null());
+    assert!((budget["knownCostUsd"].as_f64().unwrap() - 0.0055).abs() < 1e-9);
+    assert_eq!(
+        budget["unpricedModels"],
+        serde_json::json!(["claude:claude-unpriced-future-model"])
+    );
+
+    fs::write(
+        home.config(),
+        "[settings]\ntimezone='utc'\n[aggregate]\nproviders=['claude','codex']\ndaily_cost_usd=0.005\n",
+    )
+    .unwrap();
+    let exceeded = home.run(&args);
+    assert!(!exceeded.status.success());
+    let report = json(&exceeded);
+    let budget = &report["aggregate"]["budgets"][0];
+    assert_eq!(budget["health"], "exceeded");
+    assert_eq!(budget["coverageComplete"], false);
+    assert!(budget["spentUsd"].is_null());
 }
 
 #[test]

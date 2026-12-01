@@ -146,6 +146,22 @@ fn render_report(report: &BudgetReport, markdown: bool) -> String {
             "No budget configuration found. Run caut budget init, then set your dollar limits.\n"
         );
     }
+    if let Some(aggregate) = &report.aggregate {
+        let heading = if markdown { "## " } else { "" };
+        let _ = writeln!(
+            output,
+            "{heading}Combined spending — {}\n",
+            aggregate.health.name()
+        );
+        let _ = writeln!(output, "Providers: {}", aggregate.providers.join(", "));
+        for budget in &aggregate.budgets {
+            render_window(&mut output, budget, markdown);
+        }
+        for issue in &aggregate.issues {
+            let _ = writeln!(output, "- Coverage: {}", safe_text(issue, markdown));
+        }
+        let _ = writeln!(output);
+    }
     for provider in &report.providers {
         let heading = if markdown { "## " } else { "" };
         let _ = writeln!(

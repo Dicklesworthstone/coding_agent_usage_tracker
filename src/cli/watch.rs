@@ -168,18 +168,15 @@ impl BudgetAlerts {
         let mut windows = BTreeMap::new();
         let mut unsupported = BTreeMap::new();
         let mut quotas = BTreeMap::new();
+        if let Some(aggregate) = &report.aggregate {
+            let scope = format!("aggregate ({})", aggregate.providers.join(" + "));
+            for budget in &aggregate.budgets {
+                self.record_cost_budget(&scope, budget, &mut windows, &mut messages);
+            }
+        }
         for provider in &report.providers {
             for budget in &provider.budgets {
-                let key = (
-                    provider.provider.clone(),
-                    budget.window.period.name(),
-                    budget.window.start_inclusive.with_timezone(&Utc),
-                );
-                let signal = BudgetSignal::from_status(budget);
-                if signal.needs_attention() && self.windows.get(&key) != Some(&signal) {
-                    messages.push(budget_message(&provider.provider, budget, signal));
-                }
-                windows.insert(key, signal);
+                self.record_cost_budget(&provider.provider, budget, &mut windows, &mut messages);
             }
             for status in &provider.quota_budgets {
                 let key = QuotaBudgetKey {
@@ -230,6 +227,25 @@ impl BudgetAlerts {
         self.quotas = quotas;
         self.unsupported = unsupported;
         messages
+    }
+
+    fn record_cost_budget(
+        &self,
+        scope: &str,
+        budget: &CostBudgetStatus,
+        windows: &mut BTreeMap<BudgetWindowKey, BudgetSignal>,
+        messages: &mut Vec<String>,
+    ) {
+        let key = (
+            scope.to_string(),
+            budget.window.period.name(),
+            budget.window.start_inclusive.with_timezone(&Utc),
+        );
+        let signal = BudgetSignal::from_status(budget);
+        if signal.needs_attention() && self.windows.get(&key) != Some(&signal) {
+            messages.push(budget_message(scope, budget, signal));
+        }
+        windows.insert(key, signal);
     }
 }
 
@@ -495,8 +511,60 @@ mod tests {
                 unsupported_limits: Vec::new(),
                 issues: Vec::new(),
             }],
+            aggregate: None,
             note: BUDGET_NOTE,
         }
+    }
+
+    #[test]
+    fn aggregate_alerts_track_coverage_membership_and_period_transitions() {
+        use crate::core::budget_status::AggregateBudgetStatus;
+
+        let mut alerts = BudgetAlerts::default();
+        let mut current = report(Vec::new());
+        current.aggregate = Some(AggregateBudgetStatus {
+            providers: vec!["claude".into(), "codex".into()],
+            health: BudgetHealth::Warning,
+            source: "localResponseLogs",
+            observed_through_exclusive: Utc::now(),
+            log_files: 2,
+            undated_responses: 0,
+            budgets: vec![budget(
+                "2026-11-30T00:00:00Z",
+                BudgetHealth::Warning,
+                Some(50),
+                true,
+                55.0,
+            )],
+            issues: Vec::new(),
+        });
+        let first = alerts.record_report(&current);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("aggregate (claude + codex)"));
+        assert!(alerts.record_report(&current).is_empty());
+
+        let aggregate = current.aggregate.as_mut().unwrap();
+        aggregate.budgets[0].coverage_complete = false;
+        aggregate.budgets[0].spent_usd = None;
+        let partial = alerts.record_report(&current);
+        assert_eq!(partial.len(), 1);
+        assert!(partial[0].contains("incomplete"));
+        assert!(alerts.record_report(&current).is_empty());
+
+        current.aggregate.as_mut().unwrap().providers = vec!["claude".into()];
+        let changed_members = alerts.record_report(&current);
+        assert_eq!(changed_members.len(), 1);
+        assert!(changed_members[0].contains("aggregate (claude)"));
+
+        current.aggregate.as_mut().unwrap().budgets[0] = budget(
+            "2026-12-01T00:00:00Z",
+            BudgetHealth::Warning,
+            Some(50),
+            true,
+            55.0,
+        );
+        assert_eq!(alerts.record_report(&current).len(), 1);
+        assert!(alerts.record_report(&current).is_empty());
     }
 
     #[test]

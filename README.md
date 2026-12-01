@@ -690,6 +690,23 @@ are merged. Periods begin at calendar midnight, the configured start of the week
 or the first day of the month; full months are counted, including 31-day months.
 The default calendar uses local time and Monday weeks.
 
+To cap combined spending across providers, configure a separate aggregate budget:
+
+```toml
+[aggregate]
+providers = ["claude", "codex"]
+monthly_cost_usd = 100.0
+alert_at_percent = [50, 75, 90]
+```
+
+This is one shared limit; `[global]` continues to supply per-provider defaults.
+Every configured aggregate member is checked even with `--provider`, so filtering
+the report cannot bypass the combined limit. CLI, MCP, daemon budget reports and
+watch alerts use the same aggregate result. Missing logs or unpriced responses
+retain known subtotals but cannot pass `--check`; known spending can still prove
+that a threshold or limit has already been crossed. Unknown model entries in
+aggregate results include the provider name.
+
 Costs are API-rate estimates from local records, so subscription charges and
 invoices can differ. Alternate log locations honor `CLAUDE_CONFIG_DIR` and
 `CODEX_HOME`. Missing or unreadable logs, malformed or changing files, undated

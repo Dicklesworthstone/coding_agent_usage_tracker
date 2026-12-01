@@ -8,6 +8,20 @@
     },
     "configurationPresent": { "type": "boolean" },
     "health": { "$ref": "#/$defs/health" },
+    "aggregate": {
+      "type": "object",
+      "description": "Combined spending for all configured members; provider filters never reduce this scope.",
+      "required": ["providers", "health", "budgets", "issues"],
+      "properties": {
+        "providers": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "health": { "$ref": "#/$defs/health" },
+        "budgets": { "type": "array", "items": { "$ref": "#/$defs/costBudget" } },
+        "issues": { "type": "array", "items": { "type": "string" } },
+        "logFiles": { "type": "integer", "minimum": 0 },
+        "undatedResponses": { "type": "integer", "minimum": 0 },
+        "observedThroughExclusive": { "$ref": "#/$defs/timestamp" }
+      }
+    },
     "providers": {
       "type": "array",
       "items": {

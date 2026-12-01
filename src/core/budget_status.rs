@@ -7,7 +7,7 @@
 mod quota;
 pub use quota::{QuotaBudgetStatus, QuotaEvidence};
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -21,17 +21,19 @@ use crate::core::budgets::{
 use crate::core::pricing::PricingTable;
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
-    CostObservations, claude_config_dirs, codex_config_dir, scan_directories,
+    CostObservations, SessionResponse, claude_config_dirs, codex_config_dir, scan_directories,
 };
 use crate::error::{CautError, Result};
 
 pub const BUDGET_NOTE: &str = "Costs are API-rate estimates from local Claude/Codex response logs, \
-    not subscription bills. Global limits are per-provider defaults. Missing logs, undated \
-    responses and unknown prices cannot prove that spending is within budget.";
+    not subscription bills. Global limits are per-provider defaults; aggregate limits cover \
+    the combined spend of their configured providers, regardless of report filters. Missing logs, \
+    undated responses and unknown prices cannot prove that spending is within budget.";
 
 pub const STARTER_BUDGET_CONFIG: &str = r#"# Cost budgets for locally recorded Claude and Codex responses.
 # These are API-rate estimates, not subscription invoices.
 # Global limits are inherited separately by each provider.
+# Aggregate limits cover the combined spend of explicitly selected providers.
 # Uncomment limits and set amounts appropriate for your work.
 
 [settings]
@@ -42,6 +44,11 @@ week_starts_on = "monday" # "monday" or "sunday"
 # daily_cost_usd = 10.0
 # weekly_cost_usd = 50.0
 # monthly_cost_usd = 150.0
+# alert_at_percent = [50, 75, 90]
+
+# [aggregate]
+# providers = ["claude", "codex"]
+# monthly_cost_usd = 100.0
 # alert_at_percent = [50, 75, 90]
 
 # [claude]
@@ -80,11 +87,19 @@ pub struct BudgetSettings {
     pub week_starts_on: WeekStart,
 }
 
+/// One spending limit shared by an explicit set of providers.
+#[derive(Debug, Clone)]
+pub struct AggregateBudgetConfiguration {
+    pub providers: Vec<Provider>,
+    pub limits: BudgetLimits,
+}
+
 /// Validated budget file, including the calendar used for all period boundaries.
 #[derive(Debug, Clone, Default)]
 pub struct BudgetConfiguration {
     pub budgets: BudgetFileConfig,
     pub settings: BudgetSettings,
+    pub aggregate: Option<AggregateBudgetConfiguration>,
 }
 
 impl BudgetConfiguration {
@@ -110,6 +125,7 @@ impl BudgetConfiguration {
                     })?;
                 }
                 "global" => result.budgets.global = Some(parse_limits(value, "global")?),
+                "aggregate" => result.aggregate = Some(parse_aggregate(value)?),
                 "providers" => {
                     let providers = value.as_table().ok_or_else(|| {
                         CautError::Config("budgets.providers must be a table".into())
@@ -152,6 +168,49 @@ impl BudgetConfiguration {
         }
         Ok(())
     }
+}
+
+fn parse_aggregate(value: &toml::Value) -> Result<AggregateBudgetConfiguration> {
+    let mut table = value
+        .as_table()
+        .cloned()
+        .ok_or_else(|| CautError::Config("Budget section 'aggregate' must be a table".into()))?;
+    let names = table
+        .remove("providers")
+        .and_then(|value| value.as_array().cloned())
+        .filter(|names| !names.is_empty())
+        .ok_or_else(|| {
+            CautError::Config(
+                "aggregate.providers must be a nonempty array of provider names".into(),
+            )
+        })?;
+    let mut providers = Vec::new();
+    for name in names {
+        let name = name.as_str().ok_or_else(|| {
+            CautError::Config("aggregate.providers must contain only provider names".into())
+        })?;
+        let provider = Provider::from_cli_name(name)
+            .map_err(|_| CautError::Config(format!("Unknown aggregate provider '{name}'")))?;
+        if providers.contains(&provider) {
+            return Err(CautError::Config(format!(
+                "Duplicate aggregate provider '{}'",
+                provider.cli_name()
+            )));
+        }
+        providers.push(provider);
+    }
+    providers.sort_unstable_by_key(|provider| provider.cli_name());
+    let limits = parse_limits(&toml::Value::Table(table), "aggregate")?;
+    if !has_cost_limits(&limits)
+        || limits.daily_usage_percent.is_some()
+        || limits.weekly_usage_percent.is_some()
+        || limits.daily_credits.is_some()
+    {
+        return Err(CautError::Config(
+            "aggregate requires at least one dollar cost limit and cannot combine provider quota percentages or credits".into(),
+        ));
+    }
+    Ok(AggregateBudgetConfiguration { providers, limits })
 }
 
 fn parse_limits(value: &toml::Value, section: &str) -> Result<BudgetLimits> {
@@ -373,6 +432,20 @@ pub struct ProviderBudgetStatus {
     pub issues: Vec<String>,
 }
 
+/// Combined local spending for every configured member, independent of filters.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregateBudgetStatus {
+    pub providers: Vec<String>,
+    pub health: BudgetHealth,
+    pub source: &'static str,
+    pub observed_through_exclusive: DateTime<Utc>,
+    pub log_files: usize,
+    pub undated_responses: usize,
+    pub budgets: Vec<CostBudgetStatus>,
+    pub issues: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetReport {
@@ -384,6 +457,8 @@ pub struct BudgetReport {
     pub settings: BudgetSettings,
     pub health: BudgetHealth,
     pub providers: Vec<ProviderBudgetStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<AggregateBudgetStatus>,
     pub note: &'static str,
 }
 
@@ -393,6 +468,14 @@ impl BudgetReport {
     #[must_use]
     pub fn check_passes(&self) -> bool {
         let mut has_budget = false;
+        if let Some(aggregate) = &self.aggregate {
+            for budget in &aggregate.budgets {
+                has_budget = true;
+                if budget.health != BudgetHealth::Ok || !budget.coverage_complete {
+                    return false;
+                }
+            }
+        }
         for provider in &self.providers {
             if !provider.unsupported_limits.is_empty() {
                 return false;
@@ -464,31 +547,63 @@ pub fn build_budget_report(
         .filter(|provider| seen.insert(*provider))
         .map(|provider| resolve_budget(provider, &configs))
         .collect();
-    let pricing = if budgets.iter().any(|budget| has_cost_limits(&budget.limits)) {
+    let pricing = if configuration.aggregate.is_some()
+        || budgets.iter().any(|budget| has_cost_limits(&budget.limits))
+    {
         PricingTable::configured()?
     } else {
         PricingTable::current()
     };
+    // Each provider is read once using the same pricing snapshot and clock.
+    // Aggregate membership never changes with a CLI or API provider filter.
+    let mut observations = HashMap::new();
+    for budget in &budgets {
+        if has_cost_limits(&budget.limits) {
+            observations
+                .entry(budget.provider)
+                .or_insert_with(|| read_provider_observations(budget.provider));
+        }
+    }
+    if let Some(aggregate) = &configuration.aggregate {
+        for &provider in &aggregate.providers {
+            observations
+                .entry(provider)
+                .or_insert_with(|| read_provider_observations(provider));
+        }
+    }
     let history_path = crate::storage::AppPaths::new().history_db_file();
+    let empty = CostObservations::default();
     let mut reports = Vec::new();
     for budget in budgets {
-        let provider = budget.provider;
-        let observations = if has_cost_limits(&budget.limits) {
-            read_provider_observations(provider)
-        } else {
-            CostObservations::default()
-        };
         let mut report = evaluate_provider(
             &budget,
             &configuration.settings,
-            &observations,
+            observations.get(&budget.provider).unwrap_or(&empty),
             &pricing,
             now,
         )?;
         quota::apply(&mut report, &budget, &history_path, now);
         reports.push(report);
     }
-    let health = combine_health(reports.iter().map(|provider| provider.health));
+    let aggregate = configuration
+        .aggregate
+        .as_ref()
+        .map(|aggregate| {
+            evaluate_aggregate(
+                aggregate,
+                &configuration.settings,
+                &observations,
+                &pricing,
+                now,
+            )
+        })
+        .transpose()?;
+    let health = combine_health(
+        reports
+            .iter()
+            .map(|provider| provider.health)
+            .chain(aggregate.iter().map(|status| status.health)),
+    );
     Ok(BudgetReport {
         schema_version: "caut.v1",
         command: "budget",
@@ -498,6 +613,7 @@ pub fn build_budget_report(
         settings: configuration.settings,
         health,
         providers: reports,
+        aggregate,
         note: BUDGET_NOTE,
     })
 }
@@ -543,6 +659,95 @@ fn read_provider_observations(provider: Provider) -> CostObservations {
             ..CostObservations::default()
         },
     }
+}
+
+fn evaluate_aggregate(
+    config: &AggregateBudgetConfiguration,
+    settings: &BudgetSettings,
+    observations: &HashMap<Provider, CostObservations>,
+    pricing: &PricingTable,
+    now: DateTime<Utc>,
+) -> Result<AggregateBudgetStatus> {
+    let mut issues = Vec::new();
+    let mut log_files = 0_usize;
+    let mut undated_responses = 0_usize;
+    let mut source_complete = true;
+    for provider in &config.providers {
+        let name = provider.cli_name();
+        let Some(observed) = observations.get(provider) else {
+            issues.push(format!("{name}: no local cost observation is available"));
+            source_complete = false;
+            continue;
+        };
+        log_files = log_files.saturating_add(observed.log_files);
+        let undated = observed
+            .responses
+            .iter()
+            .filter(|response| response.timestamp.is_none())
+            .count();
+        undated_responses = undated_responses.saturating_add(undated);
+        source_complete &= observed.log_files > 0 && observed.issues.is_empty() && undated == 0;
+        issues.extend(
+            observed
+                .issues
+                .iter()
+                .map(|issue| format!("{name}: {issue}")),
+        );
+        if observed.log_files == 0 && observed.issues.is_empty() {
+            issues.push(format!(
+                "{name}: no local session logs found; spending is unknown"
+            ));
+        }
+        if undated > 0 {
+            issues.push(format!(
+                "{name}: {undated} responses have no billing timestamp and cannot be assigned to a period"
+            ));
+        }
+    }
+    let mut budgets = Vec::new();
+    for period in CostPeriod::ALL {
+        let limit = match period {
+            CostPeriod::Daily => config.limits.daily_cost_usd,
+            CostPeriod::Weekly => config.limits.weekly_cost_usd,
+            CostPeriod::Monthly => config.limits.monthly_cost_usd,
+        };
+        if let Some(limit) = limit {
+            let responses = config
+                .providers
+                .iter()
+                .filter_map(|provider| observations.get(provider).map(|value| (*provider, value)))
+                .flat_map(|(provider, observed)| {
+                    observed
+                        .responses
+                        .iter()
+                        .map(move |response| (Some(provider), response))
+                });
+            budgets.push(evaluate_window(
+                BudgetPeriod::current(period, settings, now)?,
+                limit,
+                BudgetPriority::Global,
+                &config.limits.alert_at_percent,
+                responses,
+                pricing,
+                source_complete,
+                now,
+            ));
+        }
+    }
+    Ok(AggregateBudgetStatus {
+        providers: config
+            .providers
+            .iter()
+            .map(|provider| provider.cli_name().to_string())
+            .collect(),
+        health: combine_health(budgets.iter().map(|budget| budget.health)),
+        source: "localResponseLogs",
+        observed_through_exclusive: now,
+        log_files,
+        undated_responses,
+        budgets,
+        issues,
+    })
 }
 
 fn evaluate_provider(
@@ -592,7 +797,10 @@ fn evaluate_provider(
                 limit,
                 source.unwrap_or(BudgetPriority::Global),
                 &budget.limits.alert_at_percent,
-                observations,
+                observations
+                    .responses
+                    .iter()
+                    .map(|response| (None, response)),
                 pricing,
                 source_complete,
                 now,
@@ -620,12 +828,12 @@ fn evaluate_provider(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_window(
+fn evaluate_window<'a>(
     window: BudgetPeriod,
     limit: f64,
     source: BudgetPriority,
     thresholds: &[u8],
-    observations: &CostObservations,
+    responses: impl IntoIterator<Item = (Option<Provider>, &'a SessionResponse)>,
     pricing: &PricingTable,
     source_complete: bool,
     now: DateTime<Utc>,
@@ -635,7 +843,7 @@ fn evaluate_window(
     let mut priced = 0;
     let mut unpriced = 0;
     let mut models = BTreeSet::new();
-    for response in &observations.responses {
+    for (provider, response) in responses {
         let Some(timestamp) = response.timestamp else {
             continue;
         };
@@ -649,7 +857,10 @@ fn evaluate_window(
             }
             _ => {
                 unpriced += 1;
-                models.insert(response.model.clone());
+                models.insert(provider.map_or_else(
+                    || response.model.clone(),
+                    |provider| format!("{}:{}", provider.cli_name(), response.model),
+                ));
             }
         }
     }
@@ -770,8 +981,131 @@ mod tests {
             settings: settings(),
             health: provider.health,
             providers: vec![provider],
+            aggregate: None,
             note: BUDGET_NOTE,
         }
+    }
+
+    #[test]
+    fn aggregate_configuration_is_explicit_and_does_not_change_inheritance() {
+        let configuration = BudgetConfiguration::parse(
+            "[global]\nmonthly_cost_usd=100\n[aggregate]\nproviders=['codex','claude']\nmonthly_cost_usd=150\nalert_at_percent=[50,90]",
+        )
+        .unwrap();
+        let aggregate = configuration.aggregate.as_ref().unwrap();
+        assert_eq!(aggregate.providers, vec![Provider::Claude, Provider::Codex]);
+        assert_eq!(aggregate.limits.monthly_cost_usd, Some(150.0));
+        for provider in [Provider::Claude, Provider::Codex] {
+            let budget = resolve_budget(provider, &configuration.budgets.to_configs());
+            assert_eq!(budget.limits.monthly_cost_usd, Some(100.0));
+        }
+        for source in [
+            "[aggregate]\nmonthly_cost_usd=10",
+            "[aggregate]\nproviders=[]\nmonthly_cost_usd=10",
+            "[aggregate]\nproviders=['claude','claude']\nmonthly_cost_usd=10",
+            "[aggregate]\nproviders=['missing']\nmonthly_cost_usd=10",
+            "[aggregate]\nproviders=['claude']\ndaily_usage_percent=80",
+            "[aggregate]\nproviders=['claude']\nmonthly_cost_usd=10\ndaily_credits=5",
+            "[aggregate]\nproviders=['claude']\nmonthly_cost_usd=-1",
+            "[aggregate]\nproviders=['claude']\nmonthly_cost_usd=10\nalert_at_percent=[101]",
+        ] {
+            assert!(BudgetConfiguration::parse(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn aggregate_costs_share_calendar_boundaries_and_preserve_partial_lower_bounds() {
+        let now = timestamp("2026-01-31T12:00:00Z");
+        let configuration = BudgetConfiguration::parse(
+            "[aggregate]\nproviders=['claude','codex']\ndaily_cost_usd=0.02\nmonthly_cost_usd=0.1\nalert_at_percent=[50]",
+        )
+        .unwrap();
+        let mut observations = HashMap::from([
+            (
+                Provider::Claude,
+                CostObservations {
+                    log_files: 1,
+                    responses: vec![
+                        response(Some("2026-01-31T01:00:00Z"), "claude-sonnet-4-5", 1_000),
+                        response(Some("2026-01-30T01:00:00Z"), "claude-sonnet-4-5", 1_000),
+                    ],
+                    ..CostObservations::default()
+                },
+            ),
+            (
+                Provider::Codex,
+                CostObservations {
+                    log_files: 1,
+                    responses: vec![response(Some("2026-01-31T02:00:00Z"), "gpt-4o", 1_000)],
+                    ..CostObservations::default()
+                },
+            ),
+        ]);
+        let config = configuration.aggregate.as_ref().unwrap();
+        let evaluate = |observations: &HashMap<Provider, CostObservations>| {
+            evaluate_aggregate(
+                config,
+                &settings(),
+                observations,
+                &PricingTable::current(),
+                now,
+            )
+            .unwrap()
+        };
+        let complete = evaluate(&observations);
+        assert_eq!(complete.health, BudgetHealth::Exceeded);
+        assert_eq!(complete.log_files, 2);
+        assert!((complete.budgets[0].spent_usd.unwrap() - 0.025).abs() < 1e-9);
+        assert!((complete.budgets[1].spent_usd.unwrap() - 0.04).abs() < 1e-9);
+        assert_eq!(complete.budgets[0].priced_responses, 2);
+        assert_eq!(complete.budgets[1].priced_responses, 3);
+        assert!(
+            complete
+                .budgets
+                .iter()
+                .all(|budget| budget.coverage_complete)
+        );
+
+        for provider in [Provider::Claude, Provider::Codex] {
+            observations
+                .get_mut(&provider)
+                .unwrap()
+                .responses
+                .push(response(
+                    Some("2026-01-31T03:00:00Z"),
+                    "unknown-model",
+                    1_000,
+                ));
+        }
+        let partial = evaluate(&observations);
+        assert_eq!(partial.budgets[0].health, BudgetHealth::Exceeded);
+        assert_eq!(partial.budgets[1].health, BudgetHealth::Unknown);
+        assert!(
+            partial
+                .budgets
+                .iter()
+                .all(|budget| budget.spent_usd.is_none())
+        );
+        assert_eq!(
+            partial.budgets[0].unpriced_models,
+            vec!["claude:unknown-model", "codex:unknown-model"]
+        );
+        assert!((partial.budgets[0].known_cost_usd - 0.025).abs() < 1e-9);
+
+        observations.remove(&Provider::Codex);
+        let missing = evaluate(&observations);
+        assert!(!missing.budgets[0].coverage_complete);
+        assert!(missing.issues.iter().any(|issue| issue.contains("codex")));
+        observations
+            .get_mut(&Provider::Claude)
+            .unwrap()
+            .responses
+            .clear();
+        observations.insert(Provider::Codex, CostObservations::default());
+        let missing_zero = evaluate(&observations);
+        assert_eq!(missing_zero.budgets[0].known_cost_usd, 0.0);
+        assert_eq!(missing_zero.budgets[0].health, BudgetHealth::Unknown);
+        assert!(missing_zero.budgets[0].spent_usd.is_none());
     }
 
     #[test]
