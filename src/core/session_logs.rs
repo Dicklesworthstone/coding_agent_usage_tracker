@@ -153,7 +153,6 @@ impl SessionResponse {
             (
                 tokens.total_tokens(),
                 response.model != "unknown",
-                response.timestamp.is_some(),
                 tokens.output,
                 tokens.input,
                 tokens.cache_read,
@@ -166,9 +165,24 @@ impl SessionResponse {
         rank(self)
             .cmp(&rank(previous))
             .then_with(|| self.model.cmp(&previous.model))
-            // Identical replays retain the original billing date.
+            // Among identical payloads, retain ownership by the earlier
+            // observed session, with an undated observation ranked last.
+            .then_with(|| self.timestamp.is_some().cmp(&previous.timestamp.is_some()))
             .then_with(|| previous.timestamp.cmp(&self.timestamp))
             .is_gt()
+    }
+}
+
+/// The original observation dates a replay even when the copy with the final
+/// token counters has lost its timestamp. Taking the earliest available time
+/// composes across blocks, files, and sessions in any discovery order.
+fn first_observed(
+    left: Option<DateTime<Utc>>,
+    right: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        _ => left.or(right),
     }
 }
 
@@ -184,9 +198,12 @@ impl SessionResponses {
         for response in responses {
             if let Some(key) = &response.dedup_key {
                 if let Some(&index) = self.indices.get(key) {
-                    if response.preferred_to(&self.records[index]) {
-                        self.records[index] = response;
+                    let saved = &mut self.records[index];
+                    let timestamp = first_observed(saved.timestamp, response.timestamp);
+                    if response.preferred_to(saved) {
+                        *saved = response;
                     }
+                    saved.timestamp = timestamp;
                     continue;
                 }
                 self.indices.insert(key.clone(), self.records.len());
@@ -270,6 +287,13 @@ impl SessionUsage {
     }
 }
 
+/// The session and record with the best counters, plus the first timestamp
+/// seen for that provider response across all sessions.
+struct ResponseOwner {
+    position: (usize, usize),
+    first_seen: Option<DateTime<Utc>>,
+}
+
 /// Merge fragments and archive copies by metadata identity. A response replayed in
 /// another logical session is still billed once across the displayed sessions.
 pub(crate) fn merge_session_usages(usages: Vec<SessionUsage>) -> Vec<SessionUsage> {
@@ -282,32 +306,47 @@ pub(crate) fn merge_session_usages(usages: Vec<SessionUsage>) -> Vec<SessionUsag
         }
     }
     let sessions: Vec<_> = sessions.into_values().collect();
-    let mut owners = HashMap::<String, (usize, usize)>::new();
+    let mut owners = HashMap::<String, ResponseOwner>::new();
     for (session_index, session) in sessions.iter().enumerate() {
         for (response_index, response) in session.responses.iter().enumerate() {
             if let Some(key) = &response.dedup_key {
-                if let Some(&(owner, index)) = owners.get(key)
-                    && !response.preferred_to(&sessions[owner].responses[index])
-                {
-                    continue;
+                let position = (session_index, response_index);
+                if let Some(owner) = owners.get_mut(key) {
+                    owner.first_seen = first_observed(owner.first_seen, response.timestamp);
+                    let (previous_session, previous_record) = owner.position;
+                    if response.preferred_to(&sessions[previous_session].responses[previous_record])
+                    {
+                        owner.position = position;
+                    }
+                } else {
+                    owners.insert(
+                        key.clone(),
+                        ResponseOwner {
+                            position,
+                            first_seen: response.timestamp,
+                        },
+                    );
                 }
-                owners.insert(key.clone(), (session_index, response_index));
             }
         }
     }
     let mut result = Vec::new();
     for (session_index, mut session) in sessions.into_iter().enumerate() {
         let had_responses = !session.responses.is_empty();
-        session.responses = session
-            .responses
+        session.responses = std::mem::take(&mut session.responses)
             .into_iter()
             .enumerate()
-            .filter_map(|(response_index, response)| {
-                let keep = response
-                    .dedup_key
-                    .as_ref()
-                    .is_none_or(|key| owners.get(key) == Some(&(session_index, response_index)));
-                keep.then_some(response)
+            .filter_map(|(response_index, mut response)| {
+                if let Some(owner) = response.dedup_key.as_ref().and_then(|key| owners.get(key)) {
+                    if owner.position != (session_index, response_index) {
+                        return None;
+                    }
+                    response.timestamp = owner.first_seen;
+                    if let Some(time) = owner.first_seen {
+                        session.record_timestamp(time);
+                    }
+                }
+                Some(response)
             })
             .collect();
         session.refresh_totals();
@@ -1121,6 +1160,57 @@ malformed-line
         assert_eq!(sessions[1].session_id, "session-b");
         assert_eq!(sessions.iter().map(|s| s.input_tokens).sum::<i64>(), 2_100);
         assert_eq!(sessions.iter().map(|s| s.output_tokens).sum::<i64>(), 550);
+    }
+
+    #[test]
+    fn streamed_usage_keeps_its_timestamp_across_partial_and_undated_replays() {
+        let original = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let later = DateTime::from_timestamp(1_800_086_400, 0).unwrap();
+        let observation = |input, timestamp| SessionResponse {
+            timestamp,
+            model: "known".into(),
+            tokens: ResponseTokens {
+                input,
+                ..ResponseTokens::default()
+            },
+            dedup_key: Some("same-response".into()),
+        };
+        let records = [
+            observation(10, Some(original)),
+            observation(500, None),
+            observation(150, Some(later)),
+        ];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut stream = SessionResponses::default();
+            stream.extend(order.map(|i| records[i].clone()));
+            let responses = stream.into_records();
+            assert_eq!(responses.len(), 1);
+            assert_eq!(responses[0].tokens.input, 500);
+            assert_eq!(responses[0].timestamp, Some(original));
+
+            let sessions = merge_session_usages(
+                order
+                    .map(|i| SessionUsage {
+                        session_id: ["partial", "complete", "copy"][i].into(),
+                        responses: vec![records[i].clone()],
+                        ..SessionUsage::default()
+                    })
+                    .into(),
+            );
+            assert_eq!(sessions.len(), 1);
+            let session = &sessions[0];
+            assert_eq!(session.session_id, "complete");
+            assert_eq!(session.input_tokens, 500);
+            assert_eq!(session.started_at, Some(original));
+            assert_eq!(session.responses[0].timestamp, Some(original));
+        }
     }
 
     #[test]
