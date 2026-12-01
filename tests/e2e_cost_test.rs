@@ -883,6 +883,82 @@ fn configured_prices_agree_across_cost_session_and_budget_and_invalidate_cache()
 }
 
 #[test]
+fn cost_separates_undated_usage_from_dated_and_compatibility_totals() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let projects = root.join("projects/incomplete");
+    fs::create_dir_all(&projects).unwrap();
+    let record = |id: &str, model: &str, tokens: i64, time: Option<String>| {
+        serde_json::json!({
+            "type": "assistant", "timestamp": time, "sessionId": "stream",
+            "message": {"id": id, "model": model, "usage": {"input_tokens": tokens}}
+        })
+        .to_string()
+    };
+    let known = record("one", "claude-sonnet-4-6", 1_000, None);
+    let unknown = record("two", "no-such-price", 500, None);
+    let log = projects.join("restored.jsonl");
+    fs::write(&log, [known.clone(), unknown, known].join("\n")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(log)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let missing = isolated_local_json("cost", "claude", root);
+    let data = &missing["data"][0];
+    let undated = &data["undatedUsage"];
+    assert_eq!(undated["responses"], 2);
+    assert_eq!(undated["totalTokens"], 1_500);
+    assert_eq!(undated["unpricedTokens"], 500);
+    assert_json_cost(&undated["knownCostUsd"], 0.003);
+    assert!(data["daily"].as_array().unwrap().is_empty());
+    for key in [
+        "totals",
+        "sessionTokens",
+        "last30DaysTokens",
+        "sessionCostUsd",
+        "last30DaysCostUsd",
+    ] {
+        assert!(data[key].is_null(), "{key}");
+    }
+
+    let yesterday = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    fs::write(
+        projects.join("dated.jsonl"),
+        record("three", "claude-sonnet-4-6", 2_000, Some(yesterday)),
+    )
+    .unwrap();
+    let report = isolated_local_json("cost", "claude", root);
+    let data = &report["data"][0];
+    assert!(data["sessionTokens"].is_null());
+    assert_eq!(data["last30DaysTokens"], 2_000);
+    assert_json_cost(&data["last30DaysCostUsd"], 0.006);
+    assert_eq!(data["totals"]["unpricedTokens"], 0);
+    assert_eq!(&data["undatedUsage"], undated);
+    let cached = isolated_local_json("cost", "claude", root);
+    assert_eq!(&cached["data"][0], data);
+
+    fs::create_dir_all(root.join("sessions")).unwrap();
+    fs::write(root.join("sessions/codex.jsonl"), "{}").unwrap();
+    let result = caut_cmd()
+        .args(["cost", "--provider", "both", "--json", "--codexbar"])
+        .env("CODEX_HOME", root)
+        .env("CLAUDE_CONFIG_DIR", root)
+        .env("CAUT_CACHE_DIR", root.join("caut-cache"))
+        .env("CAUT_CONFIG_DIR", root.join("caut-config"))
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("1500 tokens lack a billing timestamp")
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["provider"], "codex");
+}
+
+#[test]
 fn direct_codex_api_responses_charge_cache_hits_once_across_archive_copies() {
     let temp = tempfile::TempDir::new().unwrap();
     let now = chrono::Utc::now().timestamp();

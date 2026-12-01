@@ -672,6 +672,18 @@ pub struct CostTotals {
     pub total_cost: Option<f64>,
 }
 
+/// Deduplicated billable usage that cannot be assigned to any reporting period.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndatedCostUsage {
+    pub responses: usize,
+    pub total_tokens: i64,
+    pub unpriced_tokens: i64,
+    /// Sum over responses with a known price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_cost_usd: Option<f64>,
+}
+
 /// Cost payload for the `cost` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -679,6 +691,9 @@ pub struct CostPayload {
     pub provider: String,
     pub source: String,
     pub updated_at: DateTime<Utc>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undated_usage: Option<UndatedCostUsage>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_tokens: Option<i64>,

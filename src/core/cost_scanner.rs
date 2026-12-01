@@ -3,7 +3,9 @@
 //! Scans local JSONL history files and stats caches to compute
 //! usage statistics for the cost command.
 
-use crate::core::models::{CostDailyEntry, CostModelBreakdown, CostPayload, CostTotals};
+use crate::core::models::{
+    CostDailyEntry, CostModelBreakdown, CostPayload, CostTotals, UndatedCostUsage,
+};
 use crate::core::pricing::{PricingTable, canonical_model_id};
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
@@ -30,7 +32,7 @@ fn reporting_days(now: DateTime<Utc>) -> RangeInclusive<NaiveDate> {
 
 /// Version of the on-disk envelope. The build revision also invalidates cached
 /// prices and parser results when a new binary is installed.
-const COST_CACHE_VERSION: u32 = 2;
+const COST_CACHE_VERSION: u32 = 3;
 const COST_CACHE_BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     ":",
@@ -176,6 +178,8 @@ struct SessionLogScan {
     log_files: usize,
     /// Usage per UTC date (`YYYY-MM-DD`).
     days: BTreeMap<String, DailyUsage>,
+    /// Observed independently of the dated 30-day window.
+    undated: Option<UndatedCostUsage>,
     /// Models whose tokens are counted but have no price in the table.
     unpriced_models: BTreeSet<String>,
 }
@@ -442,6 +446,7 @@ impl CostScanner {
             provider: "claude".to_string(),
             source: "local".to_string(),
             updated_at: now,
+            undated_usage: None,
             session_tokens: daily_entries
                 .iter()
                 .find(|entry| entry.date == today)
@@ -505,21 +510,10 @@ fn scan_claude_session_logs(
 ) -> Result<SessionLogScan> {
     let mut scan = SessionLogScan::default();
     let mut responses = SessionResponses::default();
-    // Append-only logs last written before the window have no new usage.
-    let window_start = window
-        .start()
-        .and_hms_opt(0, 0, 0)
-        .map(|start| SystemTime::from(start.and_utc()));
-
+    // Copies, restored files, and undated records cannot be classified by mtime.
     for projects_dir in projects_dirs {
         for path in collect_jsonl_files(projects_dir) {
             scan.log_files += 1;
-            if let Some(window_start) = window_start
-                && let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified())
-                && modified < window_start
-            {
-                continue;
-            }
             responses.extend(ClaudeSessionParser.parse(&path)?.responses);
         }
     }
@@ -537,6 +531,17 @@ fn add_responses(
 ) {
     for response in responses {
         let Some(timestamp) = response.timestamp else {
+            let tokens = response.tokens.total_tokens();
+            if tokens > 0 {
+                let undated = scan.undated.get_or_insert_with(UndatedCostUsage::default);
+                undated.responses += 1;
+                undated.total_tokens = undated.total_tokens.saturating_add(tokens);
+                if let Some(cost) = pricing.response_cost(&response.model, &response.tokens) {
+                    *undated.known_cost_usd.get_or_insert(0.0) += cost;
+                } else {
+                    undated.unpriced_tokens = undated.unpriced_tokens.saturating_add(tokens);
+                }
+            }
             continue;
         };
         let date = timestamp.date_naive();
@@ -618,6 +623,8 @@ fn payload_from_logs(provider: &str, scan: &SessionLogScan, now: DateTime<Utc>) 
         }
     };
     let today_usage = scan.days.get(&today);
+    let can_confirm_zero = scan.undated.is_none();
+    let period_observed = can_confirm_zero || !daily.is_empty();
     let unpriced_tokens = daily
         .iter()
         .filter_map(CostDailyEntry::unpriced_tokens)
@@ -627,12 +634,16 @@ fn payload_from_logs(provider: &str, scan: &SessionLogScan, now: DateTime<Utc>) 
         provider: provider.to_string(),
         source: "local".to_string(),
         updated_at: now,
-        session_tokens: Some(today_usage.map_or(0, DailyUsage::total_tokens)),
-        session_cost_usd: today_usage.map_or(Some(0.0), cost_or_zero),
-        last_30_days_tokens: Some(totals.total_tokens()),
-        last_30_days_cost_usd: cost_or_zero(&totals),
+        undated_usage: scan.undated.clone(),
+        session_tokens: today_usage.map_or_else(
+            || can_confirm_zero.then_some(0),
+            |day| Some(day.total_tokens()),
+        ),
+        session_cost_usd: today_usage.map_or_else(|| can_confirm_zero.then_some(0.0), cost_or_zero),
+        last_30_days_tokens: period_observed.then(|| totals.total_tokens()),
+        last_30_days_cost_usd: period_observed.then(|| cost_or_zero(&totals)).flatten(),
         daily,
-        totals: Some(CostTotals {
+        totals: period_observed.then_some(CostTotals {
             unpriced_tokens: Some(unpriced_tokens),
             input_tokens: Some(totals.input),
             output_tokens: Some(totals.output),

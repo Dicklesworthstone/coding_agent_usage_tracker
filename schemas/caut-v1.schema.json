@@ -556,6 +556,17 @@
           "type": "string",
           "format": "date-time"
         },
+        "undatedUsage": {
+          "type": "object",
+          "description": "Billable responses with no usable timestamp, excluded from every dated total.",
+          "required": ["responses", "totalTokens", "unpricedTokens"],
+          "properties": {
+            "responses": { "type": "integer", "minimum": 1 },
+            "totalTokens": { "type": "integer", "minimum": 1 },
+            "unpricedTokens": { "type": "integer", "minimum": 0 },
+            "knownCostUsd": { "type": "number", "minimum": 0 }
+          }
+        },
         "sessionTokens": {
           "type": "integer"
         },

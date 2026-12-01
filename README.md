@@ -521,6 +521,14 @@ are unavailable when usage exists but none can be priced. Claude's stats-cache f
 without estimating dollars. `caut session` can use fallback prices for unknown
 models and marks those estimates with low confidence.
 
+Responses without a usable billing timestamp appear in `undatedUsage` across
+native JSON, the daemon, and MCP. This object gives their response count, token
+total, unpriced tokens, and estimated dollars for the priced portion. Dated
+totals exclude those responses. When no usage can be assigned to a period, its
+counts and dollar amounts are unknown. Human and Markdown reports flag this
+coverage gap. The CodexBar compatibility format cannot express it and omits
+the affected provider with a diagnostic and a nonzero exit status.
+
 Each daily JSON entry includes `modelBreakdowns` when the log supplies model
 usage. Each row has `modelName`, `totalTokens`, and an estimated `cost` in USD
 when it can be calculated. The 30-day `totals.unpricedTokens` gives the number

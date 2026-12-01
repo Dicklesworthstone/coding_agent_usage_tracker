@@ -338,6 +338,7 @@ pub fn cost_payload(
         provider: provider.to_string(),
         source: "fixture".to_string(),
         updated_at: Utc::now(),
+        undated_usage: None,
         session_tokens: Some(session_tokens),
         session_cost_usd: Some(session_cost),
         last_30_days_tokens: Some(session_tokens * 20), // Approximate monthly
@@ -373,6 +374,7 @@ pub fn cost_payload_minimal(provider: &str) -> CostPayload {
         provider: provider.to_string(),
         source: "fixture".to_string(),
         updated_at: Utc::now(),
+        undated_usage: None,
         session_tokens: None,
         session_cost_usd: None,
         last_30_days_tokens: None,

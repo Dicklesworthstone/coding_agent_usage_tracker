@@ -550,15 +550,22 @@ fn cost_period_text(
     tokens: Option<i64>,
     unpriced: i64,
     has_activity: bool,
+    has_undated: bool,
 ) -> String {
-    let prefix = if unpriced > 0 { "≥" } else { "" };
+    let prefix = if unpriced > 0 || has_undated {
+        "≥"
+    } else {
+        ""
+    };
+    let token_prefix = if has_undated { "≥" } else { "" };
     match (usd, tokens) {
         (Some(cost), Some(count)) => format!(
-            "{label}: {prefix}${cost:.2} · {} tokens",
+            "{label}: {prefix}${cost:.2} · {token_prefix}{} tokens",
             format_number(count)
         ),
         (Some(cost), None) => format!("{label}: {prefix}${cost:.2}"),
-        (None, Some(count)) => format!("{label}: {} tokens", format_number(count)),
+        (None, Some(count)) => format!("{label}: {token_prefix}{} tokens", format_number(count)),
+        (None, None) if has_undated => format!("{label}: unknown (undated usage)"),
         (None, None) if has_activity => format!("{label}: activity recorded, tokens unknown"),
         (None, None) => format!("{label}: No activity"),
     }
@@ -598,6 +605,7 @@ pub fn render_cost(results: &[CostPayload], no_color: bool) -> Result<String> {
             payload.session_tokens,
             today_unpriced,
             today.is_some(),
+            payload.undated_usage.is_some(),
         ))]);
         content_lines.push(vec![Segment::plain(cost_period_text(
             "Last 30 days",
@@ -605,7 +613,26 @@ pub fn render_cost(results: &[CostPayload], no_color: bool) -> Result<String> {
             payload.last_30_days_tokens,
             unpriced,
             !payload.daily.is_empty(),
+            payload.undated_usage.is_some(),
         ))]);
+        if let Some(usage) = &payload.undated_usage {
+            content_lines.push(vec![Segment::plain(format!(
+                "Undated: {} tokens in {} responses",
+                format_number(usage.total_tokens),
+                usage.responses
+            ))]);
+            if let Some(usd) = usage.known_cost_usd {
+                content_lines.push(vec![Segment::plain(format!(
+                    "Undated known cost: ${usd:.4}"
+                ))]);
+            }
+            if usage.unpriced_tokens > 0 {
+                content_lines.push(vec![Segment::plain(format!(
+                    "Undated unpriced: {} tokens",
+                    format_number(usage.unpriced_tokens)
+                ))]);
+            }
+        }
         if unpriced > 0 {
             content_lines.push(vec![Segment::plain(format!(
                 "Unpriced (30 days): {} tokens",

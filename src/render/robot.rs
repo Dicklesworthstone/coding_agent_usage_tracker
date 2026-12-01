@@ -273,12 +273,28 @@ pub fn render_cost_md(results: &[CostPayload]) -> Result<String> {
                 let _ = writeln!(output, "- {period}_unpriced_tokens: {tokens}");
             }
             if cost.is_none() && tokens.is_none() {
-                let activity = if has_activity {
+                let activity = if payload.undated_usage.is_some() {
+                    "unknown_due_to_undated_usage"
+                } else if has_activity {
                     "activity_recorded_counts_unknown"
                 } else {
                     "no_activity"
                 };
                 let _ = writeln!(output, "- {period}: {activity}");
+            }
+        }
+
+        if let Some(usage) = &payload.undated_usage {
+            let _ = writeln!(output, "- period_coverage: dated_subtotals_only");
+            let _ = writeln!(output, "- undated_responses: {}", usage.responses);
+            let _ = writeln!(output, "- undated_tokens: {}", usage.total_tokens);
+            let _ = writeln!(
+                output,
+                "- undated_unpriced_tokens: {}",
+                usage.unpriced_tokens
+            );
+            if let Some(usd) = usage.known_cost_usd {
+                let _ = writeln!(output, "- undated_known_cost_usd: {usd:.4}");
             }
         }
 

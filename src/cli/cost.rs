@@ -55,7 +55,18 @@ async fn scan(args: &CostArgs) -> Result<(Vec<CostPayload>, Vec<String>)> {
 /// # Errors
 /// Returns an error if scanning fails for any selected cost provider.
 pub async fn execute_codexbar(args: &CostArgs, pretty: bool) -> Result<()> {
-    let (results, errors) = scan(args).await?;
+    let (mut results, mut errors) = scan(args).await?;
+    results.retain(|payload| {
+        if let Some(usage) = &payload.undated_usage {
+            errors.push(format!(
+                "{}: {} tokens lack a billing timestamp; use native JSON for the dated subtotal and undated usage",
+                payload.provider, usage.total_tokens
+            ));
+            false
+        } else {
+            true
+        }
+    });
     let output = crate::render::codexbar::cost(&results, pretty)?;
     println!("{output}");
     for payload in &results {
