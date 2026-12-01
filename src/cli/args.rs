@@ -773,7 +773,7 @@ impl ServeArgs {
 /// Arguments for the `query` command (client for the background daemon).
 #[derive(Parser, Debug, Clone)]
 pub struct QueryArgs {
-    /// Endpoint to query: usage, accounts, budget, cost, session, health (default: usage)
+    /// Endpoint to query: usage, accounts, events, budget, cost, session, health (default: usage)
     #[arg(default_value = "usage")]
     pub endpoint: String,
 

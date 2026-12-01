@@ -3,6 +3,8 @@
 //! The server monitors installed provider logins, captures account-aware
 //! history on both a timer and credential changes, and exposes cached data.
 
+mod events;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -13,7 +15,7 @@ use std::time::Instant;
 use futures::future::{AbortHandle, Abortable, Aborted, BoxFuture};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::body::Bytes;
 use hyper::header::{AUTHORIZATION, CACHE_CONTROL, HOST, RETRY_AFTER, WWW_AUTHENTICATE};
 use hyper::server::conn::http1;
@@ -206,6 +208,7 @@ impl MonitoredBudget {
 /// Cached observations shared between refreshes and HTTP handlers.
 #[derive(Debug, Clone, Default)]
 struct ServerState {
+    events: events::UsageEvents,
     budget: Arc<MonitoredBudget>,
     payloads: Vec<ProviderPayload>,
     errors: Vec<String>,
@@ -234,6 +237,8 @@ struct HealthResponse {
     circuits: Vec<CircuitHealth>,
 }
 
+type ApiBody = UnsyncBoxBody<Bytes, std::convert::Infallible>;
+
 async fn handle_request<B: Send>(
     req: Request<B>,
     state: Arc<RwLock<ServerState>>,
@@ -241,7 +246,7 @@ async fn handle_request<B: Send>(
     auth: ApiAuth,
     limits: Arc<Mutex<ApiRateLimiter>>,
     peer: IpAddr,
-) -> std::result::Result<Response<Full<Bytes>>, std::convert::Infallible> {
+) -> std::result::Result<Response<ApiBody>, std::convert::Infallible> {
     // Use the transport peer only. Forwarded headers and reconnecting with a
     // different source port must not reset a client's request budget.
     let rate_limit = {
@@ -297,6 +302,9 @@ async fn handle_request<B: Send>(
                 }),
             )
         }
+        (Method::GET, "/events" | "/api/v1/events") => {
+            events::response(state, req.uri().query()).await
+        }
         (Method::GET, "/budget") => {
             let budget = Arc::clone(&state.read().await.budget);
             json_response(StatusCode::OK, budget.as_ref())
@@ -325,6 +333,7 @@ async fn handle_request<B: Send>(
                 "endpoints": [
                     { "path": "/usage", "method": "GET", "description": "Cached provider usage" },
                     { "path": "/accounts", "method": "GET", "description": "Last observation of each monitored account" },
+                    { "path": "/events", "method": "GET", "description": "Stream live usage updates; optional provider filter" },
                     { "path": "/budget", "method": "GET", "description": "Latest background budget check" },
                     { "path": "/cost", "method": "GET", "description": "Local cost scan" },
                     { "path": "/session", "method": "GET", "description": "Recent session costs" },
@@ -377,27 +386,27 @@ fn health_response(state: &ServerState, started_at: std::time::Instant) -> Healt
     }
 }
 
-fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
+fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<ApiBody> {
     let json = serde_json::to_string(body)
         .unwrap_or_else(|_| r#"{"error":"serialization failed"}"#.to_string());
     Response::builder()
         .status(status)
         .header("Content-Type", "application/json")
         .header(CACHE_CONTROL, "no-store")
-        .body(Full::new(Bytes::from(json)))
+        .body(Full::new(Bytes::from(json)).boxed_unsync())
         .expect("response builder should not fail")
 }
 
-fn ok_raw_json(json: String) -> Response<Full<Bytes>> {
+fn ok_raw_json(json: String) -> Response<ApiBody> {
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/json")
         .header(CACHE_CONTROL, "no-store")
-        .body(Full::new(Bytes::from(json)))
+        .body(Full::new(Bytes::from(json)).boxed_unsync())
         .expect("response builder should not fail")
 }
 
-fn rate_limited_response(limited: RateLimitExceeded) -> Response<Full<Bytes>> {
+fn rate_limited_response(limited: RateLimitExceeded) -> Response<ApiBody> {
     let mut response = json_response(
         StatusCode::TOO_MANY_REQUESTS,
         &serde_json::json!({
@@ -741,6 +750,7 @@ fn update_polling_state(
             });
         }
     }
+    state.events.changed();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1074,7 +1084,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     let started_at = std::time::Instant::now();
     let registration = Registration::publish(args.pid_file.as_deref(), addr)?;
     eprintln!("caut server listening on http://{addr}");
-    eprintln!("Endpoints: /usage /accounts /budget /cost /session /health");
+    eprintln!("Endpoints: /usage /accounts /events /budget /cost /session /health");
     let refresh_task = spawn_refresh_task(
         Arc::clone(&state),
         Duration::from_secs(args.interval),
@@ -1220,6 +1230,8 @@ mod tests {
             ..ServerState::default()
         }));
         for path in [
+            "/events",
+            "/api/v1/events",
             "/",
             "/usage",
             "/accounts",

@@ -14,6 +14,27 @@ use tokio::time::Duration;
 /// Returns an error if the server is unreachable, the endpoint is invalid,
 /// or the response cannot be read.
 pub async fn execute(args: &QueryArgs, pretty: bool) -> Result<()> {
+    if matches!(
+        normalize_endpoint(&args.endpoint).split('?').next(),
+        Some("/events" | "/api/v1/events")
+    ) {
+        use std::io::Write;
+        let mut response = request_response(args, true).await?;
+        let mut stdout = std::io::stdout();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| CautError::Config(format!("Event stream read failed: {e}")))?
+        {
+            if let Err(error) = stdout.write_all(&chunk).and_then(|()| stdout.flush()) {
+                if error.kind() == std::io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(error.into());
+            }
+        }
+        return Ok(());
+    }
     let body = fetch_response(args).await?;
 
     if pretty {
@@ -33,6 +54,14 @@ pub async fn execute(args: &QueryArgs, pretty: bool) -> Result<()> {
 /// Read one daemon response without writing to the terminal. The dashboard
 /// shares query's discovery, authentication and redirect policy.
 pub(crate) async fn fetch_response(args: &QueryArgs) -> Result<String> {
+    request_response(args, false)
+        .await?
+        .text()
+        .await
+        .map_err(|e| CautError::Config(format!("Failed to read response body: {e}")))
+}
+
+async fn request_response(args: &QueryArgs, streaming: bool) -> Result<reqwest::Response> {
     let endpoint = normalize_endpoint(&args.endpoint);
 
     let authority = server_authority(args)?;
@@ -41,7 +70,7 @@ pub(crate) async fn fetch_response(args: &QueryArgs) -> Result<String> {
     tracing::debug!(%url, "Querying caut server");
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(args.timeout))
+        .connect_timeout(Duration::from_secs(args.timeout))
         // A query targets one monitor. Never forward its bearer token to a
         // redirect target, even when that target uses the same authority.
         .redirect(reqwest::redirect::Policy::none())
@@ -55,17 +84,26 @@ pub(crate) async fn fetch_response(args: &QueryArgs) -> Result<String> {
         header.set_sensitive(true);
         request = request.header(reqwest::header::AUTHORIZATION, header);
     }
-    let response = request.send().await.map_err(|e| {
-        if e.is_connect() {
-            CautError::Config(format!(
-                "Cannot connect to caut server at {authority}. Is `caut serve` running?"
-            ))
-        } else if e.is_timeout() {
+    let timeout = Duration::from_secs(args.timeout);
+    if !streaming {
+        request = request.timeout(timeout);
+    }
+    let response = tokio::time::timeout(timeout, request.send())
+        .await
+        .map_err(|_| {
             CautError::Config(format!("Timeout connecting to caut server at {authority}"))
-        } else {
-            CautError::Config(format!("Request failed: {e}"))
-        }
-    })?;
+        })?
+        .map_err(|e| {
+            if e.is_connect() {
+                CautError::Config(format!(
+                    "Cannot connect to caut server at {authority}. Is `caut serve` running?"
+                ))
+            } else if e.is_timeout() {
+                CautError::Config(format!("Timeout connecting to caut server at {authority}"))
+            } else {
+                CautError::Config(format!("Request failed: {e}"))
+            }
+        })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -75,10 +113,7 @@ pub(crate) async fn fetch_response(args: &QueryArgs) -> Result<String> {
             "Server at {authority} returned {status} for {endpoint}"
         )));
     }
-    response
-        .text()
-        .await
-        .map_err(|e| CautError::Config(format!("Failed to read response body: {e}")))
+    Ok(response)
 }
 
 /// Explicit network arguments select a direct connection. Otherwise prefer

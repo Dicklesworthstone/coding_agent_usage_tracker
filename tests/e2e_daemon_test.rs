@@ -640,3 +640,70 @@ async fn daemon_queries_share_the_completed_budget_scan() {
     daemon.kill().await.unwrap();
     daemon.wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn query_events_delivers_frames_before_disconnect_and_outlives_handshake_timeout() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let temp = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release, finish) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("GET /events?provider=claude "));
+        loop {
+            line.clear();
+            assert!(socket.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let socket = socket.get_mut();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: usage_updated\ndata: {}\n\n").await.unwrap();
+        finish.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        socket.write_all(b": keep-alive\n\n").await.unwrap();
+    });
+    let mut command = isolated_command(temp.path());
+    command
+        .args([
+            "query",
+            "events?provider=claude",
+            "--port",
+            &port.to_string(),
+            "--timeout",
+            "1",
+        ])
+        .stdout(std::process::Stdio::piped());
+    let mut client = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some("event: usage_updated")
+        );
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some("data: {}")
+        );
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(""));
+        release.send(()).unwrap();
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some(": keep-alive")
+        );
+        assert!(client.wait().await.unwrap().success());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

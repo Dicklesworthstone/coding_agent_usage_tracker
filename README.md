@@ -1134,6 +1134,15 @@ caut query health
 caut query budget
 ```
 
+Follow the daemon from another terminal with `caut query events`, or follow a
+single provider with `caut query 'events?provider=claude'`. HTTP clients can
+open `GET /events` as a Server-Sent Events stream. Each `usage_updated` event
+contains the current `providers` and `errors` arrays. The first event supplies
+a full snapshot, including on reconnect. Later events replace it when an
+observation changes, a credential is invalidated, or a fetch fails. Slow
+readers receive the latest state and idle connections receive a keep-alive
+every 15 seconds.
+
 To require authentication, put a bearer token in a private file and pass the
 same file to the server and client:
 
