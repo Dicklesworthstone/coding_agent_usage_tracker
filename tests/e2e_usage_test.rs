@@ -2001,15 +2001,19 @@ async fn token_rotation_previews_applies_and_excludes_cached_candidates() {
             .mount(&server)
             .await;
     }
-    let run = |apply: bool| {
+    let configured_command = || {
         let mut command = caut_cmd();
         command
-            .args(["token-accounts", "rotate", "--provider", "codex", "--json"])
             .env("CAUT_CONFIG", &config)
             .env("CAUT_CONFIG_DIR", temp.path())
             .env("CAUT_DATA_DIR", temp.path().join("data"))
             .env("CAUT_CACHE_DIR", temp.path().join("cache"))
             .env("CODEX_HOME", &codex_home);
+        command
+    };
+    let run = |apply: bool| {
+        let mut command = configured_command();
+        command.args(["token-accounts", "rotate", "--provider", "codex", "--json"]);
         if apply {
             command.arg("--apply");
         }
@@ -2054,6 +2058,9 @@ async fn token_rotation_previews_applies_and_excludes_cached_candidates() {
     assert_eq!(assert_successful_json(&run(true))["applied"], false);
     assert_eq!(fs::read(&prompt_path).unwrap(), applied_prompt);
 
+    assert_explicit_query_preserves_active_prompt(configured_command);
+    let applied_prompt = fs::read(&prompt_path).unwrap();
+
     server.reset().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(503))
@@ -2066,4 +2073,21 @@ async fn token_rotation_previews_applies_and_excludes_cached_candidates() {
     assert_eq!(report["candidates"], serde_json::json!([]));
     assert_eq!(active(), "team");
     assert_eq!(fs::read(&prompt_path).unwrap(), applied_prompt);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_explicit_query_preserves_active_prompt(command: impl Fn() -> Command) {
+    let prompt = || {
+        let output = command().args(["prompt", "--prompt-format", "minimal", "--no-color"]).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(prompt(), "15%");
+    let explicit = command().args(["usage", "--provider", "codex", "--account", "blocked", "--source", "oauth", "--json"]).output().unwrap();
+    assert_eq!(assert_successful_json(&explicit)["data"][0]["usage"]["ordinaryUsageAllowed"], false);
+    assert_eq!(prompt(), "15%");
+    for (account, expected) in [("blocked", "blocked"), ("team", "15%")] {
+        command().args(["token-accounts", "use", "--provider", "codex", "--label", account]).assert().success();
+        assert_eq!(prompt(), expected);
+    }
 }

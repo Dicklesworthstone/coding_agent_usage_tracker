@@ -146,7 +146,6 @@ fn read_active_cache(path: &Path, account_path: &Path) -> Result<Option<PromptCa
         return Ok(None);
     };
     let store = TokenAccountStore::load(account_path).ok();
-    let has_registry = account_path.exists();
     let mut seen = HashSet::new();
     let mut ambiguous = HashSet::new();
     for entry in &cache.providers {
@@ -172,9 +171,12 @@ fn read_active_cache(path: &Path, account_path: &Path) -> Result<Option<PromptCa
             Some(scope) => key.as_ref() == Some(scope),
             None => {
                 // An old multi-account cache has no trustworthy mapping. Keep
-                // unambiguous legacy local data when there is no saved store.
+                // unambiguous local data when this provider has no saved registry entry.
                 key.as_deref() == Some(LOCAL_LOGIN)
-                    && (!has_registry || !provider.supports_token_accounts())
+                    && (!provider.supports_token_accounts()
+                        || store
+                            .as_ref()
+                            .is_some_and(|store| store.get_provider(provider).is_none()))
                     && !ambiguous.contains(&entry.provider)
             }
         }
@@ -625,6 +627,12 @@ fn merge_prompt_cache(
     });
     preserve_legacy_observation_times(&mut cache);
     for incoming in providers {
+        // Minimal and icon modes show the first matching provider. Keep its
+        // place even when an identifiable account replaces a legacy row.
+        let first_position = cache
+            .providers
+            .iter()
+            .position(|entry| entry.provider == incoming.provider);
         if incoming.account_key.is_some() {
             // Drop unidentified legacy entries for a newly measured provider.
             cache
@@ -640,7 +648,14 @@ fn merge_prompt_cache(
                 *previous = fresh;
             }
         } else {
-            cache.providers.push(fresh);
+            let position = cache
+                .providers
+                .iter()
+                .rposition(|entry| entry.provider == fresh.provider)
+                .map(|last| last + 1)
+                .or(first_position)
+                .unwrap_or(cache.providers.len());
+            cache.providers.insert(position, fresh);
         }
     }
     cache.cached_at = now;
