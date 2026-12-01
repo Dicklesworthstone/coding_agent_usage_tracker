@@ -4,7 +4,7 @@
 //! Claude Code and Codex session logs.
 
 use crate::cli::args::{OutputFormat, SessionArgs};
-use crate::core::pricing::{PricingTable, SessionCostCalculator};
+use crate::core::pricing::{PricingTable, SessionCostCalculator, SessionModelCost};
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
     ClaudeSessionParser, CodexSessionParser, SessionLogFinder, SessionLogPath, SessionUsage,
@@ -126,6 +126,9 @@ pub struct SessionSummary {
     pub cache_creation_tokens: i64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models_used: Vec<String>,
+    /// Per-response model attribution for a single-session lookup.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_breakdown: BTreeMap<String, SessionModelCost>,
     pub primary_model: String,
     pub confidence: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -133,8 +136,14 @@ pub struct SessionSummary {
 }
 
 impl SessionSummary {
-    fn from_usage(usage: &SessionUsage, provider: Provider, calc: &SessionCostCalculator) -> Self {
-        let cost = calc.calculate(usage);
+    fn from_usage(
+        usage: &SessionUsage,
+        provider: Provider,
+        calc: &SessionCostCalculator,
+        detailed: bool,
+    ) -> Self {
+        let mut model_breakdown = BTreeMap::new();
+        let cost = calc.calculate_with_models(usage, detailed.then_some(&mut model_breakdown));
 
         let duration_minutes = match (usage.started_at, usage.ended_at) {
             (Some(start), Some(end)) => Some((end - start).num_minutes()),
@@ -157,6 +166,7 @@ impl SessionSummary {
             cache_read_tokens: usage.cache_read_tokens,
             cache_creation_tokens: usage.cache_creation_tokens,
             models_used: models,
+            model_breakdown,
             primary_model: cost.model,
             confidence: cost.confidence.description().to_string(),
             project_path: usage.project_path.as_ref().map(|p| p.display().to_string()),
@@ -281,7 +291,12 @@ fn build_session_output_with(
                 continue;
             }
         }
-        sessions.push(SessionSummary::from_usage(&usage, provider, &calculator));
+        sessions.push(SessionSummary::from_usage(
+            &usage,
+            provider,
+            &calculator,
+            args.id.is_some(),
+        ));
     }
     for (provider, undated) in undated_by_provider {
         errors.push(format!(
@@ -714,6 +729,21 @@ fn render_session(buf: &mut String, session: &SessionSummary, no_color: bool) {
     // Model
     writeln!(buf, "  Model: {}", session.primary_model).ok();
 
+    for (model, usage) in &session.model_breakdown {
+        let fallback = if usage.fallback_cost_usd > 0.0 {
+            " (fallback estimate)"
+        } else {
+            ""
+        };
+        writeln!(
+            buf,
+            "    {model}: ${:.4}{fallback} | {} responses | {} in / {} out / {} cache read / {} cache write",
+            usage.total_cost_usd, usage.responses, usage.input_tokens, usage.output_tokens,
+            usage.cache_read_tokens, usage.cache_creation_tokens
+        )
+        .ok();
+    }
+
     // Project if available
     if let Some(ref project) = session.project_path {
         // Show just the project name, not full path
@@ -824,6 +854,12 @@ fn render_markdown(output: &SessionOutput) -> String {
         .ok();
     }
 
+    if let [session] = output.sessions.as_slice()
+        && !session.model_breakdown.is_empty()
+    {
+        render_markdown_models(&mut buf, &session.model_breakdown);
+    }
+
     // Totals
     if let Some(ref totals) = output.totals {
         writeln!(buf, "\n## Totals\n").ok();
@@ -853,6 +889,40 @@ fn render_markdown(output: &SessionOutput) -> String {
     render_warnings(&mut buf, &output.errors);
 
     buf
+}
+
+fn render_markdown_models(buf: &mut String, models: &BTreeMap<String, SessionModelCost>) {
+    use std::fmt::Write;
+    writeln!(buf, "\n## Cost by Model\n").ok();
+    writeln!(
+        buf,
+        "| Model | Responses | Input | Output | Cache read | Cache write | Cost |"
+    )
+    .ok();
+    writeln!(
+        buf,
+        "|-------|-----------|-------|--------|------------|-------------|------|"
+    )
+    .ok();
+    for (model, usage) in models {
+        let fallback = if usage.fallback_cost_usd > 0.0 {
+            " (fallback estimate)"
+        } else {
+            ""
+        };
+        writeln!(
+            buf,
+            "| {} | {} | {} | {} | {} | {} | ${:.4}{fallback} |",
+            markdown_cell(model),
+            usage.responses,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_creation_tokens,
+            usage.total_cost_usd
+        )
+        .ok();
+    }
 }
 
 fn markdown_cell(value: &str) -> String {
@@ -1252,6 +1322,7 @@ mod tests {
             &make_test_usage(),
             Provider::Claude,
             &SessionCostCalculator::new(),
+            false,
         );
         expensive.total_cost_usd = 3.0;
         let mut same_project = expensive.clone();
@@ -1375,6 +1446,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn detailed_session_attributes_recorded_and_fallback_costs_to_each_model() {
+        let root = tempfile::tempdir().unwrap();
+        let now = timestamp("2026-11-25T12:00:00Z");
+        let finder = project_history_finder(root.path(), now);
+        let args = SessionArgs {
+            provider: Some("codex".to_string()),
+            id: Some("codex".to_string()),
+            ..SessionArgs::default()
+        };
+        let report = build_session_output_with(&args, &finder, now).unwrap();
+        let row = &report.sessions[0];
+        let known = &row.model_breakdown["gpt-4o"];
+        let unknown = &row.model_breakdown["unpriced-test-model"];
+        assert_eq!(known.responses, 1);
+        assert_eq!((known.input_tokens, known.output_tokens), (100, 50));
+        assert!((known.total_cost_usd - 0.00075).abs() < 1e-9);
+        assert!(known.fallback_cost_usd.abs() < 1e-9);
+        assert!((unknown.fallback_cost_usd - 1.5).abs() < 1e-9);
+        assert!((row.total_cost_usd - known.total_cost_usd - unknown.total_cost_usd).abs() < 1e-9);
+        assert!(render_markdown(&report).contains("1.5000 (fallback estimate)"));
+        assert!(render_human(&report, true).contains("unpriced-test-model: $1.5000"));
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["sessions"][0]["model_breakdown"]["unpriced-test-model"]
+                ["output_tokens"],
+            100_000
+        );
+    }
+
     fn make_test_usage() -> SessionUsage {
         SessionUsage {
             session_id: "test-session-123".to_string(),
@@ -1398,8 +1498,12 @@ mod tests {
     #[test]
     fn session_summary_from_usage() {
         let usage = make_test_usage();
-        let summary =
-            SessionSummary::from_usage(&usage, Provider::Claude, &SessionCostCalculator::new());
+        let summary = SessionSummary::from_usage(
+            &usage,
+            Provider::Claude,
+            &SessionCostCalculator::new(),
+            false,
+        );
 
         assert_eq!(summary.session_id, "test-session-123");
         assert_eq!(summary.provider, "claude");
@@ -1413,8 +1517,8 @@ mod tests {
     fn calculate_totals_aggregates() {
         let usage = make_test_usage();
         let calculator = SessionCostCalculator::new();
-        let summary1 = SessionSummary::from_usage(&usage, Provider::Claude, &calculator);
-        let summary2 = SessionSummary::from_usage(&usage, Provider::Codex, &calculator);
+        let summary1 = SessionSummary::from_usage(&usage, Provider::Claude, &calculator, false);
+        let summary2 = SessionSummary::from_usage(&usage, Provider::Codex, &calculator, false);
 
         let totals = calculate_totals(&[summary1, summary2]);
 
@@ -1446,8 +1550,12 @@ mod tests {
         let mut usage = make_test_usage();
         // The twelfth character crosses the old byte-slice boundary.
         usage.session_id = "12345678901é-archive".to_string();
-        let summary =
-            SessionSummary::from_usage(&usage, Provider::Claude, &SessionCostCalculator::new());
+        let summary = SessionSummary::from_usage(
+            &usage,
+            Provider::Claude,
+            &SessionCostCalculator::new(),
+            false,
+        );
         let totals = calculate_totals(std::slice::from_ref(&summary));
 
         let output = SessionOutput {

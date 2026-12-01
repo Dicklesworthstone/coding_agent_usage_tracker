@@ -728,6 +728,12 @@ Explicit date filters also work with ID and list queries. Records without a
 usable timestamp are excluded from bounded reports with a warning; unrestricted
 `--id` and `--list` retain them.
 
+For a single session, `--id` also breaks down spend by model. Each row shows
+the number of billable responses, input and output tokens, cache reads and writes,
+and estimated cost. JSON exposes these rows under `sessions[].model_breakdown`,
+keyed by the model ID recorded in the transcript. Each row's `fallback_cost_usd`
+is the portion estimated for models without a configured or built-in price.
+
 Project reports combine matching working directories across providers and keep
 sessions with unknown project paths in a separate group. Reports flag project
 totals that include unknown-model pricing; `fallbackCostUsd` in JSON totals and

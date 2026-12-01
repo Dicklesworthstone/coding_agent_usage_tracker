@@ -8,7 +8,7 @@ use crate::error::{CautError, Result};
 use crate::storage::paths::AppPaths;
 use chrono::{DateTime, NaiveDate, Utc};
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -841,6 +841,35 @@ pub struct SessionCost {
     pub model_known: bool,
 }
 
+/// Usage and attributed spend for one model in a detailed session report.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SessionModelCost {
+    pub responses: usize,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub total_cost_usd: f64,
+    pub fallback_cost_usd: f64,
+}
+
+impl SessionModelCost {
+    fn add(&mut self, tokens: ResponseTokens, cost: f64, known: bool) {
+        self.responses += 1;
+        self.input_tokens = self.input_tokens.saturating_add(tokens.input);
+        self.output_tokens = self.output_tokens.saturating_add(tokens.output);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(tokens.cache_read);
+        self.cache_creation_tokens = self
+            .cache_creation_tokens
+            .saturating_add(tokens.cache_write_5m)
+            .saturating_add(tokens.cache_write_1h);
+        self.total_cost_usd += cost;
+        if !known {
+            self.fallback_cost_usd += cost;
+        }
+    }
+}
+
 /// Calculator for session costs.
 pub struct SessionCostCalculator {
     pricing: PricingTable,
@@ -870,8 +899,16 @@ impl SessionCostCalculator {
     /// Calculate cost for a session.
     #[must_use]
     pub fn calculate(&self, usage: &SessionUsage) -> SessionCost {
+        self.calculate_with_models(usage, None)
+    }
+
+    pub(crate) fn calculate_with_models(
+        &self,
+        usage: &SessionUsage,
+        models: Option<&mut BTreeMap<String, SessionModelCost>>,
+    ) -> SessionCost {
         if !usage.responses.is_empty() {
-            return self.calculate_responses(usage);
+            return self.calculate_responses(usage, models);
         }
 
         // Determine the primary model (most expensive or first found)
@@ -905,21 +942,33 @@ impl SessionCostCalculator {
         }
     }
 
-    fn calculate_responses(&self, usage: &SessionUsage) -> SessionCost {
+    fn calculate_responses(
+        &self,
+        usage: &SessionUsage,
+        mut models: Option<&mut BTreeMap<String, SessionModelCost>>,
+    ) -> SessionCost {
         let mut breakdown = TokenCostBreakdown::default();
         let mut model_known = true;
         let mut fallback_cost_usd = 0.0;
         for response in &usage.responses {
-            let cost = self
+            let priced = self
                 .pricing
-                .response_breakdown(&response.model, &response.tokens)
-                .unwrap_or_else(|| {
-                    model_known = false;
-                    let (estimate, _) = self.pricing.get_or_estimate(&response.model);
-                    let cost = response_breakdown(&estimate, &response.tokens);
-                    fallback_cost_usd += cost.total_cost_usd;
-                    cost
-                });
+                .response_breakdown(&response.model, &response.tokens);
+            let known = priced.is_some();
+            let cost = priced.unwrap_or_else(|| {
+                model_known = false;
+                let (estimate, _) = self.pricing.get_or_estimate(&response.model);
+                let cost = response_breakdown(&estimate, &response.tokens);
+                fallback_cost_usd += cost.total_cost_usd;
+                cost
+            });
+            if let Some(rows) = models.as_deref_mut() {
+                rows.entry(response.model.clone()).or_default().add(
+                    response.tokens,
+                    cost.total_cost_usd,
+                    known,
+                );
+            }
             breakdown.input_cost_usd += cost.input_cost_usd;
             breakdown.output_cost_usd += cost.output_cost_usd;
             breakdown.cache_read_cost_usd += cost.cache_read_cost_usd;
