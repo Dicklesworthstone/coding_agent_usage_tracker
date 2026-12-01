@@ -554,23 +554,7 @@ pub fn build_budget_report(
     } else {
         PricingTable::current()
     };
-    // Each provider is read once using the same pricing snapshot and clock.
-    // Aggregate membership never changes with a CLI or API provider filter.
-    let mut observations = HashMap::new();
-    for budget in &budgets {
-        if has_cost_limits(&budget.limits) {
-            observations
-                .entry(budget.provider)
-                .or_insert_with(|| read_provider_observations(budget.provider));
-        }
-    }
-    if let Some(aggregate) = &configuration.aggregate {
-        for &provider in &aggregate.providers {
-            observations
-                .entry(provider)
-                .or_insert_with(|| read_provider_observations(provider));
-        }
-    }
+    let observations = collect_budget_observations(&budgets, configuration.aggregate.as_ref());
     let history_path = crate::storage::AppPaths::new().history_db_file();
     let empty = CostObservations::default();
     let mut reports = Vec::new();
@@ -622,6 +606,30 @@ const fn has_cost_limits(limits: &BudgetLimits) -> bool {
     limits.daily_cost_usd.is_some()
         || limits.weekly_cost_usd.is_some()
         || limits.monthly_cost_usd.is_some()
+}
+
+fn collect_budget_observations(
+    budgets: &[ResolvedBudget],
+    aggregate: Option<&AggregateBudgetConfiguration>,
+) -> HashMap<Provider, CostObservations> {
+    // Each provider is read once using the report's pricing snapshot and clock.
+    // Aggregate membership never changes with a CLI or API provider filter.
+    let mut observations = HashMap::new();
+    for budget in budgets {
+        if has_cost_limits(&budget.limits) {
+            observations
+                .entry(budget.provider)
+                .or_insert_with(|| read_provider_observations(budget.provider));
+        }
+    }
+    if let Some(aggregate) = aggregate {
+        for &provider in &aggregate.providers {
+            observations
+                .entry(provider)
+                .or_insert_with(|| read_provider_observations(provider));
+        }
+    }
+    observations
 }
 
 fn read_provider_observations(provider: Provider) -> CostObservations {

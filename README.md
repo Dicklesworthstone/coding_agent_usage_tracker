@@ -484,6 +484,58 @@ may be absent from history. Settings are read at startup. Percentages must be
 strictly increasing from 1 through 100, cooldowns must be 1–86400 seconds, and
 forecast minutes must satisfy `0 < critical < urgent < warning <= 1440`.
 
+#### Webhook delivery for headless monitors
+
+Watch mode and the daemon can send quota warnings to a generic HTTP receiver,
+Slack incoming webhook, or Discord webhook. Webhooks are opt-in. This minimal
+notification configuration enables both threshold and forecast delivery using
+the default thresholds and forecast settings described above:
+
+```toml
+[notifications]
+enabled = true
+
+[[notifications.channels.webhooks]]
+url = "https://alerts.example.com/caut"
+format = "generic"
+events = ["usage.threshold", "usage.forecast"]
+```
+
+Merge these settings into your existing notification configuration, then restart
+the monitor. Add another `[[notifications.channels.webhooks]]` table for each
+destination, up to 16. Replace the URL with your receiver and choose `generic`,
+`slack`, or `discord`. Omitting `format` selects generic JSON; omitting `events`
+includes both event types. Desktop delivery can remain enabled alongside
+webhooks.
+
+Generic payloads contain `schemaVersion`, `eventId`, `event`, `timestamp`,
+`severity`, `provider`, `account`, `message`, and the public alert document in
+`data`. `timestamp` is the detection time; `data.observedAt` identifies the
+underlying observation. Credential tokens and private observation scopes are
+not included. Slack receives plain-text blocks. Discord disables mention parsing
+and requests confirmation that the message was saved; a configured `thread_id`
+query parameter is preserved.
+
+Slow receivers do not block usage polling or other destinations. Each destination
+has a queue of up to 64 pending alerts. Transient failures receive up to three
+attempts within a 30-second delivery budget, with an eight-second request timeout.
+A receiver's `Retry-After` pauses that destination across subsequent alerts, even
+when the current alert cannot be retried within its budget. Permanent HTTP errors
+and redirects are not retried. HTTPS is required except for HTTP receivers on
+loopback addresses.
+
+Requests reuse an `Idempotency-Key` across retries; generic receivers can also
+deduplicate using `eventId`. Remote delivery is best effort: a receiver that
+ignores the key may show duplicates after an ambiguous timeout. Full queues,
+alerts waiting beyond five minutes, and monitor shutdown can discard pending
+deliveries. Errors identify the destination by its configuration index without
+exposing the webhook URL.
+
+Adding or changing a webhook preserves existing detector cooldowns and does not
+replay earlier alerts. Recorded detections remain available through
+`caut alerts list`; they are separate from delivery acknowledgements. Check
+`caut daemon logs` or the foreground monitor's logs for delivery failures.
+
 ### `caut alerts`
 
 Inspect detected warnings without contacting providers:

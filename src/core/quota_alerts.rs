@@ -5,6 +5,9 @@
 //! so watch mode and the daemon can share the same rules.
 
 mod desktop;
+mod webhook;
+
+pub use webhook::WebhookConfig;
 
 use std::collections::BTreeMap;
 
@@ -37,11 +40,13 @@ pub struct QuotaAlertConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct NotificationChannels {
     pub desktop: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub webhooks: Vec<WebhookConfig>,
 }
 
 impl NotificationChannels {
     const fn is_empty(&self) -> bool {
-        !self.desktop
+        !self.desktop && self.webhooks.is_empty()
     }
 }
 
@@ -110,6 +115,7 @@ impl QuotaAlertConfig {
                 "notifications.forecast requires 0 < critical_minutes < urgent_minutes < warning_minutes <= 1440".into(),
             ));
         }
+        webhook::validate(&self.channels.webhooks)?;
         Ok(())
     }
 }
@@ -265,6 +271,7 @@ pub struct QuotaAlerts {
     states: BTreeMap<(String, String), QuotaState>,
     persistence: Option<AlertPersistence>,
     desktop: Option<desktop::DesktopDelivery>,
+    webhooks: Option<webhook::WebhookDelivery>,
 }
 
 impl QuotaAlerts {
@@ -274,6 +281,7 @@ impl QuotaAlerts {
             states: BTreeMap::new(),
             persistence: None,
             desktop: None,
+            webhooks: None,
         }
     }
 
@@ -285,6 +293,7 @@ impl QuotaAlerts {
             return Self::new(config);
         }
         let desktop = desktop::DesktopDelivery::start(&config);
+        let webhooks = webhook::WebhookDelivery::start(&config);
         let mut monitor = match HistoryStore::open(&AppPaths::new().history_db_file())
             .and_then(|history| Self::with_history(config.clone(), origin, history))
         {
@@ -297,6 +306,7 @@ impl QuotaAlerts {
             }
         };
         monitor.desktop = desktop;
+        monitor.webhooks = webhooks;
         monitor
     }
 
@@ -317,6 +327,7 @@ impl QuotaAlerts {
             config,
             states: BTreeMap::new(),
             desktop: None,
+            webhooks: None,
             persistence: Some(AlertPersistence {
                 history,
                 config_key,
@@ -333,6 +344,9 @@ impl QuotaAlerts {
         let alerts = self.detect(payloads, now);
         if let Some(desktop) = &self.desktop {
             desktop.submit(&alerts, &self.config);
+        }
+        if let Some(webhooks) = &self.webhooks {
+            webhooks.submit(&alerts, &self.config, now);
         }
         alerts
     }
@@ -1404,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn changing_desktop_delivery_preserves_existing_cooldowns() {
+    fn changing_delivery_channels_preserves_existing_cooldowns() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.sqlite");
         let mut first = durable_monitor(&path, AlertOrigin::Watch, 900);
@@ -1412,6 +1426,10 @@ mod tests {
         let mut config = first.config.clone();
         drop(first);
         config.channels.desktop = true;
+        config.channels.webhooks.push(WebhookConfig {
+            url: "https://example.com/notifications".into(),
+            ..WebhookConfig::default()
+        });
         let mut second = QuotaAlerts::with_history(
             config,
             AlertOrigin::Daemon,

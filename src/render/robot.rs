@@ -286,29 +286,7 @@ pub fn render_cost_md(results: &[CostPayload]) -> Result<String> {
             }
         }
 
-        if payload.has_incomplete_source() {
-            let coverage = if payload.source_issues.is_empty() {
-                "dated_subtotals_only"
-            } else {
-                "observed_subtotals_only"
-            };
-            let _ = writeln!(output, "- period_coverage: {coverage}");
-        }
-        for issue in &payload.source_issues {
-            let _ = writeln!(output, "- source_issue: {}", super::safe_text(issue, true));
-        }
-        if let Some(usage) = &payload.undated_usage {
-            let _ = writeln!(output, "- undated_responses: {}", usage.responses);
-            let _ = writeln!(output, "- undated_tokens: {}", usage.total_tokens);
-            let _ = writeln!(
-                output,
-                "- undated_unpriced_tokens: {}",
-                usage.unpriced_tokens
-            );
-            if let Some(usd) = usage.known_cost_usd {
-                let _ = writeln!(output, "- undated_known_cost_usd: {usd:.4}");
-            }
-        }
+        write_cost_coverage(&mut output, payload);
 
         // Totals section (if available with token breakdown)
         if let Some(totals) = &payload.totals {
@@ -361,6 +339,32 @@ pub fn render_cost_md(results: &[CostPayload]) -> Result<String> {
     }
 
     Ok(output)
+}
+
+fn write_cost_coverage(output: &mut String, payload: &CostPayload) {
+    if payload.has_incomplete_source() {
+        let coverage = if payload.source_issues.is_empty() {
+            "dated_subtotals_only"
+        } else {
+            "observed_subtotals_only"
+        };
+        let _ = writeln!(output, "- period_coverage: {coverage}");
+    }
+    for issue in &payload.source_issues {
+        let _ = writeln!(output, "- source_issue: {}", super::safe_text(issue, true));
+    }
+    if let Some(usage) = &payload.undated_usage {
+        let _ = writeln!(output, "- undated_responses: {}", usage.responses);
+        let _ = writeln!(output, "- undated_tokens: {}", usage.total_tokens);
+        let _ = writeln!(
+            output,
+            "- undated_unpriced_tokens: {}",
+            usage.unpriced_tokens
+        );
+        if let Some(usd) = usage.known_cost_usd {
+            let _ = writeln!(output, "- undated_known_cost_usd: {usd:.4}");
+        }
+    }
 }
 
 fn write_model_costs(output: &mut String, daily: &[CostDailyEntry]) {

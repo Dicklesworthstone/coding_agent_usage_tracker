@@ -721,7 +721,7 @@ pub struct CostPayload {
 impl CostPayload {
     /// Whether some local usage could not be assigned to the dated totals.
     #[must_use]
-    pub(crate) fn has_incomplete_source(&self) -> bool {
+    pub(crate) const fn has_incomplete_source(&self) -> bool {
         !self.source_issues.is_empty() || self.undated_usage.is_some()
     }
 

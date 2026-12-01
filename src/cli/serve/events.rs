@@ -46,8 +46,12 @@ struct UsageView {
 
 impl UsageView {
     fn from_state(state: &ServerState, provider: Option<Provider>) -> Self {
-        match provider {
-            Some(provider) => Self {
+        provider.map_or_else(
+            || Self {
+                providers: state.payloads.clone(),
+                errors: state.errors.clone(),
+            },
+            |provider| Self {
                 providers: state
                     .payloads
                     .iter()
@@ -71,11 +75,7 @@ impl UsageView {
                     .chain(state.refresh_error.iter().cloned())
                     .collect(),
             },
-            None => Self {
-                providers: state.payloads.clone(),
-                errors: state.errors.clone(),
-            },
-        }
+        )
     }
 }
 
@@ -106,13 +106,10 @@ impl Subscription {
                 self.updates.borrow_and_update();
                 UsageView::from_state(&state, self.provider)
             };
-            let data = match serde_json::to_string(&view) {
-                Ok(data) => data,
-                Err(_) => {
-                    return Some(Frame::data(Bytes::from_static(
-                        b"event: stream_error\ndata: {\"error\":\"Cannot encode usage\"}\n\n",
-                    )));
-                }
+            let Ok(data) = serde_json::to_string(&view) else {
+                return Some(Frame::data(Bytes::from_static(
+                    b"event: stream_error\ndata: {\"error\":\"Cannot encode usage\"}\n\n",
+                )));
             };
             let digest: [u8; 32] = Sha256::digest(data.as_bytes()).into();
             if self.digest.replace(digest) != Some(digest) {
@@ -153,19 +150,21 @@ pub(super) async fn response(
     };
     let mut heartbeat = interval_at(Instant::now() + KEEPALIVE, KEEPALIVE);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let subscription = Subscription {
-        state,
-        updates: hub.updates.subscribe(),
-        heartbeat,
-        provider,
-        digest: None,
-        initial: true,
-        _slot: slot,
-    };
-    let frames = stream::unfold(subscription, |mut subscription| async move {
-        let frame = subscription.next_frame().await?;
-        Some((Ok::<_, Infallible>(frame), subscription))
-    });
+    let frames = stream::unfold(
+        Subscription {
+            state,
+            updates: hub.updates.subscribe(),
+            heartbeat,
+            provider,
+            digest: None,
+            initial: true,
+            _slot: slot,
+        },
+        |mut subscription| async move {
+            let frame = subscription.next_frame().await?;
+            Some((Ok::<_, Infallible>(frame), subscription))
+        },
+    );
     Response::builder()
         .header("Content-Type", "text/event-stream")
         .header("Cache-Control", "no-store")

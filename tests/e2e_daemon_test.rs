@@ -36,15 +36,12 @@ fn query_monitor(
     command.output().unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn monitor_saved_accounts_keeps_healthy_peers_and_reloads_the_registry() {
+async fn saved_account_fixture(home: &Path) -> wiremock::MockServer {
     use caut::core::provider::Provider;
     use caut::storage::{TokenAccount, TokenAccountStore};
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path();
     let server = MockServer::start().await;
     for (token, used) in [("work-key", 10), ("team-key", 25), ("replacement-key", 40)] {
         Mock::given(method("GET"))
@@ -69,6 +66,19 @@ async fn monitor_saved_accounts_keeps_healthy_peers_and_reloads_the_registry() {
         format!("[providers.zai]\napi_base = {:?}\n", server.uri()),
     )
     .unwrap();
+    server
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_saved_accounts_keeps_healthy_peers_and_reloads_the_registry() {
+    use caut::core::provider::Provider;
+    use caut::storage::TokenAccountStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let server = saved_account_fixture(home).await;
+    let accounts = home.join("token-accounts.json");
+    let config = home.join("config.toml");
     let discovery = home.join("monitor.json");
     let mut command = isolated_command(home);
     command
@@ -158,6 +168,7 @@ async fn monitor_saved_accounts_keeps_healthy_peers_and_reloads_the_registry() {
     }
     daemon.kill().await.unwrap();
     daemon.wait().await.unwrap();
+    drop(server);
 }
 
 #[test]

@@ -622,30 +622,7 @@ pub fn render_cost(results: &[CostPayload], no_color: bool) -> Result<String> {
             !payload.daily.is_empty(),
             payload.has_incomplete_source(),
         ))]);
-        for issue in &payload.source_issues {
-            content_lines.push(vec![Segment::plain(format!(
-                "Incomplete source: {}",
-                super::safe_text(issue, false)
-            ))]);
-        }
-        if let Some(usage) = &payload.undated_usage {
-            content_lines.push(vec![Segment::plain(format!(
-                "Undated: {} tokens in {} responses",
-                format_number(usage.total_tokens),
-                usage.responses
-            ))]);
-            if let Some(usd) = usage.known_cost_usd {
-                content_lines.push(vec![Segment::plain(format!(
-                    "Undated known cost: ${usd:.4}"
-                ))]);
-            }
-            if usage.unpriced_tokens > 0 {
-                content_lines.push(vec![Segment::plain(format!(
-                    "Undated unpriced: {} tokens",
-                    format_number(usage.unpriced_tokens)
-                ))]);
-            }
-        }
+        append_cost_coverage(&mut content_lines, payload);
         if unpriced > 0 {
             content_lines.push(vec![Segment::plain(format!(
                 "Unpriced (30 days): {} tokens",
@@ -701,6 +678,33 @@ pub fn render_cost(results: &[CostPayload], no_color: bool) -> Result<String> {
     }
 
     Ok(output)
+}
+
+fn append_cost_coverage(content_lines: &mut Vec<Vec<Segment>>, payload: &CostPayload) {
+    for issue in &payload.source_issues {
+        content_lines.push(vec![Segment::plain(format!(
+            "Incomplete source: {}",
+            super::safe_text(issue, false)
+        ))]);
+    }
+    if let Some(usage) = &payload.undated_usage {
+        content_lines.push(vec![Segment::plain(format!(
+            "Undated: {} tokens in {} responses",
+            format_number(usage.total_tokens),
+            usage.responses
+        ))]);
+        if let Some(usd) = usage.known_cost_usd {
+            content_lines.push(vec![Segment::plain(format!(
+                "Undated known cost: ${usd:.4}"
+            ))]);
+        }
+        if usage.unpriced_tokens > 0 {
+            content_lines.push(vec![Segment::plain(format!(
+                "Undated unpriced: {} tokens",
+                format_number(usage.unpriced_tokens)
+            ))]);
+        }
+    }
 }
 
 // =============================================================================

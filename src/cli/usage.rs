@@ -706,19 +706,14 @@ impl PendingUsageReport {
                 Err(error) => {
                     // Preserve the original failure even when a saved observation
                     // is available, so automation can distinguish degraded data.
-                    if permits_cache_fallback(&error)
-                        && let Some(scope) = scope.as_deref()
-                        && cache_scope(request, source_mode).as_deref() == Some(scope)
-                        && let Some(mut payload) = cache.get_scoped(
-                            request.provider.cli_name(),
-                            scope,
-                            "fallback",
-                            Some(error.to_string()),
-                        )
-                    {
-                        if let Some(status) = status {
-                            payload.status = Some(status.clone());
-                        }
+                    if let Some(payload) = fallback_observation(
+                        cache,
+                        request,
+                        source_mode,
+                        scope.as_deref(),
+                        &error,
+                        status,
+                    ) {
                         payloads.push(payload);
                     }
                     errors.push(fetch_error_message(request, &error, status));
@@ -737,6 +732,34 @@ impl PendingUsageReport {
             outcomes,
         }
     }
+}
+
+/// Reuse a failed request's observation only while its credentials still match.
+fn fallback_observation(
+    cache: &OfflineCache,
+    request: &FetchRequest,
+    source_mode: SourceMode,
+    scope: Option<&str>,
+    error: &CautError,
+    status: Option<&StatusPayload>,
+) -> Option<ProviderPayload> {
+    if !permits_cache_fallback(error) {
+        return None;
+    }
+    let scope = scope?;
+    if cache_scope(request, source_mode).as_deref() != Some(scope) {
+        return None;
+    }
+    let mut payload = cache.get_scoped(
+        request.provider.cli_name(),
+        scope,
+        "fallback",
+        Some(error.to_string()),
+    )?;
+    if let Some(status) = status {
+        payload.status = Some(status.clone());
+    }
+    Some(payload)
 }
 
 fn record_observation_and_forecast(

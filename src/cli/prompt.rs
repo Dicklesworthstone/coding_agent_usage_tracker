@@ -183,9 +183,8 @@ fn read_active_cache(path: &Path, account_path: &Path) -> Result<Option<PromptCa
                 |active| account_key(&active.id, &active.token),
             ))
         });
-        match entry.account_key.as_ref() {
-            Some(scope) => key.as_ref() == Some(scope),
-            None => {
+        entry.account_key.as_ref().map_or_else(
+            || {
                 // An old multi-account cache has no trustworthy mapping. Keep
                 // unambiguous local data when this provider has no saved registry entry.
                 key.as_deref() == Some(LOCAL_LOGIN)
@@ -194,8 +193,9 @@ fn read_active_cache(path: &Path, account_path: &Path) -> Result<Option<PromptCa
                             .as_ref()
                             .is_some_and(|store| store.get_provider(provider).is_none()))
                     && !ambiguous.contains(&entry.provider)
-            }
-        }
+            },
+            |scope| key.as_ref() == Some(scope),
+        )
     });
     Ok(Some(cache))
 }

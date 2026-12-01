@@ -237,34 +237,7 @@ fn build_session_output_with(
     now: DateTime<Utc>,
 ) -> Result<SessionOutput> {
     let period = SessionPeriod::from_args(args, now)?;
-    if (args.id.is_some() && (args.list || args.by_project)) || (args.list && args.by_project) {
-        return Err(CautError::Config(
-            "Choose only one of --id, --list, or --by-project".to_string(),
-        ));
-    }
-    if args.id.as_deref().is_some_and(|id| id.trim().is_empty()) {
-        return Err(CautError::Config("Session ID cannot be empty".to_string()));
-    }
-    if args.list && args.limit == 0 {
-        return Err(CautError::Config(
-            "--limit must be greater than zero".to_string(),
-        ));
-    }
-
-    // Determine which providers to query
-    let providers = match &args.provider {
-        Some(name) => vec![Provider::from_cli_name(name)?],
-        None => vec![Provider::Claude, Provider::Codex],
-    };
-    if let Some(provider) = providers
-        .iter()
-        .find(|provider| !matches!(provider, Provider::Claude | Provider::Codex))
-    {
-        return Err(CautError::Config(format!(
-            "Session logs not supported for provider: {}",
-            provider.cli_name()
-        )));
-    }
+    let providers = validate_session_selection(args)?;
 
     let mut usages = Vec::new();
     let mut errors = Vec::new();
@@ -361,6 +334,37 @@ fn build_session_output_with(
         totals,
         errors,
     })
+}
+
+fn validate_session_selection(args: &SessionArgs) -> Result<Vec<Provider>> {
+    if (args.id.is_some() && (args.list || args.by_project)) || (args.list && args.by_project) {
+        return Err(CautError::Config(
+            "Choose only one of --id, --list, or --by-project".to_string(),
+        ));
+    }
+    if args.id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+        return Err(CautError::Config("Session ID cannot be empty".to_string()));
+    }
+    if args.list && args.limit == 0 {
+        return Err(CautError::Config(
+            "--limit must be greater than zero".to_string(),
+        ));
+    }
+
+    let providers = match &args.provider {
+        Some(name) => vec![Provider::from_cli_name(name)?],
+        None => vec![Provider::Claude, Provider::Codex],
+    };
+    if let Some(provider) = providers
+        .iter()
+        .find(|provider| !matches!(provider, Provider::Claude | Provider::Codex))
+    {
+        return Err(CautError::Config(format!(
+            "Session logs not supported for provider: {}",
+            provider.cli_name()
+        )));
+    }
+    Ok(providers)
 }
 
 fn collect_provider_sessions(
@@ -734,9 +738,23 @@ fn render_session(buf: &mut String, session: &SessionSummary, no_color: bool) {
         .ok();
     }
 
-    // Model
-    writeln!(buf, "  Model: {}", session.primary_model).ok();
+    render_session_models(buf, session);
 
+    // Project if available
+    if let Some(ref project) = session.project_path {
+        // Show just the project name, not full path
+        let project_name = std::path::Path::new(project)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(project);
+        writeln!(buf, "  Project: {project_name}").ok();
+    }
+}
+
+fn render_session_models(buf: &mut String, session: &SessionSummary) {
+    use std::fmt::Write;
+
+    writeln!(buf, "  Model: {}", session.primary_model).ok();
     for (model, usage) in &session.model_breakdown {
         let fallback = if usage.fallback_cost_usd > 0.0 {
             " (fallback estimate)"
@@ -750,16 +768,6 @@ fn render_session(buf: &mut String, session: &SessionSummary, no_color: bool) {
             usage.cache_read_tokens, usage.cache_creation_tokens
         )
         .ok();
-    }
-
-    // Project if available
-    if let Some(ref project) = session.project_path {
-        // Show just the project name, not full path
-        let project_name = std::path::Path::new(project)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(project);
-        writeln!(buf, "  Project: {project_name}").ok();
     }
 }
 
