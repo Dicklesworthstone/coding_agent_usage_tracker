@@ -374,6 +374,42 @@ impl HistoryStore {
         Ok(snapshots)
     }
 
+    /// Read daily trends from a consistent snapshot of both retention tiers.
+    pub(crate) fn daily_history(
+        &self,
+        provider: Provider,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<DailyUsage>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(include_str!("history/daily.sql"))
+            .map_err(|e| CautError::Other(anyhow::anyhow!("prepare daily history: {e}")))?;
+        let rows = stmt
+            .query_map(
+                params![provider.cli_name(), from.to_rfc3339(), to.to_rfc3339()],
+                |row| {
+                    let day: String = row.get(0)?;
+                    let date = NaiveDate::parse_from_str(&day, "%Y-%m-%d").map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?;
+                    Ok(DailyUsage {
+                        date,
+                        average: row.get(1)?,
+                        maximum: row.get(2)?,
+                        cost: row.get(3)?,
+                    })
+                },
+            )
+            .map_err(|e| CautError::Other(anyhow::anyhow!("query daily history: {e}")))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| CautError::Other(anyhow::anyhow!("read daily history: {e}")))
+    }
+
     /// Get history for exactly one account, with no provider-wide fallback.
     ///
     /// `account` may be the registry ID, its stable key, or the payload's
@@ -987,6 +1023,13 @@ impl HistoryStore {
 
         Ok((detailed_deleted, aggregates_deleted))
     }
+}
+
+pub(crate) struct DailyUsage {
+    pub date: NaiveDate,
+    pub average: Option<f64>,
+    pub maximum: Option<f64>,
+    pub cost: Option<f64>,
 }
 
 /// Stored snapshot record.

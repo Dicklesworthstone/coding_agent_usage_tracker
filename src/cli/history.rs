@@ -17,7 +17,7 @@ use crate::cli::args::{
 };
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
-use crate::render::human::{HistoryDay, HistoryRenderOptions, render_history_chart};
+use crate::render::human::{HistoryDay, HistoryRenderOptions, render_observed_history_chart};
 use crate::storage::{
     AppPaths, Config, DEFAULT_AGGREGATE_RETENTION_DAYS, DEFAULT_DETAILED_RETENTION_DAYS,
     DEFAULT_MAX_SIZE_BYTES, HistoryStore, RetentionPolicy, StoredSnapshot, StoredUsageSnapshot,
@@ -54,6 +54,24 @@ fn execute_show(
     let paths = AppPaths::new();
     let history_path = paths.history_db_file();
 
+    // Include today and the preceding N-1 UTC dates. Compacted summaries
+    // contain complete days and cannot be split at an arbitrary instant.
+    let to = Utc::now();
+    let from = args
+        .days
+        .checked_sub(1)
+        .and_then(|days| {
+            to.date_naive()
+                .checked_sub_days(chrono::Days::new(u64::from(days)))
+        })
+        .and_then(|day| day.and_hms_opt(0, 0, 0))
+        .ok_or_else(|| {
+            CautError::Config(
+                "History days must be positive and within the supported date range".into(),
+            )
+        })?
+        .and_utc();
+
     // Check if database exists
     if !history_path.exists() {
         match format {
@@ -86,10 +104,6 @@ fn execute_show(
     } else {
         Provider::ALL.to_vec()
     };
-
-    // Calculate time range
-    let to = Utc::now();
-    let from = to - Duration::days(i64::from(args.days));
 
     // Render options
     let mut options = HistoryRenderOptions::default();
@@ -163,10 +177,10 @@ fn execute_show(
                         .total_cost
                         .map_or_else(|| "-".to_string(), |c| format!("${c:.2}"));
                     let limit = if day.hit_limit { "Yes" } else { "-" };
-                    println!(
-                        "| {} | {:.1}% | {} | {} |",
-                        day.label, day.avg_primary_pct, cost, limit
-                    );
+                    let usage = day
+                        .avg_primary_pct
+                        .map_or_else(|| "-".to_string(), |pct| format!("{pct:.1}%"));
+                    println!("| {} | {} | {} | {} |", day.label, usage, cost, limit);
                 }
                 println!();
             }
@@ -178,12 +192,12 @@ fn execute_show(
         return Ok(());
     }
 
-    // Human format - use the render_history_chart function
+    // Human format - use the render_observed_history_chart function
     for provider in &providers {
         let days = get_daily_history(&store, *provider, from, to)?;
         if !days.is_empty() {
             any_data = true;
-            let chart = render_history_chart(provider.display_name(), &days, &options);
+            let chart = render_observed_history_chart(provider.display_name(), &days, &options);
             println!("{chart}");
             println!();
         }
@@ -203,61 +217,17 @@ fn get_daily_history(
     provider: Provider,
     from: chrono::DateTime<Utc>,
     to: chrono::DateTime<Utc>,
-) -> Result<Vec<HistoryDay>> {
-    use std::collections::HashMap;
-
-    let snapshots = store.get_snapshots(&provider, from, to)?;
-
-    if snapshots.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Group snapshots by day
-    let mut daily_data: HashMap<String, Vec<(f64, Option<f64>)>> = HashMap::new();
-
-    for snapshot in &snapshots {
-        let day_key = snapshot.fetched_at.format("%Y-%m-%d").to_string();
-        let used_pct = snapshot.primary_used_pct.unwrap_or(0.0);
-        let cost = snapshot.cost_today_usd;
-
-        daily_data
-            .entry(day_key)
-            .or_default()
-            .push((used_pct, cost));
-    }
-
-    // Convert to HistoryDay structs
-    let mut days: Vec<HistoryDay> = daily_data
+) -> Result<Vec<HistoryDay<Option<f64>>>> {
+    Ok(store
+        .daily_history(provider, from, to)?
         .into_iter()
-        .map(|(date_str, values)| {
-            #[allow(clippy::cast_precision_loss)] // values.len() is small enough for f64
-            let avg_pct = values.iter().map(|(p, _)| *p).sum::<f64>() / values.len() as f64;
-            let max_pct = values
-                .iter()
-                .map(|(p, _)| *p)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let total_cost = values
-                .iter()
-                .filter_map(|(_, c)| *c)
-                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-            // Parse the date to get a nice label
-            let label = chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
-                .map_or_else(|_| date_str.clone(), |d| d.format("%a %m/%d").to_string());
-
-            HistoryDay {
-                label,
-                avg_primary_pct: avg_pct,
-                total_cost,
-                hit_limit: max_pct >= 95.0,
-            }
+        .map(|day| HistoryDay {
+            label: day.date.format("%a %m/%d").to_string(),
+            avg_primary_pct: day.average,
+            total_cost: day.cost,
+            hit_limit: day.maximum.is_some_and(|used| used >= 100.0),
         })
-        .collect();
-
-    // Sort by date (the label is "Day MM/DD" format, so we need to sort by the original key)
-    days.sort_by(|a, b| a.label.cmp(&b.label));
-
-    Ok(days)
+        .collect())
 }
 
 /// Execute the prune subcommand.

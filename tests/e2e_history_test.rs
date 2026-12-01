@@ -366,3 +366,68 @@ fn patterns_keeps_scoped_quota_kinds_separate_and_skips_unmeasured_scopes() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["buckets"], serde_json::json!([]));
 }
+
+#[test]
+fn daily_history_survives_compaction_and_combines_late_account_observations() {
+    use caut::storage::{HistoryStore, RetentionPolicy};
+    use chrono::{Duration, Utc};
+    use rusqlite::params;
+
+    let (mut cmd, dir) = setup_env();
+    let path = dir.path().join("history data").join("usage-history.sqlite");
+    let store = HistoryStore::open(&path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let day = (Utc::now() - Duration::days(10)).date_naive();
+    let next = day.succ_opt().unwrap();
+    let at = day.and_hms_opt(12, 0, 0).unwrap().and_utc().to_rfc3339();
+    let insert = |email: &str, usage: Option<f64>, cost: f64| {
+        conn.execute(
+            "INSERT INTO usage_snapshots(provider, source, fetched_at, account_email,
+             primary_used_pct, cost_today_usd) VALUES ('codex','cli',?1,?2,?3,?4)",
+            params![at, email, usage, cost],
+        )
+        .unwrap();
+    };
+    insert("a", Some(20.0), 2.0);
+    insert("a", Some(40.0), 4.0);
+    insert("a", None, 4.0);
+    insert("b", Some(100.0), 10.0);
+    conn.execute(
+        "INSERT INTO usage_snapshots(provider,source,fetched_at,cost_today_usd)
+         VALUES ('codex','cli',?1,8.0)",
+        [next.and_hms_opt(12, 0, 0).unwrap().and_utc().to_rfc3339()],
+    )
+    .unwrap();
+    let policy = RetentionPolicy::default().with_detailed_days(1);
+    store.prune(&policy, false).unwrap();
+    insert("a", Some(60.0), 5.0);
+
+    cmd.args([
+        "history",
+        "show",
+        "--provider",
+        "codex",
+        "--days",
+        "15",
+        "--json",
+    ]);
+    for _ in 0..2 {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let days = report["data"]["providers"][0]["days"].as_array().unwrap();
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0]["date"], day.format("%a %m/%d").to_string());
+        assert_eq!(days[0]["avgUsagePct"], 55.0);
+        assert_eq!(days[0]["totalCost"], 15.0);
+        assert_eq!(days[0]["hitLimit"], true);
+        assert_eq!(days[1]["date"], next.format("%a %m/%d").to_string());
+        assert!(days[1]["avgUsagePct"].is_null());
+        assert_eq!(days[1]["totalCost"], 8.0);
+        store.prune(&policy, false).unwrap();
+    }
+}

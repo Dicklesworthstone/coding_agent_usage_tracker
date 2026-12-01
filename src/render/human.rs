@@ -669,11 +669,11 @@ pub fn render_cost(results: &[CostPayload], no_color: bool) -> Result<String> {
 
 /// Daily aggregate data for history rendering.
 #[derive(Debug, Clone)]
-pub struct HistoryDay {
+pub struct HistoryDay<T = f64> {
     /// Label to display (e.g., "Mon 01/21").
     pub label: String,
     /// Average primary usage percentage for the day.
-    pub avg_primary_pct: f64,
+    pub avg_primary_pct: T,
     /// Optional total cost for the day.
     pub total_cost: Option<f64>,
     /// Whether the day hit a usage limit.
@@ -710,6 +710,14 @@ pub fn render_history_chart(
     days: &[HistoryDay],
     options: &HistoryRenderOptions,
 ) -> String {
+    render_observed_history_chart(provider, days, options)
+}
+
+pub(crate) fn render_observed_history_chart<T: Copy + Into<Option<f64>>>(
+    provider: &str,
+    days: &[HistoryDay<T>],
+    options: &HistoryRenderOptions,
+) -> String {
     let mut output = String::new();
     let term_width = options.max_width.unwrap_or_else(terminal_width);
     let bar_width = term_width.saturating_sub(30).clamp(10, 40);
@@ -720,13 +728,13 @@ pub fn render_history_chart(
     output.push('\n');
 
     for day in days {
-        let bar = render_bar(
-            day.avg_primary_pct,
-            bar_width,
-            options.no_color,
-            options.use_unicode,
+        let usage = day.avg_primary_pct.into().map_or_else(
+            || "Usage unavailable".to_string(),
+            |used| {
+                let bar = render_bar(used, bar_width, options.no_color, options.use_unicode);
+                format!("{bar} {:>5.1}%", clamp_percent(used))
+            },
         );
-        let pct = clamp_percent(day.avg_primary_pct);
         let cost = day
             .total_cost
             .map(|c| format!(" ${c:.2}"))
@@ -741,15 +749,14 @@ pub fn render_history_chart(
             ""
         };
 
-        let _ = writeln!(
-            output,
-            "{}: {} {:>5.1}%{}{}",
-            day.label, bar, pct, cost, marker
-        );
+        let _ = writeln!(output, "{}: {usage}{cost}{marker}", day.label);
     }
 
-    if !days.is_empty() {
-        let values: Vec<f64> = days.iter().map(|d| d.avg_primary_pct).collect();
+    let values: Vec<f64> = days
+        .iter()
+        .filter_map(|day| day.avg_primary_pct.into())
+        .collect();
+    if values.len() >= 2 {
         let sparkline = render_sparkline(&values, options.use_unicode);
         let (previous_avg, current_avg) = split_averages(&values);
         let trend = render_trend_indicator(
