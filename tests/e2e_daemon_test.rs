@@ -570,3 +570,61 @@ async fn daemon_delivers_one_native_summary_for_scoped_quota_alerts() {
     daemon.kill().await.unwrap();
     daemon.wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn daemon_queries_share_the_completed_budget_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let config = home.join("budgets.toml");
+    let discovery = home.join("monitor.json");
+    let logs = home.join("claude/projects/work");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(&config, "[claude]\ndaily_cost_usd = 0\n").unwrap();
+    let record = serde_json::json!({
+        "type": "assistant", "timestamp": chrono::Utc::now(),
+        "message": { "id": "msg_budget", "model": "claude-sonnet-4-5",
+                     "usage": { "input_tokens": 100, "output_tokens": 100 } }
+    });
+    std::fs::write(logs.join("session.jsonl"), record.to_string()).unwrap();
+    let mut command = isolated_command(home);
+    command
+        .env("CAUT_BUDGETS", &config)
+        .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+        .args(["serve", "--provider", "antigravity", "--port", "0", "--pid-file"])
+        .arg(&discovery);
+    let mut daemon = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let query = || {
+        let mut query = isolated_command(home);
+        query.args(["query", "budget", "--pid-file"]).arg(&discovery);
+        tokio::process::Command::from(query)
+    };
+    let report = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let output = query().output().await.unwrap();
+            if output.status.success() {
+                let frame: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                if frame["status"] == "ready" {
+                    break frame;
+                }
+                assert_eq!(frame["status"], "starting", "{frame}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("budget scan completed");
+    assert_eq!(report["checkPasses"], false);
+    assert_eq!(report["report"]["health"], "exceeded");
+    assert!(report["checkedAt"].is_string());
+
+    // GET must return the completed evaluation even if the inputs have changed.
+    std::fs::write(&config, "invalid TOML").unwrap();
+    let cached = query().output().await.unwrap();
+    assert!(cached.status.success());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&cached.stdout).unwrap(), report);
+    daemon.kill().await.unwrap();
+    daemon.wait().await.unwrap();
+}

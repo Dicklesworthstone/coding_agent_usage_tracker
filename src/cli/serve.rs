@@ -164,9 +164,49 @@ fn has_local_host(headers: &HeaderMap) -> bool {
     })
 }
 
+/// Latest budget evaluation, published independently of provider polling.
+#[derive(Debug, Default, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum MonitoredBudget {
+    #[default]
+    Disabled,
+    Starting,
+    Ready {
+        checked_at: chrono::DateTime<chrono::Utc>,
+        check_passes: bool,
+        report: Box<crate::core::budget_status::BudgetReport>,
+    },
+    Failed {
+        checked_at: chrono::DateTime<chrono::Utc>,
+        error: String,
+    },
+}
+
+impl MonitoredBudget {
+    fn from_check(result: Result<crate::core::budget_status::BudgetReport>) -> Self {
+        let checked_at = chrono::Utc::now();
+        match result {
+            Ok(report) => Self::Ready {
+                checked_at,
+                check_passes: report.check_passes(),
+                report: Box::new(report),
+            },
+            Err(error) => Self::Failed {
+                checked_at,
+                error: error.to_string(),
+            },
+        }
+    }
+}
+
 /// Cached observations shared between refreshes and HTTP handlers.
 #[derive(Debug, Clone, Default)]
 struct ServerState {
+    budget: Arc<MonitoredBudget>,
     payloads: Vec<ProviderPayload>,
     errors: Vec<String>,
     last_refresh: Option<chrono::DateTime<chrono::Utc>>,
@@ -257,6 +297,10 @@ async fn handle_request<B: Send>(
                 }),
             )
         }
+        (Method::GET, "/budget") => {
+            let budget = Arc::clone(&state.read().await.budget);
+            json_response(StatusCode::OK, budget.as_ref())
+        }
         (Method::GET, "/cost") => match fetch_cost_data().await {
             Ok(json) => ok_raw_json(json),
             Err(error) => json_response(
@@ -281,6 +325,7 @@ async fn handle_request<B: Send>(
                 "endpoints": [
                     { "path": "/usage", "method": "GET", "description": "Cached provider usage" },
                     { "path": "/accounts", "method": "GET", "description": "Last observation of each monitored account" },
+                    { "path": "/budget", "method": "GET", "description": "Latest background budget check" },
                     { "path": "/cost", "method": "GET", "description": "Local cost scan" },
                     { "path": "/session", "method": "GET", "description": "Recent session costs" },
                     { "path": "/health", "method": "GET", "description": "Server and monitoring health" }
@@ -959,7 +1004,13 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
             None
         }
     };
+    let budget_path = super::watch::budget_config_path();
     let state = Arc::new(RwLock::new(ServerState {
+        budget: Arc::new(if budget_path.is_some() {
+            MonitoredBudget::Starting
+        } else {
+            MonitoredBudget::Disabled
+        }),
         credential_watches: watcher.as_ref().map_or(0, CredentialWatcher::watch_count),
         accounts: HistoryStore::open(&paths.history_db_file())
             .and_then(|store| store.get_account_summaries())
@@ -969,7 +1020,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     let started_at = std::time::Instant::now();
     let registration = Registration::publish(args.pid_file.as_deref(), addr)?;
     eprintln!("caut server listening on http://{addr}");
-    eprintln!("Endpoints: /usage /accounts /cost /session /health");
+    eprintln!("Endpoints: /usage /accounts /budget /cost /session /health");
     let refresh_task = spawn_refresh_task(
         Arc::clone(&state),
         Duration::from_secs(args.interval),
@@ -977,7 +1028,12 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
         watcher,
         notifications,
     );
-    accept_loop(listener, state, started_at, &registration, auth, limits).await;
+    tokio::select! {
+        () = accept_loop(listener, Arc::clone(&state), started_at, &registration, auth, limits) => {}
+        () = super::watch::monitor_budgets(budget_path, async |result| {
+            state.write().await.budget = Arc::new(MonitoredBudget::from_check(result));
+        }) => unreachable!("budget monitoring continues until shutdown"),
+    }
     refresh_task.abort();
     let _ = refresh_task.await;
     Ok(())
@@ -1113,6 +1169,7 @@ mod tests {
             "/",
             "/usage",
             "/accounts",
+            "/budget",
             "/cost",
             "/session",
             "/health",
@@ -1200,6 +1257,7 @@ mod tests {
         for (index, path) in [
             "/usage",
             "/accounts",
+            "/budget",
             "/cost",
             "/session",
             "/health",

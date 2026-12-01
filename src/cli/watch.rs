@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use tokio::time::{Duration, Instant, MissedTickBehavior, interval, sleep_until};
+use tokio::time::{Duration, MissedTickBehavior, interval, sleep};
 
 use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::usage::{UsageResults, fetch_usage, render_usage_results};
@@ -21,7 +21,6 @@ use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 
 /// Cost scans are independent of the provider refresh interval and never overlap.
 const BUDGET_CHECK_INTERVAL: Duration = Duration::from_secs(60);
-type BudgetCheck = tokio::sync::oneshot::Receiver<Result<BudgetReport>>;
 type BudgetWindowKey = (String, &'static str, DateTime<Utc>);
 
 /// State tracking across watch iterations.
@@ -273,7 +272,7 @@ fn safe_line(value: &str) -> String {
     result
 }
 
-fn budget_config_path() -> Option<PathBuf> {
+pub(super) fn budget_config_path() -> Option<PathBuf> {
     // Match caut budget's path precedence. An empty override is ignored there.
     let explicit = std::env::var_os("CAUT_BUDGETS")
         .filter(|path| !path.is_empty())
@@ -292,7 +291,7 @@ fn configured_budget_path(explicit: Option<PathBuf>, default: PathBuf) -> Option
     }
 }
 
-fn start_budget_check(path: PathBuf) -> Result<BudgetCheck> {
+async fn check_budget(path: PathBuf) -> Result<BudgetReport> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     // A running spawn_blocking task cannot be cancelled and keeps Tokio's
     // shutdown waiting. A detached read-only worker lets Ctrl+C return promptly.
@@ -304,24 +303,32 @@ fn start_budget_check(path: PathBuf) -> Result<BudgetCheck> {
             let _ = sender.send(report);
         })
         .map_err(|error| CautError::Config(format!("Cannot start budget evaluation: {error}")))?;
-    Ok(receiver)
+    receiver
+        .await
+        .map_err(|_| CautError::Config("Budget evaluation ended without a result".to_string()))?
 }
 
-async fn receive_budget_report(check: &mut Option<BudgetCheck>) -> Result<BudgetReport> {
-    match check.as_mut() {
-        Some(receiver) => receiver.await.unwrap_or_else(|_| {
-            Err(CautError::Config(
-                "Budget evaluation ended without a result".to_string(),
-            ))
-        }),
-        None => std::future::pending().await,
-    }
-}
-
-fn emit_budget_messages(messages: Vec<String>) {
-    for message in messages {
-        // Provider frames keep their existing JSON/Markdown stdout contract.
-        eprintln!("{message}");
+/// Both long-running monitors use the same transition alerts and wait a full
+/// interval after each scan. Dropping the future prevents any further scans.
+pub(super) async fn monitor_budgets(
+    path: Option<PathBuf>,
+    mut publish: impl AsyncFnMut(Result<BudgetReport>),
+) {
+    let Some(path) = path else {
+        return std::future::pending().await;
+    };
+    let mut alerts = BudgetAlerts::default();
+    loop {
+        let result = check_budget(path.clone()).await;
+        let messages = match &result {
+            Ok(report) => alerts.record_report(report),
+            Err(error) => alerts.record_failure(&error.to_string()),
+        };
+        for message in messages {
+            eprintln!("{message}");
+        }
+        publish(result).await;
+        sleep(BUDGET_CHECK_INTERVAL).await;
     }
 }
 
@@ -341,10 +348,8 @@ pub async fn run_watch(
     let mut ticker = interval(interval_duration);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let budget_path = budget_config_path();
-    let mut budget_check = None;
-    let mut budget_due = Instant::now();
-    let mut budget_alerts = BudgetAlerts::default();
+    let budget_monitor = monitor_budgets(budget_config_path(), async |_| {});
+    tokio::pin!(budget_monitor);
     let mut quota_alerts = QuotaAlerts::persistent(
         crate::storage::config::Config::load_for_invocation()?.notifications,
         AlertOrigin::Watch,
@@ -362,13 +367,10 @@ pub async fn run_watch(
     });
 
     loop {
-        let checking_budget = budget_check.is_some();
-        let budget_enabled = budget_path.is_some() && !checking_budget;
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => {
                 // Do not wait for the detached cost scan or in-flight API fetch.
-                drop(budget_check.take());
                 render_final_snapshot(&state, format, pretty, no_color)?;
                 break;
             }
@@ -385,28 +387,7 @@ pub async fn run_watch(
                     }
                 }
             }
-            result = receive_budget_report(&mut budget_check), if checking_budget => {
-                budget_check = None;
-                budget_due = Instant::now() + BUDGET_CHECK_INTERVAL;
-                let messages = match result {
-                    Ok(report) => budget_alerts.record_report(&report),
-                    Err(error) => budget_alerts.record_failure(&error.to_string()),
-                };
-                emit_budget_messages(messages);
-            }
-            () = sleep_until(budget_due), if budget_enabled => {
-                if let Some(path) = &budget_path {
-                    match start_budget_check(path.clone()) {
-                        Ok(check) => budget_check = Some(check),
-                        Err(error) => {
-                            budget_due = Instant::now() + BUDGET_CHECK_INTERVAL;
-                            emit_budget_messages(
-                                budget_alerts.record_failure(&error.to_string())
-                            );
-                        }
-                    }
-                }
-            }
+            () = &mut budget_monitor => unreachable!("budget monitoring continues until shutdown"),
             _ = ticker.tick(), if !fetching_usage => {
                 usage_fetch.set(fetch_usage(args));
                 fetching_usage = true;

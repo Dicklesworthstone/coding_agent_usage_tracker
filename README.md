@@ -679,6 +679,14 @@ at startup or `CAUT_BUDGETS` selects a file:
 CAUT_BUDGETS=./budgets.toml caut usage --provider both --watch --json
 ```
 
+The same budget file enables monitoring in `caut serve` and `caut daemon start`.
+Read the last completed check with `caut query budget`. The endpoint reports
+`disabled` when no budget file was selected at startup and `starting` before the
+first check completes. A `ready` response includes the full report, its completion
+time (`checkedAt`) and the decision from `caut budget --check` (`checkPasses`).
+A failed evaluation replaces the preceding result with `failed` and an error.
+Reading the endpoint uses the cached result. Budget warnings appear in daemon logs.
+
 Budget scans run independently of provider refreshes, with at least one minute
 between completed scans and the next scan. Threshold crossings, incomplete
 coverage and configuration failures produce transition alerts on **stderr**;
@@ -1101,6 +1109,7 @@ caut serve --provider both --interval 30
 caut query usage
 caut query accounts
 caut query health
+caut query budget
 ```
 
 To require authentication, put a bearer token in a private file and pass the
