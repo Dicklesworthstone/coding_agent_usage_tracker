@@ -213,7 +213,7 @@ pub(crate) struct UsageFetchReport {
     pub outcomes: Vec<ProviderFetchResult>,
 }
 
-/// Write the selected observations in the CodexBar array format.
+/// Write the selected observations in the `CodexBar` array format.
 ///
 /// # Errors
 /// Returns an error for invalid arguments or if any requested fetch failed.
@@ -851,27 +851,7 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
         material.push(("selected-token".to_string(), token.to_string()));
     } else {
         match request.provider {
-            Provider::Claude => {
-                if let Some((_, content)) = crate::providers::claude::read_credentials_payload() {
-                    material.push(("credentials".to_string(), content));
-                }
-                if let Ok(entry) = keyring::Entry::new("caut", "claude-oauth-token")
-                    && let Ok(token) = entry.get_password()
-                    && !token.is_empty()
-                {
-                    material.push(("keyring".to_string(), token));
-                }
-                for name in ["CLAUDE_SESSION_KEY", "CLAUDE_COOKIE"] {
-                    if let Some(value) = crate::providers::common::env_secret(&[name]) {
-                        material.push((name.to_string(), value));
-                    }
-                }
-                if !material.is_empty()
-                    && let Some(scope) = crate::providers::claude::local_account_scope()
-                {
-                    material.push(("local-account".to_string(), scope));
-                }
-            }
+            Provider::Claude => material = claude_cache_material(),
             Provider::Codex => {
                 if let Some(path) = request.provider.resolved_credentials_path()
                     && let Ok(content) = std::fs::read_to_string(&path)
@@ -922,6 +902,30 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
         ));
     }
     Some(scope_fingerprint(request, mode, &material))
+}
+
+fn claude_cache_material() -> Vec<(String, String)> {
+    let mut material = Vec::new();
+    if let Some((_, content)) = crate::providers::claude::read_credentials_payload() {
+        material.push(("credentials".to_string(), content));
+    }
+    if let Ok(entry) = keyring::Entry::new("caut", "claude-oauth-token")
+        && let Ok(token) = entry.get_password()
+        && !token.is_empty()
+    {
+        material.push(("keyring".to_string(), token));
+    }
+    for name in ["CLAUDE_SESSION_KEY", "CLAUDE_COOKIE"] {
+        if let Some(value) = crate::providers::common::env_secret(&[name]) {
+            material.push((name.to_string(), value));
+        }
+    }
+    if !material.is_empty()
+        && let Some(scope) = crate::providers::claude::local_account_scope()
+    {
+        material.push(("local-account".to_string(), scope));
+    }
+    material
 }
 
 fn scope_fingerprint(
@@ -1032,7 +1036,7 @@ pub(crate) fn render_usage_results(
     match format {
         OutputFormat::Human => {
             let reset_time = Config::load_for_invocation()?.display.reset_time;
-            let output = human::render_usage_with_resets(&results.payloads, no_color, reset_time)?;
+            let output = human::render_usage_with_resets(&results.payloads, no_color, reset_time);
             println!("{output}");
 
             for error in &results.errors {

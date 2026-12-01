@@ -1,4 +1,4 @@
-//! JSON arrays consumed by CodexBar clients. Native caut JSON has its own envelope.
+//! JSON arrays consumed by `CodexBar` clients. Native caut JSON has its own envelope.
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -181,12 +181,20 @@ fn encode(rows: &[Value], pretty: bool) -> Result<String> {
     .map_err(|err| CautError::Config(format!("Failed to serialize CodexBar JSON: {err}")))
 }
 
-pub(crate) fn usage(payloads: &[ProviderPayload], pretty: bool) -> Result<String> {
+/// Encode usage observations in the `CodexBar` array format.
+///
+/// # Errors
+/// Returns an error if JSON serialization fails.
+pub fn usage(payloads: &[ProviderPayload], pretty: bool) -> Result<String> {
     let rows: Vec<_> = payloads.iter().map(usage_row).collect();
     encode(&rows, pretty)
 }
 
-pub(crate) fn cost(payloads: &[CostPayload], pretty: bool) -> Result<String> {
+/// Encode local cost observations in the `CodexBar` array format.
+///
+/// # Errors
+/// Returns an error if JSON serialization fails.
+pub fn cost(payloads: &[CostPayload], pretty: bool) -> Result<String> {
     let rows: Vec<_> = payloads.iter().map(cost_row).collect();
     encode(&rows, pretty)
 }

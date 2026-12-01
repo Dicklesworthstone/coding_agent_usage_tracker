@@ -76,6 +76,41 @@ struct Observation {
     issue: Option<String>,
 }
 
+impl Observation {
+    fn budget_status(
+        &self,
+        period: CostPeriod,
+        minutes: i32,
+        limit: f64,
+        source: Option<BudgetPriority>,
+    ) -> QuotaBudgetStatus {
+        QuotaBudgetStatus {
+            period,
+            limit_percent: limit,
+            limit_source: source.unwrap_or(BudgetPriority::Global),
+            account_id: self.account_id.clone(),
+            account_label: self.label.clone(),
+            source: self.source.clone(),
+            observed_at: self.usage.as_ref().map(|usage| usage.updated_at),
+            window_minutes: minutes,
+            window: None,
+            scope: None,
+            kind: None,
+            resets_at: None,
+            observed_used_percent: None,
+            reached_threshold_percent: None,
+            evidence: if self.issue.is_some() {
+                QuotaEvidence::HistoryUnavailable
+            } else if self.usage.is_some() {
+                QuotaEvidence::MissingWindow
+            } else {
+                QuotaEvidence::MissingObservation
+            },
+            health: BudgetHealth::Unknown,
+        }
+    }
+}
+
 fn observations(path: &Path, provider: Provider) -> Result<Vec<Observation>> {
     if !path.try_exists()? {
         return Ok(Vec::new());
@@ -167,30 +202,7 @@ pub(super) fn apply(
         }
         for (period, minutes, limit, source) in limits {
             let Some(limit) = limit else { continue };
-            let base = QuotaBudgetStatus {
-                period,
-                limit_percent: limit,
-                limit_source: source.unwrap_or(BudgetPriority::Global),
-                account_id: observation.account_id.clone(),
-                account_label: observation.label.clone(),
-                source: observation.source.clone(),
-                observed_at: observation.usage.as_ref().map(|usage| usage.updated_at),
-                window_minutes: minutes,
-                window: None,
-                scope: None,
-                kind: None,
-                resets_at: None,
-                observed_used_percent: None,
-                reached_threshold_percent: None,
-                evidence: if observation.issue.is_some() {
-                    QuotaEvidence::HistoryUnavailable
-                } else if observation.usage.is_some() {
-                    QuotaEvidence::MissingWindow
-                } else {
-                    QuotaEvidence::MissingObservation
-                },
-                health: BudgetHealth::Unknown,
-            };
+            let base = observation.budget_status(period, minutes, limit, source);
             let Some(usage) = &observation.usage else {
                 report.quota_budgets.push(base);
                 continue;

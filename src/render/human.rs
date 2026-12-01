@@ -54,14 +54,18 @@ fn percentage_color(percent: f64) -> Color {
 /// # Errors
 /// Returns an error if rendering fails (infallible in practice).
 pub fn render_usage(results: &[ProviderPayload], no_color: bool) -> Result<String> {
-    render_usage_with_resets(results, no_color, ResetTime::Countdown)
+    Ok(render_usage_with_resets(
+        results,
+        no_color,
+        ResetTime::Countdown,
+    ))
 }
 
 pub(crate) fn render_usage_with_resets(
     results: &[ProviderPayload],
     no_color: bool,
     reset_time: ResetTime,
-) -> Result<String> {
+) -> String {
     let _theme = crate::rich::get_theme();
     let mut output = String::new();
 
@@ -70,7 +74,7 @@ pub(crate) fn render_usage_with_resets(
         output.push('\n');
     }
 
-    Ok(output)
+    output
 }
 
 /// Render a single provider's usage.
@@ -198,6 +202,23 @@ fn render_provider_usage(
         content_lines.push(format_auth_warning_segments(warning, no_color));
     }
 
+    let rendered = render_usage_panel(content_lines, &panel_title(payload, provider), no_color);
+    if let Some(start) = start {
+        tracing::debug!(
+            component = "usage_panel",
+            provider = %payload.provider,
+            render_time_ms = start.elapsed().as_millis(),
+            "Rendered usage panel"
+        );
+    }
+    rendered
+}
+
+fn render_usage_panel(
+    mut content_lines: Vec<Vec<Segment<'_>>>,
+    title_text: &str,
+    no_color: bool,
+) -> String {
     // Fallback if no data
     if content_lines.is_empty() {
         let style = if no_color {
@@ -209,12 +230,11 @@ fn render_provider_usage(
     }
 
     // Build panel title with styling
-    let title_text = panel_title(payload, provider);
     let title = if no_color {
-        Text::new(&title_text)
+        Text::new(title_text)
     } else {
         let style = Style::new().bold().color(Color::parse("cyan").unwrap());
-        Text::styled(&title_text, style)
+        Text::styled(title_text, style)
     };
 
     // Create panel
@@ -225,18 +245,7 @@ fn render_provider_usage(
     }
 
     let segments = panel.render(60);
-    let rendered = segments_to_string(&segments, no_color);
-
-    if let Some(start) = start {
-        tracing::debug!(
-            component = "usage_panel",
-            provider = %payload.provider,
-            render_time_ms = start.elapsed().as_millis(),
-            "Rendered usage panel"
-        );
-    }
-
-    rendered
+    segments_to_string(&segments, no_color)
 }
 
 fn provider_forecast_lines(

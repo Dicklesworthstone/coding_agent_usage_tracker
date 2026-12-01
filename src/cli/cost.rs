@@ -50,7 +50,7 @@ async fn scan(args: &CostArgs) -> Result<(Vec<CostPayload>, Vec<String>)> {
     Ok((results, errors))
 }
 
-/// Write the local cost scan in the CodexBar array format.
+/// Write the local cost scan in the `CodexBar` array format.
 ///
 /// # Errors
 /// Returns an error if scanning fails for any selected cost provider.

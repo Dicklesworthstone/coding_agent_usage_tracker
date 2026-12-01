@@ -472,7 +472,7 @@ mod tests {
         let http = json!({"additional_rate_limits": [{
             "metered_feature": "review", "limit_name": "Code Review", "rate_limit": {
                 "primary_window": {"used_percent": 1, "limit_window_seconds": 18000},
-                "secondary_window": {"used_percent": 99, "limit_window_seconds": 604800}
+                "secondary_window": {"used_percent": 99, "limit_window_seconds": 604_800}
             }
         }]});
         let rpc = json!({

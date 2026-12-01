@@ -213,6 +213,38 @@ fn assert_successful_json(output: &std::process::Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+#[cfg(target_os = "linux")]
+fn assert_codexbar_offline(compatibility: &std::process::Output, observed_at: &serde_json::Value) {
+    assert!(String::from_utf8_lossy(&compatibility.stderr).contains("offline"));
+    let compatibility = assert_successful_json(compatibility);
+    assert_eq!(compatibility.as_array().unwrap().len(), 1);
+    let row = &compatibility[0];
+    assert_eq!(row["provider"], "codex");
+    assert_eq!(row["usage"]["primary"]["usedPercent"], 42.0);
+    assert_eq!(row["usage"].get("tertiary"), Some(&serde_json::Value::Null));
+    assert_eq!(row["usage"]["loginMethod"], "pro");
+    assert_eq!(row["usage"]["identity"]["loginMethod"], "pro");
+    assert_eq!(&row["usage"]["updatedAt"], observed_at);
+    assert_eq!(row["cache"]["reason"], "offline");
+    assert!(row.get("forecasts").is_none());
+}
+
+#[cfg(target_os = "linux")]
+fn assert_codexbar_fallback(failure: &std::process::Output) {
+    assert!(!failure.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&failure.stdout).unwrap();
+    assert_eq!(rows[0]["cache"]["reason"], "fallback");
+    assert!(rows[0]["cache"].get("fetchError").is_none());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("Error:"));
+}
+
+#[cfg(target_os = "linux")]
+fn assert_no_cached_account(output: &std::process::Output) {
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["data"].as_array().unwrap().is_empty());
+}
+
 /// Exercise the real command and persistence boundary: saved observations are
 /// visible during outages, but never become new history or prompt samples.
 #[cfg(target_os = "linux")]
@@ -287,28 +319,13 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
     assert_eq!(fs::read(&prompt_path).unwrap(), prompt_before);
 
     let compatibility = command(true).arg("--codexbar").output().unwrap();
-    assert!(String::from_utf8_lossy(&compatibility.stderr).contains("offline"));
-    let compatibility = assert_successful_json(&compatibility);
-    assert_eq!(compatibility.as_array().unwrap().len(), 1);
-    let row = &compatibility[0];
-    assert_eq!(row["provider"], "codex");
-    assert_eq!(row["usage"]["primary"]["usedPercent"], 42.0);
-    assert_eq!(row["usage"].get("tertiary"), Some(&serde_json::Value::Null));
-    assert_eq!(row["usage"]["loginMethod"], "pro");
-    assert_eq!(row["usage"]["identity"]["loginMethod"], "pro");
-    assert_eq!(row["usage"]["updatedAt"], observed_at);
-    assert_eq!(row["cache"]["reason"], "offline");
-    assert!(row.get("forecasts").is_none());
+    assert_codexbar_offline(&compatibility, &observed_at);
     assert_eq!(
         server.received_requests().await.unwrap().len(),
         requests_before
     );
     let failure = command(false).arg("--codexbar").output().unwrap();
-    assert!(!failure.status.success());
-    let rows: serde_json::Value = serde_json::from_slice(&failure.stdout).unwrap();
-    assert_eq!(rows[0]["cache"]["reason"], "fallback");
-    assert!(rows[0]["cache"].get("fetchError").is_none());
-    assert!(String::from_utf8_lossy(&failure.stderr).contains("Error:"));
+    assert_codexbar_fallback(&failure);
     assert_eq!(count(), 1);
 
     // Changing either the login or the backend must never reveal saved data
@@ -318,12 +335,7 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
         r#"{"tokens":{"access_token":"account-b-token","account_id":"account-b"}}"#,
     )
     .unwrap();
-    let changed_account = command(true).output().unwrap();
-    assert!(!changed_account.status.success());
-    let changed_account: serde_json::Value =
-        serde_json::from_slice(&changed_account.stdout).unwrap();
-    let data = changed_account["data"].as_array().unwrap();
-    assert_eq!(data.as_slice(), empty);
+    assert_no_cached_account(&command(true).output().unwrap());
     fs::write(
         codex_home.join("auth.json"),
         r#"{"tokens":{"access_token":"account-a-token","account_id":"account-a"}}"#,
@@ -334,12 +346,7 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
         "[providers.codex]\napi_base = 'http://127.0.0.1:2'\n",
     )
     .unwrap();
-    let changed_endpoint = command(true).output().unwrap();
-    assert!(!changed_endpoint.status.success());
-    let changed_endpoint: serde_json::Value =
-        serde_json::from_slice(&changed_endpoint.stdout).unwrap();
-    let data = changed_endpoint["data"].as_array().unwrap();
-    assert_eq!(data.as_slice(), empty);
+    assert_no_cached_account(&command(true).output().unwrap());
     assert_eq!(count(), 1);
 }
 

@@ -1,4 +1,4 @@
-//! Exercise CodexBar preference import through the production configuration commands.
+//! Exercise `CodexBar` preference import through the production configuration commands.
 
 use assert_cmd::Command;
 use serde_json::{Value, json};

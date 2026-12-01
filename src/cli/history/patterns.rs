@@ -115,7 +115,7 @@ struct PatternBucket {
     max_used_percent: f64,
 }
 
-fn db_error(error: rusqlite::Error) -> CautError {
+fn db_error(error: &rusqlite::Error) -> CautError {
     CautError::Other(anyhow::anyhow!("read quota patterns: {error}"))
 }
 
@@ -148,7 +148,9 @@ pub(super) fn execute(args: &PatternArgs, format: OutputFormat, pretty: bool) ->
     println!(
         "Observed {} quota utilization (UTC), {since} to {until}",
         display_text(
-            args.scope.as_deref().unwrap_or(args.window.column()),
+            args.scope
+                .as_deref()
+                .unwrap_or_else(|| args.window.column()),
             markdown
         )
     );
@@ -199,16 +201,16 @@ fn query(
     if !path.try_exists()? {
         return empty(args);
     }
-    let mut conn =
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db_error)?;
-    let tx = conn.transaction().map_err(db_error)?;
+    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| db_error(&error))?;
+    let tx = conn.transaction().map_err(|error| db_error(&error))?;
     let registry: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts')",
             [],
             |row| row.get(0),
         )
-        .map_err(db_error)?;
+        .map_err(|error| db_error(&error))?;
     if !registry {
         return empty(args);
     }
@@ -226,7 +228,7 @@ fn query(
                 [],
                 |row| row.get(0),
             )
-            .map_err(db_error)?;
+            .map_err(|error| db_error(&error))?;
         if !documented {
             return Ok(Vec::new());
         }
@@ -254,7 +256,7 @@ fn query(
                  AND (minutes IS NULL OR minutes>0)
                  AND (resets IS NULL OR julianday(resets)>julianday(fetched_at))))"
     );
-    let mut stmt = tx.prepare(&sql).map_err(db_error)?;
+    let mut stmt = tx.prepare(&sql).map_err(|error| db_error(&error))?;
     for account in accounts {
         buckets.extend(account_buckets(&mut stmt, account, args, since, until)?);
     }
@@ -286,16 +288,16 @@ fn account_buckets(
             since.to_rfc3339(),
             until.to_rfc3339()
         ])
-        .map_err(db_error)?;
-    while let Some(row) = rows.next().map_err(db_error)? {
-        let timestamp: String = row.get(0).map_err(db_error)?;
+        .map_err(|error| db_error(&error))?;
+    while let Some(row) = rows.next().map_err(|error| db_error(&error))? {
+        let timestamp: String = row.get(0).map_err(|error| db_error(&error))?;
         let time = DateTime::parse_from_rfc3339(&timestamp)
             .map_err(|_| CautError::Config("Invalid quota observation timestamp".into()))?
             .to_utc();
         if time < since || time > until {
             continue;
         }
-        let source: String = row.get(1).map_err(db_error)?;
+        let source: String = row.get(1).map_err(|error| db_error(&error))?;
         let bucket = args.by.bucket(time);
         let mut observe = |kind: Option<String>, minutes: Option<i32>, used: f64| -> Result<()> {
             if !used.is_finite() || used < 0.0 || minutes.is_some_and(|n| n <= 0) {
@@ -306,7 +308,7 @@ fn account_buckets(
             total.observe(used)
         };
         if let Some(label) = &args.scope {
-            let document: String = row.get(4).map_err(db_error)?;
+            let document: String = row.get(4).map_err(|error| db_error(&error))?;
             let usage = decode_usage_document(&document, time)?;
             let mut seen = HashSet::new();
             for scope in usage.scoped {
@@ -329,8 +331,8 @@ fn account_buckets(
         } else {
             observe(
                 None,
-                row.get(3).map_err(db_error)?,
-                row.get(2).map_err(db_error)?,
+                row.get(3).map_err(|error| db_error(&error))?,
+                row.get(2).map_err(|error| db_error(&error))?,
             )?;
         }
     }

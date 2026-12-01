@@ -728,9 +728,9 @@ mod tests {
             .unwrap();
         assert_eq!(panel.assessment.state, QuotaState::Blocked);
         assert!(panel.assessment.headroom.is_none());
-        let stale = state.view(now() + Duration::hours(2));
-        assert_eq!(stale.counts.blocked, 0);
-        assert_eq!(stale.counts.stale, 3);
+        let expired = state.view(now() + Duration::hours(2));
+        assert_eq!(expired.counts.blocked, 0);
+        assert_eq!(expired.counts.stale, 3);
     }
 
     #[test]

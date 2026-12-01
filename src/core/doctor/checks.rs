@@ -7,7 +7,7 @@ use super::{CheckStatus, DiagnosticCheck, ProviderHealth};
 use crate::core::cli_runner::run_command;
 use crate::core::credential_health::{AuthHealthAggregator, OverallHealth};
 use crate::core::provider::Provider;
-use crate::providers::{self, FetchContext, FetchKind, claude};
+use crate::providers::{self, FetchContext, FetchKind, FetchPlan, claude};
 use crate::storage::token_accounts::TokenAccountStore;
 use crate::storage::{AppPaths, Config};
 use std::time::{Duration, Instant};
@@ -27,11 +27,7 @@ pub async fn check_cli_installed(provider: Provider) -> (DiagnosticCheck, Option
         provider.cli_name()
     };
     let mut version = None;
-    let status = if !has_cli {
-        CheckStatus::Skipped {
-            reason: "This quota source does not use a provider CLI".into(),
-        }
-    } else {
+    let status = if has_cli {
         let path = if provider == Provider::Kiro {
             providers::kiro::resolve_cli_binary()
         } else {
@@ -53,6 +49,10 @@ pub async fn check_cli_installed(provider: Provider) -> (DiagnosticCheck, Option
             CheckStatus::Skipped {
                 reason: format!("Optional {name} CLI not found; checking other quota sources"),
             }
+        }
+    } else {
+        CheckStatus::Skipped {
+            reason: "This quota source does not use a provider CLI".into(),
         }
     };
     (
@@ -276,6 +276,10 @@ async fn source_status(provider: Provider, ctx: &FetchContext) -> CheckStatus {
         }
         _ => {}
     }
+    available_plan_status(provider, ctx, &plan)
+}
+
+fn available_plan_status(provider: Provider, ctx: &FetchContext, plan: &FetchPlan) -> CheckStatus {
     let sources: Vec<_> = plan
         .strategies
         .iter()

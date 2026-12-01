@@ -49,7 +49,7 @@ fn cached_status_drives_output_and_exit_codes_without_credentials() {
         seed(root, "claude", indicator);
         let out = run(root, &["claude", "--quiet"]);
         assert_eq!(out.status.code(), Some(expected));
-        assert!(out.stdout.is_empty());
+        assert_eq!(out.stdout.as_slice(), b"");
     }
     seed(root, "codex", "unknown");
     let output = run(root, &["both", "--json"]);

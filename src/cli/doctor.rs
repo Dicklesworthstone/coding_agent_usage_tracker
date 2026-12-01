@@ -96,36 +96,23 @@ fn check_config() -> DiagnosticCheck {
 
     let config_path = std::env::var_os(crate::storage::config::ENV_CONFIG)
         .map_or_else(Config::config_path, std::path::PathBuf::from);
-    match Config::load_for_invocation() {
-        Ok(_config) => {
-            if config_path.exists() {
-                DiagnosticCheck {
-                    name: "Config".to_string(),
-                    status: CheckStatus::Pass {
-                        details: Some(format!("{}", config_path.display())),
-                    },
-                    duration: Some(start.elapsed()),
-                }
-            } else {
-                // Config loaded but using defaults (file doesn't exist)
-                DiagnosticCheck {
-                    name: "Config".to_string(),
-                    status: CheckStatus::Pass {
-                        details: Some("Using defaults".to_string()),
-                    },
-                    duration: Some(start.elapsed()),
-                }
-            }
-        }
-        Err(_) => DiagnosticCheck {
-            name: "Config".to_string(),
-            status: CheckStatus::Fail {
-                reason: "Failed to load or validate the configuration file".into(),
-                suggestion: Some(format!("Check {}", config_path.display())),
-            },
-            duration: Some(start.elapsed()),
+    let status = Config::load_for_invocation().map_or_else(
+        |_| CheckStatus::Fail {
+            reason: "Failed to load or validate the configuration file".into(),
+            suggestion: Some(format!("Check {}", config_path.display())),
         },
-    }
+        |_| {
+            let details = if config_path.exists() {
+                config_path.display().to_string()
+            } else {
+                "Using defaults".into()
+            };
+            CheckStatus::Pass {
+                details: Some(details),
+            }
+        },
+    );
+    DiagnosticCheck::new("Config", status).with_duration(start.elapsed())
 }
 
 #[cfg(test)]

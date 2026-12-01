@@ -1,4 +1,4 @@
-//! Import the provider preferences shared by the CodexBar app and CLI.
+//! Import the provider preferences shared by the `CodexBar` app and CLI.
 
 use super::{Config, OutputFormat};
 use crate::core::provider::Provider;

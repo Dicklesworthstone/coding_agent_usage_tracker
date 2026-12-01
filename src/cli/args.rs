@@ -231,9 +231,9 @@ pub enum ConfigCommand {
 /// Supported configuration import sources.
 #[derive(Subcommand, Debug)]
 pub enum ConfigImportCommand {
-    /// Import ordered provider preferences from CodexBar
+    /// Import ordered provider preferences from `CodexBar`
     Codexbar {
-        /// Read this CodexBar config.json instead of discovering it
+        /// Read this `CodexBar` `config.json` instead of discovering it
         #[arg(long, value_name = "PATH")]
         file: Option<std::path::PathBuf>,
     },
