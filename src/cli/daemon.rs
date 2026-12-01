@@ -200,6 +200,9 @@ async fn start(args: &ServeArgs, path: &Path) -> Result<ServerInfo> {
     if let Some(provider) = &args.provider {
         command.arg("--provider").arg(provider);
     }
+    if args.all_accounts {
+        command.arg("--all-accounts");
+    }
     if let Some(source) = &args.source {
         command.arg("--source").arg(source);
     }

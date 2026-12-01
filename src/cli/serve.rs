@@ -32,7 +32,8 @@ use tokio::time::{Duration, interval};
 use crate::cli::args::ServeArgs;
 use crate::cli::daemon::Registration;
 use crate::cli::usage::{
-    PendingUsageReport, UsageFetchReport, fetch_local_usage_with_trigger, resolve_usage_providers,
+    PendingUsageReport, UsageFetchReport, fetch_monitored_usage, monitored_account_revisions,
+    resolve_usage_providers,
 };
 use crate::core::api_rate_limit::{ApiRateLimiter, RateLimitExceeded};
 use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
@@ -219,6 +220,8 @@ struct ServerState {
     last_credential_change: Option<chrono::DateTime<chrono::Utc>>,
     circuits: Vec<CircuitHealth>,
     provider_errors: HashMap<Provider, String>,
+    account_errors: HashMap<Provider, Vec<String>>,
+    account_revisions: HashMap<Provider, [u8; 32]>,
     refresh_error: Option<String>,
 }
 
@@ -562,6 +565,38 @@ async fn schedule_refreshes(
             return;
         }
     };
+    if usage_args.all_accounts {
+        let revisions = monitored_account_revisions(&providers);
+        let mut state = state.write().await;
+        let changes = match revisions {
+            Ok(revisions) => {
+                let changes = revisions
+                    .iter()
+                    .filter(|(provider, revision)| {
+                        state
+                            .account_revisions
+                            .get(*provider)
+                            .is_some_and(|old| old != *revision)
+                    })
+                    .map(|(&provider, _)| (provider, CredentialChange::Refresh))
+                    .collect();
+                state.account_revisions = revisions;
+                changes
+            }
+            Err(error) => {
+                let changes = providers
+                    .iter()
+                    .copied()
+                    .map(|provider| (provider, CredentialChange::Removed))
+                    .collect();
+                invalidate_refreshes(&mut state, circuits, refreshes, &changes);
+                state.refresh_error = Some(format!("Cannot monitor saved accounts: {error}"));
+                update_polling_state(&mut state, circuits, Instant::now(), chrono::Utc::now());
+                return;
+            }
+        };
+        invalidate_refreshes(&mut state, circuits, refreshes, &changes);
+    }
     let removed: Vec<_> = refreshes
         .running
         .keys()
@@ -585,6 +620,9 @@ async fn schedule_refreshes(
         state
             .provider_errors
             .retain(|provider, _| providers.contains(provider));
+        state
+            .account_errors
+            .retain(|provider, _| providers.contains(provider));
     }
     for provider in providers {
         if changed_providers.is_some_and(|changed| !changed.contains_key(&provider))
@@ -602,7 +640,7 @@ async fn schedule_refreshes(
         let mut args = usage_args.clone();
         args.provider = Some(provider.cli_name().to_string());
         refreshes.start(provider, async move {
-            fetch_local_usage_with_trigger(&args, trigger, &[provider]).await
+            fetch_monitored_usage(&args, trigger, provider).await
         });
     }
     let mut state = state.write().await;
@@ -655,24 +693,43 @@ fn apply_fetch_report(
         Ok(report) => {
             for provider in permitted {
                 let circuit = circuits.entry(*provider).or_default();
-                let Some(outcome) = report
+                let outcomes: Vec<_> = report
                     .outcomes
                     .iter()
-                    .find(|entry| entry.provider == *provider)
-                else {
+                    .filter(|entry| entry.provider == *provider)
+                    .collect();
+                state.account_errors.insert(
+                    *provider,
+                    report
+                        .results
+                        .errors
+                        .iter()
+                        .filter(|error| error.starts_with(provider.cli_name()))
+                        .cloned()
+                        .collect(),
+                );
+                if outcomes.is_empty() {
                     // Configuration may have changed between selection and
                     // preparation. No outcome means no evidence of recovery.
                     circuit.cancel_probe();
                     continue;
-                };
-                if let Some(error) = &outcome.error {
+                }
+                let succeeded = outcomes.iter().any(|outcome| outcome.error.is_none());
+                let error = outcomes
+                    .iter()
+                    .filter_map(|outcome| outcome.error.as_ref())
+                    .max_by_key(|error| (is_rate_limit(error), error.retry_after()));
+                if let Some(error) = error.filter(|error| !succeeded || is_rate_limit(error)) {
                     circuit.record_failure(error, now, wall_now);
+                } else {
+                    circuit.record_success(wall_now);
+                }
+                if succeeded {
+                    state.provider_errors.remove(provider);
+                } else if let Some(error) = error {
                     state
                         .provider_errors
                         .insert(*provider, format!("{}: {error}", provider.cli_name()));
-                } else {
-                    circuit.record_success(wall_now);
-                    state.provider_errors.remove(provider);
                 }
             }
             // Merge partial refreshes. Failed/blocked providers retain their
@@ -693,6 +750,7 @@ fn apply_fetch_report(
         Err(error) => {
             tracing::warn!("Usage refresh failed: {error}");
             for provider in permitted {
+                state.account_errors.remove(provider);
                 if let Some(circuit) = circuits.get_mut(provider) {
                     circuit.cancel_probe();
                 }
@@ -705,6 +763,17 @@ fn apply_fetch_report(
     };
     update_polling_state(state, circuits, now, wall_now);
     refreshed
+}
+
+const fn is_rate_limit(error: &CautError) -> bool {
+    matches!(
+        error,
+        CautError::RateLimited { .. }
+            | CautError::ProviderApiError {
+                status_code: Some(429),
+                ..
+            }
+    )
 }
 
 fn update_polling_state(
@@ -723,7 +792,15 @@ fn update_polling_state(
         .collect();
     state.errors = Provider::ALL
         .iter()
-        .filter_map(|provider| state.provider_errors.get(provider).cloned())
+        .flat_map(|provider| match state.account_errors.get(provider) {
+            Some(errors) if !errors.is_empty() => errors.clone(),
+            _ => state
+                .provider_errors
+                .get(provider)
+                .cloned()
+                .into_iter()
+                .collect(),
+        })
         .chain(state.refresh_error.iter().cloned())
         .collect();
     let errors = &state.provider_errors;
@@ -798,6 +875,7 @@ fn invalidate_credentials(
         {
             state.provider_errors.remove(provider);
         }
+        state.account_errors.remove(provider);
     }
     // An old login's data cannot be reused as the newly selected account.
     state.payloads.retain(|payload| {
@@ -811,10 +889,20 @@ fn invalidate_credentials(
 
 fn pending_credential_changes(
     watcher: Option<&CredentialWatcher>,
+    all_accounts: bool,
 ) -> HashMap<Provider, CredentialChange> {
-    watcher.map_or_else(HashMap::new, |watcher| {
+    let mut changes = watcher.map_or_else(HashMap::new, |watcher| {
         credential_events(std::iter::from_fn(|| watcher.try_recv().ok()))
-    })
+    });
+    if all_accounts
+        && !changes.is_empty()
+        && let Ok(store) =
+            crate::storage::TokenAccountStore::load(&AppPaths::new().token_accounts_file())
+    {
+        // Local login events do not switch the independently saved accounts.
+        changes.retain(|provider, _| store.get_all(*provider).is_empty());
+    }
+    changes
 }
 
 fn invalidate_refreshes(
@@ -856,6 +944,9 @@ fn finish_refresh(
         if refreshes.is_current(&completed) {
             for provider in report.changed_providers() {
                 changes.entry(provider).or_insert(CredentialChange::Switch);
+            }
+            if let Some(provider) = report.changed_account_registry() {
+                changes.entry(provider).or_insert(CredentialChange::Refresh);
             }
         }
         if changes.contains_key(&provider)
@@ -916,7 +1007,7 @@ fn spawn_refresh_task(
                         let mut state = state.write().await;
                         // Drain after acquiring the lock: waiting readers must
                         // not allow an already queued switch to publish old data.
-                        let mut changed = pending_credential_changes(watcher.as_ref());
+                        let mut changed = pending_credential_changes(watcher.as_ref(), usage_args.all_accounts);
                         let published = finish_refresh(completed, &mut state, &mut circuits, &mut refreshes, &mut changed);
                         drop(state);
                         (published, changed)
@@ -940,7 +1031,7 @@ fn spawn_refresh_task(
                 _ = credential_timer.tick() => {
                     let changed = {
                         let mut state = state.write().await;
-                        let changed = pending_credential_changes(watcher.as_ref());
+                        let changed = pending_credential_changes(watcher.as_ref(), usage_args.all_accounts);
                         invalidate_refreshes(&mut state, &mut circuits, &mut refreshes, &changed);
                         changed
                     };
@@ -1039,6 +1130,16 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     )?;
     let usage_args = args.to_usage_args();
     usage_args.validate()?;
+    if args.all_accounts
+        && matches!(
+            usage_args.effective_source(),
+            crate::core::fetch_plan::SourceMode::Cli | crate::core::fetch_plan::SourceMode::Local
+        )
+    {
+        return Err(CautError::Config(
+            "--all-accounts requires a source that can use saved credentials".into(),
+        ));
+    }
     let providers = resolve_usage_providers(&usage_args)?;
     let config = crate::storage::config::Config::load_for_invocation()?;
     let limits = Arc::new(Mutex::new(ApiRateLimiter::new(&config.api.rate_limit)?));
@@ -1566,6 +1667,80 @@ mod tests {
             let provider = completed.provider;
             if let Some(report) = refreshes.finish(completed) {
                 return (provider, report);
+            }
+        }
+    }
+
+    #[test]
+    fn account_failures_preserve_live_peers_and_longest_cooldown() {
+        use crate::cli::usage::ProviderFetchResult;
+
+        for failure_first in [true, false] {
+            for rate_limited in [true, false] {
+                let now = Instant::now();
+                let wall = chrono::Utc::now();
+                let mut state = ServerState::default();
+                let mut circuits = HashMap::new();
+                let mut report = successful_refresh(Provider::Zai, "working", wall);
+                let error = if rate_limited {
+                    CautError::RateLimited {
+                        provider: "zai".into(),
+                        retry_after: Some(Duration::from_secs(240)),
+                        message: "quota".into(),
+                    }
+                } else {
+                    CautError::AuthInvalid {
+                        provider: "zai".into(),
+                        reason: "expired".into(),
+                    }
+                };
+                report.outcomes.insert(
+                    usize::from(!failure_first),
+                    ProviderFetchResult {
+                        provider: Provider::Zai,
+                        snapshot_id: None,
+                        error: Some(error),
+                    },
+                );
+                report
+                    .results
+                    .errors
+                    .push("zai [broken]: request failed".into());
+                if rate_limited {
+                    report.outcomes.push(ProviderFetchResult {
+                        provider: Provider::Zai,
+                        snapshot_id: None,
+                        error: Some(CautError::RateLimited {
+                            provider: "zai".into(),
+                            retry_after: Some(Duration::from_secs(30)),
+                            message: "shorter cooldown".into(),
+                        }),
+                    });
+                }
+                apply_fetch_report(
+                    &mut state,
+                    &mut circuits,
+                    &[Provider::Zai],
+                    Ok(report),
+                    now,
+                    wall,
+                );
+                assert_eq!(state.payloads.len(), 1);
+                assert!(state.payloads[0].cache.is_none());
+                assert_eq!(state.errors, ["zai [broken]: request failed"]);
+                assert_eq!(
+                    circuits
+                        .get_mut(&Provider::Zai)
+                        .unwrap()
+                        .try_acquire(now + Duration::from_secs(120)),
+                    !rate_limited
+                );
+                assert!(
+                    circuits
+                        .get_mut(&Provider::Zai)
+                        .unwrap()
+                        .try_acquire(now + Duration::from_secs(241))
+                );
             }
         }
     }

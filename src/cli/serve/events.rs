@@ -55,11 +55,20 @@ impl UsageView {
                     .cloned()
                     .collect(),
                 errors: state
-                    .provider_errors
+                    .account_errors
                     .get(&provider)
-                    .into_iter()
-                    .chain(state.refresh_error.iter())
+                    .filter(|errors| !errors.is_empty())
                     .cloned()
+                    .unwrap_or_else(|| {
+                        state
+                            .provider_errors
+                            .get(&provider)
+                            .cloned()
+                            .into_iter()
+                            .collect()
+                    })
+                    .into_iter()
+                    .chain(state.refresh_error.iter().cloned())
                     .collect(),
             },
             None => Self {

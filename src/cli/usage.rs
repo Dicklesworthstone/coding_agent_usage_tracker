@@ -8,7 +8,7 @@ use crate::core::fetch_plan::{FetchAttempt, FetchContext, FetchOutcome, SourceMo
 use crate::core::models::{
     CreditsSnapshot, ProviderPayload, RobotOutput, StatusIndicator, StatusPayload, UsageSnapshot,
 };
-use crate::core::pipeline::{FetchRequest, fetch_requests};
+use crate::core::pipeline::{FetchRequest, fetch_monitored_requests, fetch_requests};
 use crate::core::prediction::forecast_from_store;
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::core::status::StatusFetcher;
@@ -273,6 +273,7 @@ pub(crate) struct PendingUsageReport {
     fetched: Vec<FetchOutcome>,
     statuses: HashMap<&'static str, StatusPayload>,
     offline: bool,
+    monitored_accounts: Option<(Provider, [u8; 32])>,
 }
 
 /// Execute the usage command.
@@ -333,7 +334,7 @@ pub(crate) async fn fetch_usage_with_trigger(
     args: &UsageArgs,
     trigger: SnapshotTrigger,
 ) -> Result<UsageResults> {
-    fetch_usage_context(args, trigger, true, None, load_token_accounts)
+    fetch_usage_context(args, trigger, true, None, false, load_token_accounts)
         .await
         .map(|report| report.commit().results)
 }
@@ -352,9 +353,64 @@ pub(crate) async fn fetch_local_usage_with_trigger(
         trigger,
         false,
         Some(permitted_providers),
+        false,
         load_token_accounts,
     )
     .await
+}
+
+/// The daemon can monitor the saved accounts of each admitted provider. Keep
+/// the exact registry revision with the pending result so replaced credentials
+/// cannot publish observations when the request completes.
+pub(crate) async fn fetch_monitored_usage(
+    args: &UsageArgs,
+    trigger: SnapshotTrigger,
+    provider: Provider,
+) -> Result<PendingUsageReport> {
+    if !args.all_accounts || !provider.supports_token_accounts() {
+        let mut args = args.clone();
+        args.all_accounts = false;
+        return fetch_local_usage_with_trigger(&args, trigger, &[provider]).await;
+    }
+    let store = load_token_accounts()?;
+    let revision = token_account_revision(&store, provider);
+    let mut args = args.clone();
+    args.all_accounts = !store.get_all(provider).is_empty();
+    let mut pending =
+        fetch_usage_context(&args, trigger, false, Some(&[provider]), true, || Ok(store)).await?;
+    pending.monitored_accounts = Some((provider, revision));
+    Ok(pending)
+}
+
+fn token_account_revision(store: &TokenAccountStore, provider: Provider) -> [u8; 32] {
+    let mut accounts = store.get_all(provider);
+    accounts.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    let mut digest = Sha256::new();
+    for account in accounts {
+        for value in [&account.id, &account.label, &account.token] {
+            digest.update(value.len().to_le_bytes());
+            digest.update(value.as_bytes());
+        }
+    }
+    digest.finalize().into()
+}
+
+pub(super) fn monitored_account_revisions(
+    providers: &[Provider],
+) -> Result<HashMap<Provider, [u8; 32]>> {
+    if !providers
+        .iter()
+        .any(|provider| provider.supports_token_accounts())
+    {
+        return Ok(HashMap::new());
+    }
+    let store = load_token_accounts()?;
+    Ok(providers
+        .iter()
+        .copied()
+        .filter(|provider| provider.supports_token_accounts())
+        .map(|provider| (provider, token_account_revision(&store, provider)))
+        .collect())
 }
 
 fn load_token_accounts() -> Result<TokenAccountStore> {
@@ -372,8 +428,10 @@ pub(super) async fn fetch_token_account_usage(
         all_accounts: true,
         ..UsageArgs::default()
     };
-    let report =
-        fetch_usage_context(&args, SnapshotTrigger::Manual, true, None, || Ok(store)).await?;
+    let report = fetch_usage_context(&args, SnapshotTrigger::Manual, true, None, false, || {
+        Ok(store)
+    })
+    .await?;
     let labels: HashMap<_, _> = report
         .requests
         .iter()
@@ -396,6 +454,7 @@ async fn fetch_usage_context(
     trigger: SnapshotTrigger,
     use_active_account: bool,
     permitted_providers: Option<&[Provider]>,
+    stop_on_rate_limit: bool,
     load_store: impl FnOnce() -> Result<TokenAccountStore>,
 ) -> Result<PendingUsageReport> {
     let config = load_config()?;
@@ -418,6 +477,7 @@ async fn fetch_usage_context(
         fetched: Vec::new(),
         statuses: HashMap::new(),
         offline: args.offline,
+        monitored_accounts: None,
     };
     if pending.requests.is_empty() || pending.offline {
         return Ok(pending);
@@ -429,7 +489,13 @@ async fn fetch_usage_context(
     let timeout_override = args.effective_timeout_override().map(Duration::from_secs);
     let requests = &pending.requests;
     let (fetched, statuses) = fetch_with_status(
-        fetch_requests(requests, source_mode, timeout_override),
+        async {
+            if stop_on_rate_limit {
+                fetch_monitored_requests(requests, source_mode, timeout_override).await
+            } else {
+                fetch_requests(requests, source_mode, timeout_override).await
+            }
+        },
         async {
             if args.status || config.general.include_status {
                 STATUS
@@ -472,21 +538,31 @@ async fn fetch_with_status(
 }
 
 fn received_rate_limit(outcomes: &[FetchOutcome]) -> Option<&CautError> {
-    outcomes.iter().find_map(|outcome| {
-        outcome.result.as_ref().err().filter(|error| {
-            matches!(
-                error,
-                CautError::RateLimited { .. }
-                    | CautError::ProviderApiError {
-                        status_code: Some(429),
-                        ..
-                    }
-            )
+    outcomes
+        .iter()
+        .filter_map(|outcome| {
+            outcome.result.as_ref().err().filter(|error| {
+                matches!(
+                    error,
+                    CautError::RateLimited { .. }
+                        | CautError::ProviderApiError {
+                            status_code: Some(429),
+                            ..
+                        }
+                )
+            })
         })
-    })
+        .max_by_key(|error| error.retry_after())
 }
 
 impl PendingUsageReport {
+    pub(crate) fn changed_account_registry(&self) -> Option<Provider> {
+        let (provider, revision) = self.monitored_accounts?;
+        match load_token_accounts() {
+            Ok(store) if token_account_revision(&store, provider) == revision => None,
+            _ => Some(provider),
+        }
+    }
     /// Detect changes even when the filesystem watcher's debounce is pending.
     pub(crate) fn changed_providers(&self) -> Vec<Provider> {
         self.requests
@@ -507,6 +583,18 @@ impl PendingUsageReport {
     /// Assemble and persist an admitted observation without yielding between
     /// the caller's generation check and writes to history or either cache.
     pub(crate) fn commit(self) -> UsageFetchReport {
+        if let Some(provider) = self.changed_account_registry() {
+            return UsageFetchReport {
+                results: UsageResults {
+                    payloads: Vec::new(),
+                    errors: vec![format!(
+                        "{}: saved credentials changed during refresh; retry for the current accounts",
+                        provider.cli_name()
+                    )],
+                },
+                outcomes: Vec::new(),
+            };
+        }
         self.commit_with_prompt(true)
     }
 
@@ -534,6 +622,7 @@ impl PendingUsageReport {
             fetched,
             statuses,
             offline: _,
+            monitored_accounts: _,
         } = self;
         let auth_checker = AuthHealthAggregator::new();
         let mut payloads = Vec::new();
@@ -1201,7 +1290,56 @@ mod tests {
             )],
             statuses: HashMap::new(),
             offline: false,
+            monitored_accounts: None,
         }
+    }
+
+    #[test]
+    fn changed_saved_accounts_discard_pending_history_and_cache_writes() {
+        let _lock = crate::test_utils::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let _config = CursorEnvGuard::set("CAUT_CONFIG_DIR", dir.path().to_str().unwrap());
+        let path = AppPaths::new().token_accounts_file();
+        TokenAccountStore::update(&path, |store| {
+            store.add(
+                Provider::Codex,
+                crate::storage::TokenAccount::new("work", "old-token"),
+            )?;
+            store.add(
+                Provider::Codex,
+                crate::storage::TokenAccount::new("team", "team-token"),
+            )
+        })
+        .unwrap();
+        let original = token_account_revision(&load_token_accounts().unwrap(), Provider::Codex);
+        TokenAccountStore::update(&path, |store| store.set_active(Provider::Codex, "team"))
+            .unwrap();
+        assert_eq!(
+            token_account_revision(&load_token_accounts().unwrap(), Provider::Codex),
+            original
+        );
+        let history_path = dir.path().join("history.sqlite");
+        let mut pending =
+            pending_codex_observation(HistoryStore::open(&history_path).unwrap(), "unused".into());
+        pending.monitored_accounts = Some((Provider::Codex, original));
+        assert_eq!(pending.changed_account_registry(), None);
+        TokenAccountStore::update(&path, |store| {
+            let mut account = store.remove(Provider::Codex, "work")?;
+            account.token = "replacement-token".into();
+            store.add(Provider::Codex, account)
+        })
+        .unwrap();
+        assert_eq!(pending.changed_account_registry(), Some(Provider::Codex));
+        let discarded = pending.commit();
+        assert!(discarded.results.payloads.is_empty());
+        assert!(discarded.results.errors[0].contains("saved credentials changed"));
+        assert!(
+            HistoryStore::open(&history_path)
+                .unwrap()
+                .get_latest_all()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1494,6 +1632,20 @@ mod tests {
         .unwrap();
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|r| r.ctx.account_token().is_none()));
+    }
+
+    #[test]
+    fn local_only_monitoring_ignores_an_unrelated_broken_token_store() {
+        let _lock = crate::test_utils::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let _config = CursorEnvGuard::set("CAUT_CONFIG_DIR", dir.path().to_str().unwrap());
+        std::fs::write(AppPaths::new().token_accounts_file(), "not valid JSON").unwrap();
+        assert!(
+            monitored_account_revisions(&[Provider::Antigravity])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(monitored_account_revisions(&[Provider::Antigravity, Provider::Codex]).is_err());
     }
 
     #[test]

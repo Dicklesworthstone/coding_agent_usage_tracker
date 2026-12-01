@@ -36,6 +36,130 @@ fn query_monitor(
     command.output().unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_saved_accounts_keeps_healthy_peers_and_reloads_the_registry() {
+    use caut::core::provider::Provider;
+    use caut::storage::{TokenAccount, TokenAccountStore};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let server = MockServer::start().await;
+    for (token, used) in [("work-key", 10), ("team-key", 25), ("replacement-key", 40)] {
+        Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .and(header("authorization", token))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "limits": [{"type": "TOKENS_LIMIT", "percentage": used}]
+            })))
+            .mount(&server)
+            .await;
+    }
+    let accounts = home.join("token-accounts.json");
+    TokenAccountStore::update(&accounts, |store| {
+        store.add(Provider::Zai, TokenAccount::new("broken", "invalid token"))?;
+        store.add(Provider::Zai, TokenAccount::new("work", "work-key"))?;
+        store.add(Provider::Zai, TokenAccount::new("team", "team-key"))
+    })
+    .unwrap();
+    let config = home.join("config.toml");
+    std::fs::write(
+        &config,
+        format!("[providers.zai]\napi_base = {:?}\n", server.uri()),
+    )
+    .unwrap();
+    let discovery = home.join("monitor.json");
+    let mut command = isolated_command(home);
+    command
+        .env("CAUT_CONFIG", &config)
+        .env("CAUT_CONFIG_DIR", home)
+        .env("ZAI_API_KEY", "unselected-local-key")
+        .args([
+            "serve",
+            "--provider",
+            "zai",
+            "--all-accounts",
+            "--source",
+            "api",
+            "--interval",
+            "1",
+            "--port",
+            "0",
+            "--pid-file",
+        ])
+        .arg(&discovery);
+    let mut daemon = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let query = |endpoint: &str| {
+        let mut command = isolated_command(home);
+        command
+            .args(["query", endpoint, "--pid-file"])
+            .arg(&discovery);
+        tokio::process::Command::from(command)
+    };
+    let first = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let output = query("usage").output().await.unwrap();
+            if output.status.success() {
+                let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                if value["data"].as_array().is_some_and(|rows| rows.len() == 2) {
+                    break value;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(first["errors"].to_string().contains("broken"));
+    assert!(
+        first["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["cache"].is_null())
+    );
+    let stored = query("accounts").output().await.unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&stored.stdout).unwrap();
+    assert_eq!(stored["accounts"].as_array().unwrap().len(), 2);
+
+    TokenAccountStore::update(&accounts, |store| {
+        let mut account = store.remove(Provider::Zai, "team")?;
+        account.token = "replacement-key".into();
+        store.add(Provider::Zai, account)
+    })
+    .unwrap();
+    let updated = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let output = query("usage").output().await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            if value["data"].as_array().unwrap().iter().any(|row| {
+                row["account"] == "team" && row["usage"]["primary"]["usedPercent"] == 40.0
+            }) {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(updated["data"].as_array().unwrap().len(), 2);
+    assert!(updated["errors"].to_string().contains("broken"));
+    for token in [
+        "work-key",
+        "team-key",
+        "replacement-key",
+        "unselected-local-key",
+    ] {
+        assert!(!updated.to_string().contains(token));
+    }
+    daemon.kill().await.unwrap();
+    daemon.wait().await.unwrap();
+}
+
 #[test]
 fn authenticated_monitor_supports_files_and_environment_without_leaking_tokens() {
     let temp = tempfile::tempdir().unwrap();

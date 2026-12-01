@@ -1154,6 +1154,16 @@ caut daemon logs --lines 20
 caut daemon stop
 ```
 
+Add `--all-accounts` to `caut daemon start` or `caut serve` to refresh every
+saved token account of the selected providers. Providers with no saved accounts
+use their local credentials. For example, `caut daemon start --provider both
+--all-accounts` monitors the saved Codex and Claude accounts. Each account keeps
+its own history, forecasts, cached observations, and prompt entry. An invalid
+credential appears in the response errors while successful accounts keep updating.
+Provider cooldowns apply to the whole provider. Registry edits take effect on
+the next polling interval, and a response obtained with a replaced credential
+is discarded before it can update history or caches.
+
 The default monitor uses `caut-server.json` in caut's data directory. Supply the
 same `--pid-file PATH` to each command to manage a separate instance. Logs from
 background starts append to `PATH.log`. Stop requests are local to the discovery

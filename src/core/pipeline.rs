@@ -6,6 +6,7 @@ use std::future::Future;
 use std::time::Instant;
 
 use chrono::Utc;
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use tokio::time::{Duration, timeout_at};
 
 use super::fetch_plan::{
@@ -228,6 +229,70 @@ pub async fn fetch_requests(
     futures::future::join_all(futures).await
 }
 
+/// Poll a monitored account batch until every request completes or a provider
+/// asks for a cooldown. A slow peer must not hold an already received 429 inside
+/// a cancellable future when credentials change. Results retain request order.
+pub(crate) async fn fetch_monitored_requests(
+    requests: &[FetchRequest],
+    mode: SourceMode,
+    timeout_override: Option<Duration>,
+) -> Vec<FetchOutcome> {
+    let fetches = requests.iter().map(|request| {
+        let timeout = timeout_override
+            .or(request.timeout)
+            .unwrap_or_else(|| request.provider.default_timeout());
+        fetch_provider_with_timeout(request.provider, mode, &request.ctx, timeout)
+    });
+    collect_monitored_outcomes(requests, fetches).await
+}
+
+async fn collect_monitored_outcomes<Fut>(
+    requests: &[FetchRequest],
+    fetches: impl IntoIterator<Item = Fut>,
+) -> Vec<FetchOutcome>
+where
+    Fut: Future<Output = FetchOutcome>,
+{
+    let mut pending: FuturesUnordered<_> = fetches
+        .into_iter()
+        .enumerate()
+        .map(|(index, fetch)| async move { (index, fetch.await) })
+        .collect();
+    let mut outcomes: Vec<_> = std::iter::repeat_with(|| None)
+        .take(requests.len())
+        .collect();
+    while let Some((index, outcome)) = pending.next().await {
+        let rate_limited = outcome.result.as_ref().is_err_and(is_rate_limited);
+        outcomes[index] = Some(outcome);
+        if rate_limited {
+            // Preserve successes and longer Retry-After values that are already
+            // available, without waiting for another network response.
+            while let Some(Some((index, outcome))) = pending.next().now_or_never() {
+                outcomes[index] = Some(outcome);
+            }
+            break;
+        }
+    }
+    drop(pending);
+    requests
+        .iter()
+        .zip(outcomes)
+        .map(|(request, outcome)| {
+            outcome.unwrap_or_else(|| {
+                FetchOutcome::failure(
+                    request.provider,
+                    CautError::ProviderUnavailable {
+                        provider: request.provider.cli_name().to_string(),
+                        message: "refresh deferred after another account reported a cooldown"
+                            .to_string(),
+                    },
+                    Vec::new(),
+                )
+            })
+        })
+        .collect()
+}
+
 async fn fetch_provider_with_timeout(
     provider: Provider,
     mode: SourceMode,
@@ -273,6 +338,129 @@ mod tests {
     use super::*;
     use crate::core::fetch_plan::{FetchKind, FetchStrategy};
     use crate::core::models::UsageSnapshot;
+
+    #[tokio::test]
+    async fn monitored_cooldown_cancels_pending_peers_and_preserves_ready_results() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Cancelled(Arc<AtomicBool>);
+        impl Drop for Cancelled {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        for first_error in [
+            CautError::RateLimited {
+                provider: "codex".into(),
+                retry_after: Some(Duration::from_secs(30)),
+                message: "short cooldown".into(),
+            },
+            CautError::ProviderApiError {
+                provider: "codex".into(),
+                status_code: Some(429),
+                message: "HTTP cooldown".into(),
+            },
+        ] {
+            let requests: Vec<_> = ["pending", "first-limit", "ready", "longer-limit"]
+                .into_iter()
+                .map(|label| FetchRequest {
+                    provider: Provider::Codex,
+                    ctx: FetchContext::with_account(label, "test-token"),
+                    timeout: None,
+                })
+                .collect();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let guard = Cancelled(Arc::clone(&cancelled));
+            let fetches: Vec<futures::future::BoxFuture<'static, FetchOutcome>> = vec![
+                async move {
+                    let _guard = guard;
+                    std::future::pending::<FetchOutcome>().await
+                }
+                .boxed(),
+                std::future::ready(FetchOutcome::failure(
+                    Provider::Codex,
+                    first_error,
+                    Vec::new(),
+                ))
+                .boxed(),
+                std::future::ready(FetchOutcome::success(
+                    Provider::Codex,
+                    UsageSnapshot::empty(),
+                    "ready-account",
+                    Vec::new(),
+                ))
+                .boxed(),
+                std::future::ready(FetchOutcome::failure(
+                    Provider::Codex,
+                    CautError::RateLimited {
+                        provider: "codex".into(),
+                        retry_after: Some(Duration::from_secs(240)),
+                        message: "long cooldown".into(),
+                    },
+                    Vec::new(),
+                ))
+                .boxed(),
+            ];
+            let outcomes = tokio::time::timeout(
+                Duration::from_secs(1),
+                collect_monitored_outcomes(&requests, fetches),
+            )
+            .await
+            .expect("a received cooldown must not wait for its pending peer");
+            assert!(cancelled.load(Ordering::SeqCst));
+            assert_eq!(outcomes.len(), requests.len());
+            assert!(matches!(
+                &outcomes[0].result,
+                Err(CautError::ProviderUnavailable { message, .. })
+                    if message.contains("refresh deferred")
+            ));
+            assert!(outcomes[1].result.as_ref().is_err_and(is_rate_limited));
+            assert!(outcomes[2].result.is_ok());
+            assert_eq!(outcomes[2].source_label, "ready-account");
+            assert_eq!(
+                outcomes[3].result.as_ref().unwrap_err().retry_after(),
+                Some(Duration::from_secs(240))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn monitored_non_rate_failure_keeps_waiting_for_live_peers() {
+        let requests = [
+            FetchRequest::new(Provider::Codex),
+            FetchRequest::new(Provider::Codex),
+        ];
+        let fetches: Vec<futures::future::BoxFuture<'static, FetchOutcome>> = vec![
+            std::future::ready(FetchOutcome::failure(
+                Provider::Codex,
+                CautError::AuthInvalid {
+                    provider: "codex".into(),
+                    reason: "expired account".into(),
+                },
+                Vec::new(),
+            ))
+            .boxed(),
+            async {
+                tokio::task::yield_now().await;
+                FetchOutcome::success(
+                    Provider::Codex,
+                    UsageSnapshot::empty(),
+                    "live-peer",
+                    Vec::new(),
+                )
+            }
+            .boxed(),
+        ];
+        let outcomes = collect_monitored_outcomes(&requests, fetches).await;
+        assert!(matches!(
+            outcomes[0].result,
+            Err(CautError::AuthInvalid { .. })
+        ));
+        assert!(outcomes[1].result.is_ok());
+        assert_eq!(outcomes[1].source_label, "live-peer");
+    }
 
     fn fallback_test_plan() -> FetchPlan {
         FetchPlan::new(

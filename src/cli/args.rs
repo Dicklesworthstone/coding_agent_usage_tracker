@@ -705,6 +705,11 @@ pub struct ServeArgs {
     #[arg(long, value_name = "PROVIDER")]
     pub provider: Option<String>,
 
+    /// Monitor every saved token account for each selected provider.
+    /// Providers without saved accounts use their local login.
+    #[arg(long)]
+    pub all_accounts: bool,
+
     /// Data source (auto, web, cli, oauth, api, local)
     #[arg(long, value_name = "SOURCE")]
     pub source: Option<String>,
@@ -754,7 +759,7 @@ impl ServeArgs {
             provider: self.provider.clone(),
             account: None,
             account_index: None,
-            all_accounts: false,
+            all_accounts: self.all_accounts,
             no_credits: false,
             status: true,
             offline: false,
