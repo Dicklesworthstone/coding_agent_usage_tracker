@@ -558,7 +558,7 @@
         },
         "sourceIssues": {
           "type": "array",
-          "description": "Read, discovery, syntax or concurrent-change problems; numeric amounts are observed subtotals and periods without evidence are unknown.",
+          "description": "Missing or stale data, read, discovery, syntax or concurrent-change problems; numeric amounts are observed subtotals and periods without evidence are unknown.",
           "items": { "type": "string" }
         },
         "undatedUsage": {

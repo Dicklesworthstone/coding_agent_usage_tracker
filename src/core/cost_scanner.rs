@@ -125,12 +125,59 @@ fn cost_inputs(provider: Provider, roots: &[PathBuf]) -> std::io::Result<Vec<Cos
 struct ClaudeStatsCache {
     #[allow(dead_code)]
     version: i32,
-    #[allow(dead_code)]
     last_computed_date: String,
     daily_activity: Vec<ClaudeDailyActivity>,
     /// Tokens per model per day (newer caches only; there is no input/output split).
     #[serde(default)]
     daily_model_tokens: Vec<ClaudeDailyModelTokens>,
+}
+
+fn stats_cache_source_issues(
+    stats: &ClaudeStatsCache,
+    window: &RangeInclusive<NaiveDate>,
+) -> Vec<String> {
+    let today = *window.end();
+    let mut issues = Vec::new();
+    match stats.last_computed_date.parse::<NaiveDate>() {
+        Ok(computed) if computed < today => issues.push(format!(
+            "Claude stats cache was last computed on {computed}; newer usage is unknown"
+        )),
+        Ok(computed) if computed > today => issues.push(format!(
+            "Claude stats cache has a future computation date ({computed}); coverage is unknown"
+        )),
+        Err(_) => issues.push(format!(
+            "Claude stats cache has an invalid computation date ({}); coverage is unknown",
+            stats.last_computed_date
+        )),
+        Ok(_) => {}
+    }
+
+    let counted_dates: BTreeSet<&str> = stats
+        .daily_model_tokens
+        .iter()
+        .filter(|day| !day.tokens_by_model.is_empty())
+        .map(|day| day.date.as_str())
+        .collect();
+    let dates: BTreeSet<&str> = stats
+        .daily_activity
+        .iter()
+        .map(|day| day.date.as_str())
+        .chain(stats.daily_model_tokens.iter().map(|day| day.date.as_str()))
+        .collect();
+    for date in dates {
+        match date.parse::<NaiveDate>() {
+            Ok(parsed) if window.contains(&parsed) && !counted_dates.contains(date) => {
+                issues.push(format!(
+                    "Claude stats cache has activity without token counts on {date}"
+                ));
+            }
+            Err(_) => issues.push(format!(
+                "Claude stats cache contains an invalid activity date ({date}); usage is unassigned"
+            )),
+            Ok(_) => {}
+        }
+    }
+    issues
 }
 
 /// Per-day token totals by model from Claude stats cache.
@@ -398,6 +445,7 @@ impl CostScanner {
         let stats: ClaudeStatsCache = serde_json::from_reader(file).map_err(|e| {
             CautError::ParseResponse(format!("Failed to parse Claude stats cache: {e}"))
         })?;
+        let source_issues = stats_cache_source_issues(&stats, window);
 
         let mut days: BTreeMap<String, Option<Vec<CostModelBreakdown>>> = BTreeMap::new();
         let in_window = |date: &str| {
@@ -411,7 +459,7 @@ impl CostScanner {
         }
         for day in stats.daily_model_tokens {
             if in_window(&day.date) {
-                let models = day
+                let models: Vec<_> = day
                     .tokens_by_model
                     .into_iter()
                     .map(|(model_name, tokens)| CostModelBreakdown {
@@ -420,7 +468,7 @@ impl CostScanner {
                         cost: None,
                     })
                     .collect();
-                days.insert(day.date, Some(models));
+                days.insert(day.date, (!models.is_empty()).then_some(models));
             }
         }
 
@@ -454,7 +502,7 @@ impl CostScanner {
             })
             .collect();
 
-        Ok(CostPayload {
+        let mut payload = CostPayload {
             provider: "claude".to_string(),
             source: "local".to_string(),
             updated_at: now,
@@ -477,7 +525,11 @@ impl CostScanner {
                 total_tokens,
                 total_cost: None,
             }),
-        })
+        };
+        for issue in source_issues {
+            payload.add_source_issue(issue);
+        }
+        Ok(payload)
     }
 
     /// Scan Codex's local session files, including archived sessions.
@@ -1126,6 +1178,96 @@ mod tests {
         assert_eq!(payload.session_tokens, Some(1_549_500));
         assert_eq!(payload.last_30_days_tokens, Some(1_549_500));
         assert_eq!(payload.last_30_days_cost_usd, None);
+    }
+
+    #[test]
+    fn stale_or_invalid_stats_dates_do_not_establish_zero_usage_today() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        let scanner = isolated_scanner(dir.path());
+        let write_cache = |computed: &str| {
+            std::fs::write(
+                dir.path().join("stats-cache.json"),
+                serde_json::json!({
+                    "version": 1, "lastComputedDate": computed, "dailyActivity": [],
+                    "dailyModelTokens": [{"date": "2026-11-19", "tokensByModel": {
+                        "claude-sonnet-4-6": 1_000
+                    }}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        for computed in ["2026-11-19", "2026-11-21", "not-a-date"] {
+            write_cache(computed);
+            for refresh in [false, true] {
+                let payload = scanner
+                    .scan_cached(Provider::Claude, &roots, refresh, now)
+                    .unwrap();
+                assert_eq!(payload.source_issues.len(), 1);
+                assert!(payload.source_issues[0].contains(computed));
+                assert_eq!(payload.session_tokens, None);
+                assert_eq!(payload.last_30_days_tokens, Some(1_000));
+                assert_eq!(payload.last_30_days_cost_usd, None);
+            }
+        }
+
+        write_cache("2026-11-20");
+        let current = scanner
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        assert!(current.source_issues.is_empty());
+        assert_eq!(current.session_tokens, Some(0));
+        assert_eq!(current.last_30_days_tokens, Some(1_000));
+    }
+
+    #[test]
+    fn stats_missing_token_counts_and_invalid_dates_are_partial_observations() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("stats-cache.json");
+        let mut stats = serde_json::json!({
+            "version": 1, "lastComputedDate": "2026-11-20",
+            "dailyActivity": [{"date": "2026-11-20", "messageCount": 3,
+                "sessionCount": 1, "toolCallCount": 0}],
+            "dailyModelTokens": [
+                {"date": "2026-11-19", "tokensByModel": {"claude-sonnet-4-6": 1_000}},
+                {"date": "2026-11-20", "tokensByModel": {}},
+                {"date": "unknown", "tokensByModel": {"claude-sonnet-4-6": 500}}
+            ]
+        });
+        std::fs::write(&path, stats.to_string()).unwrap();
+        let now = claude_scan_now();
+        let scan =
+            || CostScanner::scan_claude_stats_cache(&path, &reporting_days(now), now).unwrap();
+        let partial = scan();
+        assert_eq!(partial.source_issues.len(), 2);
+        assert!(
+            partial
+                .source_issues
+                .iter()
+                .any(|issue| issue.contains("without token counts"))
+        );
+        assert!(
+            partial
+                .source_issues
+                .iter()
+                .any(|issue| issue.contains("invalid activity date"))
+        );
+        assert_eq!(partial.session_tokens, None);
+        assert_eq!(partial.daily[0].total_tokens, None);
+        assert_eq!(partial.last_30_days_tokens, Some(1_000));
+
+        stats["dailyModelTokens"] = serde_json::json!([
+            {"date": "2026-11-19", "tokensByModel": {"claude-sonnet-4-6": 1_000}},
+            {"date": "2026-11-20", "tokensByModel": {"claude-sonnet-4-6": 2_000}}
+        ]);
+        std::fs::write(&path, stats.to_string()).unwrap();
+        let complete = scan();
+        assert!(complete.source_issues.is_empty());
+        assert_eq!(complete.session_tokens, Some(2_000));
+        assert_eq!(complete.last_30_days_tokens, Some(3_000));
+        assert_eq!(complete.last_30_days_cost_usd, None);
     }
 
     const CODEX_ROLLOUT: &str = include_str!("../../tests/fixtures/cost/codex/token_usage.jsonl");

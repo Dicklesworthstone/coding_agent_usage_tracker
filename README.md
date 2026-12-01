@@ -559,6 +559,12 @@ omits an affected provider and exits with a diagnostic because its format
 cannot represent incomplete source coverage. Repairing or replacing a damaged
 log invalidates the cost cache automatically.
 
+Claude's stats-cache fallback also reports incomplete coverage when its
+`lastComputedDate` is older than today, invalid, or in the future, or when an
+activity day has no per-model token counts. Available token subtotals remain
+visible, but a stale cache cannot establish today's usage as zero. Refreshing
+the cached scan does not make the underlying Claude cache current.
+
 Each daily JSON entry includes `modelBreakdowns` when the log supplies model
 usage. Each row has `modelName`, `totalTokens`, and an estimated `cost` in USD
 when it can be calculated. The 30-day `totals.unpricedTokens` gives the number

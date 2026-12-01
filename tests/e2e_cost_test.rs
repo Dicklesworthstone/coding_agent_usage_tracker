@@ -1080,6 +1080,53 @@ fn unreadable_cost_periods_are_unknown_instead_of_zero() {
 }
 
 #[test]
+fn stale_claude_stats_cache_keeps_known_tokens_without_claiming_current_coverage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let now = chrono::Utc::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let yesterday = (now - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let mut stats = serde_json::json!({
+        "version": 1, "lastComputedDate": yesterday, "dailyActivity": [],
+        "dailyModelTokens": [{"date": yesterday, "tokensByModel": {"claude-sonnet-4-6": 1_000}}]
+    });
+    let path = root.join("stats-cache.json");
+    fs::write(&path, stats.to_string()).unwrap();
+    let stale = isolated_local_json("cost", "claude", root);
+    assert_eq!(stale["data"][0]["last30DaysTokens"], 1_000);
+    assert!(stale["data"][0]["sessionTokens"].is_null());
+    assert!(stale["data"][0]["last30DaysCostUsd"].is_null());
+    assert_eq!(
+        stale["data"][0]["sourceIssues"].as_array().unwrap().len(),
+        1
+    );
+    let refreshed = isolated_local_json_with("cost", "claude", root, &["--refresh"]);
+    assert_eq!(
+        refreshed["data"][0]["sourceIssues"],
+        stale["data"][0]["sourceIssues"]
+    );
+    isolated_local_command("cost", "claude", root)
+        .args(["--json", "--codexbar"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("[]"))
+        .stderr(predicate::str::contains("newer usage is unknown"));
+
+    stats["lastComputedDate"] = serde_json::json!(today);
+    fs::write(path, stats.to_string()).unwrap();
+    let current = isolated_local_json("cost", "claude", root);
+    assert!(current["data"][0]["sourceIssues"].is_null());
+    assert_eq!(current["data"][0]["sessionTokens"], 0);
+    assert_eq!(current["data"][0]["last30DaysTokens"], 1_000);
+    isolated_local_command("cost", "claude", root)
+        .args(["--json", "--codexbar"])
+        .assert()
+        .success();
+}
+
+#[test]
 fn direct_codex_api_responses_charge_cache_hits_once_across_archive_copies() {
     let temp = tempfile::TempDir::new().unwrap();
     let now = chrono::Utc::now().timestamp();

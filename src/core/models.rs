@@ -692,7 +692,7 @@ pub struct CostPayload {
     pub source: String,
     pub updated_at: DateTime<Utc>,
 
-    /// Read, discovery or syntax failures that may hide additional usage.
+    /// Source gaps, stale data or failures that may hide additional usage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_issues: Vec<String>,
 
