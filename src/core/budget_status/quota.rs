@@ -200,11 +200,17 @@ pub(super) fn apply(
                 ("secondary", usage.secondary.as_ref()),
                 ("tertiary", usage.tertiary.as_ref()),
             ];
-            let meters = slots.into_iter().filter_map(|(slot, meter)| {
-                meter.map(|meter| (slot, None, None, meter))
-            }).chain(usage.scoped.iter().map(|scope| {
-                ("scoped", Some(scope.label.as_str()), scope.kind.as_deref(), &scope.window)
-            }));
+            let meters = slots
+                .into_iter()
+                .filter_map(|(slot, meter)| meter.map(|meter| (slot, None, None, meter)))
+                .chain(usage.scoped.iter().map(|scope| {
+                    (
+                        "scoped",
+                        Some(scope.label.as_str()),
+                        scope.kind.as_deref(),
+                        &scope.window,
+                    )
+                }));
             let before = report.quota_budgets.len();
             for (slot, scope, kind, meter) in
                 meters.filter(|(_, _, _, meter)| meter.window_minutes == Some(minutes))
@@ -213,7 +219,12 @@ pub(super) fn apply(
                 status.window = Some(slot);
                 status.scope = scope.map(str::to_owned);
                 status.kind = kind.map(str::to_owned);
-                status.measure(meter, usage.updated_at, now, &budget.limits.alert_at_percent);
+                status.measure(
+                    meter,
+                    usage.updated_at,
+                    now,
+                    &budget.limits.alert_at_percent,
+                );
                 report.quota_budgets.push(status);
             }
             if report.quota_budgets.len() == before {
@@ -263,7 +274,8 @@ impl QuotaBudgetStatus {
             .iter()
             .copied()
             .filter(|&threshold| {
-                self.limit_percent > 0.0 && used >= self.limit_percent * (f64::from(threshold) / 100.0)
+                self.limit_percent > 0.0
+                    && used >= self.limit_percent * (f64::from(threshold) / 100.0)
             })
             .max();
         self.health = if used > 0.0 && used >= self.limit_percent {

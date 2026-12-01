@@ -529,7 +529,15 @@ async fn daemon_delivers_one_native_summary_for_scoped_quota_alerts() {
         .env("CAUT_CONFIG", &config)
         .env("CAPTURE", &receipt)
         .env("PATH", home)
-        .args(["serve", "--provider", "antigravity", "--interval", "1", "--port", "0"]);
+        .args([
+            "serve",
+            "--provider",
+            "antigravity",
+            "--interval",
+            "1",
+            "--port",
+            "0",
+        ]);
     let mut daemon = tokio::process::Command::from(command)
         .kill_on_drop(true)
         .spawn()

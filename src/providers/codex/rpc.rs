@@ -315,7 +315,9 @@ fn map_rpc_usage(
     });
 
     let usage = UsageSnapshot {
-        ordinary_usage_allowed: limits_result.get("ordinaryUsageAllowed").and_then(Value::as_bool),
+        ordinary_usage_allowed: limits_result
+            .get("ordinaryUsageAllowed")
+            .and_then(Value::as_bool),
         primary,
         secondary,
         scoped,
@@ -494,7 +496,10 @@ mod tests {
         let model_only = json!({"rateLimitsByLimitId": {
             "gpt_5_codex_spark": {"secondary": {"usedPercent": 61, "windowDurationMins": 10080}}
         }});
-        let scoped = map_rpc_usage(&model_only, None, now()).unwrap().usage.scoped;
+        let scoped = map_rpc_usage(&model_only, None, now())
+            .unwrap()
+            .usage
+            .scoped;
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].kind.as_deref(), Some("codex-spark-weekly"));
     }
@@ -519,7 +524,8 @@ mod tests {
         }]});
         assert_eq!(
             super::super::map_usage_response(&model_only, None, None, now())
-                .usage.ordinary_usage_allowed,
+                .usage
+                .ordinary_usage_allowed,
             None
         );
     }

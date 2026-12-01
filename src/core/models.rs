@@ -202,8 +202,7 @@ impl UsageSnapshot {
         .chain(self.scoped.iter().map(|scoped| &scoped.window))
         .map(|window| window.used_percent)
         .chain(
-            self
-                .provider_cost
+            self.provider_cost
                 .as_ref()
                 .and_then(ProviderCostSnapshot::used_percent),
         )

@@ -450,7 +450,8 @@ pub fn build_budget_report(
     );
     let configs = configuration.budgets.to_configs();
     let mut seen = HashSet::new();
-    let budgets: Vec<_> = providers.into_iter()
+    let budgets: Vec<_> = providers
+        .into_iter()
         .filter(|provider| seen.insert(*provider))
         .map(|provider| resolve_budget(provider, &configs))
         .collect();

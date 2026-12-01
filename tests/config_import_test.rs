@@ -30,8 +30,14 @@ fn import_merges_ordered_defaults_preserves_config_and_excludes_source_secrets()
     std::fs::write(&source, fixture.to_string()).unwrap();
     std::fs::write(&destination, "# Settings for this host\n[providers.cursor]\ntimeout_seconds = 17\n[output]\ncolor = false\n[extra]\ncustom = true\n").unwrap();
     let run = || {
-        caut(&destination).args(["config", "import", "codexbar", "--json", "--file"])
-            .arg(&source).assert().success().get_output().stdout.clone()
+        caut(&destination)
+            .args(["config", "import", "codexbar", "--json", "--file"])
+            .arg(&source)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
     };
     let initial: Value = serde_json::from_slice(&run()).unwrap();
     assert_eq!(initial["enabled"], json!(["cursor", "opencode", "codex"]));
@@ -43,14 +49,25 @@ fn import_merges_ordered_defaults_preserves_config_and_excludes_source_secrets()
     assert!(first.contains("[extra]\ncustom = true"));
     assert!(!first.contains("unused-source-secret"));
     let config = first.parse::<toml::Table>().unwrap();
-    assert_eq!(config["providers"]["cursor"]["timeout_seconds"].as_integer(), Some(17));
-    assert_eq!(config["providers"]["default_providers"].clone().try_into::<Vec<String>>().unwrap(),
-        ["cursor", "claude", "opencode", "codex"]);
+    assert_eq!(
+        config["providers"]["cursor"]["timeout_seconds"].as_integer(),
+        Some(17)
+    );
+    assert_eq!(
+        config["providers"]["default_providers"]
+            .clone()
+            .try_into::<Vec<String>>()
+            .unwrap(),
+        ["cursor", "claude", "opencode", "codex"]
+    );
     assert_eq!(config["output"]["color"].as_bool(), Some(false));
     let repeated: Value = serde_json::from_slice(&run()).unwrap();
     assert_eq!(repeated["changed"], false);
     assert_eq!(std::fs::read_to_string(destination).unwrap(), first);
-    assert_eq!(std::fs::read_to_string(source).unwrap(), fixture.to_string());
+    assert_eq!(
+        std::fs::read_to_string(source).unwrap(),
+        fixture.to_string()
+    );
 }
 
 #[test]
@@ -66,8 +83,13 @@ fn invalid_or_unsupported_input_leaves_the_destination_intact() {
         r#"{"version":1,"providers":[{"id":"codex"},{"id":"codex"}]}"#,
     ] {
         std::fs::write(&source, invalid).unwrap();
-        let output = caut(&destination).env("CODEXBAR_CONFIG", &source)
-            .args(["config", "import", "codexbar"]).assert().failure().get_output().clone();
+        let output = caut(&destination)
+            .env("CODEXBAR_CONFIG", &source)
+            .args(["config", "import", "codexbar"])
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
         assert!(!String::from_utf8_lossy(&output.stderr).contains("source-secret"));
         assert_eq!(std::fs::read_to_string(&destination).unwrap(), original);
     }
@@ -79,7 +101,17 @@ fn an_all_disabled_import_does_not_fetch_builtin_providers() {
     let source = dir.path().join("config.json");
     let destination = dir.path().join("caut.toml");
     std::fs::write(&source, r#"{"version":1,"providers":[{"id":"codex","enabled":false},{"id":"claude","enabled":false}]}"#).unwrap();
-    caut(&destination).env("CODEXBAR_CONFIG", source).args(["config","import","codexbar"]).assert().success();
-    caut(&destination).env_remove("CAUT_PROVIDERS").args(["usage", "--offline"])
-        .assert().failure().stderr(predicates::str::contains("Every selected provider is disabled"));
+    caut(&destination)
+        .env("CODEXBAR_CONFIG", source)
+        .args(["config", "import", "codexbar"])
+        .assert()
+        .success();
+    caut(&destination)
+        .env_remove("CAUT_PROVIDERS")
+        .args(["usage", "--offline"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Every selected provider is disabled",
+        ));
 }

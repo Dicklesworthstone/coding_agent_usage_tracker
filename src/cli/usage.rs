@@ -376,9 +376,7 @@ pub(super) async fn fetch_token_account_usage(
         .requests
         .iter()
         .zip(&report.cache_scopes)
-        .filter_map(|(request, scope)| {
-            Some((scope.clone()?, request.ctx.account_label.clone()?))
-        })
+        .filter_map(|(request, scope)| Some((scope.clone()?, request.ctx.account_label.clone()?)))
         .collect();
     let mut results = report.commit_with_prompt(false).results;
     for payload in &mut results.payloads {
@@ -400,7 +398,8 @@ async fn fetch_usage_context(
 ) -> Result<PendingUsageReport> {
     let config = load_config()?;
     let source_mode = args.effective_source();
-    let mut requests = prepare_usage_requests(args, &config, source_mode, use_active_account, load_store)?;
+    let mut requests =
+        prepare_usage_requests(args, &config, source_mode, use_active_account, load_store)?;
     if let Some(permitted) = permitted_providers {
         requests.retain(|request| permitted.contains(&request.provider));
     }

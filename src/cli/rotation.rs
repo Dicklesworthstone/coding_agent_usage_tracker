@@ -155,7 +155,11 @@ impl<'a> Rotation<'a> {
         let selected_account = candidates
             .iter()
             .find(|candidate| candidate.account == active && candidate.qualifies(minimum))
-            .or_else(|| candidates.first().filter(|candidate| candidate.qualifies(minimum)))
+            .or_else(|| {
+                candidates
+                    .first()
+                    .filter(|candidate| candidate.qualifies(minimum))
+            })
             .map(|candidate| candidate.account);
         Self {
             provider: provider.cli_name(),
@@ -181,8 +185,12 @@ impl<'a> Rotation<'a> {
         let markdown = format == OutputFormat::Md;
         let active = safe_text(self.previous_account, markdown);
         let description = match self.selected_account {
-            None => format!("No account has sufficient verified headroom. Active account: {active}"),
-            Some(label) if label == self.previous_account => format!("Keep active account {active}"),
+            None => {
+                format!("No account has sufficient verified headroom. Active account: {active}")
+            }
+            Some(label) if label == self.previous_account => {
+                format!("Keep active account {active}")
+            }
             Some(label) => {
                 let verb = if self.applied {
                     "Switched"
@@ -223,7 +231,11 @@ fn activate(
             ))
         }
     };
-    if before.accounts.get(before.clamped_active_index()).is_some_and(|a| a.label == target) {
+    if before
+        .accounts
+        .get(before.clamped_active_index())
+        .is_some_and(|a| a.label == target)
+    {
         // Account writers replace atomically. A read verifies this no-op without
         // changing the token file, its timestamp, the lock file or the prompt.
         verify(&TokenAccountStore::load(path)?)?;
@@ -258,9 +270,13 @@ pub(super) async fn execute(
     let active = &before.accounts[before.clamped_active_index()].label;
     let mut rotation = Rotation::decide(provider, active, minimum, &results);
     if apply && let Some(target) = rotation.selected_account {
-        let selected = results.payloads.iter()
+        let selected = results
+            .payloads
+            .iter()
             .find(|payload| payload.cache.is_none() && payload.account.as_deref() == Some(target))
-            .ok_or_else(|| CautError::Config("Selected credential has no live observation".into()))?;
+            .ok_or_else(|| {
+                CautError::Config("Selected credential has no live observation".into())
+            })?;
         rotation.applied = activate(path, provider, &before, target, || {
             refresh_prompt_cache(std::slice::from_ref(selected));
         })?;
@@ -356,7 +372,10 @@ mod tests {
             resets_at: None,
             updated_at: now,
         };
-        for at in [now - chrono::Duration::hours(2), now + chrono::Duration::seconds(1)] {
+        for at in [
+            now - chrono::Duration::hours(2),
+            now + chrono::Duration::seconds(1),
+        ] {
             cost.updated_at = at;
             usage.provider_cost = Some(cost.clone());
             assert_eq!(live_used_percent(&usage, now), None);
@@ -388,8 +407,18 @@ mod tests {
             store.add(provider, TokenAccount::new("team", "replacement-key"))
         })
         .unwrap();
-        assert!(activate(&path, provider, &previous, "team", || panic!("changed credential")).is_err());
-        assert!(activate(&path, provider, &previous, "first", || panic!("invalid no-op")).is_err());
+        assert!(
+            activate(&path, provider, &previous, "team", || panic!(
+                "changed credential"
+            ))
+            .is_err()
+        );
+        assert!(
+            activate(&path, provider, &previous, "first", || panic!(
+                "invalid no-op"
+            ))
+            .is_err()
+        );
         let stored = TokenAccountStore::load(&path).unwrap();
         assert_eq!(stored.get_active(provider).unwrap().label, "first");
         assert_eq!(

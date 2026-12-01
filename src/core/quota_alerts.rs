@@ -848,18 +848,29 @@ mod tests {
         let mut current = payload(10.0, now());
         current.provider = "codex".into();
         current.usage.ordinary_usage_allowed = Some(false);
-        assert!(monitor.observe(std::slice::from_ref(&current), now()).is_empty());
+        assert!(
+            monitor
+                .observe(std::slice::from_ref(&current), now())
+                .is_empty()
+        );
 
         current.usage.primary.as_mut().unwrap().used_percent = 86.0;
         current.usage.updated_at += Duration::seconds(1);
         let seen = monitor.observe(std::slice::from_ref(&current), current.usage.updated_at);
         assert_eq!(seen.len(), 1);
-        assert!(matches!(seen[0].condition, AlertCondition::Threshold { percent: 85 }));
+        assert!(matches!(
+            seen[0].condition,
+            AlertCondition::Threshold { percent: 85 }
+        ));
         assert_eq!(seen[0].used_percent, 86.0);
 
         current.usage.ordinary_usage_allowed = Some(true);
         current.usage.updated_at += Duration::seconds(1);
-        assert!(monitor.observe(std::slice::from_ref(&current), current.usage.updated_at).is_empty());
+        assert!(
+            monitor
+                .observe(std::slice::from_ref(&current), current.usage.updated_at)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1410,7 +1421,12 @@ mod tests {
         let later = now() + Duration::seconds(10);
         assert!(second.observe(&[payload(86.0, later)], later).is_empty());
         let escalation = later + Duration::seconds(1);
-        assert_eq!(second.observe(&[payload(99.0, escalation)], escalation).len(), 1);
+        assert_eq!(
+            second
+                .observe(&[payload(99.0, escalation)], escalation)
+                .len(),
+            1
+        );
     }
 
     #[test]

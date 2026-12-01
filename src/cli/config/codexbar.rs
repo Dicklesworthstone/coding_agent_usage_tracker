@@ -45,7 +45,8 @@ impl Preferences {
         };
         if self.providers.iter().any(|(p, _)| *p == provider) {
             return Err(CautError::Config(format!(
-                "Duplicate CodexBar provider {}", provider.cli_name()
+                "Duplicate CodexBar provider {}",
+                provider.cli_name()
             )));
         }
         self.providers
@@ -64,7 +65,8 @@ impl Preferences {
         })?;
         if source.version != 1 {
             return Err(CautError::Config(format!(
-                "Unsupported CodexBar config version {}", source.version
+                "Unsupported CodexBar config version {}",
+                source.version
             )));
         }
         let mut prefs = Self::default();
@@ -89,18 +91,21 @@ impl Preferences {
             prefs.add(&id, Some(enabled))?;
         }
         // UserDefaults dictionaries do not encode order.
-        prefs.providers
+        prefs
+            .providers
             .sort_by_key(|(p, _)| Provider::ALL.iter().position(|v| v == p));
         if prefs.providers.is_empty() && prefs.reset_absolute.is_none() {
-            return Err(CautError::Config("No supported CodexBar preferences to import".into()));
+            return Err(CautError::Config(
+                "No supported CodexBar preferences to import".into(),
+            ));
         }
         Ok(prefs)
     }
 
     fn merge(&self, existing: &str) -> Result<String> {
-        let mut doc: DocumentMut = existing.parse().map_err(|_| {
-            CautError::Config("Existing caut configuration is invalid TOML".into())
-        })?;
+        let mut doc: DocumentMut = existing
+            .parse()
+            .map_err(|_| CautError::Config("Existing caut configuration is invalid TOML".into()))?;
         if !self.providers.is_empty() {
             let inline = doc.get("providers").is_some_and(Item::is_inline_table);
             let providers = table(doc.as_table_mut(), "providers", false)?;
@@ -133,10 +138,18 @@ fn table<'a>(
     parent
         .entry(key)
         .or_insert_with(|| {
-            if inline { value(InlineTable::new()) } else { Item::Table(Table::new()) }
+            if inline {
+                value(InlineTable::new())
+            } else {
+                Item::Table(Table::new())
+            }
         })
         .as_table_like_mut()
-        .ok_or_else(|| CautError::Config(format!("Expected a table for {key} in the caut configuration")))
+        .ok_or_else(|| {
+            CautError::Config(format!(
+                "Expected a table for {key} in the caut configuration"
+            ))
+        })
 }
 
 #[derive(Serialize)]
@@ -169,7 +182,9 @@ pub(super) fn import(
         Ok(true)
     })?;
     let names = |enabled| {
-        prefs.providers.iter()
+        prefs
+            .providers
+            .iter()
             .filter(|(_, on)| *on == enabled)
             .map(|(p, _)| p.cli_name())
             .collect()
@@ -185,7 +200,10 @@ pub(super) fn import(
         OutputFormat::Json => Ok(serde_json::to_string(&report)?),
         OutputFormat::Human | OutputFormat::Md => Ok(format!(
             "Imported CodexBar preferences to {} ({} enabled, {} disabled, {} unsupported)",
-            destination.display(), report.enabled.len(), report.disabled.len(), report.skipped,
+            destination.display(),
+            report.enabled.len(),
+            report.disabled.len(),
+            report.skipped,
         )),
     }
 }
@@ -214,15 +232,22 @@ fn read_preferences(explicit: Option<&Path>) -> Result<Preferences> {
     if let Some(prefs) = read_user_defaults()? {
         return Ok(prefs);
     }
-    Err(CautError::Config("No CodexBar preferences found. Use --file <config.json> to select a source.".into()))
+    Err(CautError::Config(
+        "No CodexBar preferences found. Use --file <config.json> to select a source.".into(),
+    ))
 }
 
 fn read_json(path: &Path) -> Result<Preferences> {
-    let bytes = std::fs::read(path).map_err(|e| CautError::Config(format!(
-        "Could not read CodexBar configuration {}: {e}", path.display()
-    )))?;
+    let bytes = std::fs::read(path).map_err(|e| {
+        CautError::Config(format!(
+            "Could not read CodexBar configuration {}: {e}",
+            path.display()
+        ))
+    })?;
     if bytes.trim_ascii().is_empty() {
-        return Err(CautError::Config("CodexBar has no saved preferences in the selected file".into()));
+        return Err(CautError::Config(
+            "CodexBar has no saved preferences in the selected file".into(),
+        ));
     }
     Preferences::from_json(&bytes)
 }
@@ -231,8 +256,11 @@ fn read_json(path: &Path) -> Result<Preferences> {
 fn read_user_defaults() -> Result<Option<Preferences>> {
     use std::process::{Command, Stdio};
     for domain in ["com.steipete.codexbar", "com.steipete.codexbar.debug"] {
-        let mut defaults = Command::new("/usr/bin/defaults").args(["export", domain, "-"])
-            .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut defaults = Command::new("/usr/bin/defaults")
+            .args(["export", domain, "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
         // Extract just the toggles. Other keys in a plist can contain data types
         // with no JSON equivalent or private user data.
         let toggles = Command::new("/usr/bin/plutil")
@@ -249,12 +277,17 @@ fn read_user_defaults() -> Result<Option<Preferences>> {
             BTreeMap::new()
         };
         let reset = Command::new("/usr/bin/defaults")
-            .args(["read", domain, "resetTimesShowAbsolute"]).output()?;
+            .args(["read", domain, "resetTimesShowAbsolute"])
+            .output()?;
         let absolute = if reset.status.success() {
             match reset.stdout.trim_ascii() {
                 b"1" | b"true" | b"YES" => Some(true),
                 b"0" | b"false" | b"NO" => Some(false),
-                _ => return Err(CautError::Config("Invalid CodexBar reset time preference".into())),
+                _ => {
+                    return Err(CautError::Config(
+                        "Invalid CodexBar reset time preference".into(),
+                    ));
+                }
             }
         } else {
             None
@@ -274,11 +307,17 @@ mod tests {
     fn inline_tables_retain_unrelated_values() {
         let prefs = Preferences::from_json(
             br#"{"version":1,"providers":[{"id":"cursor","enabled":true}]}"#,
-        ).unwrap();
-        let merged = prefs.merge("providers = { cursor = { timeout_seconds = 16 } }\n").unwrap();
+        )
+        .unwrap();
+        let merged = prefs
+            .merge("providers = { cursor = { timeout_seconds = 16 } }\n")
+            .unwrap();
         let config: Config = toml::from_str(&merged).unwrap();
         assert_eq!(config.providers.default_providers, ["cursor", "codex"]);
-        assert_eq!(config.providers.get_settings("cursor").timeout_seconds, Some(16));
+        assert_eq!(
+            config.providers.get_settings("cursor").timeout_seconds,
+            Some(16)
+        );
     }
 
     #[test]
@@ -286,17 +325,29 @@ mod tests {
         let prefs = Preferences::from_legacy(
             BTreeMap::from([("gemini".into(), true), ("codex".into(), false)]),
             Some(true),
-        ).unwrap();
-        let merged = prefs.merge("# user note\n[output]\ncolor = false\n").unwrap();
+        )
+        .unwrap();
+        let merged = prefs
+            .merge("# user note\n[output]\ncolor = false\n")
+            .unwrap();
         let config: Config = toml::from_str(&merged).unwrap();
         assert_eq!(config.providers.default_providers, ["codex", "gemini"]);
         assert!(!config.providers.is_enabled("codex"));
         assert!(config.providers.is_enabled("gemini"));
-        assert_eq!(config.display.reset_time, crate::storage::config::ResetTime::Absolute);
+        assert_eq!(
+            config.display.reset_time,
+            crate::storage::config::ResetTime::Absolute
+        );
         assert!(merged.contains("# user note\n[output]\ncolor = false"));
         let prefs = Preferences::from_legacy(BTreeMap::new(), Some(false)).unwrap();
         let updated: Config = toml::from_str(&prefs.merge(&merged).unwrap()).unwrap();
-        assert_eq!(updated.providers.default_providers, config.providers.default_providers);
-        assert_eq!(updated.display.reset_time, crate::storage::config::ResetTime::Countdown);
+        assert_eq!(
+            updated.providers.default_providers,
+            config.providers.default_providers
+        );
+        assert_eq!(
+            updated.display.reset_time,
+            crate::storage::config::ResetTime::Countdown
+        );
     }
 }

@@ -46,11 +46,13 @@ pub async fn execute(
 
     // Run provider checks in parallel
     if args.timeout == 0 {
-        return Err(crate::error::CautError::Config("--timeout must be positive".into()));
+        return Err(crate::error::CautError::Config(
+            "--timeout must be positive".into(),
+        ));
     }
-    let provider_health = check_all_providers_with_timeout(
-        &providers, std::time::Duration::from_secs(args.timeout)
-    ).await;
+    let provider_health =
+        check_all_providers_with_timeout(&providers, std::time::Duration::from_secs(args.timeout))
+            .await;
 
     // Build report
     let report = DoctorReport {

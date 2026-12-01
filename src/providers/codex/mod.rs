@@ -576,7 +576,10 @@ fn append_scoped_windows(
                 _ => is_secondary,
             };
             if weekly {
-                ("codex-spark-weekly".to_string(), "Codex Spark Weekly".to_string())
+                (
+                    "codex-spark-weekly".to_string(),
+                    "Codex Spark Weekly".to_string(),
+                )
             } else {
                 ("codex-spark".to_string(), "Codex Spark 5-hour".to_string())
             }
@@ -586,11 +589,17 @@ fn append_scoped_windows(
                 Some(1440) => "daily",
                 _ => "secondary",
             };
-            (format!("codex-{slug}-{suffix}"), format!("{title} ({suffix})"))
+            (
+                format!("codex-{slug}-{suffix}"),
+                format!("{title} ({suffix})"),
+            )
         } else {
             (format!("codex-{slug}"), title.to_string())
         };
-        if !out.iter().any(|existing| existing.kind.as_deref() == Some(kind.as_str())) {
+        if !out
+            .iter()
+            .any(|existing| existing.kind.as_deref() == Some(kind.as_str()))
+        {
             out.push(ScopedWindow {
                 label,
                 kind: Some(kind),
@@ -639,11 +648,15 @@ fn credit_limit_cost(limit_value: &Value, now: DateTime<Utc>) -> Option<Provider
                     .get("used_percent")
                     .or_else(|| limit_value.get("usedPercent")),
             )?;
-            (0.0..=100.0).contains(&used_percent).then(|| limit * used_percent / 100.0)
+            (0.0..=100.0)
+                .contains(&used_percent)
+                .then(|| limit * used_percent / 100.0)
         })
         .or_else(|| {
             let remaining = remaining_percent?;
-            (0.0..=100.0).contains(&remaining).then(|| limit * (100.0 - remaining) / 100.0)
+            (0.0..=100.0)
+                .contains(&remaining)
+                .then(|| limit * (100.0 - remaining) / 100.0)
         })?;
     #[allow(clippy::cast_possible_truncation)] // epoch seconds fit in i64
     let resets_at = ["resetsAt", "resets_at", "reset_at"]

@@ -1977,19 +1977,30 @@ mod tests {
         assert_eq!(forecast["ordinaryUsageAllowed"], false);
 
         let store = HistoryStore::open(&server.history_path).unwrap();
-        store.record_fetch(&observation, SnapshotTrigger::Manual, Some("work-id"), None).unwrap();
+        store
+            .record_fetch(&observation, SnapshotTrigger::Manual, Some("work-id"), None)
+            .unwrap();
         let saved = read_stored_resource(&server, "caut://status/codex");
         let account = &saved["accounts"][0];
         assert_eq!(account["healthAtObservation"], "blocked");
         assert_eq!(account["usage"]["ordinaryUsageAllowed"], false);
         assert_eq!(account["windows"][0]["usedPercent"], 2.0);
-        let stored_forecast = read_stored_resource(&server, account["forecastUri"].as_str().unwrap());
+        let stored_forecast =
+            read_stored_resource(&server, account["forecastUri"].as_str().unwrap());
         assert_eq!(stored_forecast["healthAtObservation"], "blocked");
 
-        let results = UsageResults { payloads: vec![observation], errors: vec![] };
+        let results = UsageResults {
+            payloads: vec![observation],
+            errors: vec![],
+        };
         let report = recommendation(Provider::Codex, &results, 0.0, Some("work"));
         assert!(report["recommended"].is_null());
-        assert!(report["reason"].as_str().unwrap().contains("blocked ordinary usage"));
+        assert!(
+            report["reason"]
+                .as_str()
+                .unwrap()
+                .contains("blocked ordinary usage")
+        );
     }
 
     #[test]

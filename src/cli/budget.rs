@@ -75,7 +75,10 @@ pub fn execute(args: &BudgetArgs, format: OutputFormat, pretty: bool) -> Result<
 pub(super) fn default_config_path() -> PathBuf {
     std::env::var_os("CAUT_BUDGETS")
         .filter(|path| !path.is_empty())
-        .map_or_else(|| AppPaths::new().config.join("budgets.toml"), PathBuf::from)
+        .map_or_else(
+            || AppPaths::new().config.join("budgets.toml"),
+            PathBuf::from,
+        )
 }
 
 pub(super) fn status(path: &Path, provider: Option<&str>) -> Result<BudgetReport> {
@@ -177,28 +180,48 @@ fn render_report(report: &BudgetReport, markdown: bool) -> String {
 
 pub(super) fn quota_summary(row: &QuotaBudgetStatus, markdown: bool) -> String {
     let account = match (&row.account_label, &row.account_id) {
-        (Some(label), Some(id)) => format!("{} ({})", safe_text(label, markdown), safe_text(id, markdown)),
+        (Some(label), Some(id)) => format!(
+            "{} ({})",
+            safe_text(label, markdown),
+            safe_text(id, markdown)
+        ),
         (_, Some(id)) => safe_text(id, markdown),
         _ => "unidentified".to_string(),
     };
-    let meter = safe_text(row.scope.as_deref().or(row.window).unwrap_or("quota"), markdown);
-    let amount = row.observed_used_percent.map_or_else(|| "unavailable".into(), |used| format!("{used:.1}%"));
+    let meter = safe_text(
+        row.scope.as_deref().or(row.window).unwrap_or("quota"),
+        markdown,
+    );
+    let amount = row
+        .observed_used_percent
+        .map_or_else(|| "unavailable".into(), |used| format!("{used:.1}%"));
     format!(
         "{account} {} {meter}: {amount} observed / {:.1}% limit — {} ({})",
-        row.period.name(), row.limit_percent, row.health.name(), row.evidence.description()
+        row.period.name(),
+        row.limit_percent,
+        row.health.name(),
+        row.evidence.description()
     )
 }
 
 fn render_quota(output: &mut String, row: &QuotaBudgetStatus, markdown: bool) {
     let _ = writeln!(output, "- {}", quota_summary(row, markdown));
     if let (Some(at), Some(source)) = (row.observed_at, &row.source) {
-        let _ = writeln!(output, "  Observed {} via {}", at.to_rfc3339(), safe_text(source, markdown));
+        let _ = writeln!(
+            output,
+            "  Observed {} via {}",
+            at.to_rfc3339(),
+            safe_text(source, markdown)
+        );
     }
     if let Some(reset) = row.resets_at {
         let _ = writeln!(output, "  Provider reset: {}", reset.to_rfc3339());
     }
     if let Some(threshold) = row.reached_threshold_percent {
-        let _ = writeln!(output, "  Highest alert reached: {threshold}% of the configured limit");
+        let _ = writeln!(
+            output,
+            "  Highest alert reached: {threshold}% of the configured limit"
+        );
     }
 }
 

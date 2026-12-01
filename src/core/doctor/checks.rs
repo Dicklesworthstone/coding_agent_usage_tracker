@@ -8,8 +8,8 @@ use crate::core::cli_runner::run_command;
 use crate::core::credential_health::{AuthHealthAggregator, OverallHealth};
 use crate::core::provider::Provider;
 use crate::providers::{self, FetchContext, FetchKind, claude};
-use crate::storage::{AppPaths, Config};
 use crate::storage::token_accounts::TokenAccountStore;
+use crate::storage::{AppPaths, Config};
 use std::time::{Duration, Instant};
 
 /// Default timeout for CLI version checks.
@@ -21,10 +21,16 @@ pub async fn check_cli_installed(provider: Provider) -> (DiagnosticCheck, Option
     let plan = providers::fetch_plan(provider);
     let has_cli = plan.strategies.iter().any(|s| s.kind == FetchKind::Cli);
     let requires_cli = has_cli && plan.strategies.iter().all(|s| s.kind == FetchKind::Cli);
-    let name = if provider == Provider::Kiro { "kiro-cli" } else { provider.cli_name() };
+    let name = if provider == Provider::Kiro {
+        "kiro-cli"
+    } else {
+        provider.cli_name()
+    };
     let mut version = None;
     let status = if !has_cli {
-        CheckStatus::Skipped { reason: "This quota source does not use a provider CLI".into() }
+        CheckStatus::Skipped {
+            reason: "This quota source does not use a provider CLI".into(),
+        }
     } else {
         let path = if provider == Provider::Kiro {
             providers::kiro::resolve_cli_binary()
@@ -35,22 +41,37 @@ pub async fn check_cli_installed(provider: Provider) -> (DiagnosticCheck, Option
             if let Some(program) = path.to_str() {
                 version = get_cli_version(program).await;
             }
-            CheckStatus::Pass { details: Some(format!("Found {}", path.display())) }
+            CheckStatus::Pass {
+                details: Some(format!("Found {}", path.display())),
+            }
         } else if requires_cli {
-            CheckStatus::Fail { reason: format!("{name} not found"),
-                suggestion: Some(format!("Install {name} and make it available on PATH")) }
+            CheckStatus::Fail {
+                reason: format!("{name} not found"),
+                suggestion: Some(format!("Install {name} and make it available on PATH")),
+            }
         } else {
-            CheckStatus::Skipped { reason: format!("Optional {name} CLI not found; checking other quota sources") }
+            CheckStatus::Skipped {
+                reason: format!("Optional {name} CLI not found; checking other quota sources"),
+            }
         }
     };
-    (DiagnosticCheck::new(format!("{name} CLI installed"), status).with_duration(start.elapsed()), version)
+    (
+        DiagnosticCheck::new(format!("{name} CLI installed"), status)
+            .with_duration(start.elapsed()),
+        version,
+    )
 }
 
 /// Read only the standard version flag. Arbitrary command output is never
 /// included as a version or interpreted as evidence of authentication.
 async fn get_cli_version(program: &str) -> Option<String> {
-    let output = run_command(program, &["--version"], CLI_VERSION_TIMEOUT).await.ok()?;
-    output.success().then(|| extract_version(&output.stdout).or_else(|| extract_version(&output.stderr))).flatten()
+    let output = run_command(program, &["--version"], CLI_VERSION_TIMEOUT)
+        .await
+        .ok()?;
+    output
+        .success()
+        .then(|| extract_version(&output.stdout).or_else(|| extract_version(&output.stderr)))
+        .flatten()
 }
 
 /// Extract version string from CLI output.
@@ -88,8 +109,11 @@ fn is_version_string(s: &str) -> bool {
     let release = s.split(['-', '+']).next().unwrap_or_default();
     s.len() <= 64
         && release.contains('.')
-        && release.split('.').all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+')
+        && release
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+')
 }
 
 /// Check local prerequisites for the same account and quota sources used by usage.
@@ -102,7 +126,8 @@ pub async fn check_authenticated(provider: Provider) -> DiagnosticCheck {
 }
 
 async fn configured_source_status(
-    provider: Provider, context: &crate::error::Result<FetchContext>
+    provider: Provider,
+    context: &crate::error::Result<FetchContext>,
 ) -> CheckStatus {
     match context {
         Ok(ctx) => source_status(provider, ctx).await,
@@ -123,13 +148,18 @@ fn provider_context(provider: Provider) -> crate::error::Result<FetchContext> {
                 .with_account_id(&account.id);
         }
     }
-    ctx.api_base = config.providers.settings.get(provider.cli_name())
+    ctx.api_base = config
+        .providers
+        .settings
+        .get(provider.cli_name())
         .and_then(|settings| settings.api_base.clone());
     Ok(ctx)
 }
 
 fn pass(details: impl Into<String>) -> CheckStatus {
-    CheckStatus::Pass { details: Some(details.into()) }
+    CheckStatus::Pass {
+        details: Some(details.into()),
+    }
 }
 
 fn setup_hint(provider: Provider) -> String {
@@ -158,7 +188,11 @@ fn missing(provider: Provider) -> CheckStatus {
 
 async fn source_status(provider: Provider, ctx: &FetchContext) -> CheckStatus {
     let plan = providers::fetch_plan(provider);
-    if let Some(local) = plan.strategies.iter().find(|s| s.kind == FetchKind::LocalProbe) {
+    if let Some(local) = plan
+        .strategies
+        .iter()
+        .find(|s| s.kind == FetchKind::LocalProbe)
+    {
         // Both local providers read their own capture/IDE file. The regular
         // fetcher checks format, observation age and quota reset times.
         return match providers::execute(provider, local.id, ctx).await {
@@ -186,51 +220,91 @@ async fn source_status(provider: Provider, ctx: &FetchContext) -> CheckStatus {
     };
     if let Some(configured) = api_inputs {
         return if configured {
-            pass(format!("{}: API credential and endpoint configured; provider access unverified", plan.strategies[0].id))
+            pass(format!(
+                "{}: API credential and endpoint configured; provider access unverified",
+                plan.strategies[0].id
+            ))
         } else {
             missing(provider)
         };
     }
     match provider {
-        Provider::Cursor => return if providers::cursor::credential_fingerprint(ctx).is_some() {
-            pass("Cursor session cookie configured; sign-in unverified")
-        } else { missing(provider) },
-        Provider::VertexAI => return if providers::vertexai::credential_fingerprint(ctx).is_some() {
-            pass("Project, endpoint and local OAuth inputs configured; IAM access unverified")
-        } else { missing(provider) },
-        Provider::Gemini => return match providers::gemini::auth_summary_for(ctx) {
-            Ok(summary) => pass(summary),
-            Err(error) => CheckStatus::Fail { reason: error.to_string(), suggestion: Some(setup_hint(provider)) },
-        },
-        Provider::Copilot => return match providers::copilot::local_credential_source(ctx) {
-            Ok(true) => pass("GitHub token configured; subscription and access unverified"),
-            Ok(false) => CheckStatus::Skipped { reason: "gh is available for the official GitHub endpoint; CLI login unverified".into() },
-            Err(_) => missing(provider),
-        },
-        Provider::Amp => return if ctx.account_token().is_some()
-            || providers::common::env_secret(&["AMP_API_KEY"]).is_some() {
-            pass("Amp API key configured for amp usage; sign-in unverified")
-        } else {
-            CheckStatus::Skipped { reason: "amp usage uses the CLI's login; run amp login if needed".into() }
-        },
+        Provider::Cursor => {
+            return if providers::cursor::credential_fingerprint(ctx).is_some() {
+                pass("Cursor session cookie configured; sign-in unverified")
+            } else {
+                missing(provider)
+            };
+        }
+        Provider::VertexAI => {
+            return if providers::vertexai::credential_fingerprint(ctx).is_some() {
+                pass("Project, endpoint and local OAuth inputs configured; IAM access unverified")
+            } else {
+                missing(provider)
+            };
+        }
+        Provider::Gemini => {
+            return match providers::gemini::auth_summary_for(ctx) {
+                Ok(summary) => pass(summary),
+                Err(error) => CheckStatus::Fail {
+                    reason: error.to_string(),
+                    suggestion: Some(setup_hint(provider)),
+                },
+            };
+        }
+        Provider::Copilot => {
+            return match providers::copilot::local_credential_source(ctx) {
+                Ok(true) => pass("GitHub token configured; subscription and access unverified"),
+                Ok(false) => CheckStatus::Skipped {
+                    reason:
+                        "gh is available for the official GitHub endpoint; CLI login unverified"
+                            .into(),
+                },
+                Err(_) => missing(provider),
+            };
+        }
+        Provider::Amp => {
+            return if ctx.account_token().is_some()
+                || providers::common::env_secret(&["AMP_API_KEY"]).is_some()
+            {
+                pass("Amp API key configured for amp usage; sign-in unverified")
+            } else {
+                CheckStatus::Skipped {
+                    reason: "amp usage uses the CLI's login; run amp login if needed".into(),
+                }
+            };
+        }
         _ => {}
     }
-    let sources: Vec<_> = plan.strategies.iter()
+    let sources: Vec<_> = plan
+        .strategies
+        .iter()
         .filter(|s| s.kind != FetchKind::Cli && (s.is_available)(ctx))
         .map(|s| s.id)
         .collect();
     if !sources.is_empty() {
-        if provider == Provider::Claude && ctx.account_token().is_none()
+        if provider == Provider::Claude
+            && ctx.account_token().is_none()
             && sources.contains(&"claude-oauth")
             && let Some((source, content)) = claude::read_credentials_payload()
-            && let status @ CheckStatus::Pass { .. } = claude_auth_status_from_payload(source, &content)
+            && let status @ CheckStatus::Pass { .. } =
+                claude_auth_status_from_payload(source, &content)
         {
             return status;
         }
-        return pass(format!("Configured quota source(s): {}. Provider access unverified.", sources.join(", ")));
+        return pass(format!(
+            "Configured quota source(s): {}. Provider access unverified.",
+            sources.join(", ")
+        ));
     }
-    if plan.strategies.iter().any(|s| s.kind == FetchKind::Cli && (s.is_available)(ctx)) {
-        return CheckStatus::Skipped { reason: "The installed CLI manages sign-in; login has not been checked".into() };
+    if plan
+        .strategies
+        .iter()
+        .any(|s| s.kind == FetchKind::Cli && (s.is_available)(ctx))
+    {
+        return CheckStatus::Skipped {
+            reason: "The installed CLI manages sign-in; login has not been checked".into(),
+        };
     }
     missing(provider)
 }
@@ -366,9 +440,13 @@ pub async fn check_api_reachable(provider: Provider) -> DiagnosticCheck {
     DiagnosticCheck::new(
         format!("{} API reachability", provider.display_name()),
         CheckStatus::Skipped {
-            reason: format!("No network request made. Check current quota with caut usage --provider {}", provider.cli_name()),
+            reason: format!(
+                "No network request made. Check current quota with caut usage --provider {}",
+                provider.cli_name()
+            ),
         },
-    ).with_duration(start.elapsed())
+    )
+    .with_duration(start.elapsed())
 }
 
 /// Run all passive health checks for a provider.
@@ -376,20 +454,33 @@ pub async fn check_provider_health(provider: Provider) -> ProviderHealth {
     let start = Instant::now();
     let context = provider_context(provider);
     let source_check = configured_source_status(provider, &context);
-    let ((cli_installed, cli_version), status) = tokio::join!(check_cli_installed(provider), source_check);
-    let authenticated = DiagnosticCheck::new(format!("{} quota source", provider.display_name()), status)
-        .with_duration(start.elapsed());
+    let ((cli_installed, cli_version), status) =
+        tokio::join!(check_cli_installed(provider), source_check);
+    let authenticated =
+        DiagnosticCheck::new(format!("{} quota source", provider.display_name()), status)
+            .with_duration(start.elapsed());
     // Local OAuth expiry is relevant only when a saved account or web session
     // has not selected a different credential.
-    let credential_health = context.ok().filter(|ctx| ctx.account_token().is_none())
+    let credential_health = context
+        .ok()
+        .filter(|ctx| ctx.account_token().is_none())
         .and_then(|ctx| {
-            let oauth = matches!(provider, Provider::Gemini | Provider::Claude | Provider::Codex)
-                && !providers::fetch_plan(provider).strategies.iter().any(|s|
-                    matches!(s.kind, FetchKind::Web | FetchKind::WebDashboard) && (s.is_available)(&ctx));
+            let oauth = matches!(
+                provider,
+                Provider::Gemini | Provider::Claude | Provider::Codex
+            ) && !providers::fetch_plan(provider).strategies.iter().any(|s| {
+                matches!(s.kind, FetchKind::Web | FetchKind::WebDashboard) && (s.is_available)(&ctx)
+            });
             oauth.then(|| check_credential_health(provider)).flatten()
         });
-    ProviderHealth { provider, cli_installed, cli_version, authenticated,
-        credential_health, api_reachable: check_api_reachable(provider).await }
+    ProviderHealth {
+        provider,
+        cli_installed,
+        cli_version,
+        authenticated,
+        credential_health,
+        api_reachable: check_api_reachable(provider).await,
+    }
 }
 
 /// Run health checks for multiple providers in parallel.
@@ -406,9 +497,11 @@ pub(crate) async fn check_all_providers_with_timeout(
         // latency even if one desktop keyring is unavailable, while an inner
         // deadline still cancels CLI work when the blocking probe resumes.
         let runtime = tokio::runtime::Handle::current();
-        let worker = tokio::task::spawn_blocking(move || runtime.block_on(async {
-            tokio::time::timeout(timeout, check_provider_health(provider)).await
-        }));
+        let worker = tokio::task::spawn_blocking(move || {
+            runtime.block_on(async {
+                tokio::time::timeout(timeout, check_provider_health(provider)).await
+            })
+        });
         let status = match tokio::time::timeout(timeout, worker).await {
             Ok(Ok(Ok(health))) => return health,
             Ok(Err(_)) => CheckStatus::Fail {
@@ -419,11 +512,15 @@ pub(crate) async fn check_all_providers_with_timeout(
         };
         let unavailable = |name| DiagnosticCheck::new(name, status.clone());
         ProviderHealth {
-            provider, cli_installed: unavailable("CLI check"), cli_version: None,
-            authenticated: unavailable("Quota source"), credential_health: None,
+            provider,
+            cli_installed: unavailable("CLI check"),
+            cli_version: None,
+            authenticated: unavailable("Quota source"),
+            credential_health: None,
             api_reachable: check_api_reachable(provider).await,
         }
-    })).await
+    }))
+    .await
 }
 
 #[cfg(test)]

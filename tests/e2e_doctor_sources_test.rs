@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 
 fn command(dir: &Path) -> Command {
     let mut child = Command::new(env!("CARGO_BIN_EXE_caut"));
-    child.env("CAUT_CONFIG_DIR", dir.join("config"))
+    child
+        .env("CAUT_CONFIG_DIR", dir.join("config"))
         .env("CAUT_CACHE_DIR", dir.join("cache"))
         .env("CAUT_DATA_DIR", dir.join("data"))
         .env("CAUT_CONFIG", dir.join("monitor.toml"))
@@ -17,7 +18,10 @@ fn command(dir: &Path) -> Command {
 
 fn provider(output: &Output) -> Value {
     let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
-        panic!("doctor did not return JSON: {}", String::from_utf8_lossy(&output.stderr))
+        panic!(
+            "doctor did not return JSON: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
     });
     assert_eq!(report["providers"].as_array().unwrap().len(), 1);
     report["providers"][0].clone()
@@ -36,16 +40,31 @@ fn api_provider_needs_no_cli_and_never_reports_remote_authentication() {
     }}});
     std::fs::write(config.join("token-accounts.json"), active.to_string()).unwrap();
     // Explicit selection wins even for a provider disabled for ordinary default runs.
-    std::fs::write(temp.path().join("monitor.toml"), "[providers.kimi]\nenabled = false\n").unwrap();
+    std::fs::write(
+        temp.path().join("monitor.toml"),
+        "[providers.kimi]\nenabled = false\n",
+    )
+    .unwrap();
     let output = command(temp.path())
-        .env_remove("KIMI_API_KEY").env_remove("KIMI_CODE_API_KEY")
+        .env_remove("KIMI_API_KEY")
+        .env_remove("KIMI_CODE_API_KEY")
         .args(["--json", "doctor", "--provider", "kimi"])
-        .output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     let entry = provider(&output);
     assert_eq!(entry["cliInstalled"]["status"]["status"], "skipped");
     assert_eq!(entry["authenticated"]["status"]["status"], "pass");
-    assert!(entry["authenticated"]["status"]["details"].as_str().unwrap().contains("kimi-api"));
+    assert!(
+        entry["authenticated"]["status"]["details"]
+            .as_str()
+            .unwrap()
+            .contains("kimi-api")
+    );
     assert_eq!(entry["apiReachable"]["status"]["status"], "skipped");
     assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
     assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
@@ -53,10 +72,16 @@ fn api_provider_needs_no_cli_and_never_reports_remote_authentication() {
     let mut broken = active;
     broken["providers"]["kimi"]["accounts"][0]["token"] = json!("bad selected key");
     std::fs::write(config.join("token-accounts.json"), broken.to_string()).unwrap();
-    let invalid = command(temp.path()).env("KIMI_CODE_API_KEY", "other-account-key")
-        .args(["--json", "doctor", "--provider", "kimi"]).output().unwrap();
+    let invalid = command(temp.path())
+        .env("KIMI_CODE_API_KEY", "other-account-key")
+        .args(["--json", "doctor", "--provider", "kimi"])
+        .output()
+        .unwrap();
     assert!(!invalid.status.success());
-    assert_eq!(provider(&invalid)["authenticated"]["status"]["status"], "fail");
+    assert_eq!(
+        provider(&invalid)["authenticated"]["status"]["status"],
+        "fail"
+    );
     assert!(!String::from_utf8_lossy(&invalid.stdout).contains("bad selected key"));
 }
 
@@ -66,16 +91,28 @@ fn antigravity_checks_the_capture_instead_of_an_executable() {
     use std::process::Stdio;
 
     let temp = tempfile::tempdir().unwrap();
-    let doctor = || command(temp.path())
-        .args(["--json", "doctor", "--provider", "antigravity"]).output().unwrap();
+    let doctor = || {
+        command(temp.path())
+            .args(["--json", "doctor", "--provider", "antigravity"])
+            .output()
+            .unwrap()
+    };
     let first = doctor();
     assert!(!first.status.success());
-    assert_eq!(provider(&first)["authenticated"]["status"]["status"], "fail");
-    let mut hook = command(temp.path()).arg("antigravity-statusline")
-        .stdin(Stdio::piped()).spawn().unwrap();
-    hook.stdin.take().unwrap().write_all(
-        br#"{"product":"antigravity","quota":{"model":{"remaining_fraction":0.5}}}"#
-    ).unwrap();
+    assert_eq!(
+        provider(&first)["authenticated"]["status"]["status"],
+        "fail"
+    );
+    let mut hook = command(temp.path())
+        .arg("antigravity-statusline")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"product":"antigravity","quota":{"model":{"remaining_fraction":0.5}}}"#)
+        .unwrap();
     assert!(hook.wait().unwrap().success());
     let second = doctor();
     assert!(second.status.success());
@@ -91,13 +128,21 @@ fn amp_probes_the_required_binary_only_for_its_version() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
-    let run = || command(temp.path())
-        .env_remove("AMP_API_KEY")
-        .env("CALLS", temp.path().join("calls"))
-        .args(["--json", "doctor", "--provider", "amp"]).output().unwrap();
+    let run = || {
+        command(temp.path())
+            .env_remove("AMP_API_KEY")
+            .env("CALLS", temp.path().join("calls"))
+            .args(["--json", "doctor", "--provider", "amp"])
+            .output()
+            .unwrap()
+    };
     assert!(!run().status.success());
     let path = temp.path().join("amp");
-    std::fs::write(&path, "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$CALLS\"\nprintf 'amp 1.2.3\\n'\n").unwrap();
+    std::fs::write(
+        &path,
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$CALLS\"\nprintf 'amp 1.2.3\\n'\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let output = run();
     assert!(output.status.success());
@@ -105,5 +150,8 @@ fn amp_probes_the_required_binary_only_for_its_version() {
     assert_eq!(entry["cliVersion"], "1.2.3");
     assert_eq!(entry["authenticated"]["status"]["status"], "skipped");
     assert_eq!(entry["apiReachable"]["status"]["status"], "skipped");
-    assert_eq!(std::fs::read_to_string(temp.path().join("calls")).unwrap(), "--version\n");
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("calls")).unwrap(),
+        "--version\n"
+    );
 }

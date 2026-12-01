@@ -74,7 +74,11 @@ pub(crate) fn render_usage_with_resets(
 }
 
 /// Render a single provider's usage.
-fn render_provider_usage(payload: &ProviderPayload, no_color: bool, reset_time: ResetTime) -> String {
+fn render_provider_usage(
+    payload: &ProviderPayload,
+    no_color: bool,
+    reset_time: ResetTime,
+) -> String {
     let start = if tracing::enabled!(Level::DEBUG) {
         Some(Instant::now())
     } else {
@@ -91,13 +95,17 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool, reset_time: 
     // Primary window
     if let Some(primary) = &payload.usage.primary {
         let label = provider.map_or("Session", Provider::session_label);
-        content_lines.push(format_rate_window_segments(label, primary, no_color, reset_time));
+        content_lines.push(format_rate_window_segments(
+            label, primary, no_color, reset_time,
+        ));
     }
 
     // Secondary window, with CodexBar's pace line for weekly windows
     if let Some(secondary) = &payload.usage.secondary {
         let label = provider.map_or("Weekly", Provider::weekly_label);
-        content_lines.push(format_rate_window_segments(label, secondary, no_color, reset_time));
+        content_lines.push(format_rate_window_segments(
+            label, secondary, no_color, reset_time,
+        ));
         if payload.cache.is_none()
             && let Some(pace) = weekly_pace_line(secondary)
         {
@@ -110,7 +118,9 @@ fn render_provider_usage(payload: &ProviderPayload, no_color: bool, reset_time: 
         let label = provider
             .and_then(Provider::tertiary_label)
             .unwrap_or("Tier 3");
-        content_lines.push(format_rate_window_segments(label, tertiary, no_color, reset_time));
+        content_lines.push(format_rate_window_segments(
+            label, tertiary, no_color, reset_time,
+        ));
     }
 
     // Model-scoped quotas (Claude's weekly Fable/Opus allowances), worst
@@ -403,7 +413,9 @@ fn identity_lines(payload: &ProviderPayload) -> Vec<String> {
 /// The reset text for a window: the provider's own description, else a
 /// countdown to `resets_at`.
 fn reset_text(window: &RateWindow, mode: ResetTime) -> String {
-    if mode == ResetTime::Absolute && let Some(at) = window.resets_at {
+    if mode == ResetTime::Absolute
+        && let Some(at) = window.resets_at
+    {
         return format!("resets {}", format_reset(at, mode));
     }
     if let Some(description) = window.reset_description.as_deref() {
@@ -983,7 +995,10 @@ mod tests {
         };
         let text = reset_text(&window, ResetTime::Countdown);
         assert!(text.starts_with("resets in 1h"), "{text}");
-        assert_eq!(reset_text(&RateWindow::new(5.0), ResetTime::Countdown), "unknown reset");
+        assert_eq!(
+            reset_text(&RateWindow::new(5.0), ResetTime::Countdown),
+            "unknown reset"
+        );
     }
 
     #[test]
@@ -991,7 +1006,10 @@ mod tests {
         let mut window = RateWindow::new(10.0);
         window.resets_at = Some("2026-09-03T13:15:00Z".parse().unwrap());
         window.reset_description = Some("tomorrow".into());
-        assert_eq!(reset_text(&window, ResetTime::Absolute), "resets at 2026-09-03 13:15 UTC");
+        assert_eq!(
+            reset_text(&window, ResetTime::Absolute),
+            "resets at 2026-09-03 13:15 UTC"
+        );
         assert_eq!(reset_text(&window, ResetTime::Countdown), "tomorrow");
     }
 

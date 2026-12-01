@@ -129,7 +129,14 @@ struct QuotaBudgetKey {
 #[derive(Default)]
 struct BudgetAlerts {
     windows: BTreeMap<BudgetWindowKey, BudgetSignal>,
-    quotas: BTreeMap<QuotaBudgetKey, (BudgetHealth, crate::core::budget_status::QuotaEvidence, Option<u8>)>,
+    quotas: BTreeMap<
+        QuotaBudgetKey,
+        (
+            BudgetHealth,
+            crate::core::budget_status::QuotaEvidence,
+            Option<u8>,
+        ),
+    >,
     unsupported: BTreeMap<String, Vec<String>>,
     failure: Option<String>,
 }
@@ -185,10 +192,17 @@ impl BudgetAlerts {
                     kind: status.kind.clone(),
                     reset: status.resets_at,
                 };
-                let signal = (status.health, status.evidence, status.reached_threshold_percent);
+                let signal = (
+                    status.health,
+                    status.evidence,
+                    status.reached_threshold_percent,
+                );
                 if status.health != BudgetHealth::Ok && self.quotas.get(&key) != Some(&signal) {
-                    let threshold = status.reached_threshold_percent
-                        .map_or_else(String::new, |value| format!("; {value}% budget alert reached"));
+                    let threshold = status
+                        .reached_threshold_percent
+                        .map_or_else(String::new, |value| {
+                            format!("; {value}% budget alert reached")
+                        });
                     messages.push(format!(
                         "[budget] {} {}{threshold}",
                         safe_line(&provider.provider),

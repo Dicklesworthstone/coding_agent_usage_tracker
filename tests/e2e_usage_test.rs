@@ -2019,7 +2019,8 @@ async fn token_rotation_previews_applies_and_excludes_cached_candidates() {
             {"provider":"codex","primary_pct":44.0},
             {"provider":"claude","primary_pct":71.0}
         ]
-    })).unwrap();
+    }))
+    .unwrap();
     fs::write(&prompt_path, &original_prompt).unwrap();
     let preview = assert_successful_json(&run(false));
     assert_eq!(fs::read(&prompt_path).unwrap(), original_prompt);

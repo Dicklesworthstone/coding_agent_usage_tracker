@@ -721,7 +721,11 @@ mod tests {
         assert_eq!(view.counts.limit_reached, 1);
         assert_eq!(view.counts.available, 0);
         assert_eq!(view.counts.unknown, 1);
-        let panel = view.panels.iter().find(|p| p.account_id == "blocked").unwrap();
+        let panel = view
+            .panels
+            .iter()
+            .find(|p| p.account_id == "blocked")
+            .unwrap();
         assert_eq!(panel.assessment.state, QuotaState::Blocked);
         assert!(panel.assessment.headroom.is_none());
         let stale = state.view(now() + Duration::hours(2));

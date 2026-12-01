@@ -76,9 +76,7 @@ pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bo
             provider,
             min_remaining,
             apply,
-        } => {
-            super::rotation::execute(&provider, min_remaining, apply, format, pretty, &path).await
-        }
+        } => super::rotation::execute(&provider, min_remaining, apply, format, pretty, &path).await,
         TokenAccountsCommand::Convert { from, to } => convert_accounts(&from, &to, &path),
     }
 }
