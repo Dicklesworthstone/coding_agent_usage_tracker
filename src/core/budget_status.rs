@@ -37,7 +37,7 @@ pub const STARTER_BUDGET_CONFIG: &str = r#"# Cost budgets for locally recorded C
 # Uncomment limits and set amounts appropriate for your work.
 
 [settings]
-timezone = "local"       # "local" or "utc"
+timezone = "local"       # "local", "utc" or an IANA name such as "America/New_York"
 week_starts_on = "monday" # "monday" or "sunday"
 
 # [global]
@@ -63,6 +63,8 @@ pub enum BudgetTimezone {
     #[default]
     Local,
     Utc,
+    #[serde(untagged)]
+    Named(chrono_tz::Tz),
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -105,7 +107,7 @@ impl BudgetConfiguration {
                 "settings" => {
                     result.settings = value.clone().try_into().map_err(|error| {
                         CautError::Config(format!(
-                            "Invalid budget settings (timezone must be local or utc): {error}"
+                            "Invalid budget settings (expected local, utc or an IANA time zone for timezone): {error}"
                         ))
                     })?;
                 }
@@ -248,6 +250,7 @@ impl BudgetPeriod {
         let date = match settings.timezone {
             BudgetTimezone::Local => now.with_timezone(&Local).date_naive(),
             BudgetTimezone::Utc => now.date_naive(),
+            BudgetTimezone::Named(zone) => now.with_timezone(&zone).date_naive(),
         };
         let start = match kind {
             CostPeriod::Daily => date,
@@ -292,6 +295,14 @@ fn calendar_midnight(date: NaiveDate, timezone: BudgetTimezone) -> Result<DateTi
         .ok_or_else(|| CautError::Config(format!("Invalid budget boundary {date}")))?;
     match timezone {
         BudgetTimezone::Utc => Ok(midnight.and_utc().fixed_offset()),
+        // Use the first occurrence of a repeated midnight, or the first valid
+        // instant after a gap. Consecutive periods share the same boundary.
+        BudgetTimezone::Named(zone) => zone
+            .from_local_datetime(&midnight)
+            .earliest()
+            .or_else(|| chrono_tz::GapInfo::new(&midnight, &zone)?.end)
+            .map(|time| time.fixed_offset())
+            .ok_or_else(|| CautError::Config(format!("Cannot resolve {date} in {zone}"))),
         BudgetTimezone::Local => Local.from_local_datetime(&midnight)
             .single()
             .map(|time| time.fixed_offset())
@@ -911,11 +922,73 @@ monthly_cost_usd = 40.0
             "[claude]\ndaily_cost_usd = inf",
             "[claude]\ndaily_usage_percent = 101",
             "[claude]\nalert_at_percent = [0, 90]",
-            "[settings]\ntimezone = 'America/New_York'",
+            "[settings]\ntimezone = 'Mars/Olympus_Mons'",
             "[settings]\nweek_starts_on = 'friday'",
             "[claude]\ndaily_cost_usd = 1\n[providers.Claude]\nweekly_cost_usd = 2",
         ] {
             assert!(BudgetConfiguration::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn named_zone_budgets_follow_local_dates_and_offset_transitions() {
+        let config = BudgetConfiguration::parse(
+            "[settings]\ntimezone = 'America/New_York'\nweek_starts_on = 'sunday'",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&config.settings).unwrap()["timezone"],
+            "America/New_York"
+        );
+        for (kind, at, start, reset) in [
+            (
+                CostPeriod::Daily,
+                "2025-03-10T03:30:00Z",
+                "2025-03-09T00:00:00-05:00",
+                "2025-03-10T00:00:00-04:00",
+            ),
+            (
+                CostPeriod::Daily,
+                "2025-11-02T06:30:00Z",
+                "2025-11-02T00:00:00-04:00",
+                "2025-11-03T00:00:00-05:00",
+            ),
+            (
+                CostPeriod::Weekly,
+                "2025-03-10T03:30:00Z",
+                "2025-03-09T00:00:00-05:00",
+                "2025-03-16T00:00:00-04:00",
+            ),
+            (
+                CostPeriod::Monthly,
+                "2025-04-01T02:00:00Z",
+                "2025-03-01T00:00:00-05:00",
+                "2025-04-01T00:00:00-04:00",
+            ),
+        ] {
+            let window = BudgetPeriod::current(kind, &config.settings, timestamp(at)).unwrap();
+            assert_eq!(window.start_inclusive.to_rfc3339(), start);
+            assert_eq!(window.resets_at.to_rfc3339(), reset);
+        }
+    }
+
+    #[test]
+    fn midnight_transition_keeps_consecutive_budget_days_contiguous() {
+        let config = BudgetConfiguration::parse("[settings]\ntimezone = 'America/Havana'").unwrap();
+        for (transition, expected) in [
+            ("2025-03-09T05:00:00Z", "2025-03-09T01:00:00-04:00"),
+            ("2025-11-02T04:00:00Z", "2025-11-02T00:00:00-04:00"),
+        ] {
+            let at = timestamp(transition);
+            let before = BudgetPeriod::current(
+                CostPeriod::Daily,
+                &config.settings,
+                at - Duration::seconds(1),
+            )
+            .unwrap();
+            let after = BudgetPeriod::current(CostPeriod::Daily, &config.settings, at).unwrap();
+            assert_eq!(before.resets_at.to_rfc3339(), expected);
+            assert_eq!(after.start_inclusive.to_rfc3339(), expected);
         }
     }
 

@@ -625,7 +625,7 @@ one. A minimal configuration is:
 
 ```toml
 [settings]
-timezone = "local"       # "local" or "utc"
+timezone = "America/New_York"  # IANA time zone, "utc", or "local" (default)
 week_starts_on = "monday" # "monday" or "sunday"
 
 [global]

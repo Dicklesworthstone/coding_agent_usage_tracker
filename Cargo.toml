@@ -34,6 +34,7 @@ reqwest = { version = "0.13.2", features = ["json"] }
 
 # Date/time
 chrono = { version = "0.4.43", features = ["serde"] }
+chrono-tz = { version = "0.10.4", features = ["serde"] }
 # Transitive-dep pin: time 0.3.48's `modifier!` macro generates
 # `impl From<$name> for <$name as ModifierValue>::Type` (an associated-type
 # projection), which breaks trait coherence (E0119) for blanket `From` impls in
