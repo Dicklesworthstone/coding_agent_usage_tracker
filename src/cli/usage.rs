@@ -204,6 +204,8 @@ impl UsageResults {
 #[derive(Debug)]
 pub(crate) struct ProviderFetchResult {
     pub provider: Provider,
+    /// Row written by this live fetch. Cached results and failed writes have no ID.
+    pub snapshot_id: Option<i64>,
     pub error: Option<CautError>,
 }
 
@@ -575,7 +577,7 @@ impl PendingUsageReport {
                     {
                         tracing::warn!("Failed to save offline observation: {error}");
                     }
-                    record_observation_and_forecast(
+                    let snapshot_id = record_observation_and_forecast(
                         &mut payload,
                         request,
                         history.as_ref(),
@@ -593,6 +595,7 @@ impl PendingUsageReport {
                     payloads.push(payload);
                     outcomes.push(ProviderFetchResult {
                         provider: request.provider,
+                        snapshot_id,
                         error: None,
                     });
                 }
@@ -617,6 +620,7 @@ impl PendingUsageReport {
                     errors.push(fetch_error_message(request, &error, status));
                     outcomes.push(ProviderFetchResult {
                         provider: request.provider,
+                        snapshot_id: None,
                         error: Some(error),
                     });
                 }
@@ -637,13 +641,14 @@ fn record_observation_and_forecast(
     history: Option<&HistoryStore>,
     trigger: SnapshotTrigger,
     duration_ms: Option<i64>,
-) {
+) -> Option<i64> {
     let token_account_id = observation_token_account_id(request);
-    if let Some(store) = history
-        && let Err(error) = store.record_fetch(payload, trigger, token_account_id, duration_ms)
-    {
-        tracing::warn!("Failed to record snapshot: {error}");
-    }
+    let snapshot_id = history.and_then(|store| {
+        store
+            .record_fetch(payload, trigger, token_account_id, duration_ms)
+            .map_err(|error| tracing::warn!("Failed to record snapshot: {error}"))
+            .ok()
+    });
     // Reuse persistence's stable token or provider identity, which survives
     // custom labels and separates shared-email logins.
     let account_key = crate::storage::history::observed_account_key(payload, token_account_id);
@@ -653,6 +658,7 @@ fn record_observation_and_forecast(
         payload.forecasts =
             forecast_from_store(payload, history, account_key.as_deref(), chrono::Utc::now());
     }
+    snapshot_id
 }
 
 /// Total attempt duration representable in history's signed integer column.
@@ -1266,7 +1272,12 @@ mod tests {
                 .is_none()
         );
         let store = HistoryStore::open(&history_path).unwrap();
-        assert_eq!(store.get_latest_all().unwrap().len(), 1);
+        let latest = store.get_latest_all().unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(
+            committed.outcomes[0].snapshot_id,
+            Some(latest[&Provider::Codex].id)
+        );
         assert_eq!(store.get_account_summaries().unwrap().len(), 1);
         assert!(
             OfflineCache::new()

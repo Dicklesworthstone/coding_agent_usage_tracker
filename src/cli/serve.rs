@@ -3,7 +3,7 @@
 //! The server monitors installed provider logins, captures account-aware
 //! history on both a timer and credential changes, and exposes cached data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -454,6 +454,7 @@ struct ProviderRefreshes<T> {
     pending: FuturesUnordered<BoxFuture<'static, RefreshCompletion<T>>>,
     running: HashMap<Provider, AbortHandle>,
     generations: HashMap<Provider, u64>,
+    pending_switches: HashSet<Provider>,
 }
 
 impl<T: Send + 'static> ProviderRefreshes<T> {
@@ -462,6 +463,36 @@ impl<T: Send + 'static> ProviderRefreshes<T> {
             pending: FuturesUnordered::new(),
             running: HashMap::new(),
             generations: HashMap::new(),
+            pending_switches: HashSet::new(),
+        }
+    }
+
+    fn credentials_changed(&mut self, provider: Provider, change: CredentialChange) {
+        self.invalidate(provider);
+        match change {
+            CredentialChange::Switch => {
+                self.pending_switches.insert(provider);
+            }
+            CredentialChange::Removed => {
+                self.pending_switches.remove(&provider);
+            }
+            CredentialChange::Refresh => {}
+        }
+    }
+
+    fn capture_trigger(&self, provider: Provider) -> SnapshotTrigger {
+        if self.pending_switches.contains(&provider) {
+            SnapshotTrigger::Switch
+        } else {
+            SnapshotTrigger::Periodic
+        }
+    }
+
+    fn acknowledge_saved_observations(&mut self, report: &UsageFetchReport) {
+        for outcome in &report.outcomes {
+            if outcome.snapshot_id.is_some() {
+                self.pending_switches.remove(&outcome.provider);
+            }
         }
     }
 
@@ -490,8 +521,12 @@ impl<T: Send + 'static> ProviderRefreshes<T> {
         *generation = generation.wrapping_add(1);
     }
 
+    fn is_current(&self, completed: &RefreshCompletion<T>) -> bool {
+        self.generations.get(&completed.provider) == Some(&completed.generation)
+    }
+
     fn finish(&mut self, completed: RefreshCompletion<T>) -> Option<T> {
-        if self.generations.get(&completed.provider) != Some(&completed.generation) {
+        if !self.is_current(&completed) {
             return None;
         }
         self.running.remove(&completed.provider);
@@ -506,7 +541,7 @@ async fn schedule_refreshes(
     state: &Arc<RwLock<ServerState>>,
     circuits: &mut HashMap<Provider, CircuitBreaker>,
     refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
-    changed_providers: Option<&HashMap<Provider, SnapshotTrigger>>,
+    changed_providers: Option<&HashMap<Provider, CredentialChange>>,
 ) {
     let providers = match resolve_usage_providers(usage_args) {
         Ok(providers) => providers,
@@ -527,6 +562,9 @@ async fn schedule_refreshes(
     for provider in removed {
         refreshes.invalidate(provider);
     }
+    refreshes
+        .pending_switches
+        .retain(|provider| providers.contains(provider));
     circuits.retain(|provider, _| providers.contains(provider));
     {
         let mut state = state.write().await;
@@ -549,10 +587,9 @@ async fn schedule_refreshes(
         {
             continue;
         }
-        let trigger = changed_providers
-            .and_then(|changed| changed.get(&provider))
-            .copied()
-            .unwrap_or(SnapshotTrigger::Periodic);
+        // Keep the switch across cooldowns and failed fetches until its first
+        // current-generation live observation actually reaches history.
+        let trigger = refreshes.capture_trigger(provider);
         let mut args = usage_args.clone();
         args.provider = Some(provider.cli_name().to_string());
         refreshes.start(provider, async move {
@@ -706,20 +743,29 @@ fn update_polling_state(
     }
 }
 
-/// Coalesce credential events per provider. A switch outranks a token refresh,
-/// and unrelated providers must not be polled because another login changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialChange {
+    Switch,
+    Refresh,
+    Removed,
+}
+
+/// Coalesce credential events per provider. Refreshes preserve a pending switch,
+/// while the final logout or login determines which identity is still present.
 fn credential_events(
     events: impl IntoIterator<Item = WatchEvent>,
-) -> HashMap<Provider, SnapshotTrigger> {
+) -> HashMap<Provider, CredentialChange> {
     let mut changes = HashMap::new();
     for event in events {
         match event {
             WatchEvent::AccountSwitch { provider, .. } => {
-                changes.insert(provider, SnapshotTrigger::Switch);
+                changes.insert(provider, CredentialChange::Switch);
             }
-            WatchEvent::TokenRefresh { provider, .. }
-            | WatchEvent::CredentialsRemoved { provider, .. } => {
-                changes.entry(provider).or_insert(SnapshotTrigger::Periodic);
+            WatchEvent::TokenRefresh { provider, .. } => {
+                changes.entry(provider).or_insert(CredentialChange::Refresh);
+            }
+            WatchEvent::CredentialsRemoved { provider, .. } => {
+                changes.insert(provider, CredentialChange::Removed);
             }
             WatchEvent::Error { message, .. } => tracing::warn!("Credential watcher: {message}"),
         }
@@ -730,7 +776,7 @@ fn credential_events(
 fn invalidate_credentials(
     state: &mut ServerState,
     circuits: &mut HashMap<Provider, CircuitBreaker>,
-    changes: &HashMap<Provider, SnapshotTrigger>,
+    changes: &HashMap<Provider, CredentialChange>,
     now: Instant,
     wall_now: chrono::DateTime<chrono::Utc>,
 ) {
@@ -755,7 +801,7 @@ fn invalidate_credentials(
 
 fn pending_credential_changes(
     watcher: Option<&CredentialWatcher>,
-) -> HashMap<Provider, SnapshotTrigger> {
+) -> HashMap<Provider, CredentialChange> {
     watcher.map_or_else(HashMap::new, |watcher| {
         credential_events(std::iter::from_fn(|| watcher.try_recv().ok()))
     })
@@ -765,13 +811,13 @@ fn invalidate_refreshes(
     state: &mut ServerState,
     circuits: &mut HashMap<Provider, CircuitBreaker>,
     refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
-    changes: &HashMap<Provider, SnapshotTrigger>,
+    changes: &HashMap<Provider, CredentialChange>,
 ) {
     if changes.is_empty() {
         return;
     }
-    for provider in changes.keys() {
-        refreshes.invalidate(*provider);
+    for (provider, change) in changes {
+        refreshes.credentials_changed(*provider, *change);
         if let Some(circuit) = circuits.get_mut(provider) {
             circuit.cancel_probe();
         }
@@ -791,12 +837,16 @@ fn finish_refresh(
     state: &mut ServerState,
     circuits: &mut HashMap<Provider, CircuitBreaker>,
     refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
-    changes: &mut HashMap<Provider, SnapshotTrigger>,
+    changes: &mut HashMap<Provider, CredentialChange>,
 ) -> bool {
     let provider = completed.provider;
     if let Ok(Ok(report)) = &completed.result {
-        for provider in report.changed_providers() {
-            changes.entry(provider).or_insert(SnapshotTrigger::Switch);
+        // A superseded fetch cannot infer a new switch from its obsolete
+        // credential scope, especially after the watcher already saw a logout.
+        if refreshes.is_current(&completed) {
+            for provider in report.changed_providers() {
+                changes.entry(provider).or_insert(CredentialChange::Switch);
+            }
         }
         if changes.contains_key(&provider)
             && let Some(error) = report.rate_limit_error()
@@ -815,11 +865,15 @@ fn finish_refresh(
     let Some(report) = refreshes.finish(completed) else {
         return false;
     };
+    let report = report.map(PendingUsageReport::commit);
+    if let Ok(committed) = &report {
+        refreshes.acknowledge_saved_observations(committed);
+    }
     apply_fetch_report(
         state,
         circuits,
         &[provider],
-        report.map(PendingUsageReport::commit),
+        report,
         Instant::now(),
         chrono::Utc::now(),
     )
@@ -1482,6 +1536,7 @@ mod tests {
         fetch_report(
             vec![crate::cli::usage::ProviderFetchResult {
                 provider,
+                snapshot_id: Some(1),
                 error: None,
             }],
             vec![payload],
@@ -1722,6 +1777,7 @@ mod tests {
                         .iter()
                         .map(|provider| ProviderFetchResult {
                             provider: *provider,
+                            snapshot_id: (*provider != Provider::Codex).then_some(1),
                             error: (*provider == Provider::Codex).then(|| {
                                 CautError::ProviderUnavailable {
                                     provider: "codex".into(),
@@ -1792,6 +1848,7 @@ mod tests {
             std::future::ready(Ok(fetch_report(
                 vec![ProviderFetchResult {
                     provider: Provider::Codex,
+                    snapshot_id: None,
                     error: Some(CautError::RateLimited {
                         provider: "codex".into(),
                         retry_after: Some(Duration::from_secs(3600)),
@@ -1866,9 +1923,79 @@ mod tests {
             },
         ]);
         assert_eq!(changes.len(), 2);
-        assert_eq!(changes[&Provider::Codex], SnapshotTrigger::Switch);
-        assert_eq!(changes[&Provider::Gemini], SnapshotTrigger::Periodic);
+        assert_eq!(changes[&Provider::Codex], CredentialChange::Switch);
+        assert_eq!(changes[&Provider::Gemini], CredentialChange::Removed);
         assert!(!changes.contains_key(&Provider::Claude));
+    }
+
+    #[tokio::test]
+    async fn deferred_switch_is_consumed_only_by_a_persisted_current_generation() {
+        use crate::cli::usage::ProviderFetchResult;
+
+        let mut refreshes = ProviderRefreshes::new();
+        let now = Instant::now();
+        let wall = chrono::Utc::now();
+        let provider = Provider::Codex;
+        let mut circuit = CircuitBreaker::default();
+        circuit.record_failure(
+            &CautError::RateLimited {
+                provider: "codex".into(),
+                retry_after: Some(Duration::from_secs(180)),
+                message: "back off".into(),
+            },
+            now,
+            wall,
+        );
+        refreshes.credentials_changed(provider, CredentialChange::Switch);
+        circuit.credentials_changed(now);
+        assert!(!circuit.try_acquire(now));
+        assert!(circuit.try_acquire(now + Duration::from_secs(181)));
+
+        // A failed live write and a subsequent token refresh leave the switch pending.
+        let unsaved = fetch_report(
+            vec![ProviderFetchResult {
+                provider,
+                snapshot_id: None,
+                error: None,
+            }],
+            Vec::new(),
+        );
+        refreshes.acknowledge_saved_observations(&unsaved);
+        refreshes.credentials_changed(provider, CredentialChange::Refresh);
+        assert_eq!(refreshes.capture_trigger(provider), SnapshotTrigger::Switch);
+        assert_eq!(
+            refreshes.capture_trigger(Provider::Claude),
+            SnapshotTrigger::Periodic
+        );
+
+        // A second login change can arrive after fetching, before publishing.
+        refreshes.start(
+            provider,
+            std::future::ready(successful_refresh(provider, "old", wall)),
+        );
+        let superseded = refreshes.pending.next().await.unwrap();
+        refreshes.credentials_changed(provider, CredentialChange::Switch);
+        assert!(refreshes.finish(superseded).is_none());
+        assert_eq!(refreshes.capture_trigger(provider), SnapshotTrigger::Switch);
+        refreshes.start(
+            provider,
+            std::future::ready(successful_refresh(provider, "current", wall)),
+        );
+        let completed = refreshes.pending.next().await.unwrap();
+        let report = refreshes.finish(completed).expect("current generation");
+        refreshes.acknowledge_saved_observations(&report);
+        assert_eq!(
+            refreshes.capture_trigger(provider),
+            SnapshotTrigger::Periodic
+        );
+
+        // Logging out retires the incoming login even if it was never measurable.
+        refreshes.credentials_changed(provider, CredentialChange::Switch);
+        refreshes.credentials_changed(provider, CredentialChange::Removed);
+        assert_eq!(
+            refreshes.capture_trigger(provider),
+            SnapshotTrigger::Periodic
+        );
     }
 
     #[test]
@@ -1887,7 +2014,7 @@ mod tests {
             state.provider_errors.insert(provider, error.to_string());
             state.payloads.push(observation(provider, wall));
         }
-        let changed = HashMap::from([(Provider::Codex, SnapshotTrigger::Switch)]);
+        let changed = HashMap::from([(Provider::Codex, CredentialChange::Switch)]);
         invalidate_credentials(&mut state, &mut circuits, &changed, now, wall);
         assert!(circuits.get_mut(&Provider::Codex).unwrap().try_acquire(now));
         assert!(
@@ -1956,6 +2083,7 @@ mod tests {
             std::future::ready(Ok(fetch_report(
                 vec![ProviderFetchResult {
                     provider: Provider::Codex,
+                    snapshot_id: Some(1),
                     error: None,
                 }],
                 vec![observation(Provider::Codex, chrono::Utc::now())],
