@@ -537,6 +537,7 @@ impl PendingUsageReport {
         let mut payloads = Vec::new();
         let mut errors = Vec::new();
         let mut outcomes = Vec::new();
+        let mut prompt_data = Vec::new();
 
         for ((request, outcome), scope) in requests.iter().zip(fetched).zip(&cache_scopes) {
             let duration_ms = total_fetch_duration_ms(&outcome.attempts);
@@ -581,6 +582,14 @@ impl PendingUsageReport {
                         trigger,
                         duration_ms,
                     );
+                    if update_prompt {
+                        let account = request
+                            .ctx
+                            .account_id
+                            .as_deref()
+                            .zip(request.ctx.account_token());
+                        prompt_data.push(ProviderPromptData::from_observation(&payload, account));
+                    }
                     payloads.push(payload);
                     outcomes.push(ProviderFetchResult {
                         provider: request.provider,
@@ -614,9 +623,7 @@ impl PendingUsageReport {
             }
         }
 
-        if update_prompt {
-            refresh_prompt_cache(&payloads);
-        }
+        refresh_prompt_cache(&prompt_data);
         UsageFetchReport {
             results: UsageResults { payloads, errors },
             outcomes,
@@ -1003,28 +1010,11 @@ fn build_payload(
 }
 
 /// Update the shell-prompt cache with successful results.
-pub(super) fn refresh_prompt_cache(payloads: &[ProviderPayload]) {
-    if payloads.is_empty() {
-        return;
-    }
-    let prompt_data: Vec<ProviderPromptData> = payloads
-        .iter()
-        .filter(|payload| payload.cache.is_none())
-        .map(|p| ProviderPromptData {
-            provider: p.provider.clone(),
-            observed_at: Some(p.usage.updated_at),
-            limiting_pct: p.usage.worst_used_percent(),
-            ordinary_usage_allowed: p.usage.ordinary_usage_allowed,
-            primary_pct: p.usage.primary.as_ref().map(|w| w.used_percent),
-            secondary_pct: p.usage.secondary.as_ref().map(|w| w.used_percent),
-            credits_remaining: p.credits.as_ref().map(|c| c.remaining),
-            cost_today_usd: None,
-        })
-        .collect();
+pub(super) fn refresh_prompt_cache(prompt_data: &[ProviderPromptData]) {
     if prompt_data.is_empty() {
         return;
     }
-    if let Err(e) = update_prompt_cache(&prompt_data) {
+    if let Err(e) = update_prompt_cache(prompt_data) {
         tracing::warn!("Failed to update prompt cache: {}", e);
     }
 }

@@ -11,22 +11,24 @@
 //! - **Very stale** (30+ min): Display with "?" prefix
 //! - **Missing**: Display nothing (graceful degradation)
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::cli::args::{PromptArgs, PromptFormat, ShellType};
+use crate::core::models::ProviderPayload;
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::storage::AppPaths;
 use crate::storage::cache::{Staleness, write};
 
-/// Serialize read/merge/write updates, including background writes in this process.
-static PROMPT_CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+use crate::storage::token_accounts::{TokenAccountStore, with_writer_lock};
+
+const LOCAL_LOGIN: &str = "local";
 
 /// Cached prompt data for a provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +44,10 @@ pub struct PromptCache {
 pub struct ProviderPromptData {
     /// Provider name (`cli_name`).
     pub provider: String,
+    /// Digest of the measured saved credential, or "local" for the provider's own login.
+    /// Older caches did not record which account supplied an observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
     /// Provider observation time; old caches use the enclosing cache timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<DateTime<Utc>>,
@@ -61,6 +67,33 @@ pub struct ProviderPromptData {
     pub cost_today_usd: Option<f64>,
 }
 
+fn account_key(id: &str, token: &str) -> String {
+    let framed = serde_json::json!([id, token.trim()]);
+    hex::encode(Sha256::digest(framed.to_string().as_bytes()))
+}
+
+impl ProviderPromptData {
+    pub(super) fn from_observation(
+        payload: &ProviderPayload,
+        account: Option<(&str, &str)>,
+    ) -> Self {
+        Self {
+            provider: payload.provider.clone(),
+            account_key: Some(account.map_or_else(
+                || LOCAL_LOGIN.to_owned(),
+                |(id, token)| account_key(id, token),
+            )),
+            observed_at: Some(payload.usage.updated_at),
+            primary_pct: payload.usage.primary.as_ref().map(|w| w.used_percent),
+            secondary_pct: payload.usage.secondary.as_ref().map(|w| w.used_percent),
+            limiting_pct: payload.usage.worst_used_percent(),
+            ordinary_usage_allowed: payload.usage.ordinary_usage_allowed,
+            credits_remaining: payload.credits.as_ref().map(|c| c.remaining),
+            cost_today_usd: None,
+        }
+    }
+}
+
 /// Execute the prompt command.
 ///
 /// # Errors
@@ -76,7 +109,8 @@ pub fn execute(args: &PromptArgs) -> Result<()> {
     let paths = AppPaths::new();
     let cache_path = paths.prompt_cache_file();
 
-    let Some(cache) = read_prompt_cache(&cache_path).unwrap_or(None) else {
+    let Some(cache) = read_active_cache(&cache_path, &paths.token_accounts_file()).unwrap_or(None)
+    else {
         return Ok(());
     };
 
@@ -103,6 +137,49 @@ fn read_prompt_cache(path: &Path) -> Result<Option<PromptCache>> {
         Err(error) => return Err(error.into()),
     };
     Ok(Some(serde_json::from_str(&content)?))
+}
+
+/// Resolve the active selection at read time. A switch or token replacement can
+/// happen in another process while a fetch for the previous account is in flight.
+fn read_active_cache(path: &Path, account_path: &Path) -> Result<Option<PromptCache>> {
+    let Some(mut cache) = read_prompt_cache(path)? else {
+        return Ok(None);
+    };
+    let store = TokenAccountStore::load(account_path).ok();
+    let has_registry = account_path.exists();
+    let mut seen = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    for entry in &cache.providers {
+        if entry.account_key.is_none() && !seen.insert(entry.provider.clone()) {
+            ambiguous.insert(entry.provider.clone());
+        }
+    }
+    let mut active_keys = HashMap::new();
+    cache.providers.retain(|entry| {
+        let Ok(provider) = Provider::from_cli_name(&entry.provider) else {
+            return false;
+        };
+        let key = active_keys.entry(provider).or_insert_with(|| {
+            if !provider.supports_token_accounts() {
+                return Some(LOCAL_LOGIN.to_owned());
+            }
+            Some(store.as_ref()?.get_active(provider).map_or_else(
+                || LOCAL_LOGIN.to_owned(),
+                |active| account_key(&active.id, &active.token),
+            ))
+        });
+        match entry.account_key.as_ref() {
+            Some(scope) => key.as_ref() == Some(scope),
+            None => {
+                // An old multi-account cache has no trustworthy mapping. Keep
+                // unambiguous legacy local data when there is no saved store.
+                key.as_deref() == Some(LOCAL_LOGIN)
+                    && (!has_registry || !provider.supports_token_accounts())
+                    && !ambiguous.contains(&entry.provider)
+            }
+        }
+    });
+    Ok(Some(cache))
 }
 
 fn observation_age(
@@ -526,9 +603,14 @@ fn update_cache_at(
     if providers.is_empty() {
         return Ok(());
     }
-    let _guard = PROMPT_CACHE_WRITE_LOCK
-        .lock()
-        .map_err(|error| CautError::Other(anyhow::anyhow!("lock prompt cache: {error}")))?;
+    with_writer_lock(path, |target| merge_prompt_cache(target, providers, now))
+}
+
+fn merge_prompt_cache(
+    path: &Path,
+    providers: &[ProviderPromptData],
+    now: DateTime<Utc>,
+) -> Result<()> {
     let existing = match read_prompt_cache(path) {
         Ok(existing) => existing,
         Err(CautError::Json(error)) => {
@@ -542,28 +624,24 @@ fn update_cache_at(
         providers: Vec::new(),
     });
     preserve_legacy_observation_times(&mut cache);
-    let mut updated = HashSet::new();
     for incoming in providers {
-        if !updated.insert(incoming.provider.as_str()) {
-            continue;
+        if incoming.account_key.is_some() {
+            // Drop unidentified legacy entries for a newly measured provider.
+            cache
+                .providers
+                .retain(|entry| entry.provider != incoming.provider || entry.account_key.is_some());
         }
-        let position = cache
-            .providers
-            .iter()
-            .position(|entry| entry.provider == incoming.provider)
-            .unwrap_or(cache.providers.len());
-        cache
-            .providers
-            .retain(|entry| entry.provider != incoming.provider);
-        let replacements = providers
-            .iter()
-            .filter(|entry| entry.provider == incoming.provider)
-            .cloned()
-            .map(|mut entry| {
-                entry.observed_at.get_or_insert(now);
-                entry
-            });
-        drop(cache.providers.splice(position..position, replacements));
+        let mut fresh = incoming.clone();
+        fresh.observed_at.get_or_insert(now);
+        if let Some(previous) = cache.providers.iter_mut().find(|entry| {
+            entry.provider == fresh.provider && entry.account_key == fresh.account_key
+        }) {
+            if previous.observed_at <= fresh.observed_at || previous.observed_at > Some(now) {
+                *previous = fresh;
+            }
+        } else {
+            cache.providers.push(fresh);
+        }
     }
     cache.cached_at = now;
     write(path, &cache)
@@ -584,18 +662,25 @@ fn invalidate_cache_at(path: &Path, providers: &[Provider], now: DateTime<Utc>) 
     if providers.is_empty() {
         return Ok(());
     }
-    let _guard = PROMPT_CACHE_WRITE_LOCK
-        .lock()
-        .map_err(|error| CautError::Other(anyhow::anyhow!("lock prompt cache: {error}")))?;
+    with_writer_lock(path, |target| {
+        invalidate_local_logins(target, providers, now)
+    })
+}
+
+fn invalidate_local_logins(path: &Path, providers: &[Provider], now: DateTime<Utc>) -> Result<()> {
     let Some(mut cache) = read_prompt_cache(path)? else {
         return Ok(());
     };
     let previous_count = cache.providers.len();
     preserve_legacy_observation_times(&mut cache);
     cache.providers.retain(|entry| {
-        !providers
-            .iter()
-            .any(|provider| provider.cli_name() == entry.provider)
+        entry
+            .account_key
+            .as_deref()
+            .is_some_and(|key| key != LOCAL_LOGIN)
+            || !providers
+                .iter()
+                .any(|provider| provider.cli_name() == entry.provider)
     });
     if cache.providers.len() == previous_count {
         return Ok(());
@@ -630,20 +715,25 @@ fn spawn_cache_update(
 /// Check if the prompt cache exists and is fresh.
 #[must_use]
 pub fn cache_is_fresh(max_age_secs: u64) -> bool {
+    let paths = AppPaths::new();
     cache_is_fresh_at(
-        &AppPaths::new().prompt_cache_file(),
+        &paths.prompt_cache_file(),
+        &paths.token_accounts_file(),
         Duration::from_secs(max_age_secs),
         Utc::now(),
     )
 }
 
-fn cache_is_fresh_at(path: &Path, max_age: Duration, now: DateTime<Utc>) -> bool {
-    read_prompt_cache(path).ok().flatten().is_some_and(|cache| {
-        !cache.providers.is_empty()
-            && cache.providers.iter().all(|entry| {
-                observation_age(entry, cache.cached_at, now).is_some_and(|age| age < max_age)
-            })
-    })
+fn cache_is_fresh_at(path: &Path, accounts: &Path, max_age: Duration, now: DateTime<Utc>) -> bool {
+    read_active_cache(path, accounts)
+        .ok()
+        .flatten()
+        .is_some_and(|cache| {
+            !cache.providers.is_empty()
+                && cache.providers.iter().all(|entry| {
+                    observation_age(entry, cache.cached_at, now).is_some_and(|age| age < max_age)
+                })
+        })
 }
 
 #[cfg(test)]
@@ -656,6 +746,7 @@ mod tests {
             observed_at: None,
             primary_pct: Some(45.5),
             secondary_pct: Some(32.0),
+            account_key: None,
             limiting_pct: None,
             ordinary_usage_allowed: None,
             credits_remaining: None,
@@ -695,6 +786,7 @@ mod tests {
             observed_at: None,
             primary_pct: Some(30.0),
             secondary_pct: None,
+            account_key: None,
             limiting_pct: None,
             ordinary_usage_allowed: None,
             credits_remaining: None,
@@ -715,6 +807,7 @@ mod tests {
     fn wallet_credits_are_distinct_from_dollar_spend() {
         let mut data = ProviderPromptData {
             provider: "kimik2".into(),
+            account_key: None,
             limiting_pct: None,
             ordinary_usage_allowed: None,
             credits_remaining: Some(4523.0),
@@ -855,6 +948,7 @@ mod tests {
             observed_at,
             primary_pct,
             secondary_pct: None,
+            account_key: None,
             limiting_pct: None,
             ordinary_usage_allowed: None,
             credits_remaining: None,
@@ -875,6 +969,51 @@ mod tests {
     }
 
     #[test]
+    fn active_selection_survives_other_accounts_daemon_refreshes_and_token_replacement() {
+        use crate::storage::token_accounts::TokenAccount;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prompt.json");
+        let tokens = dir.path().join("accounts.json");
+        let now = cache_time();
+        let first = TokenAccount::new("work", "work-secret");
+        let second = TokenAccount::new("home", "home-secret");
+        let row = |scope, pct| ProviderPromptData {
+            account_key: Some(scope),
+            ..cache_entry("codex", Some(pct), Some(now))
+        };
+        let work = row(account_key(&first.id, &first.token), 10.0);
+        let home = row(account_key(&second.id, &second.token), 80.0);
+        let local = row(LOCAL_LOGIN.to_owned(), 60.0);
+        TokenAccountStore::update(&tokens, |store| {
+            store.add(Provider::Codex, first)?;
+            store.add(Provider::Codex, second)
+        })
+        .unwrap();
+        let display = || {
+            let cache = read_active_cache(&path, &tokens).unwrap().unwrap();
+            render_prompt_cache(&cache, &prompt_args(PromptFormat::Compact), now, false)
+        };
+        update_cache_at(&path, &[home.clone(), work.clone(), local.clone()], now).unwrap();
+        assert_eq!(display(), "cx:10%");
+        TokenAccountStore::update(&tokens, |s| s.set_active(Provider::Codex, "home")).unwrap();
+        assert_eq!(display(), "cx:80%");
+        // Late work and daemon observations do not become the active home measurement.
+        update_cache_at(&path, &[work, local], now).unwrap();
+        invalidate_cache_at(&path, &[Provider::Codex], now).unwrap();
+        assert_eq!(display(), "cx:80%");
+        let mut older = home;
+        older.primary_pct = Some(2.0);
+        older.observed_at = Some(now - chrono::Duration::minutes(1));
+        update_cache_at(&path, &[older], now).unwrap();
+        assert_eq!(display(), "cx:80%");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("home-secret") && !content.contains("work-secret"));
+        let before = std::fs::read_to_string(&tokens).unwrap();
+        std::fs::write(&tokens, before.replace("home-secret", "replacement")).unwrap();
+        assert_eq!(display(), "");
+    }
+
+    #[test]
     fn partial_disk_updates_preserve_other_providers_and_their_actual_ages() {
         let directory = tempfile::TempDir::new().unwrap();
         let path = directory.path().join("prompt.json");
@@ -888,7 +1027,12 @@ mod tests {
         assert_eq!(cache.providers[0].observed_at, Some(old));
         assert_eq!(cache.providers[1].observed_at, Some(now));
         assert_eq!(cache.cached_at, now);
-        assert!(!cache_is_fresh_at(&path, Duration::from_secs(60), now));
+        assert!(!cache_is_fresh_at(
+            &path,
+            &path.with_extension("accounts"),
+            Duration::from_secs(60),
+            now
+        ));
 
         let mut args = prompt_args(PromptFormat::Compact);
         assert_eq!(
@@ -905,7 +1049,12 @@ mod tests {
         let cache = read_prompt_cache(&path).unwrap().unwrap();
         assert_eq!(cache.providers[0].provider, "claude");
         assert_eq!(cache.providers[1].provider, "codex");
-        assert!(cache_is_fresh_at(&path, Duration::from_secs(60), now));
+        assert!(cache_is_fresh_at(
+            &path,
+            &path.with_extension("accounts"),
+            Duration::from_secs(60),
+            now
+        ));
     }
 
     #[test]
@@ -941,7 +1090,12 @@ mod tests {
         assert_eq!(retained.providers.len(), 1);
         assert_eq!(retained.providers[0].observed_at, Some(old));
         assert_eq!(render_prompt_cache(&retained, &args, now, false), "?cl:25%");
-        assert!(!cache_is_fresh_at(&path, Duration::from_secs(60), now));
+        assert!(!cache_is_fresh_at(
+            &path,
+            &path.with_extension("accounts"),
+            Duration::from_secs(60),
+            now
+        ));
     }
 
     #[test]
@@ -1016,7 +1170,12 @@ mod tests {
         let cache = read_prompt_cache(&path).unwrap().unwrap();
         assert!(cache.providers.is_empty());
         assert_eq!(render_prompt_cache(&cache, &args, now, false), "");
-        assert!(!cache_is_fresh_at(&path, Duration::from_secs(60), now));
+        assert!(!cache_is_fresh_at(
+            &path,
+            &path.with_extension("accounts"),
+            Duration::from_secs(60),
+            now
+        ));
     }
 
     #[test]
@@ -1113,6 +1272,11 @@ mod tests {
         update_cache_at(&path, &[cache_entry("claude", Some(20.0), None)], now).unwrap();
         let cache = read_prompt_cache(&path).unwrap().unwrap();
         assert_eq!(cache.providers[0].observed_at, Some(now));
-        assert!(cache_is_fresh_at(&path, Duration::from_secs(60), now));
+        assert!(cache_is_fresh_at(
+            &path,
+            &path.with_extension("accounts"),
+            Duration::from_secs(60),
+            now
+        ));
     }
 }

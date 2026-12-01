@@ -277,8 +277,19 @@ pub(super) async fn execute(
             .ok_or_else(|| {
                 CautError::Config("Selected credential has no live observation".into())
             })?;
+        let credential = before
+            .accounts
+            .iter()
+            .find(|account| account.label == target)
+            .ok_or_else(|| {
+                CautError::Config("Selected credential is no longer configured".into())
+            })?;
+        let prompt = crate::cli::prompt::ProviderPromptData::from_observation(
+            selected,
+            Some((&credential.id, &credential.token)),
+        );
         rotation.applied = activate(path, provider, &before, target, || {
-            refresh_prompt_cache(std::slice::from_ref(selected));
+            refresh_prompt_cache(std::slice::from_ref(&prompt));
         })?;
     }
     rotation.print(format, pretty)?;
