@@ -843,6 +843,26 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_permission_is_independent_of_measured_thresholds_and_their_cooldowns() {
+        let mut monitor = monitor();
+        let mut current = payload(10.0, now());
+        current.provider = "codex".into();
+        current.usage.ordinary_usage_allowed = Some(false);
+        assert!(monitor.observe(std::slice::from_ref(&current), now()).is_empty());
+
+        current.usage.primary.as_mut().unwrap().used_percent = 86.0;
+        current.usage.updated_at += Duration::seconds(1);
+        let seen = monitor.observe(std::slice::from_ref(&current), current.usage.updated_at);
+        assert_eq!(seen.len(), 1);
+        assert!(matches!(seen[0].condition, AlertCondition::Threshold { percent: 85 }));
+        assert_eq!(seen[0].used_percent, 86.0);
+
+        current.usage.ordinary_usage_allowed = Some(true);
+        current.usage.updated_at += Duration::seconds(1);
+        assert!(monitor.observe(std::slice::from_ref(&current), current.usage.updated_at).is_empty());
+    }
+
+    #[test]
     fn saved_account_ids_separate_duplicate_labels_and_preserve_refresh_cooldowns() {
         let make = |id: &str, scope: &str, at| {
             let mut current = payload(90.0, at);

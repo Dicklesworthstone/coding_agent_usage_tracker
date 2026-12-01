@@ -309,7 +309,7 @@ impl<'a> ProviderPanel<'a> {
             let color = match stored.assessment.state {
                 QuotaState::Available => Color::Green,
                 QuotaState::NearLimit => Color::Yellow,
-                QuotaState::LimitReached => Color::Red,
+                QuotaState::LimitReached | QuotaState::Blocked => Color::Red,
                 QuotaState::Stale | QuotaState::Unknown => Color::DarkGray,
             };
             lines.push(Line::from(Span::styled(

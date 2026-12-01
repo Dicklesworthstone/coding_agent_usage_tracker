@@ -199,12 +199,13 @@ impl<'a> Dashboard<'a> {
         let lines = vec![
             Line::from(format!("{} | {collector}", fleet.connection)),
             Line::from(format!(
-                "Accounts {}/{} | OK {} | Near {} | Limit {} | Stale {} | Unknown {}",
+                "Accounts {}/{} | OK {} | Near {} | Limit {} | Blocked {} | Stale {} | Unknown {}",
                 fleet.panels.len(),
                 fleet.total_accounts,
                 counts.available,
                 counts.near_limit,
                 counts.limit_reached,
+                counts.blocked,
                 counts.stale,
                 counts.unknown,
             )),

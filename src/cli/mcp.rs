@@ -748,6 +748,14 @@ fn health(worst: Option<f64>) -> &'static str {
     }
 }
 
+fn observation_health(ordinary_usage_allowed: Option<bool>, worst: Option<f64>) -> &'static str {
+    if ordinary_usage_allowed == Some(false) {
+        "blocked"
+    } else {
+        health(worst)
+    }
+}
+
 /// Compact per-provider summary for agents.
 fn payload_summary(payload: &ProviderPayload, now: DateTime<Utc>) -> Value {
     let worst = worst_used_percent(payload);
@@ -764,7 +772,8 @@ fn payload_summary(payload: &ProviderPayload, now: DateTime<Utc>) -> Value {
         "source": payload.source,
         "cache": payload.cache,
         "updatedAt": payload.usage.updated_at,
-        "health": health(worst),
+        "health": observation_health(payload.usage.ordinary_usage_allowed, worst),
+        "ordinaryUsageAllowed": payload.usage.ordinary_usage_allowed,
         "worstUsedPercent": worst.map(round1),
         "windows": windows,
         "providerCost": payload.usage.provider_cost,
@@ -806,12 +815,15 @@ fn recommendation(
             candidate.account, candidate.remaining_percent
         ),
         (None, Some(candidate)) if candidate.remaining_percent <= 0.0 => {
-            "Every account with known quota is exhausted".to_string()
+            "Every eligible account with measured live quota is exhausted".to_string()
         }
         (None, Some(candidate)) => format!(
             "No account has at least {min_remaining:.0}% left; the best has {:.0}%",
             candidate.remaining_percent
         ),
+        (None, None) if results.payloads.iter().any(|payload| {
+            payload.cache.is_none() && payload.usage.ordinary_usage_allowed == Some(false)
+        }) => "The provider reported blocked ordinary usage; no eligible account has verified live headroom".to_string(),
         (None, None) => "No live percentage quota could be verified for any account".to_string(),
     };
     json!({
@@ -903,6 +915,7 @@ fn forecast_output(
         "windows": windows,
         "cache": payload.cache,
         "updatedAt": payload.usage.updated_at,
+        "ordinaryUsageAllowed": payload.usage.ordinary_usage_allowed,
         "primaryVelocityPercentPerHour": velocity.map(round1),
         "primaryHoursToLimit": hours_to_limit,
         "primaryForecast": primary_forecast,
@@ -998,7 +1011,7 @@ fn tool_definitions() -> Value {
             "name": "caut_usage_status",
             "title": "Usage status",
             "description": "Current rate-limit / quota usage per provider: every window with percent used, \
-                reset time and a health grade (ok, warning >=75%, critical >=90%, exhausted).",
+                reset time and a health grade (ok, warning >=75%, critical >=90%, exhausted, blocked, or unknown). Blocked means the provider explicitly denied ordinary usage.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1660,11 +1673,10 @@ fn stored_health(summary: &AccountUsageSummary) -> &'static str {
     let worst = summary.usage.worst_used_percent();
     // Legacy rows never captured scoped allowances or spend budgets. They
     // can prove exhaustion, but cannot establish that an account is healthy.
-    if summary.usage_complete || worst.is_some_and(|used| used >= 100.0) {
-        health(worst)
-    } else {
-        "unknown"
-    }
+    observation_health(
+        summary.usage.ordinary_usage_allowed,
+        worst.filter(|&used| summary.usage_complete || used >= 100.0),
+    )
 }
 
 fn add_observation_age(value: &mut Value, now: DateTime<Utc>) {
@@ -1968,6 +1980,34 @@ mod tests {
         let summary = payload_summary(&q, Utc::now());
         assert_eq!(summary["health"], "critical");
         assert_eq!(summary["windows"][0]["name"], "Total");
+    }
+
+    #[test]
+    fn permission_denial_is_visible_in_tools_and_saved_resources_without_inventing_usage() {
+        let (server, _dir) = server();
+        let mut observation = payload("codex", Some("work"), 2.0, 12.0);
+        observation.usage.ordinary_usage_allowed = Some(false);
+        let summary = payload_summary(&observation, Utc::now());
+        assert_eq!(summary["health"], "blocked");
+        assert_eq!(summary["ordinaryUsageAllowed"], false);
+        assert_eq!(summary["worstUsedPercent"], 12.0);
+        let forecast = forecast_payload(&observation, None, &[], Utc::now());
+        assert_eq!(forecast["ordinaryUsageAllowed"], false);
+
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        store.record_fetch(&observation, SnapshotTrigger::Manual, Some("work-id"), None).unwrap();
+        let saved = read_stored_resource(&server, "caut://status/codex");
+        let account = &saved["accounts"][0];
+        assert_eq!(account["healthAtObservation"], "blocked");
+        assert_eq!(account["usage"]["ordinaryUsageAllowed"], false);
+        assert_eq!(account["windows"][0]["usedPercent"], 2.0);
+        let stored_forecast = read_stored_resource(&server, account["forecastUri"].as_str().unwrap());
+        assert_eq!(stored_forecast["healthAtObservation"], "blocked");
+
+        let results = UsageResults { payloads: vec![observation], errors: vec![] };
+        let report = recommendation(Provider::Codex, &results, 0.0, Some("work"));
+        assert!(report["recommended"].is_null());
+        assert!(report["reason"].as_str().unwrap().contains("blocked ordinary usage"));
     }
 
     #[test]

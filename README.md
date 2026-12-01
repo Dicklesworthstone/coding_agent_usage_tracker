@@ -389,8 +389,11 @@ Press Tab/Shift+Tab to change the provider filter and `o` to cycle account order
 within each provider: reported headroom, name, or observation recency. Selection
 tracks the stable account ID through sorting, refreshes, and label changes.
 
-The fleet summary distinguishes available, near-limit, limit-reached, stale,
-and unknown observations. Near-limit means a reported quota is at least 75%
+The fleet summary distinguishes available, near-limit, limit-reached, blocked,
+stale, and unknown observations. Blocked means the provider explicitly denied
+ordinary requests at the observation time. Measured percentages stay visible,
+and the account has no usable headroom estimate. MCP exposes the same decision
+in `health` and `healthAtObservation`. Near-limit means a reported quota is at least 75%
 used; limit-reached means at least one quota is exhausted. These assessments
 consider all reported windows, model quotas, and capped spending, without
 summing incompatible plans. Legacy/partial records cannot establish available

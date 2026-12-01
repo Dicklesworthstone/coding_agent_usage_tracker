@@ -226,6 +226,7 @@ pub(super) enum QuotaState {
     Available,
     NearLimit,
     LimitReached,
+    Blocked,
     Stale,
     Unknown,
 }
@@ -264,6 +265,14 @@ impl ObservedAccount {
                 state: QuotaState::Stale,
                 headroom: None,
                 detail: "Observation is over an hour old; current quota is unknown",
+            };
+        }
+
+        if usage.ordinary_usage_allowed == Some(false) {
+            return QuotaAssessment {
+                state: QuotaState::Blocked,
+                headroom: None,
+                detail: "Ordinary requests unavailable at this observation",
             };
         }
 
@@ -518,6 +527,7 @@ impl FleetState {
                 QuotaState::Available => counts.available += 1,
                 QuotaState::NearLimit => counts.near_limit += 1,
                 QuotaState::LimitReached => counts.limit_reached += 1,
+                QuotaState::Blocked => counts.blocked += 1,
                 QuotaState::Stale => counts.stale += 1,
                 QuotaState::Unknown => counts.unknown += 1,
             }
@@ -554,6 +564,7 @@ pub(super) struct FleetCounts {
     pub(super) available: usize,
     pub(super) near_limit: usize,
     pub(super) limit_reached: usize,
+    pub(super) blocked: usize,
     pub(super) stale: usize,
     pub(super) unknown: usize,
 }
@@ -693,6 +704,29 @@ mod tests {
                 QuotaState::NearLimit,
             ]
         );
+    }
+
+    #[test]
+    fn ordinary_access_denial_is_distinct_from_exhaustion_and_expires_with_observation() {
+        let mut blocked = row("blocked", "codex", "work", 12.0);
+        blocked["usage"]["ordinaryUsageAllowed"] = json!(false);
+        let mut allowed = row("allowed", "codex", "team", 100.0);
+        allowed["usage"]["ordinaryUsageAllowed"] = json!(true);
+        let mut legacy = row("legacy", "codex", "legacy", 12.0);
+        legacy["usage_complete"] = json!(false);
+        let mut state = FleetState::new(source());
+        state.update(snapshot(vec![blocked, allowed, legacy]), now());
+        let view = state.view(now());
+        assert_eq!(view.counts.blocked, 1);
+        assert_eq!(view.counts.limit_reached, 1);
+        assert_eq!(view.counts.available, 0);
+        assert_eq!(view.counts.unknown, 1);
+        let panel = view.panels.iter().find(|p| p.account_id == "blocked").unwrap();
+        assert_eq!(panel.assessment.state, QuotaState::Blocked);
+        assert!(panel.assessment.headroom.is_none());
+        let stale = state.view(now() + Duration::hours(2));
+        assert_eq!(stale.counts.blocked, 0);
+        assert_eq!(stale.counts.stale, 3);
     }
 
     #[test]
