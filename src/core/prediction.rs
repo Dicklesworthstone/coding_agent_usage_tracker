@@ -139,13 +139,14 @@ pub fn forecast_payload(
     let additional = forecast_additional_quotas(&payload.usage, usage_history, lookback, now);
     Some(UsageForecasts {
         forecast_as_of: as_of,
-        primary_forecast: payload.usage.primary.as_ref().map(|primary| {
-            if as_of > now {
-                insufficient_forecast()
-            } else {
-                forecast_primary(primary, history.unwrap_or_default(), lookback, as_of)
-            }
-        }),
+        primary_forecast: forecast_account_primary(
+            &payload.provider,
+            &payload.usage,
+            history.unwrap_or_default(),
+            usage_history,
+            lookback,
+            now,
+        ),
         secondary_forecast: forecast_account_secondary(
             &payload.provider,
             &payload.usage,
@@ -166,8 +167,45 @@ pub fn forecast_payload(
     })
 }
 
-/// Codex, Claude, Factory and `OpenCode` Go expose a separate weekly allowance.
-/// Other providers can use it for a changing model, bonus credits or a gauge.
+/// Forecast the primary quota without joining different model/category meters.
+///
+/// Gemini's family summary can select a different model on every observation;
+/// Copilot's premium slot can change between request and credit allowances.
+/// Their named quotas, including their exact kinds, supply the historical series.
+/// `MiniMax`'s older captures omit the promoted model, so its scalar history cannot
+/// establish model identity. Its preferred "general" quota can be identified by
+/// name; other model quotas are forecast separately from their complete scopes.
+pub(crate) fn forecast_account_primary(
+    provider: &str,
+    usage: &UsageSnapshot,
+    history: &[StoredSnapshot],
+    usage_history: &[UsageHistorySample],
+    lookback: Duration,
+    reference_time: DateTime<Utc>,
+) -> Option<UsageForecast> {
+    if provider == "vertexai" {
+        return None;
+    }
+    let primary = usage.primary.as_ref()?;
+    if usage.updated_at > reference_time {
+        return Some(insufficient_forecast());
+    }
+    Some(match provider {
+        "gemini" | "copilot" | "minimax" => forecast_summary_scope(
+            provider,
+            SummarySlot::Primary,
+            usage,
+            usage_history,
+            lookback,
+            reference_time,
+        )?,
+        _ => forecast_primary(primary, history, lookback, usage.updated_at),
+    })
+}
+
+/// Forecast an independent secondary allowance, or the exact named quota that
+/// supplies a provider's model/category summary. Kimi's secondary is its 5-hour
+/// allowance; the remaining fixed slots are weekly allowances.
 pub(crate) fn forecast_account_secondary(
     provider: &str,
     usage: &UsageSnapshot,
@@ -175,17 +213,28 @@ pub(crate) fn forecast_account_secondary(
     lookback: Duration,
     reference_time: DateTime<Utc>,
 ) -> Option<UsageForecast> {
-    if !matches!(provider, "claude" | "codex" | "factory" | "opencode") {
-        return None;
+    match provider {
+        "gemini" | "copilot" | "minimax" => {
+            return forecast_summary_scope(
+                provider,
+                SummarySlot::Secondary,
+                usage,
+                history,
+                lookback,
+                reference_time,
+            );
+        }
+        "claude" | "codex" | "factory" | "opencode" | "kimi" | "zai" => {}
+        _ => return None,
     }
     forecast_standard_window(usage, history, lookback, reference_time, |snapshot| {
         snapshot.secondary.as_ref()
     })
 }
 
-/// Factory's tertiary slot is its standard monthly allowance. Other providers
-/// may change the model occupying this slot; those quotas require their exact
-/// named scope, which is forecast independently by `forecast_additional_quotas`.
+/// Factory, `OpenCode` and z.ai expose stable monthly tertiary allowances. Their
+/// actual reset dates define the period; a calendar month never implies a fixed
+/// duration. Gemini's Flash Lite summary instead requires exact model identity.
 pub(crate) fn forecast_account_tertiary(
     provider: &str,
     usage: &UsageSnapshot,
@@ -193,12 +242,101 @@ pub(crate) fn forecast_account_tertiary(
     lookback: Duration,
     reference_time: DateTime<Utc>,
 ) -> Option<UsageForecast> {
-    if provider != "factory" {
-        return None;
+    match provider {
+        "gemini" => {
+            return forecast_summary_scope(
+                provider,
+                SummarySlot::Tertiary,
+                usage,
+                history,
+                lookback,
+                reference_time,
+            );
+        }
+        "factory" | "opencode" | "zai" => {}
+        _ => return None,
     }
     forecast_standard_window(usage, history, lookback, reference_time, |snapshot| {
         snapshot.tertiary.as_ref()
     })
+}
+
+#[derive(Clone, Copy)]
+enum SummarySlot {
+    Primary,
+    Secondary,
+    Tertiary,
+}
+
+impl SummarySlot {
+    const fn window(self, usage: &UsageSnapshot) -> Option<&RateWindow> {
+        match self {
+            Self::Primary => usage.primary.as_ref(),
+            Self::Secondary => usage.secondary.as_ref(),
+            Self::Tertiary => usage.tertiary.as_ref(),
+        }
+    }
+
+    fn matches_scope(self, provider: &str, scope: &ScopedWindow) -> bool {
+        match provider {
+            "gemini" => {
+                let label = scope.label.to_ascii_lowercase();
+                match self {
+                    Self::Primary => label.contains("pro") && !label.contains("flash"),
+                    Self::Secondary => label.contains("flash") && !label.contains("flash-lite"),
+                    Self::Tertiary => label.contains("flash-lite"),
+                }
+            }
+            "copilot" => matches!(
+                (self, scope.kind.as_deref()),
+                (
+                    Self::Primary,
+                    Some("premium_models" | "premium_interactions")
+                ) | (Self::Secondary, Some("chat"))
+            ),
+            // MiniMax always prefers "general" when it is present. Older
+            // captures omitted promoted scopes, so an equally valued named
+            // model does not prove it supplied that historical summary slot.
+            "minimax" => match self {
+                Self::Primary => {
+                    scope.kind.as_deref() == Some("minimax_interval")
+                        && scope.label.eq_ignore_ascii_case("general (interval)")
+                }
+                Self::Secondary => {
+                    scope.kind.as_deref() == Some("minimax_weekly")
+                        && scope.label.eq_ignore_ascii_case("general (weekly)")
+                }
+                Self::Tertiary => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// A summary is a copy, not an independent historical meter. If equal readings
+/// leave its selected scope ambiguous, retain current-usage/window-pace evidence
+/// only; each named scope still receives its own independent forecast.
+fn forecast_summary_scope(
+    provider: &str,
+    slot: SummarySlot,
+    usage: &UsageSnapshot,
+    history: &[UsageHistorySample],
+    lookback: Duration,
+    reference_time: DateTime<Utc>,
+) -> Option<UsageForecast> {
+    let window = slot.window(usage)?;
+    if usage.updated_at > reference_time || !valid_window(window) {
+        return Some(insufficient_forecast());
+    }
+    let mut matches = usage
+        .scoped
+        .iter()
+        .filter(|scope| slot.matches_scope(provider, scope) && scope.window == *window);
+    let scope = matches.next().filter(|_| matches.next().is_none());
+    Some(scope.map_or_else(
+        || forecast_primary(window, &[], lookback, usage.updated_at),
+        |scope| forecast_scope(scope, usage, history, lookback, reference_time).forecast,
+    ))
 }
 
 /// Calculate usage velocity over a time window.
@@ -1777,18 +1915,334 @@ mod tests {
             1,
         )];
         for provider in [
-            "claude", "codex", "opencode", "factory", "gemini", "cursor", "vertexai",
+            "claude", "codex", "opencode", "factory", "kimi", "zai", "gemini", "copilot",
+            "minimax", "cursor", "vertexai",
         ] {
             let secondary =
                 forecast_account_secondary(provider, &usage, &history, Duration::hours(6), now);
             assert_eq!(
                 secondary.is_some(),
-                matches!(provider, "claude" | "codex" | "opencode" | "factory"),
+                matches!(
+                    provider,
+                    "claude"
+                        | "codex"
+                        | "opencode"
+                        | "factory"
+                        | "kimi"
+                        | "zai"
+                        | "gemini"
+                        | "copilot"
+                        | "minimax"
+                ),
                 "{provider}"
             );
             let tertiary =
                 forecast_account_tertiary(provider, &usage, &history, Duration::hours(6), now);
-            assert_eq!(tertiary.is_some(), provider == "factory", "{provider}");
+            assert_eq!(
+                tertiary.is_some(),
+                matches!(provider, "factory" | "opencode" | "zai" | "gemini"),
+                "{provider}"
+            );
+        }
+    }
+
+    fn model_summary_usage(
+        at: DateTime<Utc>,
+        reset: DateTime<Utc>,
+        entries: &[(&str, &str, f64)],
+        slots: [Option<usize>; 3],
+    ) -> UsageSnapshot {
+        let scoped: Vec<_> = entries
+            .iter()
+            .map(|(label, kind, used)| ScopedWindow {
+                label: (*label).into(),
+                kind: Some((*kind).into()),
+                severity: None,
+                is_active: false,
+                window: RateWindow {
+                    resets_at: Some(reset),
+                    ..RateWindow::new(*used)
+                },
+            })
+            .collect();
+        UsageSnapshot {
+            primary: slots[0].map(|index| scoped[index].window.clone()),
+            secondary: slots[1].map(|index| scoped[index].window.clone()),
+            tertiary: slots[2].map(|index| scoped[index].window.clone()),
+            scoped,
+            updated_at: at,
+            ..UsageSnapshot::empty()
+        }
+    }
+
+    #[test]
+    fn gemini_family_forecasts_follow_the_selected_model_not_the_maximum_series() {
+        let now = Utc::now();
+        let reset = now + Duration::hours(8);
+        let observation = |at, values: [f64; 6], selected| {
+            model_summary_usage(
+                at,
+                reset,
+                &[
+                    ("gemini-2.5-pro", "requests", values[0]),
+                    ("gemini-3-pro", "requests", values[1]),
+                    ("gemini-2.5-flash", "requests", values[2]),
+                    ("gemini-3-flash", "requests", values[3]),
+                    ("gemini-2.5-flash-lite", "requests", values[4]),
+                    ("gemini-3-flash-lite", "requests", values[5]),
+                ],
+                selected,
+            )
+        };
+        let history = [
+            additional_sample(
+                observation(
+                    now - Duration::hours(2),
+                    [40.0, 10.0, 20.0, 10.0, 50.0, 10.0],
+                    [Some(0), Some(2), Some(4)],
+                ),
+                1,
+            ),
+            additional_sample(
+                observation(
+                    now - Duration::hours(1),
+                    [50.0, 30.0, 30.0, 40.0, 55.0, 20.0],
+                    [Some(0), Some(3), Some(4)],
+                ),
+                2,
+            ),
+        ];
+        let records: Vec<_> = history.iter().map(|sample| sample.record.clone()).collect();
+        let mut payload = crate::test_utils::make_test_provider_payload_minimal("gemini", "oauth");
+        payload.usage = observation(
+            now,
+            [55.0, 70.0, 35.0, 60.0, 58.0, 80.0],
+            [Some(1), Some(3), Some(5)],
+        );
+        let result = forecast_payload(&payload, Some(&records), &history, now).unwrap();
+        for (forecast, velocity) in [
+            (result.primary_forecast, 30.0),
+            (result.secondary_forecast, 25.0),
+            (result.tertiary_forecast, 35.0),
+        ] {
+            let forecast = forecast.unwrap();
+            assert_eq!(forecast.method, Some(ForecastMethod::RecentHistory));
+            assert_float_eq!(forecast.velocity_percent_per_hour.unwrap(), velocity, 0.01);
+        }
+        assert_eq!(result.scoped_forecasts.len(), 6);
+        assert_eq!(
+            result.scoped_forecasts[1].forecast,
+            result.primary_forecast.unwrap()
+        );
+
+        // A tied family summary does not choose one model's history arbitrarily.
+        payload.usage.scoped[0].window = payload.usage.primary.clone().unwrap();
+        let tied = forecast_payload(&payload, Some(&records), &history, now).unwrap();
+        assert_eq!(tied.primary_forecast, Some(insufficient_forecast()));
+        assert!(
+            tied.scoped_forecasts
+                .iter()
+                .all(|scope| scope.forecast.method == Some(ForecastMethod::RecentHistory))
+        );
+        // A legacy summary with no named evidence cannot reuse the scalar series.
+        payload.usage.scoped.clear();
+        let legacy = forecast_payload(&payload, Some(&records), &history, now).unwrap();
+        assert_eq!(legacy.primary_forecast, Some(insufficient_forecast()));
+    }
+
+    #[test]
+    fn copilot_primary_forecasts_do_not_join_request_and_credit_allowances() {
+        let now = Utc::now();
+        let reset = now + Duration::days(2);
+        let usage = |at, name, kind, used| {
+            model_summary_usage(at, reset, &[(name, kind, used)], [Some(0), None, None])
+        };
+        let old = additional_sample(
+            usage(
+                now - Duration::hours(2),
+                "Premium requests",
+                "premium_interactions",
+                10.0,
+            ),
+            1,
+        );
+        let changed = additional_sample(
+            usage(
+                now - Duration::hours(1),
+                "Premium AI credits",
+                "premium_models",
+                50.0,
+            ),
+            2,
+        );
+        let history = [old, changed];
+        let records: Vec<_> = history.iter().map(|sample| sample.record.clone()).collect();
+        let current = usage(now, "Premium AI credits", "premium_models", 60.0);
+        let forecast = forecast_account_primary(
+            "copilot",
+            &current,
+            &records,
+            &history,
+            Duration::hours(6),
+            now,
+        )
+        .unwrap();
+        assert_eq!(forecast.method, Some(ForecastMethod::RecentHistory));
+        assert_float_eq!(forecast.velocity_percent_per_hour.unwrap(), 10.0, 0.01);
+
+        // Returning to requests cannot reconnect the history from before credits.
+        let returned = usage(now, "Premium requests", "premium_interactions", 70.0);
+        assert_eq!(
+            forecast_account_primary(
+                "copilot",
+                &returned,
+                &records,
+                &history,
+                Duration::hours(6),
+                now
+            ),
+            Some(insufficient_forecast())
+        );
+    }
+
+    #[test]
+    fn minimax_model_forecasts_survive_promotion_without_mixing_summary_history() {
+        let now = Utc::now();
+        let reset = now + Duration::hours(2);
+        let usage = |at, first, second, selected| {
+            model_summary_usage(
+                at,
+                reset,
+                &[
+                    ("MiniMax-M2.5 (interval)", "minimax_interval", first),
+                    ("MiniMax-M2.7 (interval)", "minimax_interval", second),
+                ],
+                [Some(selected), None, None],
+            )
+        };
+        let history = [additional_sample(
+            usage(now - Duration::hours(1), 50.0, 20.0, 0),
+            1,
+        )];
+        let records: Vec<_> = history.iter().map(|sample| sample.record.clone()).collect();
+        let mut payload = crate::test_utils::make_test_provider_payload_minimal("minimax", "api");
+        payload.usage = usage(now, 55.0, 80.0, 1);
+        let forecasts = forecast_payload(&payload, Some(&records), &history, now).unwrap();
+        assert_eq!(forecasts.primary_forecast, Some(insufficient_forecast()));
+        let model = &forecasts.scoped_forecasts[1];
+        assert_eq!(model.scope.label, "MiniMax-M2.7 (interval)");
+        assert_float_eq!(
+            model.forecast.velocity_percent_per_hour.unwrap(),
+            60.0,
+            0.01
+        );
+        assert_float_eq!(model.forecast.time_to_limit_seconds.unwrap(), 1200.0, 0.01);
+
+        // Older captures have no promoted-model identity; do not guess it back.
+        payload.usage.scoped.clear();
+        let legacy = forecast_payload(&payload, Some(&records), &history, now).unwrap();
+        assert_eq!(legacy.primary_forecast, Some(insufficient_forecast()));
+    }
+
+    #[test]
+    fn minimax_general_quota_forecasts_require_its_named_observations() {
+        let now = Utc::now();
+        let current = model_summary_usage(
+            now,
+            now + Duration::hours(2),
+            &[
+                ("general (interval)", "minimax_interval", 70.0),
+                ("general (weekly)", "minimax_weekly", 60.0),
+            ],
+            [Some(0), Some(1), None],
+        );
+        let mut previous = current.clone();
+        previous.updated_at -= Duration::hours(1);
+        previous.scoped[0].window.used_percent = 40.0;
+        previous.scoped[1].window.used_percent = 50.0;
+        previous.primary = Some(previous.scoped[0].window.clone());
+        previous.secondary = Some(previous.scoped[1].window.clone());
+        let mut history = [additional_sample(previous, 1)];
+        let records = [history[0].record.clone()];
+        let primary = forecast_account_primary(
+            "minimax",
+            &current,
+            &records,
+            &history,
+            Duration::hours(6),
+            now,
+        )
+        .unwrap();
+        assert_float_eq!(primary.velocity_percent_per_hour.unwrap(), 30.0, 0.01);
+        let secondary =
+            forecast_account_secondary("minimax", &current, &history, Duration::hours(6), now)
+                .unwrap();
+        assert_float_eq!(secondary.velocity_percent_per_hour.unwrap(), 10.0, 0.01);
+
+        // Pre-preservation records cannot establish which model was promoted.
+        history[0].usage.usage.scoped.clear();
+        assert_eq!(
+            forecast_account_primary(
+                "minimax",
+                &current,
+                &records,
+                &history,
+                Duration::hours(6),
+                now
+            ),
+            Some(insufficient_forecast())
+        );
+        assert_eq!(
+            forecast_account_secondary("minimax", &current, &history, Duration::hours(6), now),
+            Some(insufficient_forecast())
+        );
+    }
+
+    #[test]
+    fn kimi_zai_and_opencode_forecast_their_independent_short_and_monthly_limits() {
+        let now = Utc::now();
+        for (provider, secondary_minutes, monthly) in [
+            ("kimi", 300, false),
+            ("zai", 10_080, true),
+            ("opencode", 10_080, true),
+        ] {
+            let mut current = three_window_usage(now, now, [30.0, 90.0, 85.0]);
+            current.secondary.as_mut().unwrap().window_minutes = Some(secondary_minutes);
+            current.secondary.as_mut().unwrap().resets_at = Some(now + Duration::hours(1));
+            current.tertiary.as_mut().unwrap().window_minutes = None;
+            current.tertiary.as_mut().unwrap().resets_at = Some(now + Duration::days(12));
+            let mut previous = current.clone();
+            previous.updated_at -= Duration::hours(1);
+            previous.secondary.as_mut().unwrap().used_percent = 50.0;
+            previous.tertiary.as_mut().unwrap().used_percent = 70.0;
+            let history = [additional_sample(previous, 1)];
+            let secondary =
+                forecast_account_secondary(provider, &current, &history, Duration::hours(6), now)
+                    .unwrap();
+            assert_eq!(secondary.method, Some(ForecastMethod::RecentHistory));
+            assert_float_eq!(secondary.time_to_limit_seconds.unwrap(), 900.0, 0.01);
+            let tertiary =
+                forecast_account_tertiary(provider, &current, &history, Duration::hours(6), now);
+            assert_eq!(tertiary.is_some(), monthly);
+            if let Some(tertiary) = tertiary {
+                assert_eq!(tertiary.method, Some(ForecastMethod::RecentHistory));
+                assert_float_eq!(tertiary.time_to_limit_seconds.unwrap(), 3600.0, 0.01);
+                assert_eq!(
+                    forecast_account_tertiary(provider, &current, &[], Duration::hours(6), now),
+                    Some(insufficient_forecast())
+                );
+                current.tertiary.as_mut().unwrap().resets_at = Some(now + Duration::days(42));
+                assert_eq!(
+                    forecast_account_tertiary(
+                        provider,
+                        &current,
+                        &history,
+                        Duration::hours(6),
+                        now
+                    ),
+                    Some(insufficient_forecast())
+                );
+            }
         }
     }
 
@@ -2126,7 +2580,10 @@ mod tests {
                 ForecastStatus::InsufficientData
             );
         }
-        assert!(forecast_account_secondary("gemini", &current, &[], lookback, now).is_none());
+        assert_eq!(
+            forecast_account_secondary("gemini", &current, &[], lookback, now),
+            Some(insufficient_forecast())
+        );
     }
 
     #[test]

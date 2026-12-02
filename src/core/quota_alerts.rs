@@ -790,6 +790,7 @@ fn mirrors_scoped_window(payload: &ProviderPayload, slot: &str, window: &RateWin
                 ("primary", Some("premium_models" | "premium_interactions"))
                     | ("secondary", Some("chat"))
             ),
+            "minimax" => crate::providers::minimax::is_summary_scope(scope, slot),
             _ => false,
         }
     })
@@ -1078,6 +1079,7 @@ mod tests {
         for (provider, label, kind) in [
             ("gemini", "gemini-pro", "requests"),
             ("copilot", "Premium requests", "premium_interactions"),
+            ("minimax", "MiniMax-M2.7 (interval)", "minimax_interval"),
         ] {
             let mut current = payload(90.0, now());
             current.provider = provider.into();
@@ -1105,6 +1107,55 @@ mod tests {
             current.usage.scoped[0].kind = Some("other".into());
             assert_eq!(monitor().observe(&[current], now()).len(), 2);
         }
+    }
+
+    #[test]
+    fn minimax_preserved_model_summaries_do_not_repeat_quota_alerts() {
+        let mut current = payload(90.0, now());
+        current.provider = "minimax".into();
+        current.usage.secondary = Some(RateWindow::new(96.0));
+        for (label, kind, window) in [
+            (
+                "general (interval)",
+                "minimax_interval",
+                current.usage.primary.clone().unwrap(),
+            ),
+            (
+                "general (weekly)",
+                "minimax_weekly",
+                current.usage.secondary.clone().unwrap(),
+            ),
+            (
+                "speech-2.8-hd (interval)",
+                "minimax_interval",
+                RateWindow::new(90.0),
+            ),
+        ] {
+            current.usage.scoped.push(ScopedWindow {
+                label: label.into(),
+                kind: Some(kind.into()),
+                severity: None,
+                is_active: false,
+                window,
+            });
+        }
+        let alerts = monitor().observe(std::slice::from_ref(&current), now());
+        assert_eq!(alerts.len(), 3);
+        assert!(
+            alerts
+                .iter()
+                .all(|alert| alert.quota != "primary" && alert.quota != "secondary")
+        );
+
+        // Equal speech/video allowances cannot identify a text-model summary.
+        current
+            .usage
+            .scoped
+            .retain(|scope| scope.label.starts_with("speech"));
+        let alerts = monitor().observe(&[current], now());
+        assert_eq!(alerts.len(), 3);
+        assert!(alerts.iter().any(|alert| alert.quota == "primary"));
+        assert!(alerts.iter().any(|alert| alert.quota == "secondary"));
     }
 
     #[test]

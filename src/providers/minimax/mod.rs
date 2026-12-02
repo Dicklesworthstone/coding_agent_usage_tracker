@@ -403,6 +403,16 @@ fn preferred_window(windows: &[ModelWindow], kind: WindowKind) -> Option<usize> 
         .map(|(index, _)| index)
 }
 
+/// Only text-model quotas can be copied into the numbered summary slots.
+pub(crate) fn is_summary_scope(scope: &ScopedWindow, slot: &str) -> bool {
+    let (kind, suffix) = match slot {
+        "primary" => ("minimax_interval", " (interval)"),
+        "secondary" => ("minimax_weekly", " (weekly)"),
+        _ => return false,
+    };
+    scope.kind.as_deref() == Some(kind) && scope.label.strip_suffix(suffix).is_some_and(text_model)
+}
+
 fn plan_name(data: &Value) -> Option<String> {
     [
         data.get("current_subscribe_title"),
@@ -465,10 +475,10 @@ fn parse_usage_response(body: &Value, now: DateTime<Utc>) -> Result<UsageSnapsho
         }),
         ..UsageSnapshot::empty()
     };
-    for (index, quota) in windows.into_iter().enumerate() {
-        if Some(index) == primary || Some(index) == secondary {
-            continue;
-        }
+    // The summary can promote a different model on the next poll. Retain every
+    // named quota so history and forecasts never join unrelated model counters
+    // or lose a model's observations whenever it becomes the displayed summary.
+    for quota in windows {
         snapshot.scoped.push(ScopedWindow {
             label: format!("{} ({})", quota.model, quota.kind.label()),
             kind: Some(format!("minimax_{}", quota.kind.label())),
@@ -572,7 +582,21 @@ mod tests {
         let usage = parse_usage_response(&body, now()).unwrap();
         assert!((usage.primary.as_ref().unwrap().used_percent - 25.0).abs() < 1e-9);
         assert!((usage.secondary.as_ref().unwrap().used_percent - 40.0).abs() < 1e-9);
-        assert_eq!(usage.scoped.len(), 3);
+        assert_eq!(usage.scoped.len(), 5);
+        for (label, window) in [
+            ("general (interval)", usage.primary.as_ref().unwrap()),
+            ("general (weekly)", usage.secondary.as_ref().unwrap()),
+        ] {
+            assert_eq!(
+                usage
+                    .scoped
+                    .iter()
+                    .find(|scope| scope.label == label)
+                    .unwrap()
+                    .window,
+                *window
+            );
+        }
         let speech = usage
             .scoped
             .iter()
@@ -613,7 +637,13 @@ mod tests {
         let weekly = usage.secondary.unwrap();
         assert_eq!(weekly.reset_description.as_deref(), Some("Unlimited"));
         assert!(weekly.window_minutes.is_none() && weekly.resets_at.is_none());
-        assert_eq!(usage.scoped, Vec::<ScopedWindow>::new());
+        assert_eq!(usage.scoped.len(), 2);
+        assert_eq!(usage.scoped[0].label, "general (interval)");
+        assert_eq!(usage.scoped[1].label, "general (weekly)");
+        assert_eq!(
+            usage.scoped[1].window.reset_description.as_deref(),
+            Some("Unlimited")
+        );
     }
 
     #[test]

@@ -33,9 +33,9 @@ use crate::cli::usage::{UsageResults, fetch_usage};
 use crate::core::cost_scanner::CostScanner;
 use crate::core::models::{ProviderPayload, RateWindow};
 use crate::core::prediction::{
-    UsageForecasts, UsagePace, forecast_account_secondary, forecast_account_tertiary,
-    forecast_additional_quotas, forecast_from_store as shared_forecast_from_store,
-    forecast_primary, load_usage_history,
+    UsageForecasts, UsagePace, forecast_account_primary, forecast_account_secondary,
+    forecast_account_tertiary, forecast_additional_quotas,
+    forecast_from_store as shared_forecast_from_store, load_usage_history,
 };
 #[cfg(test)]
 use crate::core::prediction::{UsageHistorySample, forecast_payload as shared_forecast_payload};
@@ -1556,10 +1556,14 @@ impl<'a> ResourceReader<'a> {
             chrono::Duration::hours(6),
             as_of,
         );
-        let forecast =
-            summary.usage.primary.as_ref().map(|primary| {
-                forecast_primary(primary, &history, chrono::Duration::hours(6), as_of)
-            });
+        let forecast = forecast_account_primary(
+            provider.cli_name(),
+            &summary.usage,
+            &history,
+            &usage_history,
+            chrono::Duration::hours(6),
+            as_of,
+        );
         let mut snapshot = ResourceSnapshot::new(json!({
             "provider": provider.cli_name(),
             "accountId": latest.account_id,
@@ -2776,6 +2780,63 @@ mod tests {
             );
         }
         assert_eq!(store.count_rows("usage_snapshots").unwrap(), 6);
+    }
+
+    #[test]
+    fn stored_gemini_forecasts_follow_model_identity_when_the_family_winner_changes() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        let mut observation =
+            quota_observation("work", now - chrono::Duration::hours(1), 70.0, 0.0);
+        observation.provider = "gemini".into();
+        observation.usage.provider_cost = None;
+        observation.usage.scoped[0].label = "gemini-2.5-pro".into();
+        observation.usage.scoped[0].kind = Some("requests".into());
+        observation.usage.scoped[0].window.resets_at = Some(now + chrono::Duration::hours(8));
+        observation.usage.primary = Some(observation.usage.scoped[0].window.clone());
+        let mut other = observation.usage.scoped[0].clone();
+        other.label = "gemini-3-pro".into();
+        other.window.used_percent = 10.0;
+        observation.usage.scoped.push(other);
+        store
+            .record_fetch(
+                &observation,
+                SnapshotTrigger::Manual,
+                Some("gemini-work"),
+                None,
+            )
+            .unwrap();
+
+        observation.usage.updated_at = now;
+        observation.usage.scoped[0].window.used_percent = 75.0;
+        observation.usage.scoped[1].window.used_percent = 80.0;
+        observation.usage.primary = Some(observation.usage.scoped[1].window.clone());
+        store
+            .record_fetch(
+                &observation,
+                SnapshotTrigger::Manual,
+                Some("gemini-work"),
+                None,
+            )
+            .unwrap();
+        let accounts = read_stored_resource(&server, "caut://accounts/gemini");
+        let stored = read_stored_resource(
+            &server,
+            accounts["observedAccounts"][0]["forecastUri"]
+                .as_str()
+                .unwrap(),
+        );
+        let live = forecast_from_store(&observation, Some(&store), now);
+        assert_eq!(stored["primaryForecast"], live["primaryForecast"]);
+        assert_eq!(stored["primaryForecast"]["method"], "recentHistory");
+        assert_eq!(stored["primaryForecast"]["velocityPercentPerHour"], 70.0);
+        assert_eq!(stored["scopedForecasts"][1]["label"], "gemini-3-pro");
+        assert_eq!(
+            stored["scopedForecasts"][1]["forecast"],
+            stored["primaryForecast"]
+        );
+        assert_eq!(store.count_rows("usage_snapshots").unwrap(), 2);
     }
 
     #[test]
