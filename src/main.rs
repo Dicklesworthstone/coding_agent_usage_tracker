@@ -120,6 +120,8 @@ async fn run(cli: Cli) -> caut::Result<ExitCode> {
             caut::cli::token_accounts::execute(cmd, format, pretty).await
         }
 
+        Some(Commands::Auth(cmd)) => caut::cli::auth::execute(&cmd, format, pretty).await,
+
         Some(Commands::Accounts(cmd)) => caut::cli::accounts::execute(&cmd, format, pretty),
 
         Some(Commands::Alerts(command)) => caut::cli::alerts::execute(&command, format, pretty),
@@ -179,6 +181,7 @@ COMMANDS:
     query           Query a running caut server (prints JSON to stdout)
     history         Manage usage history and retention
     token-accounts  Manage token accounts
+    auth            Refresh supported native CLI authentication
     accounts        Inspect observed accounts and saved quota history
     doctor          Diagnose caut setup and provider health
     prompt          Output usage for shell prompt integration
@@ -194,6 +197,7 @@ QUICK START:
     caut session                  # Show last session cost attribution
     caut session --list           # List recent sessions with costs
     caut doctor                   # Check setup and provider health
+    caut auth refresh codex       # Renew Codex CLI's native ChatGPT login
 
 SHELL PROMPT INTEGRATION:
     caut prompt                   # Output for shell prompt (fast, cached)

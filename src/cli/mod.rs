@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod alerts;
 pub mod args;
+pub mod auth;
 pub mod budget;
 pub mod config;
 pub mod cost;

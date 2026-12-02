@@ -110,6 +110,10 @@ pub enum Commands {
     #[command(subcommand)]
     TokenAccounts(TokenAccountsCommand),
 
+    /// Maintain a provider's native CLI authentication
+    #[command(subcommand)]
+    Auth(crate::cli::auth::AuthCommand),
+
     /// Inspect and manage accounts discovered in saved usage history
     #[command(subcommand)]
     Accounts(AccountsCommand),

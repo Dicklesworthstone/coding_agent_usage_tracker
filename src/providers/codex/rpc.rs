@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{
     CLI_NAME, append_scoped_windows, credit_limit_cost, credits_from, non_empty, normalize_windows,
@@ -35,6 +36,9 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time allowed for each subsequent request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// One deadline for all refresh requests and subprocess cleanup.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Longest stdout line accepted before the session is abandoned.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -54,6 +58,54 @@ pub(super) async fn fetch_via_app_server() -> Result<ProviderFetch> {
     session.shutdown().await;
     let (limits, account) = result?;
     map_rpc_usage(&limits, account.as_ref(), Utc::now())
+}
+
+/// Public account metadata returned after a confirmed native token rotation.
+/// This type intentionally cannot hold tokens or arbitrary RPC response data.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeAuthRefresh {
+    /// Account email, when supplied by Codex.
+    pub account_email: Option<String>,
+    /// Stable user identifier, when supplied by Codex.
+    pub user_id: Option<String>,
+    /// Selected workspace identifier, when supplied by Codex.
+    pub workspace_id: Option<String>,
+    /// Current subscription plan.
+    pub plan: Option<String>,
+}
+
+/// Ask the installed Codex CLI to refresh its own managed ChatGPT credentials.
+///
+/// No login flow is started, and caut never writes the native credential store.
+/// Codex owns refresh-token rotation, storage locking, and persistence. The
+/// access token is requested only to compare private in-memory fingerprints:
+/// `account/read` can succeed even when its refresh attempt failed.
+///
+/// # Errors
+/// Rejects missing, API-key, or externally managed authentication, an account
+/// change during refresh, an unconfirmed rotation, and CLI/RPC failures.
+pub async fn refresh_native_auth() -> Result<NativeAuthRefresh> {
+    let program =
+        which::which(CLI_NAME).map_err(|_| CautError::ProviderNotFound(CLI_NAME.to_string()))?;
+    let mut command = Command::new(program);
+    command.args(APP_SERVER_ARGS);
+    refresh_with_command(command, REFRESH_TIMEOUT).await
+}
+
+async fn refresh_with_command(command: Command, limit: Duration) -> Result<NativeAuthRefresh> {
+    let deadline = Instant::now() + limit;
+    let mut session = RpcSession::spawn(command)?;
+    let result = timeout_at(deadline, session.refresh_auth())
+        .await
+        .unwrap_or_else(|_| {
+            Err(CautError::TimeoutWithProvider {
+                provider: Provider::Codex.cli_name().to_string(),
+                seconds: limit.as_secs(),
+            })
+        });
+    session.shutdown_before(deadline).await;
+    result
 }
 
 /// A running app-server child and its stdio.
@@ -98,13 +150,7 @@ impl RpcSession {
 
     /// Run the session: rate limits are required, the account is best effort.
     async fn read_usage(&mut self) -> Result<(Value, Option<Value>)> {
-        self.request(
-            "initialize",
-            json!({"clientInfo": {"name": "caut", "version": env!("CARGO_PKG_VERSION")}}),
-            INITIALIZE_TIMEOUT,
-        )
-        .await?;
-        self.notify("initialized").await?;
+        self.initialize().await?;
         // The app-server answers on one stdout stream, so requests stay serial.
         let limits = self
             .request("account/rateLimits/read", json!({}), REQUEST_TIMEOUT)
@@ -114,6 +160,96 @@ impl RpcSession {
             .await
             .ok();
         Ok((limits, account))
+    }
+
+    async fn initialize(&mut self) -> Result<()> {
+        self.request(
+            "initialize",
+            json!({"clientInfo": {"name": "caut", "version": env!("CARGO_PKG_VERSION")}}),
+            INITIALIZE_TIMEOUT,
+        )
+        .await?;
+        self.notify("initialized").await
+    }
+
+    async fn refresh_auth(&mut self) -> Result<NativeAuthRefresh> {
+        self.initialize().await.map_err(redact_refresh_rpc_error)?;
+        // `account/read` uses type=chatgpt for managed AND external tokens.
+        // Check the dedicated auth mode before asking for any token material.
+        let status = self.auth_status(false).await?;
+        require_managed_auth(&status)?;
+        let before = self.refresh_account(false).await?;
+        if before.account_email.is_none()
+            && before.user_id.is_none()
+            && before.workspace_id.is_none()
+        {
+            return Err(refresh_auth_error(
+                "Codex did not supply an account identity; update the Codex CLI before refreshing",
+            ));
+        }
+        let previous_token = managed_token_fingerprint(&self.auth_status(true).await?)?;
+
+        // This is the sole explicit refresh request. Do not retry a rotating
+        // credential or invoke account/login/start on any failure.
+        let after = self.refresh_account(true).await?;
+        if !same_account(&before, &after) {
+            return Err(refresh_auth_error(
+                "the native Codex account changed during refresh; check `codex login status`",
+            ));
+        }
+        let current_token = managed_token_fingerprint(&self.auth_status(true).await?)?;
+        if previous_token == current_token {
+            return Err(refresh_auth_error(
+                "Codex did not confirm a changed access token; refresh may have failed. Check \
+                 `codex login status` and use `codex login` if authentication has expired",
+            ));
+        }
+        // Check again after reading the changed token: another CLI process
+        // may have switched accounts between either pair of RPC requests.
+        let confirmed = self.refresh_account(false).await?;
+        if !same_account(&before, &confirmed) || !same_account(&after, &confirmed) {
+            return Err(refresh_auth_error(
+                "the native Codex account changed during refresh; check `codex login status`",
+            ));
+        }
+        Ok(confirmed)
+    }
+
+    async fn auth_status(&mut self, include_token: bool) -> Result<Value> {
+        self.request(
+            "getAuthStatus",
+            json!({"includeToken": include_token, "refreshToken": false}),
+            REFRESH_TIMEOUT,
+        )
+        .await
+        .map_err(redact_refresh_rpc_error)
+    }
+
+    async fn refresh_account(&mut self, refresh: bool) -> Result<NativeAuthRefresh> {
+        let result = self
+            .request(
+                "account/read",
+                json!({"refreshToken": refresh}),
+                REFRESH_TIMEOUT,
+            )
+            .await
+            .map_err(redact_refresh_rpc_error)?;
+        let account = result.get("account");
+        if account
+            .and_then(|account| account.get("type"))
+            .and_then(Value::as_str)
+            != Some("chatgpt")
+        {
+            return Err(refresh_auth_error(
+                "the native Codex login is no longer a managed ChatGPT account",
+            ));
+        }
+        Ok(NativeAuthRefresh {
+            account_email: non_empty(account.and_then(|account| account.get("email"))),
+            user_id: non_empty(result.get("userId")),
+            workspace_id: non_empty(result.pointer("/workspaceRouting/chatgptAccountId")),
+            plan: non_empty(account.and_then(|account| account.get("planType"))),
+        })
     }
 
     /// Send a request and wait for its result.
@@ -175,12 +311,76 @@ impl RpcSession {
     }
 
     /// Close stdin and make sure the child is gone.
-    async fn shutdown(mut self) {
-        let _ = self.stdin.shutdown().await;
+    async fn shutdown(self) {
+        self.shutdown_before(Instant::now() + Duration::from_secs(2))
+            .await;
+    }
+
+    async fn shutdown_before(mut self, deadline: Instant) {
         let _ = self.child.start_kill();
-        let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
+        let _ = timeout_at(deadline, self.child.wait()).await;
     }
 }
+
+fn refresh_auth_error(reason: &str) -> CautError {
+    CautError::AuthInvalid {
+        provider: Provider::Codex.cli_name().to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+fn require_managed_auth(status: &Value) -> Result<()> {
+    match status.get("authMethod").and_then(Value::as_str) {
+        Some("chatgpt") => Ok(()),
+        None => Err(CautError::AuthNotConfigured {
+            provider: Provider::Codex.cli_name().to_string(),
+        }),
+        Some(_) => Err(refresh_auth_error(
+            "refresh supports only the Codex CLI's managed ChatGPT login; API keys and \
+             externally managed tokens must be renewed by their owner",
+        )),
+    }
+}
+
+fn managed_token_fingerprint(status: &Value) -> Result<[u8; 32]> {
+    require_managed_auth(status)?;
+    let token = status
+        .get("authToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| refresh_auth_error("Codex did not return a usable native access token"))?;
+    Ok(Sha256::digest(token.as_bytes()).into())
+}
+
+/// A plan can change during renewal, but an observed identity cannot.
+fn same_account(before: &NativeAuthRefresh, after: &NativeAuthRefresh) -> bool {
+    [
+        (&before.account_email, &after.account_email),
+        (&before.user_id, &after.user_id),
+        (&before.workspace_id, &after.workspace_id),
+    ]
+    .iter()
+    .all(|(before, after)| before.is_none() || before == after)
+}
+
+/// RPC diagnostics may contain OAuth responses or bearer tokens. Refresh never
+/// forwards them to the caller, including verbose logs and JSON error output.
+fn redact_refresh_rpc_error(error: CautError) -> CautError {
+    match error {
+        CautError::TimeoutWithProvider { .. } | CautError::ProviderNotFound(_) => error,
+        CautError::AuthInvalid { .. } => refresh_auth_error(
+            "Codex could not refresh its native login; check `codex login status` and \
+             use `codex login` if authentication has expired",
+        ),
+        _ => common::fetch_failed(
+            Provider::Codex,
+            "Codex app-server did not complete the refresh protocol; check or update the Codex CLI",
+        ),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod refresh_tests;
 
 /// Interpret one stdout line: `Some(result)` for the reply to `id`, `None` for
 /// anything else (notifications, other ids, non-JSON output).

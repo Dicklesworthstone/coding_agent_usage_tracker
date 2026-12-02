@@ -1188,6 +1188,27 @@ SQLite includes committed observations from the live write-ahead log. The comman
 checks the copy before publishing it. JSON and CSV exports contain detailed
 observations only.
 
+### `caut auth refresh`
+
+Refresh the Codex CLI's existing managed ChatGPT login:
+
+```bash
+caut auth refresh codex
+caut auth refresh codex --json
+CODEX_HOME=/path/to/profile caut auth refresh codex
+```
+
+The installed Codex CLI owns token renewal and credential persistence. The
+command checks the native authentication mode and account identity, requests a
+refresh, and confirms that the access token changed. It has a 30-second deadline
+and never starts a login flow or conversation. Tokens and raw CLI diagnostics
+are excluded from output. If the CLI returns an unchanged token, caut reports
+an unconfirmed refresh instead of claiming success.
+
+This command currently supports Codex only. API keys, externally managed tokens,
+and caut's saved token accounts require renewal through their credential owner.
+For a revoked or expired login that cannot be refreshed, use `codex login`.
+
 ### `caut token-accounts`
 
 Save named credentials for providers that support token accounts.

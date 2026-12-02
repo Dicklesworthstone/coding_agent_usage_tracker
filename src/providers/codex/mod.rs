@@ -15,6 +15,8 @@
 
 mod rpc;
 
+pub use rpc::{NativeAuthRefresh, refresh_native_auth};
+
 use std::fs;
 use std::path::PathBuf;
 

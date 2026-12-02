@@ -17,7 +17,7 @@
     },
     "command": {
       "type": "string",
-      "enum": ["usage", "cost", "status", "config", "doctor"],
+      "enum": ["usage", "cost", "status", "config", "doctor", "auth"],
       "description": "The command that generated this output"
     },
     "data": {
@@ -37,10 +37,36 @@
   },
   "if": { "properties": { "command": { "const": "status" } } },
   "then": { "properties": { "data": { "items": { "$ref": "#/$defs/StatusRow" } } } },
-  "else": { "properties": { "data": { "items": {
-    "oneOf": [{ "$ref": "#/$defs/ProviderPayload" }, { "$ref": "#/$defs/CostPayload" }]
-  } } } },
+  "else": {
+    "if": { "properties": { "command": { "const": "auth" } } },
+    "then": { "properties": { "data": { "items": { "$ref": "#/$defs/AuthRefreshPayload" } } } },
+    "else": { "properties": { "data": { "items": {
+      "oneOf": [{ "$ref": "#/$defs/ProviderPayload" }, { "$ref": "#/$defs/CostPayload" }]
+    } } } }
+  },
   "$defs": {
+    "AuthRefreshPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation", "provider", "source", "status", "account"],
+      "properties": {
+        "operation": { "const": "refresh" },
+        "provider": { "const": "codex" },
+        "source": { "const": "codex-cli" },
+        "status": { "const": "refreshed" },
+        "account": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["accountEmail", "userId", "workspaceId", "plan"],
+          "properties": {
+            "accountEmail": { "type": ["string", "null"] },
+            "userId": { "type": ["string", "null"] },
+            "workspaceId": { "type": ["string", "null"] },
+            "plan": { "type": ["string", "null"] }
+          }
+        }
+      }
+    },
     "StatusRow": {
       "type": "object",
       "required": ["provider", "status"],
