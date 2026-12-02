@@ -11,6 +11,7 @@ use std::time::Duration;
 use reqwest::Url;
 use reqwest::header::HeaderValue;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::core::fetch_plan::{FetchContext, FetchKind, FetchPlan, FetchStrategy};
 use crate::core::models::{ProviderIdentity, RateWindow, UsageSnapshot};
@@ -70,6 +71,15 @@ pub(crate) fn request_inputs(ctx: &FetchContext) -> Result<(Url, HeaderValue)> {
     })?;
     let authorization = authorization_header(&token)?;
     Ok((url, authorization))
+}
+
+/// Identify the credential and endpoint actually used by the quota request.
+/// Only the digest leaves this module; invalid credentials cannot recover a
+/// previously cached account's observation.
+pub(crate) fn credential_fingerprint(ctx: &FetchContext) -> Option<String> {
+    let (url, authorization) = request_inputs(ctx).ok()?;
+    let material = serde_json::json!([authorization.to_str().ok()?, url.as_str()]);
+    Some(hex::encode(Sha256::digest(material.to_string().as_bytes())))
 }
 
 fn quota_url(ctx: &FetchContext) -> Result<Url> {
@@ -290,6 +300,30 @@ mod tests {
                 ]
             }
         })
+    }
+
+    #[test]
+    fn credential_scope_uses_validated_request_inputs() {
+        let bare = FetchContext::with_account("work", "private-zai-token");
+        let first = credential_fingerprint(&bare).unwrap();
+        assert_eq!(first.len(), 64);
+        assert!(!first.contains("private-zai-token"));
+        let prefixed = FetchContext::with_account("work", "  Bearer private-zai-token ");
+        assert_eq!(
+            credential_fingerprint(&prefixed).as_deref(),
+            Some(first.as_str())
+        );
+        for token in ["", "Bearer", "private token", "invalid\0token"] {
+            assert!(credential_fingerprint(&FetchContext::with_account("work", token)).is_none());
+        }
+        let mut other = bare.clone();
+        other.account_token = Some("replacement-token".into());
+        assert_ne!(credential_fingerprint(&other).unwrap(), first);
+        other = bare;
+        other.api_base = Some("https://example.com/api".into());
+        assert_ne!(credential_fingerprint(&other).unwrap(), first);
+        other.api_base = Some("https://secret@example.com".into());
+        assert!(credential_fingerprint(&other).is_none());
     }
 
     #[test]

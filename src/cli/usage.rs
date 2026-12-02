@@ -1154,6 +1154,16 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
             "credentials".to_string(),
             crate::providers::vertexai::credential_fingerprint(&request.ctx)?,
         ));
+    } else if request.provider == Provider::Zai {
+        material.push((
+            "credentials".to_string(),
+            crate::providers::zai::credential_fingerprint(&request.ctx)?,
+        ));
+    } else if request.provider == Provider::Copilot {
+        material.push((
+            "credentials".to_string(),
+            crate::providers::copilot::credential_fingerprint(&request.ctx)?,
+        ));
     } else if request.provider == Provider::Amp {
         // Amp manages its active CLI login. Without an explicit key its
         // account can change independently between our observations.
@@ -2650,6 +2660,105 @@ mod tests {
                     None => std::env::remove_var(self.name),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ambient_api_cache_scopes_follow_credential_precedence_and_changes() {
+        let _env = crate::test_utils::lock_env();
+        for (provider, primary, secondary) in [
+            (Provider::Zai, "ZAI_API_KEY", "GLM_API_KEY"),
+            (Provider::Copilot, "COPILOT_GITHUB_TOKEN", "GH_TOKEN"),
+        ] {
+            let _primary = CursorEnvGuard::set(primary, "primary-secret");
+            let _secondary = CursorEnvGuard::set(secondary, "secondary-secret");
+            let mut request = FetchRequest::new(provider);
+            let scope = cache_scope(&request, SourceMode::Auto).unwrap();
+            assert_eq!(scope.len(), 64);
+            assert!(!scope.contains("primary-secret"));
+            {
+                let _unused = CursorEnvGuard::set(secondary, "unrelated-secret");
+                assert_eq!(
+                    cache_scope(&request, SourceMode::Auto).as_deref(),
+                    Some(scope.as_str())
+                );
+                let _changed = CursorEnvGuard::set(primary, "replacement-secret");
+                assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), scope);
+            }
+            {
+                let _empty = CursorEnvGuard::set(primary, " ");
+                let fallback = cache_scope(&request, SourceMode::Auto).unwrap();
+                assert_ne!(fallback, scope);
+                let _changed = CursorEnvGuard::set(secondary, "replacement-secret");
+                assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), fallback);
+            }
+            request.ctx = FetchContext::with_account("selected", "selected-secret");
+            let selected = cache_scope(&request, SourceMode::Auto).unwrap();
+            let _changed = CursorEnvGuard::set(primary, "replacement-secret");
+            assert_eq!(
+                cache_scope(&request, SourceMode::Auto).as_deref(),
+                Some(selected.as_str())
+            );
+            request.ctx.api_base = Some("http://localhost:8123/another-endpoint".into());
+            assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), selected);
+            for invalid in [" ", "Bearer", "bad\0token"] {
+                request.ctx.account_token = Some(invalid.into());
+                assert!(cache_scope(&request, SourceMode::Auto).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn changed_ambient_api_credentials_cannot_publish_inflight_observations() {
+        let _env = crate::test_utils::lock_env();
+        for (provider, variable) in [
+            (Provider::Zai, "ZAI_API_KEY"),
+            (Provider::Copilot, "COPILOT_GITHUB_TOKEN"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let _cache = CursorEnvGuard::set("CAUT_CACHE_DIR", directory.path().to_str().unwrap());
+            let _credential = CursorEnvGuard::set(variable, "original-secret");
+            let request = FetchRequest::new(provider);
+            let scope = cache_scope(&request, SourceMode::Api).unwrap();
+            let history_path = directory.path().join("history.sqlite");
+            let pending = PendingUsageReport {
+                requests: vec![request],
+                cache_scopes: vec![Some(scope.clone())],
+                source_mode: SourceMode::Api,
+                trigger: SnapshotTrigger::Periodic,
+                history: Some(HistoryStore::open(&history_path).unwrap()),
+                fetched: vec![FetchOutcome::success(
+                    provider,
+                    UsageSnapshot {
+                        primary: Some(crate::core::models::RateWindow::new(40.0)),
+                        ..UsageSnapshot::empty()
+                    },
+                    "api",
+                    Vec::new(),
+                )],
+                statuses: HashMap::new(),
+                offline: false,
+                monitored_accounts: None,
+            };
+            let _replacement = CursorEnvGuard::set(variable, "replacement-secret");
+            assert_eq!(pending.changed_providers(), vec![provider]);
+            let report = pending.commit();
+            assert!(report.results.payloads.is_empty());
+            assert!(report.results.errors[0].contains("credentials changed during refresh"));
+            assert!(report.outcomes.is_empty());
+            assert!(
+                HistoryStore::open(&history_path)
+                    .unwrap()
+                    .get_latest_all()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                OfflineCache::new()
+                    .get_scoped(provider.cli_name(), &scope, "offline", None)
+                    .is_none()
+            );
+            assert!(!AppPaths::new().prompt_cache_file().exists());
         }
     }
 

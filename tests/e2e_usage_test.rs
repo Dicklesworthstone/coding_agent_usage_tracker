@@ -351,6 +351,142 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
 }
 
 #[cfg(target_os = "linux")]
+fn ambient_api_usage_command(
+    directory: &std::path::Path,
+    provider: &str,
+    variable: &str,
+    token: &str,
+) -> Command {
+    let mut command = caut_cmd();
+    command
+        .env_clear()
+        .args(["usage", "--provider", provider, "--source", "api", "--json"])
+        .env("CAUT_CONFIG", directory.join("config.toml"))
+        .env("CAUT_CONFIG_DIR", directory.join("config"))
+        .env("CAUT_DATA_DIR", directory.join("data"))
+        .env("CAUT_CACHE_DIR", directory.join("cache"))
+        .env(variable, token);
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn observed_record_counts(history: &rusqlite::Connection) -> (i64, i64) {
+    history
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM usage_snapshots), (SELECT COUNT(*) FROM accounts)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ambient_api_credentials_keep_offline_and_history_observations_scoped() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    for (provider, variable, endpoint, authorization, body) in [
+        (
+            "zai",
+            "ZAI_API_KEY",
+            "/api/monitor/usage/quota/limit",
+            "account-a-secret",
+            serde_json::json!({"limits": [{"type": "TOKENS_LIMIT", "percentage": 25}]}),
+        ),
+        (
+            "copilot",
+            "COPILOT_GITHUB_TOKEN",
+            "/copilot_internal/user",
+            "token account-a-secret",
+            serde_json::json!({
+                "login": "copilot-account-a",
+                "quota_snapshots": {"premium_interactions": {"entitlement": 100, "remaining": 75}}
+            }),
+        ),
+    ] {
+        let directory = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let config = directory.path().join("config.toml");
+        let write_config = |base: &str| {
+            fs::write(
+                &config,
+                format!("[storage]\nretention = 'unlimited'\n[providers.{provider}]\napi_base = '{base}'\n"),
+            )
+            .unwrap();
+        };
+        write_config(&server.uri());
+        let command =
+            |token| ambient_api_usage_command(directory.path(), provider, variable, token);
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .and(header("authorization", authorization))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let live = assert_successful_json(&command("account-a-secret").output().unwrap());
+        assert_eq!(live["data"][0]["usage"]["primary"]["usedPercent"], 25.0);
+        assert!(live["data"][0].get("cache").is_none());
+        assert!(!live.to_string().contains("account-a-secret"));
+        assert!(!live.to_string().contains("observationScope"));
+        let observed = live["data"][0]["usage"]["updatedAt"].clone();
+        let history =
+            rusqlite::Connection::open(directory.path().join("data/usage-history.sqlite")).unwrap();
+        let counts = || observed_record_counts(&history);
+        assert_eq!(
+            counts(),
+            (1, 1),
+            "{provider} must retain an identified observation"
+        );
+
+        let offline = assert_successful_json(
+            &command("account-a-secret")
+                .arg("--offline")
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(offline["data"][0]["cache"]["reason"], "offline");
+        assert_eq!(offline["data"][0]["usage"]["updatedAt"], observed);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_no_cached_account(
+            &command("account-b-secret")
+                .arg("--offline")
+                .output()
+                .unwrap(),
+        );
+        write_config(&format!("{}/another-scope", server.uri()));
+        assert_no_cached_account(
+            &command("account-a-secret")
+                .arg("--offline")
+                .output()
+                .unwrap(),
+        );
+        write_config(&server.uri());
+        assert_eq!(counts(), (1, 1));
+
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let fallback = command("account-a-secret").output().unwrap();
+        assert!(!fallback.status.success());
+        let fallback: serde_json::Value = serde_json::from_slice(&fallback.stdout).unwrap();
+        assert_eq!(fallback["data"][0]["cache"]["reason"], "fallback");
+        assert_eq!(fallback["data"][0]["usage"]["updatedAt"], observed);
+        assert!(fallback["data"][0].get("forecasts").is_none());
+        assert_eq!(
+            counts(),
+            (1, 1),
+            "fallback must not create a fresh history sample"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn factory_usage_preserves_standard_core_balance_and_scoped_offline_cache() {
     use wiremock::{

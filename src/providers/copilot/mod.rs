@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::core::cli_runner::run_command;
 use crate::core::fetch_plan::{FetchContext, FetchKind, FetchPlan, FetchStrategy};
@@ -77,6 +78,18 @@ fn direct_token(ctx: &FetchContext) -> Option<String> {
     })
 }
 
+/// Scope saved observations to the same direct credential as live requests.
+/// The GitHub CLI's mutable active login cannot be verified passively, so it
+/// deliberately remains uncacheable until a direct token is supplied.
+pub(crate) fn credential_fingerprint(ctx: &FetchContext) -> Option<String> {
+    let token = direct_token(ctx)?;
+    let token = normalize_token(&token).ok()?;
+    authorization_header(token).ok()?;
+    let endpoint = usage_endpoint(ctx).ok()?;
+    let material = serde_json::json!([token, endpoint.as_str()]);
+    Some(hex::encode(Sha256::digest(material.to_string().as_bytes())))
+}
+
 /// Inspect passive acquisition options without invoking gh or sending credentials.
 /// A false result means the CLI is available but its login remains unverified.
 pub(crate) fn local_credential_source(ctx: &FetchContext) -> Result<bool> {
@@ -100,6 +113,16 @@ fn normalize_token(token: &str) -> Result<&str> {
         });
     }
     Ok(token)
+}
+
+fn authorization_header(token: &str) -> Result<HeaderValue> {
+    let mut authorization =
+        HeaderValue::from_str(&format!("token {token}")).map_err(|_| CautError::AuthInvalid {
+            provider: Provider::Copilot.cli_name().to_owned(),
+            reason: "GitHub token contains invalid header characters".to_owned(),
+        })?;
+    authorization.set_sensitive(true);
+    Ok(authorization)
 }
 
 fn missing_credential() -> CautError {
@@ -165,15 +188,9 @@ fn usage_endpoint(ctx: &FetchContext) -> Result<Url> {
 }
 
 async fn fetch_usage(client: &Client, token: &str, endpoint: Url) -> Result<UsageSnapshot> {
-    let mut authorization =
-        HeaderValue::from_str(&format!("token {token}")).map_err(|_| CautError::AuthInvalid {
-            provider: Provider::Copilot.cli_name().to_owned(),
-            reason: "GitHub token contains invalid header characters".to_owned(),
-        })?;
-    authorization.set_sensitive(true);
     let response = client
         .get(endpoint)
-        .header(AUTHORIZATION, authorization)
+        .header(AUTHORIZATION, authorization_header(token)?)
         .header("Accept", "application/json")
         .header("X-GitHub-Api-Version", API_VERSION)
         .send()
@@ -687,6 +704,35 @@ mod tests {
         ] {
             assert!(validate_github_cli_host(&Url::parse(endpoint).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn credential_scope_uses_validated_request_inputs() {
+        let bare = FetchContext::with_account("work", "private-copilot-token");
+        let first = credential_fingerprint(&bare).unwrap();
+        assert_eq!(first.len(), 64);
+        assert!(!first.contains("private-copilot-token"));
+        for token in [
+            "  Bearer private-copilot-token ",
+            "token private-copilot-token",
+        ] {
+            let same = FetchContext::with_account("work", token);
+            assert_eq!(
+                credential_fingerprint(&same).as_deref(),
+                Some(first.as_str())
+            );
+        }
+        for token in ["", "Bearer", "private token", "invalid\0token"] {
+            assert!(credential_fingerprint(&FetchContext::with_account("work", token)).is_none());
+        }
+        let mut other = bare.clone();
+        other.account_token = Some("replacement-token".into());
+        assert_ne!(credential_fingerprint(&other).unwrap(), first);
+        other = bare;
+        other.api_base = Some("https://example.com/api".into());
+        assert_ne!(credential_fingerprint(&other).unwrap(), first);
+        other.api_base = Some("https://secret@example.com".into());
+        assert!(credential_fingerprint(&other).is_none());
     }
 
     struct EnvGuard {
