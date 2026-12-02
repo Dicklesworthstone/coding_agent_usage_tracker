@@ -852,6 +852,10 @@ fn cached_usage_results(
     let mut payloads = Vec::new();
     let mut errors = Vec::new();
     for (request, scope) in requests.iter().zip(scopes) {
+        if let Err(error) = request.ctx.validate_account_token(request.provider) {
+            errors.push(fetch_error_message(request, &error, None));
+            continue;
+        }
         let payload = scope.as_deref().and_then(|scope| {
             cache.get_scoped(request.provider.cli_name(), scope, "offline", None)
         });
@@ -949,6 +953,7 @@ fn guard_observation_scope<'a>(
 /// secrets to disk. Unknown local credential mechanisms bypass the cache rather
 /// than reusing another login's provider-wide observation.
 fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
+    request.ctx.validate_account_token(request.provider).ok()?;
     let mut material = Vec::new();
     if request.provider == Provider::Cursor {
         material.push((

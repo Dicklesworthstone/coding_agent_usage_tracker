@@ -69,6 +69,9 @@ where
     Fut: Future<Output = crate::error::Result<ProviderFetch>>,
 {
     let provider = plan.provider;
+    if let Err(error) = ctx.validate_account_token(provider) {
+        return FetchOutcome::failure(provider, error, Vec::new());
+    }
     let strategies = plan.for_mode(mode);
 
     if strategies.is_empty() {
@@ -480,6 +483,43 @@ mod tests {
                 },
             ],
         )
+    }
+
+    #[tokio::test]
+    async fn empty_selected_tokens_never_probe_or_execute_ambient_strategies() {
+        for &provider in Provider::ALL {
+            let plan = FetchPlan::new(
+                provider,
+                vec![FetchStrategy {
+                    id: "ambient-login",
+                    kind: FetchKind::OAuth,
+                    is_available: |_| panic!("must not inspect another login"),
+                    should_fallback: |_| true,
+                }],
+            );
+            for token in ["", " \t\n\u{2003}"] {
+                for mode in [
+                    SourceMode::Auto,
+                    SourceMode::OAuth,
+                    SourceMode::Cli,
+                    SourceMode::Web,
+                    SourceMode::Api,
+                    SourceMode::Local,
+                ] {
+                    let context = FetchContext::with_account("selected", token);
+                    let outcome = execute_fetch_plan(&plan, mode, &context, |_| async {
+                        panic!("must not fetch another login")
+                    })
+                    .await;
+                    assert!(matches!(
+                        outcome.result,
+                        Err(CautError::AuthInvalid { provider: name, reason })
+                            if name == provider.cli_name() && reason.contains("empty credential")
+                    ));
+                    assert!(outcome.attempts.is_empty());
+                }
+            }
+        }
     }
 
     #[tokio::test]

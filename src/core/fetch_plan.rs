@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 
 use super::models::{CreditsSnapshot, UsageSnapshot};
 use super::provider::Provider;
-use crate::error::Result;
+use crate::error::{CautError, Result};
 
 // =============================================================================
 // Source Mode
@@ -106,6 +106,24 @@ impl FetchContext {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty())
+    }
+
+    /// Reject an empty selected credential before discovering another login.
+    ///
+    /// A missing selection permits local credentials; a selected empty token
+    /// must remain an error, including for imported or manually edited stores.
+    ///
+    /// # Errors
+    /// Returns an authentication error when a selected token is empty.
+    pub(crate) fn validate_account_token(&self, provider: Provider) -> Result<()> {
+        if self.account_token.is_some() && self.account_token().is_none() {
+            return Err(CautError::AuthInvalid {
+                provider: provider.cli_name().to_string(),
+                reason: "selected token account has an empty credential; replace its token"
+                    .to_string(),
+            });
+        }
+        Ok(())
     }
 }
 

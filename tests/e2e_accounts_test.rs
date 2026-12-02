@@ -460,3 +460,98 @@ async fn all_accounts_uses_local_login_for_a_provider_without_saved_accounts() {
     }));
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
+
+async fn accounts_with_empty_credentials(server: &MockServer) -> TempDir {
+    let temp = multi_provider_home(&server.uri());
+    let home = temp.path();
+    std::fs::write(
+        home.join("codex/auth.json"),
+        json!({"tokens": {"access_token": "codex-local"}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("claude/.credentials.json"),
+        json!({"claudeAiOauth": {"accessToken": "sk-ant-oat01-local"}}).to_string(),
+    )
+    .unwrap();
+    let mut providers = serde_json::Map::new();
+    for (provider, local, saved, empty) in [
+        (Provider::Codex, "codex-local", "codex-saved", ""),
+        (
+            Provider::Claude,
+            "sk-ant-oat01-local",
+            "sk-ant-oat01-saved",
+            " \t\n",
+        ),
+    ] {
+        providers.insert(
+            provider.cli_name().to_string(),
+            json!({"version": 1, "activeIndex": 0, "accounts": [
+                {"id": "empty", "label": "empty", "token": empty, "addedAt": 0},
+                {"id": "saved", "label": "saved", "token": saved, "addedAt": 0}
+            ]}),
+        );
+        account_quota(server, provider, local, 99, 0).await;
+        account_quota(server, provider, saved, 25, 1).await;
+    }
+    // Imported or manually edited stores can contain records that the add
+    // command refuses. Their selected credentials must not use a local login.
+    std::fs::write(
+        home.join("config/token-accounts.json"),
+        json!({"version": 1, "providers": providers}).to_string(),
+    )
+    .unwrap();
+    temp
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_selected_credentials_fail_without_local_fallback_or_losing_valid_accounts() {
+    let server = MockServer::start().await;
+    let temp = accounts_with_empty_credentials(&server).await;
+    let home = temp.path();
+    for selection in [
+        vec!["--provider", "both"],
+        vec!["--provider", "codex", "--account", "empty"],
+        vec!["--provider", "claude", "--account-index", "1"],
+    ] {
+        let output = isolated_account_command(home)
+            .args(["usage", "--json"])
+            .args(selection)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let report = account_output(&output);
+        assert_eq!(report["data"], json!([]));
+        assert!(report["errors"].as_array().unwrap().iter().all(|error| {
+            let message = error.as_str().unwrap();
+            message.contains("[empty]") && message.contains("empty credential")
+        }));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(account_history_fingerprints(home).is_empty());
+
+    for offline in [false, true] {
+        let mut command = isolated_account_command(home);
+        command.args(["usage", "--provider", "both", "--all-accounts", "--json"]);
+        if offline {
+            command.arg("--offline");
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let report = account_output(&output);
+        let rows = report["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| {
+            row["account"] == "saved" && row["usage"]["primary"]["usedPercent"] == 25.0
+        }));
+        assert_eq!(report["errors"].as_array().unwrap().len(), 2);
+        assert!(report["errors"].as_array().unwrap().iter().all(|error| {
+            let message = error.as_str().unwrap();
+            message.contains("[empty]") && message.contains("empty credential")
+        }));
+        let history = account_history_fingerprints(home);
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|account| account[1] == 1));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
