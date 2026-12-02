@@ -80,7 +80,10 @@ fn stdio_history_reads_exact_accounts_and_resumes_pages_across_processes() {
         temp.path(),
         &[
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
-            history_request(2, json!({"provider": "claude", "account": LABEL, "limit": 1})),
+            history_request(
+                2,
+                json!({"provider": "claude", "account": LABEL, "limit": 1}),
+            ),
             history_request(
                 3,
                 json!({"provider": "claude", "account": LABEL, "resolution": "daily"}),
@@ -91,7 +94,10 @@ fn stdio_history_reads_exact_accounts_and_resumes_pages_across_processes() {
     assert_eq!(replies.len(), 4);
     assert_eq!(response(&replies, 4), &json!({}));
     let tools = response(&replies, 1)["tools"].as_array().unwrap();
-    let history = tools.iter().find(|tool| tool["name"] == "caut_history").unwrap();
+    let history = tools
+        .iter()
+        .find(|tool| tool["name"] == "caut_history")
+        .unwrap();
     assert_eq!(history["annotations"]["readOnlyHint"], true);
     let result = response(&replies, 2);
     assert_eq!(result["isError"], false, "{result}");
@@ -104,9 +110,18 @@ fn stdio_history_reads_exact_accounts_and_resumes_pages_across_processes() {
     assert_eq!(first["pagination"]["hasMore"], true);
     let daily = response(&replies, 3);
     assert_eq!(daily["isError"], false, "{daily}");
-    assert_eq!(daily["structuredContent"]["data"].as_array().unwrap().len(), 1);
-    assert_eq!(daily["structuredContent"]["data"][0]["averagePrimaryUsedPercent"], 20.0);
-    assert_eq!(daily["structuredContent"]["data"][0]["costUsd"], Value::Null);
+    assert_eq!(
+        daily["structuredContent"]["data"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        daily["structuredContent"]["data"][0]["averagePrimaryUsedPercent"],
+        20.0
+    );
+    assert_eq!(
+        daily["structuredContent"]["data"][0]["costUsd"],
+        Value::Null
+    );
 
     let next = run_mcp(
         temp.path(),
@@ -131,7 +146,13 @@ fn stdio_history_reads_exact_accounts_and_resumes_pages_across_processes() {
         .unwrap();
     assert_eq!(count, 4);
     assert!(!temp.path().join("monitor.json").exists());
-    assert!(!temp.path().join("config").join("token-accounts.json").exists());
+    assert!(
+        !temp
+            .path()
+            .join("config")
+            .join("token-accounts.json")
+            .exists()
+    );
 }
 
 #[test]
@@ -145,7 +166,16 @@ fn stdio_history_empty_and_invalid_calls_do_not_create_database() {
         ],
     );
     assert_eq!(response(&replies, 1)["isError"], false);
-    assert_eq!(response(&replies, 1)["structuredContent"]["storageAvailable"], false);
+    assert_eq!(
+        response(&replies, 1)["structuredContent"]["storageAvailable"],
+        false
+    );
     assert_eq!(response(&replies, 2)["isError"], true);
-    assert!(!temp.path().join("data").join("usage-history.sqlite").exists());
+    assert!(
+        !temp
+            .path()
+            .join("data")
+            .join("usage-history.sqlite")
+            .exists()
+    );
 }

@@ -80,6 +80,8 @@ pub enum KeyAction {
     PreviousProvider,
     /// Change account ordering (daemon mode).
     Sort,
+    /// Show saved daily history for the selected daemon account.
+    History,
     /// No action.
     None,
 }
@@ -104,6 +106,7 @@ impl KeyAction {
             KeyCode::Tab => Self::NextProvider,
             KeyCode::BackTab => Self::PreviousProvider,
             KeyCode::Char('o') => Self::Sort,
+            KeyCode::Char('H') => Self::History,
             _ => Self::None,
         }
     }
@@ -119,6 +122,7 @@ mod tests {
             (KeyCode::Tab, KeyAction::NextProvider),
             (KeyCode::BackTab, KeyAction::PreviousProvider),
             (KeyCode::Char('o'), KeyAction::Sort),
+            (KeyCode::Char('H'), KeyAction::History),
         ] {
             let mut event = KeyEvent::new(key, KeyModifiers::NONE);
             assert_eq!(KeyAction::from_key_event(event), action);

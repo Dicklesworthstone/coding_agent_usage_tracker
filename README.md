@@ -409,6 +409,16 @@ Press Tab/Shift+Tab to change the provider filter and `o` to cycle account order
 within each provider: reported headroom, name, or observation recency. Selection
 tracks the stable account ID through sorting, refreshes, and label changes.
 
+Press `H` on an account to open its saved history for the last seven UTC days.
+The history view shows daily average and peak primary quota usage, a trend
+sparkline, and observed daily cost in USD. Missing observations remain marked
+as unknown; they are not treated as zero. The current day is shown through the
+read time, and each view identifies the stable account ID it belongs to.
+Use the arrow keys to browse other accounts, `r` to reload, `H` to return to
+quota details, or Enter to return to the grid. These reads use stored history
+without calling the provider. If a history read fails, the previous results
+remain visible with their original read time and an explicit warning.
+
 The fleet summary distinguishes available, near-limit, limit-reached, blocked,
 stale, and unknown observations. Blocked means the provider explicitly denied
 ordinary requests at the observation time. Measured percentages stay visible,

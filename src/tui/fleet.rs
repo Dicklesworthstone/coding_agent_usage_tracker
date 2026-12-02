@@ -16,6 +16,8 @@ use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 
+use super::history::AccountHistory;
+
 #[derive(Debug, Clone)]
 pub(super) struct DaemonSource {
     query: QueryArgs,
@@ -60,13 +62,36 @@ impl DaemonSource {
         }
         Ok(snapshot)
     }
+
+    /// Reuse the daemon's authenticated, read-only history endpoint. Encoding
+    /// the registry ID as a query value keeps labels and URL syntax separate.
+    pub(super) async fn fetch_history(&self, account: &AccountKey) -> Result<AccountHistory> {
+        let mut endpoint = reqwest::Url::parse("http://localhost/")
+            .map_err(|error| CautError::Config(format!("Invalid history URL: {error}")))?;
+        endpoint.set_path(&format!("/api/v1/history/{}", account.provider.cli_name()));
+        endpoint
+            .query_pairs_mut()
+            .append_pair("account", &account.id)
+            .append_pair("resolution", "daily")
+            .append_pair("days", "7")
+            .append_pair("limit", "7");
+        let mut query = self.query.clone();
+        // Only borrow URL's encoding; connection discovery remains in query.
+        query.endpoint = format!(
+            "{}?{}",
+            endpoint.path(),
+            endpoint.query().unwrap_or_default()
+        );
+        let body = crate::cli::query::fetch_response(&query).await?;
+        AccountHistory::parse(&body, account)
+    }
 }
 
 /// Stable registry identity, independent of mutable labels or login email.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct AccountKey {
-    provider: Provider,
-    id: String,
+    pub(super) provider: Provider,
+    pub(super) id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -205,7 +230,7 @@ pub(super) fn parse_snapshot(body: &str, now: DateTime<Utc>) -> Result<FleetSnap
     })
 }
 
-fn display_text(value: &str) -> String {
+pub(super) fn display_text(value: &str) -> String {
     let mut clean = String::with_capacity(value.len());
     for character in value.chars() {
         if character.is_control() {

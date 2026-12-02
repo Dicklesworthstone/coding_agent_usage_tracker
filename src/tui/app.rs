@@ -14,6 +14,7 @@ use super::Tui;
 use super::dashboard::{Dashboard, grid_columns};
 use super::event::{Event, EventHandler, KeyAction};
 use super::fleet::{AccountKey, DaemonSource, FleetSnapshot, FleetState};
+use super::history::{AccountHistory, HistoryState};
 use super::provider_panel::account_label;
 
 /// Result type for the app.
@@ -23,11 +24,13 @@ pub type AppResult<T> = std::result::Result<T, CautError>;
 enum PanelView {
     Grid,
     Details,
+    History,
 }
 
 enum RefreshMessage {
     Providers(UsageResults),
     Daemon(Result<FleetSnapshot>),
+    History(AccountKey, Result<AccountHistory>),
 }
 
 /// Application state for the TUI dashboard.
@@ -58,6 +61,10 @@ pub struct App {
     should_quit: bool,
     /// Whether a refresh is pending.
     refresh_pending: bool,
+    /// History belongs to one stable registry identity, never its mutable label.
+    history: Option<HistoryState>,
+    /// At most one history read runs; navigation queues only the current account.
+    history_pending: Option<AccountKey>,
 }
 
 impl App {
@@ -80,6 +87,8 @@ impl App {
             should_quit: false,
             // run() starts the initial fetch. Nothing is in flight until then.
             refresh_pending: false,
+            history: None,
+            history_pending: None,
         }
     }
 
@@ -104,7 +113,7 @@ impl App {
             // Render the current state
             terminal
                 .draw(|frame| {
-                    self.columns = if self.view == PanelView::Details {
+                    self.columns = if self.view != PanelView::Grid {
                         1
                     } else {
                         grid_columns(frame.area().width)
@@ -119,9 +128,18 @@ impl App {
                         self.last_update,
                         self.show_help,
                     )
-                    .with_details(self.view == PanelView::Details);
+                    .with_details(self.view != PanelView::Grid);
                     if let Some(fleet) = &fleet {
                         dashboard = dashboard.with_fleet(fleet);
+                    }
+                    if self.view == PanelView::History
+                        && let Some(history) = &self.history
+                        && Some(&history.key) == self.daemon_key()
+                    {
+                        dashboard = dashboard.with_history(
+                            history,
+                            self.history_pending.as_ref() == Some(&history.key),
+                        );
                     }
                     frame.render_widget(dashboard, frame.area());
                 })
@@ -139,6 +157,9 @@ impl App {
                         match message {
                             RefreshMessage::Providers(results) => self.update_from_results(results),
                             RefreshMessage::Daemon(result) => self.update_from_daemon(result),
+                            RefreshMessage::History(key, result) => {
+                                self.update_history(&key, result)
+                            }
                         }
                     }
 
@@ -157,6 +178,7 @@ impl App {
                     if self.last_refresh.elapsed() >= self.refresh_interval {
                         self.spawn_fetch(tx.clone());
                     }
+                    self.spawn_history_fetch(tx.clone());
                 }
                 Ok(Event::Resize(_, _) | Event::Mouse(_)) => {
                     // Terminal will be redrawn on next iteration; mouse events ignored
@@ -184,7 +206,10 @@ impl App {
                 self.should_quit = true;
             }
             KeyAction::Refresh => {
-                self.spawn_fetch(tx);
+                if let Some(history) = &mut self.history {
+                    history.invalidate();
+                }
+                self.spawn_fetch(tx.clone());
             }
             KeyAction::Up => {
                 self.move_selection_vertical(-1);
@@ -205,7 +230,7 @@ impl App {
                 if !self.payloads.is_empty() {
                     self.view = match self.view {
                         PanelView::Grid => PanelView::Details,
-                        PanelView::Details => PanelView::Grid,
+                        PanelView::Details | PanelView::History => PanelView::Grid,
                     };
                 }
             }
@@ -220,7 +245,19 @@ impl App {
                     self.project_daemon(selected.as_ref());
                 }
             }
+            KeyAction::History => {
+                if self.daemon_key().is_some() {
+                    self.view = if self.view == PanelView::History {
+                        PanelView::Details
+                    } else {
+                        PanelView::History
+                    };
+                }
+            }
             KeyAction::None => {}
+        }
+        if !self.should_quit {
+            self.spawn_history_fetch(tx);
         }
     }
 
@@ -291,6 +328,57 @@ impl App {
 
     fn daemon_key(&self) -> Option<&AccountKey> {
         self.daemon.as_ref()?.key_at(self.selected)
+    }
+
+    fn spawn_history_fetch(&mut self, tx: mpsc::Sender<RefreshMessage>) {
+        if self.view != PanelView::History {
+            return;
+        }
+        let Some(key) = self.daemon_key().cloned() else {
+            self.history = None;
+            return;
+        };
+        if self
+            .history
+            .as_ref()
+            .is_none_or(|history| history.key != key)
+        {
+            self.history = Some(HistoryState::new(key.clone()));
+        }
+        let Some(history) = &mut self.history else {
+            return;
+        };
+        if self.history_pending.is_some() || !history.needs_refresh(self.refresh_interval) {
+            return;
+        }
+        let Some(source) = self.daemon.as_ref().map(|state| state.source.clone()) else {
+            return;
+        };
+        history.requested();
+        self.history_pending = Some(key.clone());
+        tokio::spawn(async move {
+            let result = source.fetch_history(&key).await;
+            let _ = tx.send(RefreshMessage::History(key, result)).await;
+        });
+    }
+
+    fn update_history(&mut self, key: &AccountKey, result: Result<AccountHistory>) {
+        if self.history_pending.as_ref() != Some(key) {
+            return;
+        }
+        self.history_pending = None;
+        // A response for an account left during the request cannot replace
+        // the new selection's history. The next tick fetches that selection.
+        if let Some(history) = &mut self.history
+            && history.key == *key
+            && self
+                .daemon
+                .as_ref()
+                .and_then(|state| state.key_at(self.selected))
+                == Some(key)
+        {
+            history.complete(result);
+        }
     }
 
     fn update_from_daemon(&mut self, result: Result<FleetSnapshot>) {
@@ -634,5 +722,119 @@ mod tests {
         assert_eq!(app.errors, Vec::<String>::new());
         assert_eq!(app.last_update, None);
         assert_eq!(app.selected, 0);
+    }
+
+    fn history_text(app: &App) -> String {
+        let area = ratatui::layout::Rect::new(0, 0, 90, 20);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        app.history
+            .as_ref()
+            .unwrap()
+            .render("same", false, area, &mut buffer);
+        buffer
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect()
+    }
+
+    async fn mount_history_response(
+        server: &wiremock::MockServer,
+        key: &AccountKey,
+        body: serde_json::Value,
+    ) {
+        use wiremock::matchers::{header, method, path, query_param};
+        wiremock::Mock::given(method("GET"))
+            .and(path("/api/v1/history/claude"))
+            .and(header("authorization", "Bearer history-view-secret"))
+            .and(query_param("account", key.id.as_str()))
+            .and(query_param("resolution", "daily"))
+            .and(query_param("days", "7"))
+            .and(query_param("limit", "7"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn daemon_history_authenticates_and_discards_late_results_after_navigation() {
+        use crate::tui::history::test_response;
+
+        let server = wiremock::MockServer::start().await;
+        let temp = tempfile::tempdir().unwrap();
+        let pid = temp.path().join("monitor.json");
+        let token = temp.path().join("api-token");
+        std::fs::write(&token, "history-view-secret").unwrap();
+        let _owner =
+            crate::cli::daemon::Registration::publish(Some(&pid), *server.address()).unwrap();
+        let mut args = crate::cli::args::DashboardArgs::parse_from(["dashboard", "--daemon"]);
+        args.pid_file = Some(pid);
+        args.api_token_file = Some(token);
+        let mut app =
+            App::new(args.to_usage_args(), 30).with_daemon(DaemonSource::from_args(&args).unwrap());
+        let first = AccountKey {
+            provider: crate::core::provider::Provider::Claude,
+            id: "Case/Team+One&Two".into(),
+        };
+        let second = AccountKey {
+            provider: first.provider,
+            id: "second-account".into(),
+        };
+        mount_history_response(&server, &first, test_response(&first)).await;
+        let mut second_body = test_response(&second);
+        second_body["data"][2]["costUsd"] = serde_json::json!(99.5);
+        mount_history_response(&server, &second, second_body).await;
+        app.update_from_daemon(Ok(daemon_snapshot(
+            &[
+                (&first.id, "claude", "same", 20.0),
+                (&second.id, "claude", "same", 80.0),
+            ],
+            Utc::now() - chrono::Duration::seconds(10),
+        )));
+
+        let (tx, mut rx) = mpsc::channel(1);
+        app.handle_action(KeyAction::History, tx.clone());
+        assert_eq!(app.view, PanelView::History);
+        assert_eq!(app.history_pending.as_ref(), Some(&first));
+        app.handle_action(KeyAction::Down, tx.clone());
+        assert_eq!(app.daemon_key(), Some(&second));
+        assert_eq!(app.history.as_ref().unwrap().key, second);
+        app.spawn_history_fetch(tx.clone());
+        assert_eq!(app.history_pending.as_ref(), Some(&first));
+
+        let message = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let RefreshMessage::History(key, result) = message else {
+            panic!("expected history");
+        };
+        assert_eq!(key, first);
+        assert!(result.is_ok());
+        app.update_history(&key, result);
+        assert!(app.history_pending.is_none());
+        assert!(history_text(&app).contains("Loading saved history"));
+        assert!(!history_text(&app).contains("5.75"));
+
+        app.spawn_history_fetch(tx.clone());
+        let message = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let RefreshMessage::History(key, result) = message else {
+            panic!("expected history");
+        };
+        assert_eq!(key, second);
+        app.update_history(&key, result);
+        assert!(history_text(&app).contains("99.50"));
+        assert!(!history_text(&app).contains("5.75"));
+        app.handle_action(KeyAction::History, tx.clone());
+        assert_eq!(app.view, PanelView::Details);
+        app.handle_action(KeyAction::History, tx);
+        assert_eq!(app.view, PanelView::History);
+        assert!(app.history_pending.is_none());
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        server.verify().await;
     }
 }

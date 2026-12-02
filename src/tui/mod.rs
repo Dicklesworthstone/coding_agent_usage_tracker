@@ -6,6 +6,7 @@ mod app;
 mod dashboard;
 mod event;
 mod fleet;
+mod history;
 mod provider_panel;
 
 pub use app::{App, AppResult};

@@ -469,24 +469,27 @@ impl McpServer {
             .as_object()
             .ok_or_else(|| CautError::Config("History arguments must be an object".into()))?;
         for (key, value) in args {
-            let value = match key.as_str() {
-                "provider" | "account" | "resolution" | "cursor" => {
-                    value.as_str().map(str::to_owned).ok_or_else(|| {
-                        CautError::Config(format!("History argument `{key}` must be a string"))
-                    })?
-                }
-                "days" | "limit" => value
-                    .as_u64()
-                    .map(|number| number.to_string())
-                    .ok_or_else(|| {
-                        CautError::Config(format!(
-                            "History argument `{key}` must be a positive integer"
-                        ))
-                    })?,
-                _ => {
-                    return Err(CautError::Config(format!("Unknown history argument `{key}`")));
-                }
-            };
+            let value =
+                match key.as_str() {
+                    "provider" | "account" | "resolution" | "cursor" => {
+                        value.as_str().map(str::to_owned).ok_or_else(|| {
+                            CautError::Config(format!("History argument `{key}` must be a string"))
+                        })?
+                    }
+                    "days" | "limit" => value
+                        .as_u64()
+                        .map(|number| number.to_string())
+                        .ok_or_else(|| {
+                            CautError::Config(format!(
+                                "History argument `{key}` must be a positive integer"
+                            ))
+                        })?,
+                    _ => {
+                        return Err(CautError::Config(format!(
+                            "Unknown history argument `{key}`"
+                        )));
+                    }
+                };
             parameters.insert(key.clone(), value);
         }
         let mut output =
@@ -2489,7 +2492,9 @@ mod tests {
                   total_cost_usd,sample_count,primary_samples)
                  VALUES ('claude',?1,?2,20,25,6,3,3)",
                 rusqlite::params![
-                    (recent - chrono::Duration::days(2)).date_naive().to_string(),
+                    (recent - chrono::Duration::days(2))
+                        .date_naive()
+                        .to_string(),
                     account_id,
                 ],
             )

@@ -10,7 +10,8 @@ use ratatui::{
 use crate::core::models::ProviderPayload;
 
 use super::fleet::{FleetView, age_seconds};
-use super::provider_panel::ProviderPanel;
+use super::history::HistoryState;
+use super::provider_panel::{ProviderPanel, account_label};
 
 const MIN_PANEL_HEIGHT: u16 = 14;
 
@@ -40,6 +41,8 @@ pub struct Dashboard<'a> {
     show_details: bool,
     /// Saved fleet observations and connection state, when reading a daemon.
     fleet: Option<&'a FleetView>,
+    /// Account history replaces quota details without shrinking either panel.
+    history: Option<(&'a HistoryState, bool)>,
 }
 
 impl<'a> Dashboard<'a> {
@@ -60,6 +63,7 @@ impl<'a> Dashboard<'a> {
             show_help,
             show_details: false,
             fleet: None,
+            history: None,
         }
     }
 
@@ -72,6 +76,11 @@ impl<'a> Dashboard<'a> {
 
     pub(super) const fn with_fleet(mut self, fleet: &'a FleetView) -> Self {
         self.fleet = Some(fleet);
+        self
+    }
+
+    pub(super) const fn with_history(mut self, history: &'a HistoryState, pending: bool) -> Self {
+        self.history = Some((history, pending));
         self
     }
 
@@ -131,6 +140,38 @@ impl<'a> Dashboard<'a> {
         (first, panel_areas)
     }
 
+    fn render_content(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        if let Some((history, pending)) = self.history {
+            let label = self
+                .payloads
+                .get(self.selected)
+                .and_then(account_label)
+                .unwrap_or("Account");
+            history.render(label, pending, area, buf);
+            return;
+        }
+        let (first, panel_areas) = self.calculate_grid(area);
+        if self.fleet.is_some() && self.payloads.is_empty() {
+            Paragraph::new("No saved account observations for this view.\nThe daemon records identified accounts as usage is captured; Tab changes the provider filter.")
+                .wrap(Wrap { trim: false })
+                .block(Block::default().title(" Observed accounts ").borders(Borders::ALL))
+                .render(area, buf);
+        }
+        for (i, (payload, panel_area)) in self
+            .payloads
+            .iter()
+            .skip(first)
+            .zip(panel_areas.iter())
+            .enumerate()
+        {
+            let mut panel = ProviderPanel::new(payload, first + i == self.selected);
+            if let Some(stored) = self.fleet.and_then(|fleet| fleet.panels.get(first + i)) {
+                panel = panel.with_stored(stored);
+            }
+            panel.render(*panel_area, buf);
+        }
+    }
+
     /// Render the header.
     #[allow(clippy::unused_self)] // method for consistent API with other render methods
     fn render_header(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
@@ -173,12 +214,19 @@ impl<'a> Dashboard<'a> {
             format!("Account {}/{}", self.selected + 1, self.payloads.len())
         };
         let action = if self.show_details { "grid" } else { "details" };
+        let history_action = if self.history.is_some() {
+            "  H: quota details"
+        } else if self.fleet.is_some() {
+            "  H: history"
+        } else {
+            ""
+        };
         let footer = Line::from(vec![
             Span::raw(format!(" {selection} | ")),
             Span::styled(update_text, Style::default().fg(Color::DarkGray)),
             Span::raw(" | "),
             Span::styled(
-                format!("Enter: {action}  r: refresh"),
+                format!("Enter: {action}{history_action}  r: refresh"),
                 Style::default().fg(Color::DarkGray),
             ),
         ]);
@@ -277,6 +325,7 @@ impl<'a> Dashboard<'a> {
                 Line::from("  Daemon fleet:"),
                 Line::from("    Tab, Shift+Tab  Filter saved accounts by provider"),
                 Line::from("    o               Order by headroom/name/recency"),
+                Line::from("    H               Selected account’s seven-day history"),
                 Line::from("  OK/Near/Limit describe reported quotas at observation."),
                 Line::from("  Stale/partial/reset data cannot establish capacity."),
                 Line::from("  This view does not select or change login credentials."),
@@ -325,7 +374,11 @@ impl Widget for Dashboard<'_> {
 
         let constraints = [
             Constraint::Length(1), // Header
-            Constraint::Length(if self.fleet.is_some() { 5 } else { 0 }),
+            Constraint::Length(if self.fleet.is_some() && self.history.is_none() {
+                5
+            } else {
+                0
+            }),
             Constraint::Min(0), // Provider panels
             Constraint::Length(error_height),
             Constraint::Length(1), // Footer
@@ -340,31 +393,7 @@ impl Widget for Dashboard<'_> {
         self.render_header(chunks[0], buf);
         self.render_fleet(chunks[1], buf);
 
-        // Render provider panels
-        let content_area = chunks[2];
-        let (first, panel_areas) = self.calculate_grid(content_area);
-
-        if self.fleet.is_some() && self.payloads.is_empty() {
-            Paragraph::new("No saved account observations for this view.\nThe daemon records identified accounts as usage is captured; Tab changes the provider filter.")
-                .wrap(Wrap { trim: false })
-                .block(Block::default().title(" Observed accounts ").borders(Borders::ALL))
-                .render(content_area, buf);
-        }
-
-        for (i, (payload, panel_area)) in self
-            .payloads
-            .iter()
-            .skip(first)
-            .zip(panel_areas.iter())
-            .enumerate()
-        {
-            let is_selected = first + i == self.selected;
-            let mut panel = ProviderPanel::new(payload, is_selected);
-            if let Some(stored) = self.fleet.and_then(|fleet| fleet.panels.get(first + i)) {
-                panel = panel.with_stored(stored);
-            }
-            panel.render(*panel_area, buf);
-        }
+        self.render_content(chunks[2], buf);
 
         // Render errors if present
         if has_errors {
@@ -503,6 +532,69 @@ mod tests {
             Dashboard::new(&payloads, &warnings, 0, Some(observed), true)
                 .with_fleet(&fleet)
                 .render(area, &mut buffer);
+        }
+    }
+
+    #[test]
+    fn selected_history_remains_readable_with_warnings_and_terminal_resizes() {
+        use crate::core::provider::Provider;
+        use crate::tui::fleet::AccountKey;
+        use crate::tui::history::{AccountHistory, test_response};
+
+        let payloads = accounts(2);
+        let key = AccountKey {
+            provider: Provider::Claude,
+            id: "selected-registry-id".into(),
+        };
+        let mut history = HistoryState::new(key.clone());
+        history.complete(AccountHistory::parse(
+            &test_response(&key).to_string(),
+            &key,
+        ));
+        history.complete(Err(crate::error::CautError::Config(
+            "daemon offline".into(),
+        )));
+        let warnings = vec!["Daemon unavailable".into()];
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        Dashboard::new(&payloads, &warnings, 1, None, false)
+            .with_details(true)
+            .with_history(&history, false)
+            .render(area, &mut buffer);
+        let text: String = buffer
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        for expected in [
+            "account-1",
+            "selected-registry-id",
+            "2026-11-24",
+            "2026-11-30",
+            "5.75",
+            "older saved read",
+            "· unknown",
+            "H: quota details",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(!text.contains("account-0"));
+        for (width, height) in [(0, 0), (1, 1), (30, 8), (40, 24), (120, 40)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(area);
+            Dashboard::new(&payloads, &warnings, 1, None, false)
+                .with_details(true)
+                .with_history(&history, false)
+                .render(area, &mut buffer);
+            if width == 40 {
+                let text: String = buffer
+                    .content()
+                    .iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect();
+                assert!(text.contains("11-30"));
+                assert!(text.contains("5.75"));
+            }
         }
     }
 }

@@ -369,8 +369,11 @@ pub(in crate::cli) async fn query_saved_history(
     path: PathBuf,
     parameters: BTreeMap<String, String>,
 ) -> crate::error::Result<Value> {
-    let query = HistoryQuery::from_parameters(None, parameters).map_err(ApiError::into_tool_error)?;
-    read_query(path, query).await.map_err(ApiError::into_tool_error)
+    let query =
+        HistoryQuery::from_parameters(None, parameters).map_err(ApiError::into_tool_error)?;
+    read_query(path, query)
+        .await
+        .map_err(ApiError::into_tool_error)
 }
 
 async fn read_query(path: PathBuf, query: HistoryQuery) -> Result<Value, ApiError> {
