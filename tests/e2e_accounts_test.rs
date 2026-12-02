@@ -528,7 +528,7 @@ async fn empty_selected_credentials_fail_without_local_fallback_or_losing_valid_
         }));
     }
     assert!(server.received_requests().await.unwrap().is_empty());
-    assert!(account_history_fingerprints(home).is_empty());
+    assert_eq!(account_history_fingerprints(home), [] as [Value; 0]);
 
     for offline in [false, true] {
         let mut command = isolated_account_command(home);

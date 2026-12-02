@@ -658,17 +658,7 @@ async fn schedule_refreshes(
     // check, no contended lock can delay starting it and sending its receipt.
     let mut state = state.write().await;
     state.providers.clone_from(&providers);
-    state.payloads.retain(|payload| {
-        providers
-            .iter()
-            .any(|provider| provider.cli_name() == payload.provider)
-    });
-    state
-        .provider_errors
-        .retain(|provider, _| providers.contains(provider));
-    state
-        .account_errors
-        .retain(|provider, _| providers.contains(provider));
+    retain_selected_provider_data(&mut state, &providers);
     for provider in providers {
         let changed = changed_providers
             .as_ref()
@@ -698,6 +688,20 @@ async fn schedule_refreshes(
     }
     update_polling_state(&mut state, circuits, Instant::now(), chrono::Utc::now());
     drop(state);
+}
+
+fn retain_selected_provider_data(state: &mut ServerState, providers: &[Provider]) {
+    state.payloads.retain(|payload| {
+        providers
+            .iter()
+            .any(|provider| provider.cli_name() == payload.provider)
+    });
+    state
+        .provider_errors
+        .retain(|provider, _| providers.contains(provider));
+    state
+        .account_errors
+        .retain(|provider, _| providers.contains(provider));
 }
 
 /// Admit providers before invoking the fetcher. This boundary lets tests verify

@@ -2,7 +2,7 @@ use super::*;
 use base64::Engine as _;
 use serde_json::json;
 
-fn jwt(claims: Value) -> String {
+fn jwt(claims: &Value) -> String {
     format!(
         "header.{}.signature",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
@@ -10,7 +10,7 @@ fn jwt(claims: Value) -> String {
 }
 
 fn access(workspace: &str, user: &str, expiration: i64) -> String {
-    jwt(json!({
+    jwt(&json!({
         "exp": expiration,
         "https://api.openai.com/auth": {
             "chatgpt_account_id": workspace,
@@ -24,7 +24,7 @@ fn native_json() -> Value {
         "auth_mode": "chatgpt",
         "tokens": {
             "access_token": access("workspace", "user", 4_102_444_800),
-            "id_token": jwt(json!({
+            "id_token": jwt(&json!({
                 "email": "native@example.com",
                 "https://api.openai.com/auth": {
                     "chatgpt_account_id": "workspace",
@@ -201,5 +201,6 @@ async fn waiting_for_another_native_renewal_honors_the_deadline() {
         .unwrap();
     let result = lock_native_refresh(Instant::now() + Duration::from_millis(1)).await;
     assert!(matches!(result, Err(CautError::TimeoutWithProvider { .. })));
+    drop(result);
     drop(guard);
 }

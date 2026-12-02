@@ -431,10 +431,10 @@ mod tests {
             &key,
         ));
         state.complete(Err(CautError::Config("connection refused".into())));
-        let stale = render(&state, 90, 22);
-        assert!(stale.contains("older saved read"));
-        assert!(stale.contains("connection refused"));
-        assert!(stale.contains("5.75"));
+        let previous_read = render(&state, 90, 22);
+        assert!(previous_read.contains("older saved read"));
+        assert!(previous_read.contains("connection refused"));
+        assert!(previous_read.contains("5.75"));
         state.complete(AccountHistory::parse(
             &test_response(&key).to_string(),
             &key,

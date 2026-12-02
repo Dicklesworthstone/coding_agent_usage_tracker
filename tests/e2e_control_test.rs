@@ -394,7 +394,10 @@ async fn tokenless_refresh_rejects_cross_origin_and_preserves_provider_cooldown(
     }
     let usage = monitor.json("/api/v1/usage/zai").await;
     assert_eq!(usage["data"], json!([]));
-    assert!(!usage["errors"].as_array().unwrap().is_empty());
+    assert_ne!(
+        usage["errors"].as_array().unwrap().as_slice(),
+        [] as [Value; 0]
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(api.received_requests().await.unwrap().len(), 1);
     monitor.stop().await;

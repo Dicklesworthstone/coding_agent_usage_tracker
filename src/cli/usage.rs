@@ -1538,7 +1538,7 @@ mod tests {
         let latest = store.get_latest_all().unwrap();
         let cached = OfflineCache::new().get_scoped("claude", scope, "offline", None);
         if should_persist {
-            assert!(report.results.errors.is_empty());
+            assert_eq!(report.results.errors, Vec::<String>::new());
             assert_eq!(report.results.payloads.len(), 1);
             let payload = &report.results.payloads[0];
             assert_eq!(payload.observation_scope.as_deref(), Some(scope));
@@ -1755,7 +1755,7 @@ mod tests {
                 assert!(committed.results.payloads.is_empty());
                 assert!(committed.results.errors[0].contains("credentials changed"));
             } else {
-                assert!(committed.results.errors.is_empty());
+                assert_eq!(committed.results.errors, Vec::<String>::new());
                 assert_eq!(committed.results.payloads.len(), 1);
                 assert_eq!(
                     committed.results.payloads[0]

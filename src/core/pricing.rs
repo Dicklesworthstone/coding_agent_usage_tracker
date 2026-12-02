@@ -1217,6 +1217,7 @@ output_per_mtok = 10.0
                 model: "claude-custom-model".into(),
                 tokens,
                 dedup_key: None,
+                dedup_aliases: Vec::new(),
             });
         let session = SessionCostCalculator::with_pricing(table).calculate(&usage);
         assert!((session.total_usd - 2.72).abs() < 1e-12);

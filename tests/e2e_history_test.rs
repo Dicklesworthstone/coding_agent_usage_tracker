@@ -598,14 +598,15 @@ mod http_history {
         assert_eq!(first["data"][0]["snapshotId"], ids[1]);
         assert_eq!(first["data"][0]["accountLabel"], "Work/Team+One");
         let cursor = first["pagination"]["nextCursor"].as_str().unwrap();
+        let mut second_url = reqwest::Url::parse(&format!("{base}/api/v1/history/claude")).unwrap();
+        second_url.query_pairs_mut().extend_pairs([
+            ("account", "Work/Team+One"),
+            ("limit", "1"),
+            ("cursor", cursor),
+        ]);
         let second: Value = client
-            .get(format!("{base}/api/v1/history/claude"))
+            .get(second_url)
             .bearer_auth(TOKEN)
-            .query(&[
-                ("account", "Work/Team+One"),
-                ("limit", "1"),
-                ("cursor", cursor),
-            ])
             .send()
             .await
             .unwrap()

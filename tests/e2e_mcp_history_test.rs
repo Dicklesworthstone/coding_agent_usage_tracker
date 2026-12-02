@@ -35,7 +35,7 @@ fn seed_history(home: &Path) {
     }
 }
 
-fn history_request(id: u32, args: Value) -> Value {
+fn history_request(id: u32, args: &Value) -> Value {
     json!({
         "jsonrpc": "2.0", "id": id, "method": "tools/call",
         "params": { "name": "caut_history", "arguments": args },
@@ -82,11 +82,11 @@ fn stdio_history_reads_exact_accounts_and_resumes_pages_across_processes() {
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
             history_request(
                 2,
-                json!({"provider": "claude", "account": LABEL, "limit": 1}),
+                &json!({"provider": "claude", "account": LABEL, "limit": 1}),
             ),
             history_request(
                 3,
-                json!({"provider": "claude", "account": LABEL, "resolution": "daily"}),
+                &json!({"provider": "claude", "account": LABEL, "resolution": "daily"}),
             ),
             json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
         ],
@@ -127,7 +127,7 @@ fn stdio_history_reads_exact_accounts_and_resumes_pages_across_processes() {
         temp.path(),
         &[history_request(
             5,
-            json!({
+            &json!({
                 "provider": "claude", "account": LABEL, "limit": 1,
                 "cursor": first["pagination"]["nextCursor"],
             }),
@@ -161,8 +161,8 @@ fn stdio_history_empty_and_invalid_calls_do_not_create_database() {
     let replies = run_mcp(
         temp.path(),
         &[
-            history_request(1, json!({})),
-            history_request(2, json!({"account": "Work"})),
+            history_request(1, &json!({})),
+            history_request(2, &json!({"account": "Work"})),
         ],
     );
     assert_eq!(response(&replies, 1)["isError"], false);

@@ -283,7 +283,7 @@ fn display(capture: &Capture, now: DateTime<Utc>) -> String {
 /// Bind saved observations to the reporting session in the selected profile.
 /// Empty, stale and fully reset captures invalidate previous offline quota data.
 #[must_use]
-pub(crate) fn fingerprint() -> Option<String> {
+pub fn fingerprint() -> Option<String> {
     let location = capture_location().ok()?;
     let capture = read_capture(&location).ok()?;
     current(&capture, Utc::now()).ok()?;
@@ -382,7 +382,10 @@ mod tests {
         assert_eq!(snapshot.updated_at, now);
         assert!(snapshot.identity.is_none());
         assert!(snapshot.provider_cost.is_none());
-        assert!(snapshot.balances.is_empty());
+        assert_eq!(
+            snapshot.balances,
+            [] as [crate::core::models::CreditBalance; 0]
+        );
         assert_eq!(
             display(&captured, now),
             "5h 25.5% used | 7d 40.0% used | Spend 125.0% used"

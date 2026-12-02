@@ -65,14 +65,14 @@ fn private_options() -> OpenOptions {
 
 /// The OS releases this lock even after a crash. Keep the lock file across
 /// runs so contenders always lock the same inode.
-pub(super) struct Registration {
+pub(crate) struct Registration {
     _lock: File,
     discovery: PathBuf,
     stop_path: PathBuf,
 }
 
 impl Registration {
-    pub(super) fn publish(path: Option<&Path>, addr: SocketAddr) -> Result<Self> {
+    pub(crate) fn publish(path: Option<&Path>, addr: SocketAddr) -> Result<Self> {
         let discovery = discovery_path(path);
         if let Some(parent) = discovery.parent() {
             fs::create_dir_all(parent)?;

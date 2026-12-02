@@ -254,7 +254,10 @@ async fn replacing_credentials_recovers_authentication_without_waiting_for_old_b
         "{recovered}"
     );
     assert!(recovered["data"][0]["cache"].is_null());
-    assert!(recovered["errors"].as_array().unwrap().is_empty());
+    assert_eq!(
+        recovered["errors"].as_array().unwrap().as_slice(),
+        [] as [Value; 0]
+    );
     watch.stop().await;
 }
 

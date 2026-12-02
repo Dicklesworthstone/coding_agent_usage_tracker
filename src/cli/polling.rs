@@ -399,6 +399,51 @@ mod tests {
         }
     }
 
+    fn assert_peer_progress_and_fallback_age(
+        state: &PollingState,
+        now: Instant,
+        wall: DateTime<Utc>,
+        later: DateTime<Utc>,
+    ) {
+        let result = state.snapshot(now + Duration::from_secs(1000), later);
+        let cached = result
+            .payloads
+            .iter()
+            .find(|payload| payload.provider == "codex")
+            .unwrap();
+        assert_eq!(cached.usage.updated_at, wall);
+        assert_eq!(cached.cache.as_ref().unwrap().age_seconds, 1000);
+        assert!(
+            !cached.cache.as_ref().unwrap().stale,
+            "a recent fallback keeps its real age"
+        );
+        let expired = state.snapshot(
+            now,
+            wall + chrono::Duration::seconds(i64::try_from(DEFAULT_OFFLINE_TTL_SECS + 1).unwrap()),
+        );
+        assert!(
+            expired
+                .payloads
+                .iter()
+                .find(|payload| payload.provider == "codex")
+                .unwrap()
+                .cache
+                .as_ref()
+                .unwrap()
+                .stale
+        );
+        assert!(
+            result
+                .payloads
+                .iter()
+                .find(|payload| payload.provider == "claude")
+                .unwrap()
+                .cache
+                .is_none()
+        );
+        assert!(result.errors.iter().any(|error| error.contains("2600s")));
+    }
+
     #[test]
     fn throttled_provider_stops_fetching_while_peers_continue_and_one_probe_recovers() {
         let now = Instant::now();
@@ -458,43 +503,7 @@ mod tests {
             now,
             later,
         );
-        let result = state.snapshot(now + Duration::from_secs(1000), later);
-        let cached = result
-            .payloads
-            .iter()
-            .find(|payload| payload.provider == "codex")
-            .unwrap();
-        assert_eq!(cached.usage.updated_at, wall);
-        assert_eq!(cached.cache.as_ref().unwrap().age_seconds, 1000);
-        assert!(
-            !cached.cache.as_ref().unwrap().stale,
-            "a recent fallback keeps its real age"
-        );
-        let expired = state.snapshot(
-            now,
-            wall + chrono::Duration::seconds(i64::try_from(DEFAULT_OFFLINE_TTL_SECS + 1).unwrap()),
-        );
-        assert!(
-            expired
-                .payloads
-                .iter()
-                .find(|payload| payload.provider == "codex")
-                .unwrap()
-                .cache
-                .as_ref()
-                .unwrap()
-                .stale
-        );
-        assert!(
-            result
-                .payloads
-                .iter()
-                .find(|payload| payload.provider == "claude")
-                .unwrap()
-                .cache
-                .is_none()
-        );
-        assert!(result.errors.iter().any(|error| error.contains("2600s")));
+        assert_peer_progress_and_fallback_age(&state, now, wall, later);
         let recovered = now + Duration::from_secs(3600);
         assert!(
             state
@@ -554,7 +563,7 @@ mod tests {
             wall,
         );
         state.select(scopes("old"), now, wall);
-        assert!(state.admit(false, now, wall).is_empty());
+        assert_eq!(state.admit(false, now, wall), [] as [Provider; 0]);
         state.select(scopes("new"), now, wall);
         assert_eq!(state.admit(false, now, wall), vec![Provider::Codex]);
         state.apply(
@@ -568,11 +577,11 @@ mod tests {
             wall,
         );
         state.select(scopes("replacement"), now, wall);
-        assert!(state.admit(false, now, wall).is_empty());
+        assert_eq!(state.admit(false, now, wall), [] as [Provider; 0]);
         assert!(state.snapshot(now, wall).payloads.is_empty());
         state.select(HashMap::new(), now, wall);
         state.select(scopes("replacement"), now, wall);
-        assert!(state.admit(false, now, wall).is_empty());
+        assert_eq!(state.admit(false, now, wall), [] as [Provider; 0]);
         assert!(
             state
                 .snapshot(now, wall)

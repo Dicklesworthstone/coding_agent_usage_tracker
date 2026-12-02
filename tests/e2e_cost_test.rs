@@ -1212,6 +1212,109 @@ fn direct_codex_api_responses_charge_cache_hits_once_across_archive_copies() {
 }
 
 #[test]
+fn codex_native_response_records_reconcile_mixed_and_partial_archive_copies() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let now = chrono::Utc::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let yesterday = (now - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let day_start = format!("{today}T00:00:00Z");
+    let day_end = format!(
+        "{}T00:00:00Z",
+        (now + chrono::Duration::days(1)).format("%Y-%m-%d")
+    );
+    let fixture = include_str!("fixtures/cost/codex/response_records.jsonl")
+        .replace("2026-11-19", "YESTERDAY")
+        .replace("2026-11-20", &today)
+        .replace("YESTERDAY", &yesterday);
+    let lines: Vec<_> = fixture
+        .lines()
+        .map(|line| {
+            (
+                line,
+                serde_json::from_str::<serde_json::Value>(line).unwrap(),
+            )
+        })
+        .collect();
+    let records = lines
+        .iter()
+        .filter(|(_, value)| value["type"] == "token_usage_record")
+        .map(|(line, _)| *line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let summaries = lines
+        .iter()
+        .filter(|(_, value)| value["type"] != "token_usage_record")
+        .map(|(line, _)| *line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let archives = temp.path().join("archived_sessions");
+    let sessions = temp.path().join("sessions");
+    fs::create_dir_all(&archives).unwrap();
+    fs::create_dir_all(&sessions).unwrap();
+    // The full copy is discovered last, after the two previously disconnected
+    // identities have already been observed independently.
+    fs::write(archives.join("a-summaries.jsonl"), summaries).unwrap();
+    fs::write(archives.join("b-records.jsonl"), records).unwrap();
+    fs::write(sessions.join("z-full.jsonl"), fixture).unwrap();
+
+    let cost = isolated_local_json("cost", "codex", temp.path());
+    assert_eq!(cost["errors"], serde_json::json!([]));
+    let data = &cost["data"][0];
+    assert_eq!(data["last30DaysTokens"], 3_280);
+    assert_json_cost(&data["last30DaysCostUsd"], 0.006_915);
+    assert_eq!(
+        data["sessionTokens"], 1_530,
+        "cross-midnight summaries keep their response's date"
+    );
+    assert_json_cost(&data["sessionCostUsd"], 0.001_29);
+    assert_eq!(
+        isolated_local_json("cost", "codex", temp.path())["data"][0],
+        *data,
+        "cached accounting must agree with the initial scan"
+    );
+
+    let session = isolated_local_json_with("session", "codex", temp.path(), &["--list"]);
+    assert_eq!(session["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(session["totals"]["totalInputTokens"], 1_900);
+    assert_eq!(session["totals"]["totalOutputTokens"], 480);
+    assert_json_cost(&session["totals"]["totalCostUsd"], 0.006_915);
+    let row = &session["sessions"][0];
+    assert_eq!(row["session_id"], "modern");
+    assert_eq!(row["project_path"], "/work/app");
+    assert_eq!(row["cache_read_tokens"], 900);
+    let day_session = isolated_local_json_with(
+        "session",
+        "codex",
+        temp.path(),
+        &["--since", &day_start, "--until", &day_end],
+    );
+    assert_eq!(day_session["totals"]["totalInputTokens"], 900);
+    assert_eq!(day_session["totals"]["totalOutputTokens"], 230);
+    assert_json_cost(&day_session["totals"]["totalCostUsd"], 0.001_29);
+    let since = format!("{yesterday}T00:00:00Z");
+    let models = isolated_local_json_with(
+        "session",
+        "codex",
+        temp.path(),
+        &["--by-model", "--since", &since, "--until", &day_end],
+    );
+    let rows = models["models"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let model = |name: &str| rows.iter().find(|row| row["model"] == name).unwrap();
+    let gpt4o = model("gpt-4o");
+    assert_eq!(gpt4o["responseCount"], 3);
+    assert_json_cost(&gpt4o["totalCostUsd"], 0.006_675);
+    let mini = model("gpt-4o-mini");
+    assert_eq!(
+        mini["responseCount"], 1,
+        "distinct equal-sized responses retain their actual model"
+    );
+    assert_json_cost(&mini["totalCostUsd"], 0.000_24);
+}
+
+#[test]
 fn codex_local_cost_and_session_agree_with_archived_replays() {
     let temp = tempfile::TempDir::new().unwrap();
     let sessions = temp.path().join("sessions");
@@ -1506,7 +1609,16 @@ fn codex_missing_local_usage_is_reported_without_fake_zero_tokens() {
         "{\"text\":\"only prompt history\"}\n",
     )
     .unwrap();
-    let json = isolated_local_json("cost", "codex", temp.path());
+    let output = isolated_local_command("cost", "codex", temp.path())
+        .arg("--json")
+        .output()
+        .expect("execute missing-usage cost command");
+    assert!(
+        !output.status.success(),
+        "missing usage must report a partial failure"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CAUT-P030"));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["data"], serde_json::json!([]));
     assert!(json["errors"].as_array().unwrap().iter().any(|error| {
         error

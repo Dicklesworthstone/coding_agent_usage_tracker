@@ -668,6 +668,18 @@ Unchanged cost logs reuse a persistent scan cache. Appended, replaced, added or
 removed logs, a changed log directory, a new UTC day or a new binary build
 invalidate it. `--refresh` forces a fresh scan.
 
+Codex scans reconcile modern `token_usage_record` responses with matching legacy
+`token_count` summaries, so a response recorded in both formats is charged once.
+Response IDs also connect replayed records across active and archived files.
+The response's recorded model and billing time determine its model breakdown
+and day, even when the summary arrives later. Compaction checkpoints and context
+estimates do not create additional billable responses.
+
+Legacy-only records remain supported. Matching requires recorded response
+identity or a summary linked by the native counters; caut does not merge unrelated
+responses merely because their token counts are equal. Incomplete log fragments
+without that link can therefore retain separate records.
+
 These are API-price estimates from local records. Actual invoices and subscription
 charges can differ. `caut cost` includes unknown models in token counts but omits
 their dollar cost: a mixed-model total covers only priced responses, and dollars

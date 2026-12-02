@@ -976,6 +976,7 @@ mod tests {
                 ..ResponseTokens::default()
             },
             dedup_key: None,
+            dedup_aliases: Vec::new(),
         }
     }
 

@@ -65,7 +65,7 @@ while IFS= read -r line; do
 done
 "#;
 
-fn jwt(claims: Value) -> String {
+fn jwt(claims: &Value) -> String {
     format!(
         "header.{}.signature",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
@@ -73,7 +73,7 @@ fn jwt(claims: Value) -> String {
 }
 
 fn token(expiration: i64, generation: u8, user: &str) -> String {
-    jwt(json!({
+    jwt(&json!({
         "exp": expiration,
         "generation": generation,
         "https://api.openai.com/auth": {
@@ -88,7 +88,7 @@ fn credentials(access_token: &str, user: &str) -> Value {
         "auth_mode": "chatgpt",
         "tokens": {
             "access_token": access_token,
-            "id_token": jwt(json!({
+            "id_token": jwt(&json!({
                 "email": "native@example.com",
                 "https://api.openai.com/auth": {
                     "chatgpt_account_id": "native-workspace",
@@ -359,7 +359,7 @@ async fn selected_expired_credentials_never_touch_the_ambient_login() {
         .unwrap();
     assert!(!output.status.success());
     assert_eq!(document(&output)["data"], json!([]));
-    assert!(fixture.requests().is_empty());
+    assert_eq!(fixture.requests().as_slice(), [] as [Value; 0]);
     assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(fixture.history(), (0, None));
     fixture.assert_no_secrets(&output);
@@ -377,7 +377,7 @@ async fn permission_rate_limit_and_server_failures_do_not_launch_renewal() {
             .await;
         let output = fixture.usage().output().unwrap();
         assert!(!output.status.success());
-        assert!(fixture.requests().is_empty());
+        assert_eq!(fixture.requests().as_slice(), [] as [Value; 0]);
         assert_eq!(fixture.history(), (0, None));
         server.verify().await;
     }
@@ -508,7 +508,7 @@ async fn active_api_key_mode_never_queries_leftover_chatgpt_tokens() {
         .unwrap();
         let output = fixture.usage().output().unwrap();
         assert!(!output.status.success());
-        assert!(fixture.requests().is_empty());
+        assert_eq!(fixture.requests().as_slice(), [] as [Value; 0]);
         assert!(server.received_requests().await.unwrap().is_empty());
         assert_eq!(fixture.history(), (0, None));
     }
@@ -527,7 +527,7 @@ async fn alternate_native_stores_are_rejected_before_any_cli_start_or_quota_read
         fs::write(fixture.home.path().join("codex/config.toml"), content).unwrap();
         let output = fixture.usage().output().unwrap();
         assert!(!output.status.success());
-        assert!(fixture.requests().is_empty());
+        assert_eq!(fixture.requests().as_slice(), [] as [Value; 0]);
         assert!(!fixture.home.path().join("cli-starts").exists());
         assert!(server.received_requests().await.unwrap().is_empty());
         assert_eq!(fixture.history(), (0, None));
@@ -545,7 +545,7 @@ async fn explicit_codex_environment_sources_cannot_renew_a_stale_native_file() {
             .output()
             .unwrap();
         assert!(!output.status.success());
-        assert!(fixture.requests().is_empty());
+        assert_eq!(fixture.requests().as_slice(), [] as [Value; 0]);
         assert!(!fixture.home.path().join("cli-starts").exists());
         assert!(server.received_requests().await.unwrap().is_empty());
         assert_eq!(fixture.history(), (0, None));
@@ -582,7 +582,7 @@ async fn alternate_store_selection_cannot_reuse_a_native_file_offline_observatio
     let output = fixture.usage().arg("--offline").output().unwrap();
     assert!(!output.status.success());
     assert_eq!(document(&output)["data"], json!([]));
-    assert!(fixture.requests().is_empty());
+    assert_eq!(fixture.requests().as_slice(), [] as [Value; 0]);
     assert_eq!(fixture.history(), (1, Some(27.0)));
     server.verify().await;
 }
@@ -636,7 +636,7 @@ async fn externally_managed_chatgpt_tokens_still_support_direct_quota_reads() {
         document(&output)["data"][0]["usage"]["primary"]["usedPercent"],
         27.0
     );
-    assert!(fixture.requests().is_empty());
+    assert_eq!(fixture.requests().as_slice(), [] as [Value; 0]);
     assert_eq!(fixture.history(), (1, Some(27.0)));
     server.verify().await;
 }

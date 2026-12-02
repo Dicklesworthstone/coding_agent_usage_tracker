@@ -181,14 +181,27 @@ pub struct SessionResponse {
     pub tokens: ResponseTokens,
     /// Provider response identity, also used to deduplicate replayed files.
     pub dedup_key: Option<String>,
+    /// Other observations proven to describe this same response. Codex writes
+    /// both response-id records and legacy summaries for a completed request.
+    pub dedup_aliases: Vec<String>,
 }
 
 impl SessionResponse {
+    fn dedup_keys(&self) -> impl Iterator<Item = &String> {
+        self.dedup_key.iter().chain(self.dedup_aliases.iter())
+    }
+
     /// Choose complete usage deterministically, independent of discovery order.
     fn preferred_to(&self, previous: &Self) -> bool {
         let rank = |response: &Self| {
             let tokens = response.tokens;
             (
+                // A response's actual model and usage outrank the turn context
+                // carried by a matching legacy Codex counter snapshot.
+                response
+                    .dedup_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("codex:response:")),
                 tokens.total_tokens(),
                 response.model != "unknown",
                 tokens.output,
@@ -209,6 +222,23 @@ impl SessionResponse {
             .then_with(|| previous.timestamp.cmp(&self.timestamp))
             .is_gt()
     }
+
+    fn merge_observation(&mut self, other: Self) {
+        let timestamp = first_observed(self.timestamp, other.timestamp);
+        let keys: BTreeSet<_> = self
+            .dedup_keys()
+            .chain(other.dedup_keys())
+            .cloned()
+            .collect();
+        if other.preferred_to(self) {
+            *self = other;
+        }
+        self.timestamp = timestamp;
+        self.dedup_aliases = keys
+            .into_iter()
+            .filter(|key| Some(key) != self.dedup_key.as_ref())
+            .collect();
+    }
 }
 
 /// The original observation dates a replay even when the copy with the final
@@ -227,31 +257,56 @@ fn first_observed(
 /// Shared deduplication for streaming responses and replayed session files.
 #[derive(Default)]
 pub(crate) struct SessionResponses {
-    records: Vec<SessionResponse>,
+    records: Vec<Option<OwnedResponse>>,
     indices: HashMap<String, usize>,
+}
+
+struct OwnedResponse {
+    response: SessionResponse,
+    /// Preserve attribution when the same response occurs in multiple sessions.
+    position: Option<(usize, usize)>,
 }
 
 impl SessionResponses {
     pub(crate) fn extend(&mut self, responses: impl IntoIterator<Item = SessionResponse>) {
         for response in responses {
-            if let Some(key) = &response.dedup_key {
-                if let Some(&index) = self.indices.get(key) {
-                    let saved = &mut self.records[index];
-                    let timestamp = first_observed(saved.timestamp, response.timestamp);
-                    if response.preferred_to(saved) {
-                        *saved = response;
-                    }
-                    saved.timestamp = timestamp;
-                    continue;
+            self.insert(response, None);
+        }
+    }
+
+    fn insert(&mut self, response: SessionResponse, position: Option<(usize, usize)>) {
+        let matches: BTreeSet<_> = response
+            .dedup_keys()
+            .filter_map(|key| self.indices.get(key).copied())
+            .collect();
+        let index = matches.first().copied().unwrap_or(self.records.len());
+        let mut merged = OwnedResponse { response, position };
+        for previous_index in matches {
+            if let Some(mut previous) = self.records[previous_index].take() {
+                if merged.response.preferred_to(&previous.response) {
+                    merged.response.merge_observation(previous.response);
+                } else {
+                    previous.response.merge_observation(merged.response);
+                    merged = previous;
                 }
-                self.indices.insert(key.clone(), self.records.len());
             }
-            self.records.push(response);
+        }
+        for key in merged.response.dedup_keys() {
+            self.indices.insert(key.clone(), index);
+        }
+        if index == self.records.len() {
+            self.records.push(Some(merged));
+        } else {
+            self.records[index] = Some(merged);
         }
     }
 
     pub(crate) fn into_records(self) -> Vec<SessionResponse> {
         self.records
+            .into_iter()
+            .flatten()
+            .map(|r| r.response)
+            .collect()
     }
 }
 
@@ -327,11 +382,6 @@ impl SessionUsage {
 
 /// The session and record with the best counters, plus the first timestamp
 /// seen for that provider response across all sessions.
-struct ResponseOwner {
-    position: (usize, usize),
-    first_seen: Option<DateTime<Utc>>,
-}
-
 /// Merge fragments and archive copies by metadata identity. A response replayed in
 /// another logical session is still billed once across the displayed sessions.
 pub(crate) fn merge_session_usages(usages: Vec<SessionUsage>) -> Vec<SessionUsage> {
@@ -343,52 +393,32 @@ pub(crate) fn merge_session_usages(usages: Vec<SessionUsage>) -> Vec<SessionUsag
             sessions.insert(usage.session_id.clone(), usage);
         }
     }
-    let sessions: Vec<_> = sessions.into_values().collect();
-    let mut owners = HashMap::<String, ResponseOwner>::new();
-    for (session_index, session) in sessions.iter().enumerate() {
-        for (response_index, response) in session.responses.iter().enumerate() {
-            if let Some(key) = &response.dedup_key {
-                let position = (session_index, response_index);
-                if let Some(owner) = owners.get_mut(key) {
-                    owner.first_seen = first_observed(owner.first_seen, response.timestamp);
-                    let (previous_session, previous_record) = owner.position;
-                    if response.preferred_to(&sessions[previous_session].responses[previous_record])
-                    {
-                        owner.position = position;
-                    }
-                } else {
-                    owners.insert(
-                        key.clone(),
-                        ResponseOwner {
-                            position,
-                            first_seen: response.timestamp,
-                        },
-                    );
-                }
+    let mut sessions: Vec<_> = sessions.into_values().collect();
+    let had_responses: Vec<_> = sessions.iter().map(|s| !s.responses.is_empty()).collect();
+    let mut responses = SessionResponses::default();
+    for (session_index, session) in sessions.iter_mut().enumerate() {
+        for (response_index, response) in std::mem::take(&mut session.responses)
+            .into_iter()
+            .enumerate()
+        {
+            responses.insert(response, Some((session_index, response_index)));
+        }
+    }
+    let mut records: Vec<_> = responses.records.into_iter().flatten().collect();
+    records.sort_unstable_by_key(|record| record.position);
+    for record in records {
+        if let Some((session_index, _)) = record.position {
+            let session = &mut sessions[session_index];
+            if let Some(time) = record.response.timestamp {
+                session.record_timestamp(time);
             }
+            session.responses.push(record.response);
         }
     }
     let mut result = Vec::new();
     for (session_index, mut session) in sessions.into_iter().enumerate() {
-        let had_responses = !session.responses.is_empty();
-        session.responses = std::mem::take(&mut session.responses)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(response_index, mut response)| {
-                if let Some(owner) = response.dedup_key.as_ref().and_then(|key| owners.get(key)) {
-                    if owner.position != (session_index, response_index) {
-                        return None;
-                    }
-                    response.timestamp = owner.first_seen;
-                    if let Some(time) = owner.first_seen {
-                        session.record_timestamp(time);
-                    }
-                }
-                Some(response)
-            })
-            .collect();
         session.refresh_totals();
-        if !had_responses || !session.responses.is_empty() {
+        if !had_responses[session_index] || !session.responses.is_empty() {
             result.push(session);
         }
     }
@@ -513,6 +543,12 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
                     .get("payload")
                     .and_then(|p| p.get("id"))
                     .and_then(Value::as_str)
+            } else if value.get("type").and_then(Value::as_str) == Some("token_usage_record") {
+                value
+                    .get("payload")
+                    .and_then(|p| p.get("thread_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
             } else {
                 None
             }
@@ -625,6 +661,7 @@ fn claude_response(value: &Value) -> Option<SessionResponse> {
         model: model.to_string(),
         tokens,
         dedup_key,
+        dedup_aliases: Vec::new(),
     })
 }
 
@@ -683,6 +720,8 @@ struct CodexUsageParser {
     models: HashMap<String, String>,
     cumulative: HashMap<String, CodexTokenTotals>,
     seen: HashSet<String>,
+    pending_responses: HashMap<String, SessionResponses>,
+    pending_thread_totals: HashMap<String, (String, CodexTokenTotals)>,
 }
 
 impl CodexUsageParser {
@@ -692,11 +731,23 @@ impl CodexUsageParser {
             models: HashMap::new(),
             cumulative: HashMap::new(),
             seen: HashSet::new(),
+            pending_responses: HashMap::new(),
+            pending_thread_totals: HashMap::new(),
         }
     }
 
     fn parse(&mut self, value: &Value) -> Option<SessionResponse> {
         let payload = value.get("payload").unwrap_or(value);
+        let is_response_record =
+            value.get("type").and_then(Value::as_str) == Some("token_usage_record");
+        if is_response_record
+            && let Some(id) = payload
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        {
+            self.session = id.to_string();
+        }
         if value.get("type").and_then(Value::as_str) == Some("session_meta") {
             if let Some(id) = payload.get("id").and_then(Value::as_str) {
                 self.session = id.to_string();
@@ -714,48 +765,139 @@ impl CodexUsageParser {
             .get(&self.session)
             .map_or("unknown", String::as_str)
             .to_string();
-        if payload.get("type").and_then(Value::as_str) == Some("token_count") {
-            let info = payload.get("info")?;
-            let total = info
-                .get("total_token_usage")
-                .and_then(CodexTokenTotals::parse);
-            let last = info
-                .get("last_token_usage")
-                .and_then(CodexTokenTotals::parse);
-            let key = format!(
-                "codex:{:?}",
-                (&self.session, extract_timestamp(value), total, last)
-            );
-            if !self.seen.insert(key.clone()) {
-                return None;
-            }
-            let delta = if let Some(total) = total {
-                let previous = self.cumulative.insert(self.session.clone(), total);
-                match previous {
-                    Some(previous) if previous == total => return None,
-                    Some(previous)
-                        if total.input >= previous.input && total.output >= previous.output =>
-                    {
-                        // A partial copy can skip intermediate events. The latest
-                        // response is authoritative; the cumulative gap may include
-                        // responses already present in another file or another model.
-                        last.unwrap_or_else(|| total.delta(previous))
-                    }
-                    // A resumed/truncated log or a reset may include historical
-                    // cumulative usage. Only the latest response belongs to this time.
-                    _ => last.unwrap_or(total),
-                }
-            } else {
-                last?
-            };
-            return Some(SessionResponse {
+        if is_response_record {
+            let response_id = payload
+                .get("response_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())?;
+            let response_key = format!("codex:response:{response_id}");
+            let response = SessionResponse {
                 timestamp: extract_timestamp(value),
                 model,
-                tokens: delta.tokens(),
-                dedup_key: Some(key),
-            });
+                tokens: CodexTokenTotals::parse(payload.get("usage")?)?.tokens(),
+                dedup_key: Some(response_key.clone()),
+                dedup_aliases: Vec::new(),
+            };
+            self.pending_responses
+                .entry(self.session.clone())
+                .or_default()
+                .extend([response.clone()]);
+            if let Some(total) = payload
+                .get("thread_token_usage")
+                .and_then(CodexTokenTotals::parse)
+            {
+                self.pending_thread_totals
+                    .insert(self.session.clone(), (response_key, total));
+            } else {
+                self.pending_thread_totals.remove(&self.session);
+            }
+            return Some(response);
+        }
+        if payload.get("type").and_then(Value::as_str) == Some("token_count") {
+            return self.token_count_response(value, model);
         }
         Self::direct_response(value, &model)
+    }
+
+    fn token_count_response(&mut self, value: &Value, model: String) -> Option<SessionResponse> {
+        let payload = value.get("payload").unwrap_or(value);
+        let info = payload.get("info")?;
+        let total = info
+            .get("total_token_usage")
+            .and_then(CodexTokenTotals::parse);
+        let last = info
+            .get("last_token_usage")
+            .and_then(CodexTokenTotals::parse);
+        let key = format!(
+            "codex:{:?}",
+            (&self.session, extract_timestamp(value), total, last)
+        );
+        if !self.seen.insert(key.clone()) {
+            return None;
+        }
+        let previous = total.and_then(|total| self.cumulative.insert(self.session.clone(), total));
+        let increment = total
+            .zip(previous)
+            .filter(|(total, previous)| {
+                total.input >= previous.input && total.output >= previous.output
+            })
+            .map(|(total, previous)| total.delta(previous).tokens());
+        let delta = if let Some(total) = total {
+            match previous {
+                Some(previous) if previous == total => return None,
+                Some(previous)
+                    if total.input >= previous.input && total.output >= previous.output =>
+                {
+                    // A partial copy can skip intermediate events. The latest
+                    // response is authoritative; the cumulative gap may include
+                    // responses already present in another file or another model.
+                    last.unwrap_or_else(|| total.delta(previous))
+                }
+                // A resumed/truncated log or a reset may include historical
+                // cumulative usage. Only the latest response belongs to this time.
+                _ => last.unwrap_or(total),
+            }
+        } else {
+            last?
+        };
+        let pending = self
+            .pending_responses
+            .remove(&self.session)
+            .unwrap_or_default()
+            .into_records();
+        let pending_thread_total = self.pending_thread_totals.remove(&self.session);
+        let pending_tokens =
+            pending
+                .iter()
+                .fold(ResponseTokens::default(), |sum, r| ResponseTokens {
+                    input: sum.input.saturating_add(r.tokens.input),
+                    output: sum.output.saturating_add(r.tokens.output),
+                    cache_read: sum.cache_read.saturating_add(r.tokens.cache_read),
+                    cache_write_5m: sum.cache_write_5m.saturating_add(r.tokens.cache_write_5m),
+                    cache_write_1h: sum.cache_write_1h.saturating_add(r.tokens.cache_write_1h),
+                    ..ResponseTokens::default()
+                });
+        // Current Codex persists the response-id record before updating
+        // legacy counters, then emits token_count after pending tools finish.
+        // SpendingOnly updates leave last_token_usage as the old context
+        // snapshot, so also compare the cumulative increment with actual
+        // pending usage (including multiple incomplete/retried responses).
+        // Pair only that session's pending responses with matching usage;
+        // older or unmatched summaries remain independently billable.
+        // Sources: openai/codex codex-rs/core/src/session/{turn,mod}.rs.
+        if let Some(mut response) = pending
+            .last()
+            .filter(|r| {
+                r.tokens == delta.tokens()
+                    || increment.is_some_and(|tokens| tokens == r.tokens || tokens == pending_tokens)
+                    // A truncated SpendingOnly fragment has no legacy
+                    // baseline. Exact equality with this response's native
+                    // thread total still proves the snapshot covers it.
+                    // Old or compacted sessions can have different totals;
+                    // those differences never authorize reconciliation.
+                    || pending_thread_total
+                        .as_ref()
+                        .is_some_and(|(key, thread_total)| {
+                            r.dedup_key.as_ref() == Some(key) && total == Some(*thread_total)
+                        })
+            })
+            .cloned()
+        {
+            response.dedup_aliases.push(key);
+            return Some(response);
+        }
+        // Context-window estimates use total_tokens only; every billable
+        // component is zero. They are neither responses nor spending.
+        if delta.tokens().total_tokens() == 0 {
+            return None;
+        }
+        Some(SessionResponse {
+            timestamp: extract_timestamp(value),
+            model,
+            tokens: delta.tokens(),
+            dedup_key: Some(key),
+            dedup_aliases: Vec::new(),
+        })
     }
 
     fn direct_response(event: &Value, context_model: &str) -> Option<SessionResponse> {
@@ -815,6 +957,7 @@ impl CodexUsageParser {
                 .to_string(),
             tokens,
             dedup_key: response_id.map(|id| format!("codex:response:{id}")),
+            dedup_aliases: Vec::new(),
         })
     }
 }
@@ -1295,6 +1438,224 @@ malformed-line
     }
 
     #[test]
+    fn codex_response_records_bridge_partial_copies_in_every_discovery_order() {
+        let temp = TempDir::new().unwrap();
+        let fixture = include_str!("../../tests/fixtures/cost/codex/response_records.jsonl");
+        let lines: Vec<_> = fixture
+            .lines()
+            .map(|line| (line, serde_json::from_str::<Value>(line).unwrap()))
+            .collect();
+        let record_only = lines
+            .iter()
+            .filter(|(_, value)| value["type"] == "token_usage_record")
+            .map(|(line, _)| *line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let summary_only = lines
+            .iter()
+            .filter(|(_, value)| value["type"] != "token_usage_record")
+            .map(|(line, _)| *line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let paths =
+            ["full.jsonl", "records.jsonl", "summaries.jsonl"].map(|name| temp.path().join(name));
+        for (path, contents) in paths.iter().zip([fixture, &record_only, &summary_only]) {
+            std::fs::write(path, contents).unwrap();
+        }
+        let native = CodexSessionParser.parse_sessions(&paths[1]).unwrap();
+        assert_eq!(native.len(), 1);
+        assert_eq!(
+            native[0].session_id, "modern",
+            "use thread_id without a header"
+        );
+
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let usages = order
+                .into_iter()
+                .flat_map(|index| CodexSessionParser.parse_sessions(&paths[index]).unwrap())
+                .collect();
+            let mut sessions = merge_session_usages(usages);
+            assert_eq!(sessions.len(), 1);
+            let session = &mut sessions[0];
+            assert_eq!(
+                session.responses.len(),
+                4,
+                "keep legacy-only usage before and after upgrade"
+            );
+            assert_eq!(session.project_path, Some(PathBuf::from("/work/app")));
+            assert_eq!(session.input_tokens, 1_900);
+            assert_eq!(session.output_tokens, 480);
+            assert_eq!(session.cache_read_tokens, 900);
+            let cost = crate::core::pricing::SessionCostCalculator::new().calculate(session);
+            assert!((cost.total_usd - 0.006_915).abs() < 1e-12);
+
+            let first = session
+                .responses
+                .iter()
+                .find(|r| r.dedup_key.as_deref() == Some("codex:response:response-one"))
+                .unwrap();
+            assert_eq!(
+                first.model, "gpt-4o",
+                "actual model wins over stale summary context"
+            );
+            assert_eq!(
+                first.timestamp.unwrap().to_rfc3339(),
+                "2026-11-19T23:59:59+00:00"
+            );
+            assert_eq!(first.dedup_aliases.len(), 1);
+
+            session.retain_response_period(Some("2026-11-20T00:00:00Z".parse().unwrap()), None);
+            assert_eq!(
+                session.responses.len(),
+                2,
+                "a delayed summary cannot move yesterday's response into today"
+            );
+            assert_eq!(session.input_tokens, 900);
+            assert_eq!(session.output_tokens, 230);
+            let cost = crate::core::pricing::SessionCostCalculator::new().calculate(session);
+            assert!((cost.total_usd - 0.001_29).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn codex_matching_summary_consumes_only_its_pending_response() {
+        let mut parser = CodexUsageParser::new("session".into());
+        let mut responses = SessionResponses::default();
+        let record = serde_json::json!({
+            "timestamp": "2026-11-20T10:00:00Z", "type": "token_usage_record",
+            "payload": {"response_id": "arbitrary-response-id", "model": "gpt-4o",
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+        });
+        let summary = |timestamp, total_input, total_output| {
+            serde_json::json!({
+                "timestamp": timestamp, "type": "event_msg", "payload": {
+                    "type": "token_count", "info": {
+                        "total_token_usage": {"input_tokens": total_input, "output_tokens": total_output},
+                        "last_token_usage": {"input_tokens": 100, "output_tokens": 20}
+                    }
+                }
+            })
+        };
+        responses.extend(parser.parse(&record));
+        responses.extend(parser.parse(&summary("2026-11-20T10:00:01Z", 100, 20)));
+        responses.extend(parser.parse(&summary("2026-11-20T10:01:00Z", 200, 40)));
+        let records = responses.into_records();
+        assert_eq!(
+            records.len(),
+            2,
+            "equal-sized later legacy usage is a separate response"
+        );
+        assert_eq!(
+            records.iter().map(|r| r.tokens.total_tokens()).sum::<i64>(),
+            240
+        );
+    }
+
+    #[test]
+    fn codex_spending_only_summaries_and_context_estimates_do_not_rebill_stale_usage() {
+        let mut parser = CodexUsageParser::new("session".into());
+        let mut responses = SessionResponses::default();
+        let summary = |second, input, output, last_input, last_output| {
+            serde_json::json!({
+                "timestamp": format!("2026-11-20T10:00:{second:02}Z"), "type": "event_msg",
+                "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": input, "output_tokens": output},
+                    "last_token_usage": {"input_tokens": last_input, "output_tokens": last_output}
+                }}
+            })
+        };
+        responses.extend(parser.parse(&summary(0, 100, 20, 100, 20)));
+        // Two incomplete/retried responses add real spending without replacing
+        // the last installed context snapshot in Codex's legacy counters.
+        for (id, input, output) in [("incomplete", 50, 5), ("retry", 70, 7)] {
+            responses.extend(parser.parse(&serde_json::json!({
+                "timestamp": "2026-11-20T10:00:01Z", "type": "token_usage_record",
+                "payload": {"response_id": id, "model": "gpt-4o",
+                    "usage": {"input_tokens": input, "output_tokens": output}}
+            })));
+        }
+        responses.extend(parser.parse(&summary(2, 220, 32, 100, 20)));
+        // A genuine legacy-only response of the same size still counts.
+        responses.extend(parser.parse(&summary(3, 320, 52, 100, 20)));
+        let estimate = |second, total_input, total_output| {
+            serde_json::json!({
+                "timestamp": format!("2026-11-20T10:00:{second:02}Z"), "type": "event_msg",
+                "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": total_input, "output_tokens": total_output,
+                        "total_tokens": 200_000},
+                    "last_token_usage": {"input_tokens": 0, "cached_input_tokens": 0,
+                        "output_tokens": 0, "total_tokens": 200_000},
+                    "model_context_window": 200_000
+                }}
+            })
+        };
+        // recompute_token_usage retains spending; fill_to_context_window resets
+        // billable fields. Both expose only a total_tokens context estimate.
+        assert!(parser.parse(&estimate(4, 320, 52)).is_none());
+        assert!(parser.parse(&estimate(5, 0, 0)).is_none());
+        responses.extend(parser.parse(&summary(6, 100, 20, 100, 20)));
+        let records = responses.into_records();
+        assert_eq!(records.len(), 5);
+        assert_eq!(
+            records.iter().map(|r| r.tokens.total_tokens()).sum::<i64>(),
+            492
+        );
+        let retry = records
+            .iter()
+            .find(|r| r.dedup_key.as_deref() == Some("codex:response:retry"))
+            .unwrap();
+        assert_eq!(retry.tokens.total_tokens(), 77);
+        assert_eq!(retry.dedup_aliases.len(), 1);
+    }
+
+    #[test]
+    fn codex_truncated_spending_only_fragment_requires_matching_thread_totals() {
+        for (input, output, expected_responses, expected_tokens) in
+            [(150, 25, 1, 55), (250, 45, 2, 175)]
+        {
+            let mut parser = CodexUsageParser::new("session".into());
+            let mut responses = SessionResponses::default();
+            responses.extend(parser.parse(&serde_json::json!({
+                "timestamp": "2026-11-20T10:00:00Z", "type": "token_usage_record",
+                "payload": {
+                    "response_id": "partial", "model": "gpt-4o",
+                    "usage": {"input_tokens": 50, "output_tokens": 5},
+                    "thread_token_usage": {"input_tokens": 150, "output_tokens": 25}
+                }
+            })));
+            responses.extend(parser.parse(&serde_json::json!({
+                "timestamp": "2026-11-20T10:00:01Z", "type": "event_msg",
+                "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": input, "output_tokens": output},
+                    "last_token_usage": {"input_tokens": 100, "output_tokens": 20}
+                }}
+            })));
+            let records = responses.into_records();
+            assert_eq!(records.len(), expected_responses);
+            assert_eq!(
+                records.iter().map(|r| r.tokens.total_tokens()).sum::<i64>(),
+                expected_tokens
+            );
+            let native = records
+                .iter()
+                .find(|r| r.dedup_key.as_deref() == Some("codex:response:partial"))
+                .unwrap();
+            assert_eq!(
+                native.dedup_aliases.len(),
+                usize::from(expected_responses == 1),
+                "unequal thread totals must preserve independent legacy usage"
+            );
+        }
+    }
+
+    #[test]
     fn streamed_usage_keeps_its_timestamp_across_partial_and_undated_replays() {
         let original = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let later = DateTime::from_timestamp(1_800_086_400, 0).unwrap();
@@ -1306,6 +1667,7 @@ malformed-line
                 ..ResponseTokens::default()
             },
             dedup_key: Some("same-response".into()),
+            dedup_aliases: Vec::new(),
         };
         let records = [
             observation(10, Some(original)),
