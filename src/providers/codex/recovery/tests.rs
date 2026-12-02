@@ -1,0 +1,205 @@
+use super::*;
+use base64::Engine as _;
+use serde_json::json;
+
+fn jwt(claims: Value) -> String {
+    format!(
+        "header.{}.signature",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
+    )
+}
+
+fn access(workspace: &str, user: &str, expiration: i64) -> String {
+    jwt(json!({
+        "exp": expiration,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": workspace,
+            "chatgpt_user_id": user
+        }
+    }))
+}
+
+fn native_json() -> Value {
+    json!({
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "access_token": access("workspace", "user", 4_102_444_800),
+            "id_token": jwt(json!({
+                "email": "native@example.com",
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "workspace",
+                    "chatgpt_user_id": "user"
+                }
+            })),
+            "refresh_token": "private-refresh-token",
+            "account_id": "workspace",
+            "login_owner_id": "original-login"
+        }
+    })
+}
+
+fn account() -> NativeAuthRefresh {
+    NativeAuthRefresh {
+        account_email: Some("native@example.com".into()),
+        user_id: Some("user".into()),
+        workspace_id: Some("workspace".into()),
+        plan: Some("pro".into()),
+    }
+}
+
+#[test]
+fn native_gate_rejects_every_explicit_account_selection() {
+    for ctx in [
+        FetchContext::with_account("saved", "selected-token"),
+        FetchContext::with_account("empty", "  "),
+        FetchContext {
+            account_id: Some("selected".into()),
+            ..FetchContext::default()
+        },
+        FetchContext {
+            account_label: Some("selected".into()),
+            ..FetchContext::default()
+        },
+    ] {
+        assert!(!native_managed_credentials_available(&ctx));
+    }
+}
+
+#[test]
+fn native_file_requires_refresh_material_and_a_single_principal() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("auth.json");
+    let original = native_json();
+    fs::write(&path, original.to_string()).unwrap();
+    assert!(NativeLogin::read(path.clone()).is_some());
+    let mut legacy = original.clone();
+    legacy.as_object_mut().unwrap().remove("auth_mode");
+    legacy["tokens"]
+        .as_object_mut()
+        .unwrap()
+        .remove("login_owner_id");
+    fs::write(&path, legacy.to_string()).unwrap();
+    assert!(NativeLogin::read(path.clone()).is_some());
+    let invalid = [
+        ("/auth_mode", json!("apikey")),
+        ("/auth_mode", json!("chatgptAuthTokens")),
+        ("/tokens/refresh_token", json!("")),
+        ("/tokens/account_id", json!("another-workspace")),
+        (
+            "/tokens/access_token",
+            json!(access("workspace", "another-user", 4_102_444_800)),
+        ),
+    ];
+    for (pointer, value) in invalid {
+        let mut changed = original.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        fs::write(&path, changed.to_string()).unwrap();
+        assert!(
+            NativeLogin::read(path.clone()).is_none(),
+            "accepted {pointer}"
+        );
+    }
+    let mut api_key = original;
+    api_key["OPENAI_API_KEY"] = json!("private-api-key");
+    fs::write(&path, api_key.to_string()).unwrap();
+    assert!(NativeLogin::read(path).is_none());
+}
+
+#[test]
+fn automatic_renewal_requires_the_selected_file_store() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    assert!(file_store_config(directory.path()).unwrap().is_none());
+    fs::write(&path, "cli_auth_credentials_store = 'file'\n").unwrap();
+    assert!(file_store_config(directory.path()).unwrap().is_some());
+    for content in [
+        "cli_auth_credentials_store = 'keyring'\n",
+        "cli_auth_credentials_store = 'auto'\n",
+        "cli_auth_credentials_store = 'ephemeral'\n",
+        "profile = 'secure'\n[profiles.secure]\ncli_auth_credentials_store = 'keyring'\n",
+        "cli_auth_credentials_store = 7\n",
+        "invalid toml = [",
+    ] {
+        fs::write(&path, content).unwrap();
+        assert!(file_store_config(directory.path()).is_err());
+    }
+}
+
+#[test]
+fn rpc_confirmation_matches_both_user_and_workspace() {
+    let credentials = parse_auth_json(&native_json().to_string()).unwrap();
+    let principal = NativePrincipal::from_credentials(&credentials).unwrap();
+    let target = RecoveryTarget {
+        principal: &principal,
+        token_fingerprint: token_fingerprint(&credentials.access_token),
+    };
+    let token = access("workspace", "user", 4_102_444_800);
+    assert!(target.verify(&account(), &token).is_ok());
+    let mut changed_user = account();
+    changed_user.user_id = Some("other-user-in-same-workspace".into());
+    assert!(target.verify(&changed_user, &token).is_err());
+    let mut changed_email = account();
+    changed_email.account_email = Some("different@example.com".into());
+    assert!(target.verify(&changed_email, &token).is_err());
+    let mut changed_workspace = account();
+    changed_workspace.workspace_id = Some("another-workspace".into());
+    assert!(target.verify(&changed_workspace, &token).is_err());
+    assert!(
+        target
+            .verify(&account(), &access("different", "user", 4_102_444_800))
+            .is_err()
+    );
+    assert!(
+        target
+            .verify(&account(), &access("workspace", "different", 4_102_444_800))
+            .is_err()
+    );
+    // Older Codex versions can omit RPC workspace metadata; the actual bearer
+    // token must still prove the original workspace and user.
+    let mut older = account();
+    older.workspace_id = None;
+    older.user_id = None;
+    assert!(target.verify(&older, &token).is_ok());
+}
+
+#[test]
+fn replacement_reuse_requires_a_changed_nonexpiring_token() {
+    let credentials = parse_auth_json(&native_json().to_string()).unwrap();
+    let principal = NativePrincipal::from_credentials(&credentials).unwrap();
+    let target = RecoveryTarget {
+        principal: &principal,
+        token_fingerprint: token_fingerprint(&credentials.access_token),
+    };
+    assert!(!target.is_fresh_replacement(&credentials.access_token));
+    assert!(!target.is_fresh_replacement(&access("workspace", "user", 1)));
+    assert!(target.is_fresh_replacement(&access("workspace", "user", 4_102_444_801)));
+    assert!(!target.is_fresh_replacement("opaque-replacement-with-unknown-expiry"));
+}
+
+#[test]
+fn recovery_failures_stop_fallback_but_keep_received_cooldowns() {
+    let cooldown = stop_recovery_fallback(CautError::RateLimited {
+        provider: "codex".into(),
+        retry_after: Some(Duration::from_secs(91)),
+        message: "HTTP 429".into(),
+    });
+    assert!(matches!(cooldown, CautError::RateLimited { .. }));
+    assert_eq!(cooldown.retry_after(), Some(Duration::from_secs(91)));
+    let failed = stop_recovery_fallback(recovery_error("private-token-must-not-escape"));
+    assert!(!super::super::oauth_should_fallback(&failed));
+    assert_eq!(
+        failed.category(),
+        crate::error::ErrorCategory::Authentication
+    );
+    assert!(!failed.to_string().contains("private-token-must-not-escape"));
+}
+
+#[tokio::test]
+async fn waiting_for_another_native_renewal_honors_the_deadline() {
+    let guard = lock_native_refresh(Instant::now() + Duration::from_secs(1))
+        .await
+        .unwrap();
+    let result = lock_native_refresh(Instant::now() + Duration::from_millis(1)).await;
+    assert!(matches!(result, Err(CautError::TimeoutWithProvider { .. })));
+    drop(guard);
+}

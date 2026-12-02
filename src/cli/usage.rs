@@ -354,6 +354,44 @@ pub(crate) async fn fetch_usage_with_trigger(
         .map(|report| report.commit().results)
 }
 
+/// Private credential-selection fingerprints for long-running direct monitors.
+/// These identify the selected account/source without exporting credentials.
+pub(crate) type PollingScopes = HashMap<Provider, Vec<Option<String>>>;
+
+pub(crate) fn polling_selection_scopes(args: &UsageArgs) -> Result<PollingScopes> {
+    let config = load_config()?;
+    let mode = args.effective_source();
+    let requests = prepare_usage_requests(args, &config, mode, true, load_token_accounts)?;
+    let mut scopes = PollingScopes::new();
+    for request in requests {
+        scopes
+            .entry(request.provider)
+            .or_default()
+            .push(cache_scope(&request, mode));
+    }
+    for selected in scopes.values_mut() {
+        selected.sort();
+    }
+    Ok(scopes)
+}
+
+/// Preserve ordinary usage account selection while admitting only permitted
+/// providers. Callers recheck selection before committing the pending report.
+pub(crate) async fn fetch_polled_usage(
+    args: &UsageArgs,
+    permitted_providers: &[Provider],
+) -> Result<PendingUsageReport> {
+    fetch_usage_context(
+        args,
+        SnapshotTrigger::Periodic,
+        true,
+        Some(permitted_providers),
+        true,
+        load_token_accounts,
+    )
+    .await
+}
+
 /// Observe the currently installed provider login. The daemon supplies only
 /// providers whose circuit permits a request; filtering happens before any
 /// network or credential work. Explicit account selectors retain their meaning.
@@ -502,6 +540,7 @@ async fn fetch_usage_context(
     // outcomes after a request was made.
     pending.history = maintained_usage_history(&config)?;
     let timeout_override = args.effective_timeout_override().map(Duration::from_secs);
+    let fetch_started = tokio::time::Instant::now();
     let requests = &pending.requests;
     let (fetched, statuses) = fetch_with_status(
         async {
@@ -529,7 +568,73 @@ async fn fetch_usage_context(
     .await;
     pending.fetched = fetched;
     pending.statuses = statuses;
+    refetch_changed_native_credentials(
+        &mut pending,
+        timeout_override,
+        fetch_started,
+        |request, mode, remaining| async move {
+            fetch_requests(&[request], mode, Some(remaining))
+                .await
+                .pop()
+                .expect("one request produces one outcome")
+        },
+    )
+    .await;
     Ok(pending)
+}
+
+/// Native renewal changes the credential scope. Discard the first observation
+/// and measure once under the new scope, rather than attributing old data to
+/// replacement credentials. The normal commit guard still rejects a second
+/// change, and this retry shares the original provider timeout budget.
+async fn refetch_changed_native_credentials<F, Fut>(
+    pending: &mut PendingUsageReport,
+    timeout_override: Option<Duration>,
+    started: tokio::time::Instant,
+    mut fetch: F,
+) where
+    F: FnMut(FetchRequest, SourceMode, Duration) -> Fut,
+    Fut: Future<Output = FetchOutcome>,
+{
+    // A received cooldown must reach the polling policy without waiting for
+    // another provider request, even when native credentials changed as well.
+    if pending.rate_limit_error().is_some() {
+        return;
+    }
+    for (index, request) in pending.requests.iter().enumerate() {
+        let outcome = &pending.fetched[index];
+        if request.provider != Provider::Codex
+            || !outcome.is_success()
+            || !matches!(outcome.source_label.as_str(), "oauth" | "cli")
+            || !crate::providers::codex::native_managed_credentials_available(&request.ctx)
+        {
+            continue;
+        }
+        let current_scope = cache_scope(request, pending.source_mode);
+        if current_scope.is_none() || current_scope == pending.cache_scopes[index] {
+            continue;
+        }
+        let budget = timeout_override
+            .or(request.timeout)
+            .unwrap_or_else(|| request.provider.default_timeout());
+        let Some(remaining) = budget
+            .checked_sub(started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            continue;
+        };
+        pending.cache_scopes[index] = current_scope;
+        let mut verification = request.clone();
+        verification.ctx.auth_recovery_disabled = true;
+        let mut refreshed = fetch(verification, pending.source_mode, remaining).await;
+        let mut attempts = std::mem::take(&mut pending.fetched[index].attempts);
+        attempts.append(&mut refreshed.attempts);
+        refreshed.attempts = attempts;
+        pending.fetched[index] = refreshed;
+        if pending.rate_limit_error().is_some() {
+            break;
+        }
+    }
 }
 
 /// Status enrichment must not hold a received cooldown inside a cancellable
@@ -571,6 +676,21 @@ fn received_rate_limit(outcomes: &[FetchOutcome]) -> Option<&CautError> {
 }
 
 impl PendingUsageReport {
+    /// The actual request generation, including a verified native-login retry.
+    pub(crate) fn polling_scopes(&self) -> PollingScopes {
+        let mut scopes = PollingScopes::new();
+        for (request, scope) in self.requests.iter().zip(&self.cache_scopes) {
+            scopes
+                .entry(request.provider)
+                .or_default()
+                .push(scope.clone());
+        }
+        for selected in scopes.values_mut() {
+            selected.sort();
+        }
+        scopes
+    }
+
     pub(crate) fn changed_account_registry(&self) -> Option<Provider> {
         let (provider, revision) = self.monitored_accounts?;
         match load_token_accounts() {
@@ -998,7 +1118,13 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
         match request.provider {
             Provider::Claude => material = claude_cache_material(mode),
             Provider::Codex => {
-                if let Some(path) = request.provider.resolved_credentials_path()
+                if mode != SourceMode::Web
+                    && !crate::providers::codex::native_file_source_available()
+                {
+                    return None;
+                }
+                if mode != SourceMode::Web
+                    && let Some(path) = request.provider.resolved_credentials_path()
                     && let Ok(content) = std::fs::read_to_string(&path)
                 {
                     material.push((path.to_string_lossy().into_owned(), content));
@@ -1334,6 +1460,167 @@ mod tests {
             statuses: HashMap::new(),
             offline: false,
             monitored_accounts: None,
+        }
+    }
+
+    fn write_native_login_fixture(path: &std::path::Path, revision: &str, workspace: &str) {
+        use base64::Engine as _;
+
+        let claims = serde_json::json!({
+            "exp": 4_102_444_800_i64,
+            "email": "native@example.com",
+            "revision": revision,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": workspace,
+                "chatgpt_user_id": "native-user"
+            }
+        });
+        let token = format!(
+            "e30.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        std::fs::write(
+            path,
+            serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": token, "id_token": token,
+                    "refresh_token": format!("refresh-{revision}"),
+                    "account_id": workspace, "login_owner_id": "native-login"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_rotation_remeasures_before_persisting_and_still_rejects_a_second_change() {
+        let _lock = crate::test_utils::lock_env();
+        for changes_again in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let _home = CursorEnvGuard::set("CODEX_HOME", dir.path().to_str().unwrap());
+            let _cache = CursorEnvGuard::set("CAUT_CACHE_DIR", dir.path().to_str().unwrap());
+            let _cookie = CursorEnvGuard::set("CODEX_COOKIE", "");
+            let _chatgpt_cookie = CursorEnvGuard::set("CHATGPT_COOKIE", "");
+            let _access = CursorEnvGuard::set("CODEX_ACCESS_TOKEN", "");
+            let _api_key = CursorEnvGuard::set("CODEX_API_KEY", "");
+            let auth = dir.path().join("auth.json");
+            let history = dir.path().join("history.sqlite");
+            let request = FetchRequest::new(Provider::Codex);
+            write_native_login_fixture(&auth, "before", "workspace");
+            let scope = cache_scope(&request, SourceMode::OAuth).unwrap();
+            let mut pending =
+                pending_codex_observation(HistoryStore::open(&history).unwrap(), scope.clone());
+            write_native_login_fixture(&auth, "renewed", "workspace");
+            assert!(crate::providers::codex::native_managed_credentials_available(&request.ctx));
+            let mut calls = 0;
+            refetch_changed_native_credentials(
+                &mut pending,
+                Some(Duration::from_secs(30)),
+                tokio::time::Instant::now() - Duration::from_secs(5),
+                |request, mode, remaining| {
+                    calls += 1;
+                    assert_eq!(request.provider, Provider::Codex);
+                    assert!(request.ctx.auth_recovery_disabled);
+                    assert_eq!(mode, SourceMode::OAuth);
+                    assert!(remaining <= Duration::from_secs(25) && !remaining.is_zero());
+                    if changes_again {
+                        write_native_login_fixture(&auth, "changed-again", "other-workspace");
+                    }
+                    let mut usage = UsageSnapshot::empty();
+                    usage.primary = Some(crate::core::models::RateWindow::new(75.0));
+                    std::future::ready(FetchOutcome::success(
+                        Provider::Codex,
+                        usage,
+                        "oauth",
+                        Vec::new(),
+                    ))
+                },
+            )
+            .await;
+            assert_eq!(calls, 1);
+            assert_ne!(pending.cache_scopes[0].as_deref(), Some(scope.as_str()));
+            let committed = pending.commit();
+            if changes_again {
+                assert!(committed.results.payloads.is_empty());
+                assert!(committed.results.errors[0].contains("credentials changed"));
+            } else {
+                assert!(committed.results.errors.is_empty());
+                assert_eq!(committed.results.payloads.len(), 1);
+                assert_eq!(
+                    committed.results.payloads[0]
+                        .usage
+                        .primary
+                        .as_ref()
+                        .unwrap()
+                        .used_percent,
+                    75.0
+                );
+            }
+            let conn = rusqlite::Connection::open(&history).unwrap();
+            let rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM usage_snapshots", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, i64::from(!changes_again));
+        }
+    }
+
+    #[tokio::test]
+    async fn native_retry_respects_deadline_cooldown_and_explicit_account_boundaries() {
+        let _lock = crate::test_utils::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let _home = CursorEnvGuard::set("CODEX_HOME", dir.path().to_str().unwrap());
+        let _access = CursorEnvGuard::set("CODEX_ACCESS_TOKEN", "");
+        let _api_key = CursorEnvGuard::set("CODEX_API_KEY", "");
+        let auth = dir.path().join("auth.json");
+        write_native_login_fixture(&auth, "renewed", "workspace");
+        assert!(
+            crate::providers::codex::native_managed_credentials_available(&FetchContext::default())
+        );
+        for scenario in ["deadline", "cooldown", "selected"] {
+            let mut pending = pending_codex_observation(
+                HistoryStore::open_in_memory().unwrap(),
+                "previous-scope".into(),
+            );
+            if scenario == "selected" {
+                pending.requests[0].ctx = FetchContext::with_account("saved", "saved-access-token");
+            }
+            if scenario == "cooldown" {
+                pending.requests.push(FetchRequest::new(Provider::Claude));
+                pending.cache_scopes.push(None);
+                pending.fetched.push(FetchOutcome::failure(
+                    Provider::Claude,
+                    CautError::RateLimited {
+                        provider: "claude".into(),
+                        retry_after: Some(Duration::from_secs(60)),
+                        message: "wait".into(),
+                    },
+                    Vec::new(),
+                ));
+            }
+            let elapsed = if scenario == "deadline" { 31 } else { 0 };
+            let mut calls = 0;
+            refetch_changed_native_credentials(
+                &mut pending,
+                Some(Duration::from_secs(30)),
+                tokio::time::Instant::now() - Duration::from_secs(elapsed),
+                |request, _, _| {
+                    calls += 1;
+                    std::future::ready(FetchOutcome::success(
+                        request.provider,
+                        UsageSnapshot::empty(),
+                        "oauth",
+                        Vec::new(),
+                    ))
+                },
+            )
+            .await;
+            assert_eq!(calls, 0, "{scenario}");
+            assert_eq!(pending.cache_scopes[0].as_deref(), Some("previous-scope"));
+            if scenario == "cooldown" {
+                assert!(pending.rate_limit_error().is_some());
+            }
         }
     }
 

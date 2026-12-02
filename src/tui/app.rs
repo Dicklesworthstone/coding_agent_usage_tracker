@@ -6,7 +6,8 @@ use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 
 use crate::cli::args::UsageArgs;
-use crate::cli::usage::{UsageResults, fetch_usage};
+use crate::cli::polling::UsagePoller;
+use crate::cli::usage::UsageResults;
 use crate::core::models::ProviderPayload;
 use crate::error::{CautError, Result};
 
@@ -39,6 +40,8 @@ pub struct App {
     args: UsageArgs,
     /// Read-only daemon fleet mode; provider polling is disabled in this mode.
     daemon: Option<FleetState>,
+    /// Direct-mode refreshes share provider cooldowns across timer and keypresses.
+    poller: UsagePoller,
     /// Current provider payloads.
     payloads: Vec<ProviderPayload>,
     /// Current error messages.
@@ -75,6 +78,7 @@ impl App {
         Self {
             args,
             daemon: None,
+            poller: UsagePoller::default(),
             payloads: Vec::new(),
             errors: Vec::new(),
             selected: 0,
@@ -309,18 +313,13 @@ impl App {
         self.last_refresh = Instant::now();
 
         let args = self.args.clone();
+        let poller = self.poller.clone();
         let daemon = self.daemon.as_ref().map(|state| state.source.clone());
         tokio::spawn(async move {
             let message = if let Some(source) = daemon {
                 RefreshMessage::Daemon(source.fetch().await)
             } else {
-                RefreshMessage::Providers(match fetch_usage(&args).await {
-                    Ok(results) => results,
-                    Err(error) => UsageResults {
-                        payloads: Vec::new(),
-                        errors: vec![error.to_string()],
-                    },
-                })
+                RefreshMessage::Providers(poller.poll(&args).await)
             };
             let _ = tx.send(message).await;
         });
@@ -409,29 +408,22 @@ impl App {
     fn update_from_results(&mut self, results: UsageResults) {
         self.refresh_pending = false;
 
-        // Only update payloads if we got some (preserve stale data on error)
-        if !results.payloads.is_empty() {
-            let selected = self.payloads.get(self.selected).and_then(|previous| {
-                results.payloads.iter().position(|payload| {
-                    payload.provider == previous.provider
-                        && account_label(payload) == account_label(previous)
-                })
-            });
-            self.payloads = results.payloads;
-            self.last_update = self
-                .payloads
-                .iter()
-                .map(|payload| payload.usage.updated_at)
-                .min();
-
-            self.selected = selected.unwrap_or_else(|| self.selected.min(self.payloads.len() - 1));
-        } else if !results.errors.is_empty() {
-            // A retained observation is useful, but its old prediction must not
-            // look like a newly computed estimate after a failed refresh.
-            for payload in &mut self.payloads {
-                payload.forecasts = None;
-            }
-        }
+        // The coordinator owns scoped fallback retention. An empty result can
+        // invalidate a previous login; the view must not resurrect its data.
+        let selected = self.payloads.get(self.selected).and_then(|previous| {
+            results.payloads.iter().position(|payload| {
+                payload.provider == previous.provider
+                    && account_label(payload) == account_label(previous)
+            })
+        });
+        self.payloads = results.payloads;
+        self.last_update = self
+            .payloads
+            .iter()
+            .map(|payload| payload.usage.updated_at)
+            .min();
+        self.selected =
+            selected.unwrap_or_else(|| self.selected.min(self.payloads.len().saturating_sub(1)));
 
         self.errors = results.errors;
     }
@@ -509,8 +501,10 @@ mod tests {
         });
         assert_eq!(app.last_update, Some(observed_at));
 
+        // Only observations explicitly retained by the coordinator survive.
+        let retained = app.payloads.clone();
         app.update_from_results(UsageResults {
-            payloads: Vec::new(),
+            payloads: retained,
             errors: vec!["refresh failed".to_string()],
         });
         assert_eq!(app.payloads.len(), 2);
@@ -594,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_refresh_keeps_observations_but_drops_old_forecasts() {
+    fn empty_refresh_clears_invalidated_accounts_and_their_forecasts() {
         use crate::core::prediction::UsageForecasts;
 
         let mut app = App::new(test_args(), 30);
@@ -609,17 +603,26 @@ mod tests {
             history_error: None,
         });
         app.update_from_results(UsageResults {
-            payloads: vec![payload],
+            payloads: vec![account("codex", "personal"), payload],
             errors: Vec::new(),
         });
-        let observed_at = app.last_update;
+        app.selected = 1;
+        app.refresh_pending = true;
         app.update_from_results(UsageResults {
             payloads: Vec::new(),
-            errors: vec!["fetch unavailable".to_string()],
+            errors: vec!["selected credentials changed during provider cooldown".to_string()],
         });
-        assert_eq!(app.payloads.len(), 1);
-        assert_eq!(app.last_update, observed_at);
-        assert!(app.payloads[0].forecasts.is_none());
+        assert!(
+            app.payloads.is_empty(),
+            "invalidated account data must disappear"
+        );
+        assert_eq!(app.last_update, None);
+        assert_eq!(app.selected, 0);
+        assert!(!app.refresh_pending);
+        assert_eq!(
+            app.errors,
+            ["selected credentials changed during provider cooldown"]
+        );
     }
 
     #[test]

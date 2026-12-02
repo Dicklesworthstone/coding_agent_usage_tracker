@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod history;
 pub mod mcp;
+pub(crate) mod polling;
 pub mod prompt;
 pub mod query;
 mod rotation;

@@ -77,6 +77,9 @@ pub struct FetchContext {
     /// Overall fetch deadline, supplied by the pipeline. Providers can stop
     /// optional enrichment before it would discard an already usable response.
     pub deadline: Option<tokio::time::Instant>,
+    /// A verification request after native credential renewal must measure
+    /// the replacement without starting another explicit renewal attempt.
+    pub auth_recovery_disabled: bool,
 }
 
 impl FetchContext {
@@ -89,6 +92,7 @@ impl FetchContext {
             account_id: None,
             api_base: None,
             deadline: None,
+            auth_recovery_disabled: false,
         }
     }
 

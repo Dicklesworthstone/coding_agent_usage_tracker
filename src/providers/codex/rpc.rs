@@ -7,16 +7,17 @@
 //! Session: `initialize` → `initialized` (notification) →
 //! `account/rateLimits/read` → `account/read`.
 
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::recovery::{REFRESH_TIMEOUT, RecoveryTarget, lock_native_refresh, token_fingerprint};
 use super::{
     CLI_NAME, append_scoped_windows, credit_limit_cost, credits_from, non_empty, normalize_windows,
     number,
@@ -35,9 +36,6 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Time allowed for each subsequent request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
-
-/// One deadline for all refresh requests and subprocess cleanup.
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Longest stdout line accepted before the session is abandoned.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -86,22 +84,63 @@ pub struct NativeAuthRefresh {
 /// Rejects missing, API-key, or externally managed authentication, an account
 /// change during refresh, an unconfirmed rotation, and CLI/RPC failures.
 pub async fn refresh_native_auth() -> Result<NativeAuthRefresh> {
+    let deadline = Instant::now() + REFRESH_TIMEOUT;
+    let _guard = lock_native_refresh(deadline).await?;
     let program =
         which::which(CLI_NAME).map_err(|_| CautError::ProviderNotFound(CLI_NAME.to_string()))?;
     let mut command = Command::new(program);
     command.args(APP_SERVER_ARGS);
-    refresh_with_command(command, REFRESH_TIMEOUT).await
+    refresh_with_command_until(command, deadline, None)
+        .await
+        .map(|refreshed| refreshed.account)
 }
 
+/// The caller holds the shared native-renewal lock and verifies persistence
+/// after this returns. CODEX_HOME is pinned to the file that supplied the token.
+pub(super) async fn recover_native_auth(
+    target: &RecoveryTarget<'_>,
+    home: &Path,
+    deadline: Instant,
+) -> Result<[u8; 32]> {
+    let program =
+        which::which(CLI_NAME).map_err(|_| CautError::ProviderNotFound(CLI_NAME.to_string()))?;
+    let mut command = Command::new(program);
+    command
+        .args(["-c", "cli_auth_credentials_store=\"file\""])
+        .args(APP_SERVER_ARGS)
+        .env("CODEX_HOME", home)
+        .env_remove("CODEX_ACCESS_TOKEN")
+        .env_remove("CODEX_API_KEY");
+    refresh_with_command_until(command, deadline, Some(target))
+        .await
+        .map(|refreshed| refreshed.token_fingerprint)
+}
+
+struct RefreshedNativeAuth {
+    account: NativeAuthRefresh,
+    token_fingerprint: [u8; 32],
+}
+
+#[cfg(all(test, unix))]
 async fn refresh_with_command(command: Command, limit: Duration) -> Result<NativeAuthRefresh> {
     let deadline = Instant::now() + limit;
+    refresh_with_command_until(command, deadline, None)
+        .await
+        .map(|refreshed| refreshed.account)
+}
+
+async fn refresh_with_command_until(
+    command: Command,
+    deadline: Instant,
+    target: Option<&RecoveryTarget<'_>>,
+) -> Result<RefreshedNativeAuth> {
     let mut session = RpcSession::spawn(command)?;
-    let result = timeout_at(deadline, session.refresh_auth())
+    let result = timeout_at(deadline, session.refresh_auth(target))
         .await
         .unwrap_or_else(|_| {
             Err(CautError::TimeoutWithProvider {
                 provider: Provider::Codex.cli_name().to_string(),
-                seconds: limit.as_secs(),
+                seconds: REFRESH_TIMEOUT.as_secs(),
             })
         });
     session.shutdown_before(deadline).await;
@@ -172,7 +211,10 @@ impl RpcSession {
         self.notify("initialized").await
     }
 
-    async fn refresh_auth(&mut self) -> Result<NativeAuthRefresh> {
+    async fn refresh_auth(
+        &mut self,
+        target: Option<&RecoveryTarget<'_>>,
+    ) -> Result<RefreshedNativeAuth> {
         self.initialize().await.map_err(redact_refresh_rpc_error)?;
         // `account/read` uses type=chatgpt for managed AND external tokens.
         // Check the dedicated auth mode before asking for any token material.
@@ -187,7 +229,27 @@ impl RpcSession {
                 "Codex did not supply an account identity; update the Codex CLI before refreshing",
             ));
         }
-        let previous_token = managed_token_fingerprint(&self.auth_status(true).await?)?;
+        let previous_status = self.auth_status(true).await?;
+        let previous_access_token = managed_access_token(&previous_status)?;
+        let previous_token = token_fingerprint(previous_access_token);
+        if let Some(target) = target {
+            target.verify(&before, previous_access_token)?;
+            // Native initialization can already have renewed an expired token.
+            // Confirm that replacement rather than forcing a second rotation.
+            if target.is_fresh_replacement(previous_access_token) {
+                let confirmed = self.refresh_account(false).await?;
+                target.verify(&confirmed, previous_access_token)?;
+                if !same_account(&before, &confirmed) {
+                    return Err(refresh_auth_error(
+                        "the native Codex account changed during refresh; check `codex login status`",
+                    ));
+                }
+                return Ok(RefreshedNativeAuth {
+                    account: confirmed,
+                    token_fingerprint: previous_token,
+                });
+            }
+        }
 
         // This is the sole explicit refresh request. Do not retry a rotating
         // credential or invoke account/login/start on any failure.
@@ -197,7 +259,12 @@ impl RpcSession {
                 "the native Codex account changed during refresh; check `codex login status`",
             ));
         }
-        let current_token = managed_token_fingerprint(&self.auth_status(true).await?)?;
+        let current_status = self.auth_status(true).await?;
+        let current_access_token = managed_access_token(&current_status)?;
+        let current_token = token_fingerprint(current_access_token);
+        if let Some(target) = target {
+            target.verify(&after, current_access_token)?;
+        }
         if previous_token == current_token {
             return Err(refresh_auth_error(
                 "Codex did not confirm a changed access token; refresh may have failed. Check \
@@ -207,12 +274,18 @@ impl RpcSession {
         // Check again after reading the changed token: another CLI process
         // may have switched accounts between either pair of RPC requests.
         let confirmed = self.refresh_account(false).await?;
+        if let Some(target) = target {
+            target.verify(&confirmed, current_access_token)?;
+        }
         if !same_account(&before, &confirmed) || !same_account(&after, &confirmed) {
             return Err(refresh_auth_error(
                 "the native Codex account changed during refresh; check `codex login status`",
             ));
         }
-        Ok(confirmed)
+        Ok(RefreshedNativeAuth {
+            account: confirmed,
+            token_fingerprint: current_token,
+        })
     }
 
     async fn auth_status(&mut self, include_token: bool) -> Result<Value> {
@@ -342,14 +415,13 @@ fn require_managed_auth(status: &Value) -> Result<()> {
     }
 }
 
-fn managed_token_fingerprint(status: &Value) -> Result<[u8; 32]> {
+fn managed_access_token(status: &Value) -> Result<&str> {
     require_managed_auth(status)?;
-    let token = status
+    status
         .get("authToken")
         .and_then(Value::as_str)
         .filter(|token| !token.trim().is_empty())
-        .ok_or_else(|| refresh_auth_error("Codex did not return a usable native access token"))?;
-    Ok(Sha256::digest(token.as_bytes()).into())
+        .ok_or_else(|| refresh_auth_error("Codex did not return a usable native access token"))
 }
 
 /// A plan can change during renewal, but an observed identity cannot.

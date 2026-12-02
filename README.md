@@ -294,6 +294,14 @@ original error and nonzero exit status remain available to automation. Use
 Cached observations retain their original timestamps and do not create new
 history samples, renew the shell-prompt cache or drive account recommendations.
 
+Continuous watch and the direct terminal dashboard keep separate provider
+cooldowns. A provider's `Retry-After` delay pauses its requests while healthy
+providers continue polling. Manual dashboard refreshes share those cooldowns.
+Retained account observations show their original age and degraded provenance;
+changing credentials removes the previous login's displayed data. Authentication
+failures can recover when the selected credentials change, while provider rate
+limits remain in force. Automatic polling records periodic history observations.
+
 Fresh usage observations automatically include time-to-limit forecasts in human,
 JSON and Markdown output, including repeated `--watch` refreshes:
 
@@ -1218,6 +1226,18 @@ an unconfirmed refresh instead of claiming success.
 This command currently supports Codex only. API keys, externally managed tokens,
 and caut's saved token accounts require renewal through their credential owner.
 For a revoked or expired login that cannot be refreshed, use `codex login`.
+
+Ordinary Codex usage collection, including `--source oauth`, also attempts one
+managed native renewal when its access token is expiring or the usage API returns
+HTTP `401`. Recovery verifies the original user, workspace, credential file, and
+persisted replacement before retrying. It takes a fresh quota measurement under
+the new credential scope within the existing provider timeout; an account change
+during that measurement still prevents caching or recording the result.
+Automatic recovery requires the native file credential store; an explicit
+keyring, auto, or ephemeral store and environment-supplied Codex credentials are
+left to their credential owner. Concurrent requests within the same monitor
+share the renewal operation. Permission failures (`403`), rate limits (`429`),
+and network/server failures do not trigger token renewal.
 
 ### `caut token-accounts`
 

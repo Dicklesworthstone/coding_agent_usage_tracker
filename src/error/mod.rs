@@ -136,6 +136,11 @@ pub enum CautError {
     #[error("invalid credentials for {provider}: {reason}")]
     AuthInvalid { provider: String, reason: String },
 
+    /// Native authentication recovery was attempted and must not fall through
+    /// to another renewal strategy for the same credential.
+    #[error("authentication recovery failed for {provider}: {reason}")]
+    AuthRecoveryFailed { provider: String, reason: String },
+
     // ==========================================================================
     // Network errors (Category: Network)
     // ==========================================================================
@@ -341,7 +346,8 @@ impl CautError {
             | Self::MissingRateLimit
             | Self::NoAvailableStrategy(_)
             | Self::AuthNotConfigured { .. }
-            | Self::AuthInvalid { .. } => ExitCode::ParseError,
+            | Self::AuthInvalid { .. }
+            | Self::AuthRecoveryFailed { .. } => ExitCode::ParseError,
 
             // Timeout errors
             Self::Timeout(_) | Self::TimeoutWithProvider { .. } => ExitCode::Timeout,
@@ -372,7 +378,8 @@ impl CautError {
             // Authentication errors
             Self::AuthExpired { .. }
             | Self::AuthNotConfigured { .. }
-            | Self::AuthInvalid { .. } => ErrorCategory::Authentication,
+            | Self::AuthInvalid { .. }
+            | Self::AuthRecoveryFailed { .. } => ErrorCategory::Authentication,
 
             // Network errors
             Self::Timeout(_)
@@ -432,6 +439,7 @@ impl CautError {
             Self::AuthExpired { .. } => "CAUT-A001",
             Self::AuthNotConfigured { .. } => "CAUT-A002",
             Self::AuthInvalid { .. } => "CAUT-A003",
+            Self::AuthRecoveryFailed { .. } => "CAUT-A004",
 
             // Network errors (N001-N099)
             Self::Timeout(_) => "CAUT-N001",
@@ -514,6 +522,7 @@ impl CautError {
             Self::AuthExpired { provider }
             | Self::AuthNotConfigured { provider }
             | Self::AuthInvalid { provider, .. }
+            | Self::AuthRecoveryFailed { provider, .. }
             | Self::TimeoutWithProvider { provider, .. }
             | Self::RateLimited { provider, .. }
             | Self::ProviderUnavailable { provider, .. }
@@ -559,7 +568,8 @@ impl CautError {
             Self::AuthNotConfigured { provider } => {
                 suggestions::auth_not_configured_suggestions(provider)
             }
-            Self::AuthInvalid { provider, reason } => {
+            Self::AuthInvalid { provider, reason }
+            | Self::AuthRecoveryFailed { provider, reason } => {
                 suggestions::auth_invalid_suggestions(provider, reason)
             }
 
@@ -770,6 +780,20 @@ mod tests {
             reason: "Token expired".to_string(),
         };
         assert_eq!(err.category(), ErrorCategory::Authentication);
+    }
+
+    #[test]
+    fn failed_native_recovery_remains_a_nonretryable_authentication_error() {
+        let err = CautError::AuthRecoveryFailed {
+            provider: "codex".into(),
+            reason: "native renewal could not be confirmed".into(),
+        };
+        assert_eq!(err.category(), ErrorCategory::Authentication);
+        assert_eq!(err.error_code(), "CAUT-A004");
+        assert_eq!(err.provider(), Some("codex"));
+        assert_eq!(err.exit_code(), ExitCode::ParseError);
+        assert!(!err.is_retryable());
+        assert!(!err.fix_suggestions().is_empty());
     }
 
     #[test]

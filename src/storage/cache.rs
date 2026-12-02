@@ -545,6 +545,9 @@ impl OfflineCache {
         }
         let age_seconds = entry.age().as_secs();
         let mut payload = entry.payload;
+        // The scoped lookup verified this identity; it is deliberately absent
+        // from serialized payloads and must not be inferred from display labels.
+        payload.observation_scope = Some(scope.to_string());
         payload.cache = Some(UsageCacheInfo {
             cached_at: entry.cached_at,
             age_seconds,
@@ -1025,6 +1028,13 @@ mod tests {
             .unwrap();
         assert_eq!(saved.usage.updated_at, observed_at);
         assert_eq!(saved.source, "oauth");
+        assert_eq!(saved.observation_scope.as_deref(), Some("account-a"));
+        assert!(
+            serde_json::to_value(&saved)
+                .unwrap()
+                .get("observationScope")
+                .is_none()
+        );
         assert!(saved.forecasts.is_none());
         let metadata = saved.cache.as_ref().unwrap();
         assert!(metadata.stale);

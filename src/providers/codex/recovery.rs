@@ -1,0 +1,385 @@
+//! Renew only the native login that supplied a failed OAuth request.
+//!
+//! Codex owns token rotation and persistence. These checks bind its RPC result
+//! back to the original file, user, workspace, and login owner before a retry.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use chrono::Utc;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, MutexGuard};
+use tokio::time::{Instant, timeout_at};
+
+use super::rpc::NativeAuthRefresh;
+use super::{CodexCredentials, codex_home, decode_jwt_claims, non_empty, parse_auth_json};
+use crate::core::fetch_plan::{FetchContext, ProviderFetch};
+use crate::core::provider::Provider;
+use crate::error::{CautError, Result};
+use crate::providers::common;
+
+pub(super) const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A stale auth.json must not stand in for a selected keyring or externally
+/// supplied Codex credential. File is Codex's documented default store.
+pub(crate) fn native_file_source_available() -> bool {
+    common::env_secret(&["CODEX_ACCESS_TOKEN", "CODEX_API_KEY"]).is_none()
+        && codex_home().is_some_and(|home| file_store_config(&home).is_ok())
+}
+
+fn file_store_config(home: &Path) -> Result<Option<[u8; 32]>> {
+    let content = match fs::read(home.join("config.toml")) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(recovery_error(
+                "the native Codex configuration cannot be read",
+            ));
+        }
+    };
+    let text = std::str::from_utf8(&content)
+        .map_err(|_| recovery_error("the native Codex configuration cannot be read"))?;
+    let config: toml::Value = toml::from_str(text)
+        .map_err(|_| recovery_error("the native Codex configuration is invalid"))?;
+    let profile = config
+        .get("profile")
+        .and_then(toml::Value::as_str)
+        .and_then(|name| config.get("profiles")?.get(name));
+    for source in std::iter::once(&config).chain(profile) {
+        if source
+            .get("cli_auth_credentials_store")
+            .is_some_and(|store| store.as_str() != Some("file"))
+        {
+            return Err(recovery_error(
+                "automatic native renewal requires Codex's file credential store",
+            ));
+        }
+    }
+    Ok(Some(Sha256::digest(&content).into()))
+}
+
+// An unsuccessful/cancelled exchange must not be repeated by simultaneous
+// callers holding the same refresh token. A replaced file starts a new attempt.
+pub(super) struct RefreshCoordinator {
+    last_attempt: Option<([u8; 32], Instant)>,
+}
+
+static NATIVE_REFRESH: Mutex<RefreshCoordinator> =
+    Mutex::const_new(RefreshCoordinator { last_attempt: None });
+
+pub(super) async fn lock_native_refresh(
+    deadline: Instant,
+) -> Result<MutexGuard<'static, RefreshCoordinator>> {
+    timeout_at(deadline, NATIVE_REFRESH.lock())
+        .await
+        .map_err(|_| CautError::TimeoutWithProvider {
+            provider: Provider::Codex.cli_name().into(),
+            seconds: REFRESH_TIMEOUT.as_secs(),
+        })
+}
+
+// No Debug or Serialize implementations: source material and token digests
+// stay private even when verbose diagnostics are enabled.
+struct NativePrincipal {
+    workspace: String,
+    user: Option<String>,
+    email: Option<String>,
+}
+
+impl NativePrincipal {
+    fn from_credentials(credentials: &CodexCredentials) -> Option<Self> {
+        let workspace = credentials.account_id.clone()?;
+        let id_claims = credentials.id_token.as_deref().and_then(decode_jwt_claims);
+        let access_claims = decode_jwt_claims(&credentials.access_token);
+        for claims in [id_claims.as_ref(), access_claims.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if super::account_id_from_claims(claims).is_some_and(|account| account != workspace) {
+                return None;
+            }
+        }
+        let id_user = id_claims.as_ref().and_then(user_id);
+        let access_user = access_claims.as_ref().and_then(user_id);
+        if id_user.is_some() && access_user.is_some() && id_user != access_user {
+            return None;
+        }
+        let user = id_user.or(access_user);
+        let (email, _) = super::identity_from_id_token(credentials.id_token.as_deref());
+        if user.is_none() && email.is_none() {
+            return None;
+        }
+        Some(Self {
+            workspace,
+            user,
+            email,
+        })
+    }
+
+    fn matches(&self, current: &Self) -> bool {
+        self.workspace == current.workspace
+            && (self.user.is_none() || self.user == current.user)
+            && (self.email.is_none() || self.email == current.email)
+    }
+}
+
+fn user_id(claims: &Value) -> Option<String> {
+    non_empty(claims.pointer("/https:~1~1api.openai.com~1auth/chatgpt_user_id"))
+        .or_else(|| non_empty(claims.pointer("/https:~1~1api.openai.com~1auth/user_id")))
+}
+
+struct NativeLogin {
+    credentials: CodexCredentials,
+    path: PathBuf,
+    canonical_path: PathBuf,
+    config: Option<[u8; 32]>,
+    owner: Option<String>,
+    provenance: Option<Value>,
+    principal: NativePrincipal,
+    fingerprint: [u8; 32],
+}
+
+impl NativeLogin {
+    fn load() -> Option<Self> {
+        if !native_file_source_available() {
+            return None;
+        }
+        Self::read(codex_home()?.join("auth.json"))
+    }
+
+    fn read(path: PathBuf) -> Option<Self> {
+        let raw = fs::read_to_string(&path).ok()?;
+        let json: Value = serde_json::from_str(&raw).ok()?;
+        if json
+            .get("auth_mode")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode != "chatgpt")
+            || non_empty(json.get("OPENAI_API_KEY")).is_some()
+        {
+            return None;
+        }
+        // No native renewal from an exported access-token-only credential.
+        non_empty(json.pointer("/tokens/refresh_token"))?;
+        let credentials = parse_auth_json(&raw)?;
+        let principal = NativePrincipal::from_credentials(&credentials)?;
+        let canonical_path = fs::canonicalize(&path).ok()?;
+        let config = file_store_config(path.parent()?).ok()?;
+        let mut digest = Sha256::new();
+        digest.update(canonical_path.to_string_lossy().as_bytes());
+        digest.update([0]);
+        digest.update(raw.as_bytes());
+        if let Some(config) = &config {
+            digest.update(config);
+        }
+        Some(Self {
+            credentials,
+            path,
+            canonical_path,
+            config,
+            owner: non_empty(json.pointer("/tokens/login_owner_id")),
+            provenance: json.pointer("/tokens/oauth_provenance").cloned(),
+            principal,
+            fingerprint: digest.finalize().into(),
+        })
+    }
+
+    fn reload(&self) -> Result<Self> {
+        if codex_home().map(|home| home.join("auth.json")).as_ref() != Some(&self.path) {
+            return Err(recovery_error("the native Codex credential source changed"));
+        }
+        let current = Self::read(self.path.clone())
+            .ok_or_else(|| recovery_error("the native Codex login is no longer refreshable"))?;
+        if self.canonical_path != current.canonical_path
+            || self.config != current.config
+            || self.owner != current.owner
+            || self.provenance != current.provenance
+            || !self.principal.matches(&current.principal)
+        {
+            return Err(recovery_error(
+                "the native Codex user, workspace, or credential source changed during renewal",
+            ));
+        }
+        Ok(current)
+    }
+
+    fn target(&self) -> RecoveryTarget<'_> {
+        RecoveryTarget {
+            principal: &self.principal,
+            token_fingerprint: token_fingerprint(&self.credentials.access_token),
+        }
+    }
+}
+
+/// Used only by the collector to decide whether a fresh generation can be
+/// measured after native renewal. It never admits an old observation.
+pub(crate) fn native_managed_credentials_available(ctx: &FetchContext) -> bool {
+    native_context(ctx) && NativeLogin::load().is_some()
+}
+
+fn native_context(ctx: &FetchContext) -> bool {
+    ctx.account_token.is_none() && ctx.account_id.is_none() && ctx.account_label.is_none()
+}
+
+pub(super) struct RecoveryTarget<'a> {
+    principal: &'a NativePrincipal,
+    token_fingerprint: [u8; 32],
+}
+
+impl RecoveryTarget<'_> {
+    /// Bind both the CLI's account metadata and its actual bearer token to the
+    /// original user/workspace. A workspace alone can contain several users.
+    pub(super) fn verify(&self, account: &NativeAuthRefresh, token: &str) -> Result<()> {
+        let claims = decode_jwt_claims(token)
+            .ok_or_else(|| recovery_error("Codex returned an unverifiable native access token"))?;
+        if super::account_id_from_claims(&claims).as_deref()
+            != Some(self.principal.workspace.as_str())
+            || account
+                .workspace_id
+                .as_ref()
+                .is_some_and(|workspace| workspace != &self.principal.workspace)
+        {
+            return Err(recovery_error(
+                "the native Codex workspace changed during renewal",
+            ));
+        }
+        let token_user = user_id(&claims);
+        let expected_user = self.principal.user.as_deref();
+        for observed in [account.user_id.as_deref(), token_user.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if expected_user.is_some_and(|user| user != observed) {
+                return Err(recovery_error(
+                    "the native Codex user changed during renewal",
+                ));
+            }
+        }
+        if self.principal.email.is_some()
+            && account.account_email.is_some()
+            && self.principal.email != account.account_email
+        {
+            return Err(recovery_error(
+                "the native Codex user changed during renewal",
+            ));
+        }
+        let user_matches = expected_user.is_some_and(|user| {
+            account.user_id.as_deref() == Some(user) || token_user.as_deref() == Some(user)
+        });
+        let email_matches =
+            self.principal.email.is_some() && self.principal.email == account.account_email;
+        if !user_matches && !email_matches {
+            return Err(recovery_error(
+                "Codex did not confirm the original native user",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_fresh_replacement(&self, token: &str) -> bool {
+        token_fingerprint(token) != self.token_fingerprint && token_is_fresh(token)
+    }
+}
+
+pub(super) fn token_fingerprint(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+fn token_is_fresh(token: &str) -> bool {
+    let credentials = CodexCredentials::from_access_token(token);
+    credentials.expires_at.is_some() && !credentials.needs_refresh(Utc::now())
+}
+
+pub(super) async fn fetch_oauth(ctx: &FetchContext) -> Result<ProviderFetch> {
+    ctx.validate_account_token(Provider::Codex)?;
+    let native = native_context(ctx).then(NativeLogin::load).flatten();
+    let credentials = native
+        .as_ref()
+        .map(|login| login.credentials.clone())
+        .or_else(|| super::oauth_credentials_for(ctx))
+        .ok_or_else(|| {
+            common::missing_credential(
+                Provider::Codex,
+                "run `codex login` (no ChatGPT tokens in <CODEX_HOME>/auth.json)",
+            )
+        })?;
+    match super::fetch_oauth_once(&credentials, ctx).await {
+        Ok(fetched) => Ok(fetched),
+        Err(failure) if failure.can_refresh && ctx.auth_recovery_disabled => {
+            Err(stop_recovery_fallback(failure.error))
+        }
+        Err(failure) if failure.can_refresh && native.is_some() => {
+            let native = native.expect("native login checked above");
+            let renewed = renew(&native, ctx).await.map_err(stop_recovery_fallback)?;
+            // Exactly one quota retry; a rejected replacement must not launch
+            // the CLI fallback and rotate the same credential a second time.
+            super::fetch_oauth_once(&renewed, ctx)
+                .await
+                .map_err(|failure| stop_recovery_fallback(failure.error))
+        }
+        Err(failure) => Err(failure.error),
+    }
+}
+
+async fn renew(original: &NativeLogin, ctx: &FetchContext) -> Result<CodexCredentials> {
+    let deadline = ctx.deadline.map_or_else(
+        || Instant::now() + REFRESH_TIMEOUT,
+        |deadline| deadline.min(Instant::now() + REFRESH_TIMEOUT),
+    );
+    let mut coordinator = lock_native_refresh(deadline).await?;
+    let current = original.reload()?;
+    if current.credentials.access_token != original.credentials.access_token
+        && token_is_fresh(&current.credentials.access_token)
+    {
+        return Ok(current.credentials);
+    }
+    if coordinator
+        .last_attempt
+        .as_ref()
+        .is_some_and(|(key, at)| key == &current.fingerprint && at.elapsed() < REFRESH_TIMEOUT)
+    {
+        return Err(recovery_error(
+            "renewal of this native Codex credential was already attempted; check `codex login status` before retrying",
+        ));
+    }
+    coordinator.last_attempt = Some((current.fingerprint, Instant::now()));
+    let fingerprint = super::rpc::recover_native_auth(
+        &current.target(),
+        current.path.parent().unwrap_or_else(|| Path::new(".")),
+        deadline,
+    )
+    .await?;
+    let persisted = original.reload()?;
+    if token_fingerprint(&persisted.credentials.access_token) != fingerprint
+        || persisted.credentials.needs_refresh(Utc::now())
+    {
+        return Err(recovery_error(
+            "Codex did not persist the confirmed replacement in the original native credential file",
+        ));
+    }
+    coordinator.last_attempt = None;
+    Ok(persisted.credentials)
+}
+
+fn recovery_error(reason: &str) -> CautError {
+    CautError::AuthInvalid {
+        provider: Provider::Codex.cli_name().into(),
+        reason: reason.into(),
+    }
+}
+
+fn stop_recovery_fallback(error: CautError) -> CautError {
+    match error {
+        CautError::AuthExpired { .. }
+        | CautError::AuthInvalid { .. }
+        | CautError::AuthNotConfigured { .. } => CautError::AuthRecoveryFailed {
+            provider: Provider::Codex.cli_name().into(),
+            reason: "native renewal could not be confirmed; check `codex login status` and use `codex login` if renewal is no longer available".into(),
+        },
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests;

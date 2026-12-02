@@ -9,7 +9,8 @@ use chrono::{DateTime, Utc};
 use tokio::time::{Duration, MissedTickBehavior, interval, sleep};
 
 use crate::cli::args::{OutputFormat, UsageArgs};
-use crate::cli::usage::{UsageResults, fetch_usage, render_usage_results};
+use crate::cli::polling::UsagePoller;
+use crate::cli::usage::{UsageResults, render_usage_results};
 use crate::core::budget_status::{
     BudgetHealth, BudgetReport, CostBudgetStatus, build_budget_report,
 };
@@ -371,7 +372,8 @@ pub async fn run_watch(
         AlertOrigin::Watch,
     );
 
-    let usage_fetch = fetch_usage(args);
+    let poller = UsagePoller::default();
+    let usage_fetch = poller.poll(args);
     tokio::pin!(usage_fetch);
     let mut fetching_usage = false;
 
@@ -390,12 +392,10 @@ pub async fn run_watch(
                 render_final_snapshot(&state, format, pretty, no_color)?;
                 break;
             }
-            results = &mut usage_fetch, if fetching_usage => {
+            mut results = &mut usage_fetch, if fetching_usage => {
                 fetching_usage = false;
-                state.update(results.map(|mut report| {
-                    report.apply_credit_visibility(args, format);
-                    report
-                }));
+                results.apply_credit_visibility(args, format);
+                state.update(Ok(results));
                 render_watch_frame(&state, format, pretty, no_color)?;
                 if let Some(payloads) = &state.last_results {
                     for alert in quota_alerts.observe(payloads, Utc::now()) {
@@ -405,7 +405,7 @@ pub async fn run_watch(
             }
             () = &mut budget_monitor => unreachable!("budget monitoring continues until shutdown"),
             _ = ticker.tick(), if !fetching_usage => {
-                usage_fetch.set(fetch_usage(args));
+                usage_fetch.set(poller.poll(args));
                 fetching_usage = true;
             }
         }

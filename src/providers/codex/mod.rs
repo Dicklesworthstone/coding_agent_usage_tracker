@@ -13,8 +13,10 @@
 //!
 //! Source labels: `oauth`, `cli`, `web`.
 
+mod recovery;
 mod rpc;
 
+pub(crate) use recovery::{native_file_source_available, native_managed_credentials_available};
 pub use rpc::{NativeAuthRefresh, refresh_native_auth};
 
 use std::fs;
@@ -100,15 +102,7 @@ pub fn fetch_plan() -> FetchPlan {
 /// Returns the strategy's error, or an error for an unknown strategy id.
 pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<ProviderFetch> {
     match strategy_id {
-        "codex-oauth" => {
-            let creds = oauth_credentials_for(ctx).ok_or_else(|| {
-                common::missing_credential(
-                    Provider::Codex,
-                    "run `codex login` (no ChatGPT tokens in <CODEX_HOME>/auth.json)",
-                )
-            })?;
-            fetch_oauth(&creds, ctx).await
-        }
+        "codex-oauth" => recovery::fetch_oauth(ctx).await,
         "codex-cli-rpc" => rpc::fetch_via_app_server().await,
         "codex-web" => {
             let cookie = cookie_header_for(ctx).ok_or_else(|| {
@@ -188,6 +182,26 @@ impl CodexCredentials {
 /// login, so such a setup is served by the CLI strategy instead.
 fn parse_auth_json(content: &str) -> Option<CodexCredentials> {
     let json: Value = serde_json::from_str(content).ok()?;
+    // Match Codex's selected auth mode. A previous ChatGPT token can remain in
+    // a document whose active credential is now an API key or another mode.
+    // External ChatGPT access tokens still support quota reads, but not renewal.
+    match json.get("auth_mode") {
+        Some(Value::String(mode)) if matches!(mode.as_str(), "chatgpt" | "chatgptAuthTokens") => {}
+        None | Some(Value::Null) => {
+            if [
+                "OPENAI_API_KEY",
+                "personal_access_token",
+                "bedrock_api_key",
+                "bedrock_access_keys",
+            ]
+            .iter()
+            .any(|key| json.get(key).is_some_and(|value| !value.is_null()))
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
     let tokens = json.get("tokens")?;
     let access_token = string_field(tokens, &["access_token", "accessToken"])?;
     let id_token = string_field(tokens, &["id_token", "idToken"]);
@@ -206,6 +220,9 @@ fn parse_auth_json(content: &str) -> Option<CodexCredentials> {
 
 /// Read OAuth credentials from `<codex_home>/auth.json`.
 fn read_local_credentials() -> Option<CodexCredentials> {
+    if !native_file_source_available() {
+        return None;
+    }
     let path = codex_home()?.join("auth.json");
     let content = fs::read_to_string(path).ok()?;
     parse_auth_json(&content)
@@ -355,18 +372,36 @@ pub(crate) fn usage_endpoint(ctx: &FetchContext) -> String {
     usage_url_for_base(&base)
 }
 
-/// Fetch usage from `wham/usage` with OAuth credentials.
-///
-/// # Errors
-/// Returns `AuthExpired` for an expired token (the CLI strategy can refresh
-/// it), `AuthInvalid` for a rejected one, or a network/parse error.
-async fn fetch_oauth(creds: &CodexCredentials, ctx: &FetchContext) -> Result<ProviderFetch> {
+/// The typed retry flag distinguishes an actual HTTP 401 from a permission
+/// failure: both normally render as `AuthInvalid`, but a 403 needs no renewal.
+struct OAuthFailure {
+    error: CautError,
+    can_refresh: bool,
+}
+
+impl From<CautError> for OAuthFailure {
+    fn from(error: CautError) -> Self {
+        Self {
+            error,
+            can_refresh: false,
+        }
+    }
+}
+
+async fn fetch_oauth_once(
+    creds: &CodexCredentials,
+    ctx: &FetchContext,
+) -> std::result::Result<ProviderFetch, OAuthFailure> {
     if creds.needs_refresh(Utc::now()) {
-        return Err(CautError::AuthExpired {
-            provider: Provider::Codex.cli_name().to_string(),
+        return Err(OAuthFailure {
+            error: CautError::AuthExpired {
+                provider: Provider::Codex.cli_name().to_string(),
+            },
+            can_refresh: true,
         });
     }
-    let value = request_usage(&creds.access_token, creds.account_id.as_deref(), ctx).await?;
+    let value =
+        request_usage_attempt(&creds.access_token, creds.account_id.as_deref(), ctx).await?;
     let (email, plan) = identity_from_id_token(creds.id_token.as_deref());
     Ok(map_usage_response(&value, email, plan, Utc::now()))
 }
@@ -377,6 +412,16 @@ async fn request_usage(
     account_id: Option<&str>,
     ctx: &FetchContext,
 ) -> Result<Value> {
+    request_usage_attempt(access_token, account_id, ctx)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+async fn request_usage_attempt(
+    access_token: &str,
+    account_id: Option<&str>,
+    ctx: &FetchContext,
+) -> std::result::Result<Value, OAuthFailure> {
     let client = common::http_client()?;
     let mut request = client
         .get(usage_endpoint(ctx))
@@ -385,7 +430,26 @@ async fn request_usage(
     if let Some(account_id) = account_id.filter(|id| !id.is_empty()) {
         request = request.header("ChatGPT-Account-Id", account_id);
     }
-    common::send_json(Provider::Codex, request).await
+    let response = request
+        .send()
+        .await
+        .map_err(|error| common::map_send_error(Provider::Codex, &error))?;
+    let status = response.status();
+    if let Some(error) = common::rate_limit_error(Provider::Codex, &response) {
+        return Err(error.into());
+    }
+    let body = response
+        .text()
+        .await
+        .map_err(|error| common::map_send_error(Provider::Codex, &error))?;
+    if !status.is_success() {
+        return Err(OAuthFailure {
+            error: common::status_error(Provider::Codex, status, &body),
+            can_refresh: status == reqwest::StatusCode::UNAUTHORIZED,
+        });
+    }
+    serde_json::from_str(&body)
+        .map_err(|error| CautError::ParseResponse(format!("codex: {error}")).into())
 }
 
 /// Fetch usage with a `chatgpt.com` session cookie.
