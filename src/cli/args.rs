@@ -647,13 +647,14 @@ pub struct DashboardArgs {
 
 /// Arguments for the `session` command.
 #[derive(Parser, Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)] // Clap switches; report modes are mutually exclusive.
 pub struct SessionArgs {
     /// Show a session from any date by ID (unique partial match supported)
-    #[arg(long, value_name = "ID", conflicts_with_all = ["list", "by_project"])]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["list", "by_project", "by_model"])]
     pub id: Option<String>,
 
     /// List recent sessions across all history, newest first
-    #[arg(long, short = 'l', conflicts_with = "by_project")]
+    #[arg(long, short = 'l', conflicts_with_all = ["by_project", "by_model"])]
     pub list: bool,
 
     /// Show usage recorded since local midnight (not entire resumed sessions)
@@ -669,8 +670,12 @@ pub struct SessionArgs {
     pub until: Option<String>,
 
     /// Aggregate costs by project (last 30 days unless a date range is given)
-    #[arg(long, visible_alias = "project")]
+    #[arg(long, visible_alias = "project", conflicts_with = "by_model")]
     pub by_project: bool,
+
+    /// Aggregate tokens and costs by model (last 30 days unless dates are given)
+    #[arg(long)]
+    pub by_model: bool,
 
     /// Filter by provider (claude, codex)
     #[arg(long, short = 'p', value_name = "PROVIDER")]

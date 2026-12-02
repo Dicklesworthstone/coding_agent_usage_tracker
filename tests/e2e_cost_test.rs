@@ -1505,3 +1505,94 @@ fn cost_reuses_cache_and_honors_refresh_across_cli_invocations() {
     assert_eq!(refreshed["last30DaysTokens"], 1_200);
     assert_json_cost(&refreshed["last30DaysCostUsd"], 0.006);
 }
+
+#[test]
+fn session_by_model_reports_mixed_sessions_and_deduplicated_response_costs() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("projects").join("mixed");
+    fs::create_dir_all(&project).unwrap();
+    let response = |session, id, time, model, input, output| {
+        serde_json::json!({
+            "type": "assistant", "sessionId": session, "requestId": id,
+            "timestamp": time, "cwd": "/work/mixed",
+            "message": {"id": id, "model": model, "usage": {
+                "input_tokens": input, "output_tokens": output
+            }}
+        })
+        .to_string()
+    };
+    let first = response(
+        "mixed",
+        "known",
+        "2026-11-20T10:00:00Z",
+        "claude-sonnet-4-6",
+        1_000,
+        0,
+    );
+    let second = response(
+        "mixed",
+        "unknown",
+        "2026-11-20T10:15:00Z",
+        "unpriced-test-model",
+        0,
+        10_000,
+    );
+    let third = response(
+        "another",
+        "known-again",
+        "2026-11-20T10:30:00Z",
+        "claude-sonnet-4-6",
+        2_000,
+        0,
+    );
+    let excluded = response(
+        "another",
+        "outside",
+        "2026-11-20T11:00:00Z",
+        "claude-sonnet-4-6",
+        100_000,
+        0,
+    );
+    fs::write(
+        project.join("live.jsonl"),
+        format!("{first}\n{second}\n{third}\n{excluded}\n"),
+    )
+    .unwrap();
+    fs::write(
+        project.join("archive.jsonl"),
+        format!("{first}\n{second}\n"),
+    )
+    .unwrap();
+    let args = [
+        "--by-model",
+        "--since",
+        "2026-11-20T10:00:00Z",
+        "--until",
+        "2026-11-20T11:00:00Z",
+    ];
+    let report = isolated_local_json_with("session", "claude", temp.path(), &args);
+    assert_eq!(report["coverageComplete"], true);
+    assert_eq!(report["totals"]["sessionCount"], 2);
+    assert_eq!(report["models"].as_array().unwrap().len(), 2);
+    let unknown = &report["models"][0];
+    assert_eq!(unknown["model"], "unpriced-test-model");
+    assert_eq!(unknown["responseCount"], 1);
+    assert_json_cost(&unknown["fallbackCostUsd"], 0.15);
+    let sonnet = &report["models"][1];
+    assert_eq!(sonnet["provider"], "claude");
+    assert_eq!(sonnet["model"], "claude-sonnet-4-6");
+    assert_eq!(sonnet["sessionCount"], 2);
+    assert_eq!(sonnet["responseCount"], 2);
+    assert_eq!(sonnet["inputTokens"], 3_000);
+    assert_json_cost(&sonnet["totalCostUsd"], 0.009);
+    assert_json_cost(&report["totals"]["totalCostUsd"], 0.159);
+    for format in ["human", "md"] {
+        isolated_local_command("session", "claude", temp.path())
+            .args(args)
+            .args(["--format", format, "--no-color"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Usage by Model"))
+            .stdout(predicate::str::contains("includes fallback pricing"));
+    }
+}

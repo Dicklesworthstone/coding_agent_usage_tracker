@@ -810,7 +810,7 @@ warnings identify the tracked account and meter whose budget changed.
 ### `caut session`
 
 Inspect costs and token usage from local Claude Code and Codex transcripts, or
-aggregate them by project. Without other options, `caut session` includes usage
+aggregate them by project or model. Without other options, `caut session` includes usage
 recorded in the preceding 24 hours. `--by-project` (also spelled `--project`)
 defaults to the preceding 30 days and ranks working directories by their combined
 estimated Claude and Codex costs. Both defaults are rolling time windows ending
@@ -860,7 +860,22 @@ sessions with unknown project paths in a separate group. Reports flag project
 totals that include unknown-model pricing; `fallbackCostUsd` in JSON totals and
 project summaries identifies the portion calculated at fallback rates.
 
-Session and project reports share the same transcript reader as cost and budget
+Use `caut session --by-model` to compare model usage across the preceding 30 days,
+or add `--today`, `--since` and `--until` to select another period. Models are
+ranked by estimated cost, with separate rows for each provider and recorded model
+ID. Each row reports session and response counts, input and output tokens, cache
+reads and writes, total estimated cost, and the portion using fallback pricing.
+Mixed-model sessions attribute each response to its actual recorded model.
+Archive copies and resumed responses are deduplicated before dates are applied.
+
+JSON exposes the aggregate rows under `models`, with `sessionCount`,
+`responseCount`, `inputTokens`, `outputTokens`, `cacheReadTokens`,
+`cacheCreationTokens`, `totalCostUsd` and `fallbackCostUsd`. Model cost and token
+subtotals reconcile to the report totals. Session counts across model rows can
+sum to more than the unique session total because a session may use several
+models. `--by-model` cannot be combined with `--id`, `--list` or `--by-project`.
+
+Session, project and model reports share the same transcript reader as cost and budget
 reports. Readable records survive malformed JSON or invalid UTF-8, and replayed
 records remain deduplicated across active files and archives. JSON exposes
 `coverageComplete: false` when discovery failures, damaged records or omitted

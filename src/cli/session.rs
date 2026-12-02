@@ -1,7 +1,7 @@
 //! Session cost attribution command.
 //!
-//! Implements `caut session` to show per-session cost breakdowns from
-//! Claude Code and Codex session logs.
+//! Implements `caut session` to show session, project and model cost breakdowns
+//! from Claude Code and Codex session logs.
 
 use crate::cli::args::{OutputFormat, SessionArgs};
 use crate::core::pricing::{PricingTable, SessionCostCalculator, SessionModelCost};
@@ -52,7 +52,7 @@ impl SessionPeriod {
         } else {
             Self {
                 start_inclusive: Some(
-                    now - if args.by_project {
+                    now - if args.by_project || args.by_model {
                         Duration::days(30)
                     } else {
                         Duration::hours(24)
@@ -123,7 +123,7 @@ pub struct SessionSummary {
     pub cache_creation_tokens: i64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models_used: Vec<String>,
-    /// Per-response model attribution for a single-session lookup.
+    /// Per-response model attribution for detailed session or model reports.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub model_breakdown: BTreeMap<String, SessionModelCost>,
     pub primary_model: String,
@@ -185,6 +185,8 @@ pub struct SessionOutput {
     pub sessions: Vec<SessionSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<ProjectSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub totals: Option<SessionTotals>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -216,6 +218,24 @@ pub struct ProjectSummary {
     pub providers: Vec<String>,
     #[serde(flatten)]
     pub totals: SessionTotals,
+}
+
+/// Attributed usage for one provider and recorded model across logical sessions.
+/// A session using several models contributes once to each model's session count;
+/// its individual responses and token costs belong only to their recorded model.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSummary {
+    pub provider: String,
+    pub model: String,
+    pub session_count: usize,
+    pub response_count: usize,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub total_cost_usd: f64,
+    pub fallback_cost_usd: f64,
 }
 
 /// Build session output data without rendering.
@@ -277,7 +297,7 @@ fn build_session_output_with(
             &usage,
             provider,
             &calculator,
-            args.id.is_some(),
+            args.id.is_some() || args.by_model,
         ));
     }
     for (provider, undated) in undated_by_provider {
@@ -311,6 +331,7 @@ fn build_session_output_with(
         || args.list
         || args.today
         || args.by_project
+        || args.by_model
         || period.is_bounded()
     {
         Some(calculate_totals(&sessions))
@@ -319,6 +340,11 @@ fn build_session_output_with(
     };
     let projects = if args.by_project {
         aggregate_projects(&sessions)
+    } else {
+        Vec::new()
+    };
+    let models = if args.by_model {
+        aggregate_models(&sessions)
     } else {
         Vec::new()
     };
@@ -331,15 +357,21 @@ fn build_session_output_with(
         coverage_complete: errors.is_empty(),
         sessions,
         projects,
+        models,
         totals,
         errors,
     })
 }
 
 fn validate_session_selection(args: &SessionArgs) -> Result<Vec<Provider>> {
-    if (args.id.is_some() && (args.list || args.by_project)) || (args.list && args.by_project) {
+    if [args.id.is_some(), args.list, args.by_project, args.by_model]
+        .into_iter()
+        .filter(|selected| *selected)
+        .count()
+        > 1
+    {
         return Err(CautError::Config(
-            "Choose only one of --id, --list, or --by-project".to_string(),
+            "Choose only one of --id, --list, --by-project, or --by-model".to_string(),
         ));
     }
     if args.id.as_deref().is_some_and(|id| id.trim().is_empty()) {
@@ -440,6 +472,39 @@ fn aggregate_projects(sessions: &[SessionSummary]) -> Vec<ProjectSummary> {
             .then_with(|| a.project_path.cmp(&b.project_path))
     });
     projects
+}
+
+fn aggregate_models(sessions: &[SessionSummary]) -> Vec<ModelSummary> {
+    let mut grouped = BTreeMap::<(String, String), ModelSummary>::new();
+    for session in sessions {
+        for (model, usage) in &session.model_breakdown {
+            let row = grouped
+                .entry((session.provider.clone(), model.clone()))
+                .or_insert_with(|| ModelSummary {
+                    provider: session.provider.clone(),
+                    model: model.clone(),
+                    ..ModelSummary::default()
+                });
+            row.session_count += 1;
+            row.response_count = row.response_count.saturating_add(usage.responses);
+            row.input_tokens = row.input_tokens.saturating_add(usage.input_tokens);
+            row.output_tokens = row.output_tokens.saturating_add(usage.output_tokens);
+            row.cache_read_tokens = row.cache_read_tokens.saturating_add(usage.cache_read_tokens);
+            row.cache_creation_tokens = row
+                .cache_creation_tokens
+                .saturating_add(usage.cache_creation_tokens);
+            row.total_cost_usd += usage.total_cost_usd;
+            row.fallback_cost_usd += usage.fallback_cost_usd;
+        }
+    }
+    let mut models: Vec<_> = grouped.into_values().collect();
+    models.sort_by(|a, b| {
+        b.total_cost_usd
+            .total_cmp(&a.total_cost_usd)
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    models
 }
 
 /// Execute the session command.
@@ -546,7 +611,9 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
 
     render_period(&mut buf, &output.period);
 
-    if output.projects.is_empty() {
+    if !output.models.is_empty() {
+        render_human_models(&mut buf, &output.models);
+    } else if output.projects.is_empty() {
         for session in &output.sessions {
             render_session(&mut buf, session, no_color);
             writeln!(buf).ok();
@@ -610,6 +677,42 @@ fn render_period(buf: &mut String, period: &SessionPeriod) {
     } else {
         writeln!(buf, "Recorded sessions across all available history.\n").ok();
     }
+}
+
+fn render_human_models(buf: &mut String, models: &[ModelSummary]) {
+    use std::fmt::Write;
+    writeln!(buf, "Usage by Model\n").ok();
+    for model in models {
+        let fallback = if model.fallback_cost_usd > 0.0 {
+            " (includes fallback pricing)"
+        } else {
+            ""
+        };
+        writeln!(
+            buf,
+            "[{}] {}: ${:.4}{fallback}",
+            crate::render::safe_text(&model.provider, false),
+            crate::render::safe_text(&model.model, false),
+            model.total_cost_usd
+        )
+        .ok();
+        writeln!(
+            buf,
+            "  {} sessions | {} responses | {} in / {} out / {} cache read / {} cache write",
+            model.session_count,
+            model.response_count,
+            model.input_tokens,
+            model.output_tokens,
+            model.cache_read_tokens,
+            model.cache_creation_tokens
+        )
+        .ok();
+    }
+    writeln!(
+        buf,
+        "\nA session using multiple models counts once in each model row.\n"
+    )
+    .ok();
 }
 
 fn render_coverage(buf: &mut String, output: &SessionOutput) {
@@ -826,55 +929,10 @@ fn render_markdown(output: &SessionOutput) -> String {
     render_period(&mut buf, &output.period);
     render_markdown_projects(&mut buf, &output.projects);
 
-    // Sessions table
-    writeln!(
-        buf,
-        "| Provider | Session | Started (UTC) | Duration | Cost | Tokens | Model |"
-    )
-    .ok();
-    writeln!(
-        buf,
-        "|----------|---------|---------------|----------|------|--------|-------|"
-    )
-    .ok();
-
-    for session in &output.sessions {
-        let duration = session
-            .duration_minutes
-            .map_or_else(|| "-".to_string(), |m| format!("{m}m"));
-        let tokens = format!(
-            "{}K",
-            session
-                .input_tokens
-                .saturating_add(session.output_tokens)
-                .saturating_add(session.cache_read_tokens)
-                .saturating_add(session.cache_creation_tokens)
-                / 1000
-        );
-        let short_id: String = session.session_id.chars().take(12).collect();
-        let started = session.started_at.map_or_else(
-            || "-".to_string(),
-            |date| date.format("%Y-%m-%d %H:%M").to_string(),
-        );
-
-        writeln!(
-            buf,
-            "| {} | {} | {} | {} | ${:.2} | {} | {} |",
-            session.provider,
-            markdown_cell(&short_id),
-            started,
-            duration,
-            session.total_cost_usd,
-            tokens,
-            markdown_cell(&session.primary_model)
-        )
-        .ok();
-    }
-
-    if let [session] = output.sessions.as_slice()
-        && !session.model_breakdown.is_empty()
-    {
-        render_markdown_models(&mut buf, &session.model_breakdown);
+    if output.models.is_empty() {
+        render_markdown_sessions(&mut buf, &output.sessions);
+    } else {
+        render_markdown_model_summary(&mut buf, &output.models);
     }
 
     // Totals
@@ -906,6 +964,97 @@ fn render_markdown(output: &SessionOutput) -> String {
     render_warnings(&mut buf, &output.errors);
 
     buf
+}
+
+fn render_markdown_sessions(buf: &mut String, sessions: &[SessionSummary]) {
+    use std::fmt::Write;
+    writeln!(
+        buf,
+        "| Provider | Session | Started (UTC) | Duration | Cost | Tokens | Model |"
+    )
+    .ok();
+    writeln!(
+        buf,
+        "|----------|---------|---------------|----------|------|--------|-------|"
+    )
+    .ok();
+    for session in sessions {
+        let duration = session
+            .duration_minutes
+            .map_or_else(|| "-".to_string(), |m| format!("{m}m"));
+        let tokens = format!(
+            "{}K",
+            session
+                .input_tokens
+                .saturating_add(session.output_tokens)
+                .saturating_add(session.cache_read_tokens)
+                .saturating_add(session.cache_creation_tokens)
+                / 1000
+        );
+        let short_id: String = session.session_id.chars().take(12).collect();
+        let started = session.started_at.map_or_else(
+            || "-".to_string(),
+            |date| date.format("%Y-%m-%d %H:%M").to_string(),
+        );
+        writeln!(
+            buf,
+            "| {} | {} | {} | {} | ${:.2} | {} | {} |",
+            session.provider,
+            markdown_cell(&short_id),
+            started,
+            duration,
+            session.total_cost_usd,
+            tokens,
+            markdown_cell(&session.primary_model)
+        )
+        .ok();
+    }
+    if let [session] = sessions
+        && !session.model_breakdown.is_empty()
+    {
+        render_markdown_models(buf, &session.model_breakdown);
+    }
+}
+
+fn render_markdown_model_summary(buf: &mut String, models: &[ModelSummary]) {
+    use std::fmt::Write;
+    writeln!(buf, "## Usage by Model\n").ok();
+    writeln!(
+        buf,
+        "| Provider | Model | Sessions | Responses | Input | Output | Cache read | Cache write | Cost |"
+    )
+    .ok();
+    writeln!(
+        buf,
+        "|----------|-------|----------|-----------|-------|--------|------------|-------------|------|"
+    )
+    .ok();
+    for model in models {
+        let fallback = if model.fallback_cost_usd > 0.0 {
+            " (includes fallback pricing)"
+        } else {
+            ""
+        };
+        writeln!(
+            buf,
+            "| {} | {} | {} | {} | {} | {} | {} | {} | ${:.4}{fallback} |",
+            crate::render::safe_text(&model.provider, true),
+            crate::render::safe_text(&model.model, true),
+            model.session_count,
+            model.response_count,
+            model.input_tokens,
+            model.output_tokens,
+            model.cache_read_tokens,
+            model.cache_creation_tokens,
+            model.total_cost_usd
+        )
+        .ok();
+    }
+    writeln!(
+        buf,
+        "\nA session using multiple models counts once in each model row.\n"
+    )
+    .ok();
 }
 
 fn render_markdown_models(buf: &mut String, models: &BTreeMap<String, SessionModelCost>) {
@@ -1137,7 +1286,7 @@ mod tests {
         assert!(output.coverage_complete);
         assert_eq!(
             output.sessions[0].project_path.as_deref(),
-            temp.path().join("projects/project").to_str()
+            temp.path().join("projects").join("project").to_str()
         );
     }
 
@@ -1659,6 +1808,196 @@ mod tests {
         );
     }
 
+    #[test]
+    fn model_report_reconciles_multi_session_costs_without_assigning_a_primary_model() {
+        let root = tempfile::tempdir().unwrap();
+        let now = timestamp("2026-11-25T12:00:00Z");
+        let finder = project_history_finder(root.path(), now);
+        let args = SessionArgs {
+            by_model: true,
+            ..SessionArgs::default()
+        };
+        let report = build_session_output_with(&args, &finder, now).unwrap();
+        assert!(report.coverage_complete);
+        assert_eq!(report.period.start_inclusive, Some(now - Duration::days(30)));
+        assert_eq!(report.sessions.len(), 3);
+        assert_eq!(report.models.len(), 3);
+        let most_expensive = &report.models[0];
+        assert_eq!(most_expensive.model, "unpriced-test-model");
+        assert_eq!(most_expensive.provider, "codex");
+        assert_eq!(most_expensive.session_count, 1);
+        assert_eq!(most_expensive.response_count, 1);
+        assert_eq!(most_expensive.output_tokens, 100_000);
+        assert!((most_expensive.fallback_cost_usd - 1.5).abs() < 1e-9);
+        let gpt = report.models.iter().find(|m| m.model == "gpt-4o").unwrap();
+        assert_eq!(gpt.session_count, 2);
+        assert_eq!(gpt.response_count, 2);
+        assert_eq!((gpt.input_tokens, gpt.output_tokens), (101, 50));
+        assert!((gpt.total_cost_usd - 0.000_752_5).abs() < 1e-9);
+        assert!(gpt.fallback_cost_usd.abs() < 1e-9);
+        let totals = report.totals.as_ref().unwrap();
+        assert_eq!(totals.session_count, 3);
+        assert_eq!(report.models.iter().map(|m| m.session_count).sum::<usize>(), 4);
+        assert_eq!(
+            report.models.iter().map(|m| m.input_tokens).sum::<i64>(),
+            totals.total_input_tokens
+        );
+        assert_eq!(
+            report.models.iter().map(|m| m.output_tokens).sum::<i64>(),
+            totals.total_output_tokens
+        );
+        assert_eq!(
+            report.models.iter().map(|m| m.cache_read_tokens).sum::<i64>(),
+            totals.total_cache_read_tokens
+        );
+        let model_cost: f64 = report.models.iter().map(|m| m.total_cost_usd).sum();
+        let fallback_cost: f64 = report.models.iter().map(|m| m.fallback_cost_usd).sum();
+        assert!((model_cost - totals.total_cost_usd).abs() < 1e-9);
+        assert!((fallback_cost - totals.fallback_cost_usd).abs() < 1e-9);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["models"][0]["responseCount"], 1);
+        assert_eq!(json["models"][0]["outputTokens"], 100_000);
+        assert!(render_human(&report, true).contains("Usage by Model"));
+        assert!(render_markdown(&report).contains("| codex | gpt-4o | 2 | 2 | 101 | 50 |"));
+        assert!(render_markdown(&report).contains("includes fallback pricing"));
+        assert!(!render_markdown(&report).contains("| Provider | Session |"));
+    }
+
+    #[test]
+    fn model_report_deduplicates_before_period_filtering_and_retains_partial_coverage() {
+        let root = tempfile::tempdir().unwrap();
+        let records = vec![
+            claude_record("first", "old", Some("2026-11-20T09:59:00Z"), 100_000),
+            claude_record("first", "included", Some("2026-11-20T10:00:00Z"), 1_000),
+            claude_record("second", "later", Some("2026-11-20T10:30:00Z"), 2_000),
+            claude_record("second", "end", Some("2026-11-20T11:00:00Z"), 100_000),
+            claude_record("second", "undated", None, 100_000),
+        ];
+        write_claude_log(root.path(), "active.jsonl", &records);
+        let mut replay = records;
+        replay[0] = claude_record("first", "old", Some("2026-11-20T10:15:00Z"), 100_000);
+        replay.push("malformed response".into());
+        write_claude_log(root.path(), "replay.jsonl", &replay);
+        let report = build_session_output_with(
+            &SessionArgs {
+                by_model: true,
+                provider: Some("claude".into()),
+                since: Some("2026-11-20T10:00:00Z".into()),
+                until: Some("2026-11-20T11:00:00Z".into()),
+                ..SessionArgs::default()
+            },
+            &fixture_finder(root.path()),
+            timestamp("2026-11-20T12:00:00Z"),
+        )
+        .unwrap();
+        assert!(!report.coverage_complete);
+        assert_eq!(report.models.len(), 1);
+        let model = &report.models[0];
+        assert_eq!(model.session_count, 2);
+        assert_eq!(model.response_count, 2);
+        assert_eq!(model.input_tokens, 3_000);
+        assert_eq!(model.output_tokens, 200);
+        assert_eq!(model.cache_read_tokens, 200);
+        assert!(report.errors.iter().any(|e| e.contains("malformed JSON")));
+        assert!(report.errors.iter().any(|e| e.contains("omitted 1 response")));
+        assert!(render_human(&report, true).contains("observed subtotals"));
+        assert!(render_markdown(&report).contains("observed subtotals"));
+    }
+
+    #[test]
+    fn model_report_keeps_provider_namespaces_and_codex_counter_baselines_separate() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("sessions");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("rollout.jsonl"),
+            include_str!("../../tests/fixtures/cost/codex/token_usage.jsonl"),
+        )
+        .unwrap();
+        let mut claude: serde_json::Value = serde_json::from_str(&claude_record(
+            "custom-model-session",
+            "claude-response",
+            Some("2026-11-20T10:30:00Z"),
+            100,
+        ))
+        .unwrap();
+        claude["message"]["model"] = json!("gpt-4o-mini");
+        write_claude_log(root.path(), "custom.jsonl", &[claude.to_string()]);
+        let report = build_session_output_with(
+            &SessionArgs {
+                by_model: true,
+                since: Some("2026-11-20T00:00:00Z".into()),
+                until: Some("2026-11-21T00:00:00Z".into()),
+                ..SessionArgs::default()
+            },
+            &fixture_finder(root.path()),
+            timestamp("2026-11-25T12:00:00Z"),
+        )
+        .unwrap();
+        assert!(report.coverage_complete);
+        let same_model: Vec<_> = report
+            .models
+            .iter()
+            .filter(|m| m.model == "gpt-4o-mini")
+            .collect();
+        assert_eq!(same_model.len(), 2);
+        assert_eq!(
+            same_model
+                .iter()
+                .map(|m| m.provider.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["claude", "codex"])
+        );
+        assert_eq!(
+            report
+                .models
+                .iter()
+                .filter(|m| m.provider == "codex")
+                .map(|m| m.input_tokens)
+                .sum::<i64>(),
+            1_300
+        );
+        assert_eq!(
+            report
+                .models
+                .iter()
+                .filter(|m| m.provider == "codex")
+                .map(|m| m.cache_read_tokens)
+                .sum::<i64>(),
+            500
+        );
+    }
+
+    #[test]
+    fn model_selection_rejects_conflicting_modes_and_escapes_untrusted_names() {
+        use clap::Parser;
+        for flag in ["--list", "--by-project", "--id"] {
+            let mut argv = vec!["session", "--by-model", flag];
+            if flag == "--id" {
+                argv.push("session-id");
+            }
+            assert!(SessionArgs::try_parse_from(argv).is_err());
+        }
+        let args = SessionArgs {
+            by_model: true,
+            by_project: true,
+            ..SessionArgs::default()
+        };
+        assert!(validate_session_selection(&args).is_err());
+        let models = vec![ModelSummary {
+            provider: "claude".into(),
+            model: "custom|model\n\x1b[31m".into(),
+            ..ModelSummary::default()
+        }];
+        let mut human = String::new();
+        render_human_models(&mut human, &models);
+        assert!(!human.contains('\x1b'));
+        let mut markdown = String::new();
+        render_markdown_model_summary(&mut markdown, &models);
+        assert!(markdown.contains("custom\\|model\\n"));
+        assert!(!markdown.contains('\x1b'));
+    }
+
     fn make_test_usage() -> SessionUsage {
         SessionUsage {
             session_id: "test-session-123".to_string(),
@@ -1722,6 +2061,7 @@ mod tests {
             coverage_complete: true,
             sessions: vec![],
             projects: vec![],
+            models: vec![],
             totals: None,
             errors: vec![],
         };
@@ -1751,6 +2091,7 @@ mod tests {
             coverage_complete: true,
             sessions: vec![summary],
             projects: vec![],
+            models: vec![],
             totals: Some(totals),
             errors: vec![],
         };
