@@ -327,13 +327,16 @@ async fn handle_request<B: Send>(
             let budget = Arc::clone(&state.read().await.budget);
             json_response(StatusCode::OK, budget.as_ref())
         }
-        (Method::GET, "/cost") => match fetch_cost_data().await {
-            Ok(json) => ok_raw_json(json),
-            Err(error) => json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &serde_json::json!({ "error": error.to_string() }),
-            ),
-        },
+        (Method::GET, "/cost") => {
+            let providers = state.read().await.providers.clone();
+            match fetch_cost_data(&providers).await {
+                Ok(json) => ok_raw_json(json),
+                Err(error) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &serde_json::json!({ "error": error.to_string() }),
+                ),
+            }
+        }
         (Method::GET, "/session") => match fetch_session_data().await {
             Ok(json) => ok_raw_json(json),
             Err(error) => json_response(
@@ -463,14 +466,13 @@ fn rate_limited_response(limited: RateLimitExceeded) -> Response<ApiBody> {
     response
 }
 
-async fn fetch_cost_data() -> Result<String> {
+async fn fetch_cost_data(selected_providers: &[Provider]) -> Result<String> {
     use crate::core::cost_scanner::CostScanner;
     use crate::core::models::RobotOutput;
-    use crate::core::provider::ProviderSelection;
 
-    let providers: Vec<_> = ProviderSelection::default()
-        .providers()
-        .into_iter()
+    let providers: Vec<_> = selected_providers
+        .iter()
+        .copied()
         .filter(|provider| provider.supports_cost_scan())
         .collect();
     let scanner = CostScanner::configured()?;
@@ -1342,6 +1344,100 @@ mod tests {
         Arc::new(Mutex::new(
             ApiRateLimiter::new(&ApiRateLimitConfig::default()).unwrap(),
         ))
+    }
+
+    struct CostEnvVar {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl CostEnvVar {
+        fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            assert!(crate::test_utils::env_lock_held());
+            let previous = std::env::var_os(name);
+            // SAFETY: the shared environment lock stays held until Drop restores
+            // every override, including when an assertion fails.
+            #[allow(unsafe_code)]
+            unsafe {
+                std::env::set_var(name, value);
+            }
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for CostEnvVar {
+        fn drop(&mut self) {
+            #[allow(unsafe_code)]
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(self.name, value),
+                    None => std::env::remove_var(self.name),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cost_routes_scan_only_the_selected_gemini_provider() {
+        let _environment = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let _gemini = CostEnvVar::set("GEMINI_CLI_HOME", directory.path());
+        let _sandbox = CostEnvVar::set("SANDBOX", "");
+        let _pricing = CostEnvVar::set("CAUT_PRICING_PATH", "");
+        let _config = CostEnvVar::set("CAUT_CONFIG_DIR", directory.path().join("config"));
+        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path().join("cache"));
+        let _claude = CostEnvVar::set("CLAUDE_CONFIG_DIR", directory.path().join("claude"));
+        let _codex = CostEnvVar::set("CODEX_HOME", directory.path().join("codex"));
+        let chats = directory.path().join(".gemini/tmp/project/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let header = serde_json::json!({"sessionId": "gemini-http-session"});
+        let message = serde_json::json!({
+            "id": "gemini-http-response",
+            "type": "gemini",
+            "timestamp": chrono::Utc::now(),
+            "model": "gemini-2.5-flash",
+            "tokens": {"input": 1000, "output": 100, "cached": 200,
+                       "thoughts": 50, "tool": 0, "total": 1150}
+        });
+        std::fs::write(
+            chats.join("session.jsonl"),
+            format!("{header}\n{message}\n"),
+        )
+        .unwrap();
+        let state = Arc::new(RwLock::new(ServerState {
+            providers: vec![Provider::Gemini],
+            ..ServerState::default()
+        }));
+
+        for route in ["/cost", "/api/v1/cost"] {
+            let response = handle_request(
+                Request::builder()
+                    .uri(route)
+                    .header(HOST, "localhost")
+                    .body(())
+                    .unwrap(),
+                Arc::clone(&state),
+                Instant::now(),
+                ApiAuth::default(),
+                default_limits(),
+                IpAddr::from([127, 0, 0, 1]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{route}");
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let output: crate::core::models::RobotOutput<Vec<crate::core::models::CostPayload>> =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(output.command, "cost");
+            assert!(output.errors.is_empty(), "{route}: {:?}", output.errors);
+            assert_eq!(output.data.len(), 1, "{route}");
+            let cost = &output.data[0];
+            assert_eq!(cost.provider, "gemini");
+            assert_eq!(cost.last_30_days_tokens, Some(1150));
+            crate::assert_float_eq!(cost.last_30_days_cost_usd.unwrap(), 0.000_621, 1e-12);
+            assert!(cost.source_issues.is_empty());
+        }
     }
 
     #[tokio::test]

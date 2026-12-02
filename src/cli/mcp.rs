@@ -664,7 +664,7 @@ async fn budget(args: &Value) -> Result<Value> {
     .map_err(|err| CautError::Other(err.into()))?
 }
 
-/// `caut_cost`: local cost scan (Claude + Codex logs).
+/// `caut_cost`: local cost scan (Claude, Codex and Gemini logs).
 async fn cost(args: &Value) -> Result<Value> {
     let selection = str_arg(args, "provider")?
         .as_deref()
@@ -678,7 +678,7 @@ async fn cost(args: &Value) -> Result<Value> {
         .collect();
     if providers.is_empty() {
         return Err(CautError::Config(
-            "Local cost scanning supports claude and codex only".to_string(),
+            "Local cost scanning supports claude, codex and gemini".to_string(),
         ));
     }
     let scanner = CostScanner::configured()?;
@@ -1110,11 +1110,11 @@ fn tool_definitions() -> Value {
         {
             "name": "caut_cost",
             "title": "Local cost",
-            "description": "Token and dollar cost from local Claude Code / Codex session logs (today, last 30 days, daily).",
+            "description": "Token usage and API-rate cost estimates from local Claude Code, Codex and Gemini CLI session logs (today, last 30 days, daily).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "provider": { "type": "string", "enum": ["claude", "codex", "both"] }
+                    "provider": { "type": "string", "enum": ["claude", "codex", "gemini", "both", "all"] }
                 }
             }
         },

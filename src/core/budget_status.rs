@@ -21,16 +21,17 @@ use crate::core::budgets::{
 use crate::core::pricing::PricingTable;
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
-    CostObservations, SessionResponse, claude_config_dirs, codex_config_dir, scan_directories,
+    CostObservations, SessionResponse, claude_config_dirs, codex_config_dir, gemini_config_dir,
+    scan_directories,
 };
 use crate::error::{CautError, Result};
 
-pub const BUDGET_NOTE: &str = "Costs are API-rate estimates from local Claude/Codex response logs, \
+pub const BUDGET_NOTE: &str = "Costs are API-rate estimates from local Claude/Codex/Gemini response logs, \
     not subscription bills. Global limits are per-provider defaults; aggregate limits cover \
     the combined spend of their configured providers, regardless of report filters. Missing logs, \
     undated responses and unknown prices cannot prove that spending is within budget.";
 
-pub const STARTER_BUDGET_CONFIG: &str = r#"# Cost budgets for locally recorded Claude and Codex responses.
+pub const STARTER_BUDGET_CONFIG: &str = r#"# Cost budgets for locally recorded Claude, Codex and Gemini responses.
 # These are API-rate estimates, not subscription invoices.
 # Global limits are inherited separately by each provider.
 # Aggregate limits cover the combined spend of explicitly selected providers.
@@ -59,6 +60,9 @@ week_starts_on = "monday" # "monday" or "sunday"
 # daily_cost_usd = 5.0
 
 # [codex]
+# monthly_cost_usd = 75.0
+
+# [gemini]
 # monthly_cost_usd = 75.0
 "#;
 
@@ -642,6 +646,7 @@ fn read_provider_observations(provider: Provider) -> CostObservations {
         }),
         Provider::Codex => codex_config_dir()
             .map(|root| vec![root.join("sessions"), root.join("archived_sessions")]),
+        Provider::Gemini => gemini_config_dir().map(|root| vec![root.join("tmp")]),
         _ => {
             return CostObservations {
                 issues: vec![format!(

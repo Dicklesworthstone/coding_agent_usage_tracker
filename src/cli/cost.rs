@@ -25,7 +25,7 @@ async fn scan(args: &CostArgs) -> Result<(Vec<CostPayload>, Vec<String>)> {
 
     if providers.is_empty() {
         return Err(CautError::Config(
-            "No selected providers support local cost scanning. Only Claude and Codex are supported."
+            "No selected providers support local cost scanning. Claude, Codex and Gemini are supported."
                 .to_string(),
         ));
     }

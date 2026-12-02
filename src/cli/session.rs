@@ -1,7 +1,7 @@
 //! Session cost attribution command.
 //!
 //! Implements `caut session` to show session, project and model cost breakdowns
-//! from Claude Code and Codex session logs.
+//! from Claude Code, Codex and Gemini CLI session logs.
 
 use crate::cli::args::{OutputFormat, SessionArgs};
 use crate::core::pricing::{PricingTable, SessionCostCalculator, SessionModelCost};
@@ -386,11 +386,11 @@ fn validate_session_selection(args: &SessionArgs) -> Result<Vec<Provider>> {
 
     let providers = match &args.provider {
         Some(name) => vec![Provider::from_cli_name(name)?],
-        None => vec![Provider::Claude, Provider::Codex],
+        None => vec![Provider::Claude, Provider::Codex, Provider::Gemini],
     };
     if let Some(provider) = providers
         .iter()
-        .find(|provider| !matches!(provider, Provider::Claude | Provider::Codex))
+        .find(|provider| !provider.supports_cost_scan())
     {
         return Err(CautError::Config(format!(
             "Session logs not supported for provider: {}",
@@ -745,6 +745,7 @@ fn render_session(buf: &mut String, session: &SessionSummary, no_color: bool) {
     let provider_display = match session.provider.as_str() {
         "claude" => "Claude",
         "codex" => "Codex",
+        "gemini" => "Gemini",
         _ => &session.provider,
     };
 
@@ -760,6 +761,7 @@ fn render_session(buf: &mut String, session: &SessionSummary, no_color: bool) {
         let color = match session.provider.as_str() {
             "claude" => "\x1b[38;5;208m", // Orange for Claude
             "codex" => "\x1b[38;5;82m",   // Green for Codex
+            "gemini" => "\x1b[38;5;75m",  // Blue for Gemini
             _ => "\x1b[37m",
         };
         writeln!(

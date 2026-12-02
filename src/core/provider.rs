@@ -160,7 +160,7 @@ impl Provider {
     /// Whether this provider supports local cost scanning.
     #[must_use]
     pub const fn supports_cost_scan(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Codex | Self::Claude | Self::Gemini)
     }
 
     /// Default timeout for provider fetch operations.

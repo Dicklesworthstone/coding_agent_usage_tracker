@@ -684,7 +684,7 @@ pub struct SessionArgs {
     #[arg(long)]
     pub by_model: bool,
 
-    /// Filter by provider (claude, codex)
+    /// Filter by provider (claude, codex, gemini)
     #[arg(long, short = 'p', value_name = "PROVIDER")]
     pub provider: Option<String>,
 

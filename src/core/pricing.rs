@@ -248,6 +248,11 @@ pub fn canonical_model_id(model: &str) -> String {
     if let Some(pos) = id.find("claude-") {
         id = &id[pos..];
     }
+    if let Some(model) = id.strip_prefix("models/")
+        && model.starts_with("gemini-")
+    {
+        id = model;
+    }
     if let Some(pos) = id.find(['@', ':', '[']) {
         id = &id[..pos];
     }
@@ -467,6 +472,7 @@ impl PricingTable {
     /// - Anthropic (Claude API, first-party rates, November 2026):
     ///   <https://platform.claude.com/docs/en/about-claude/pricing>
     /// - `OpenAI`: <https://openai.com/pricing>
+    /// - Google Gemini (standard text-token rates): <https://aistudio.google.com/docs/pricing>
     ///
     /// Claude entries are `(input, output, cache read, 5-minute cache write)` per million
     /// tokens; a 1-hour cache write is 2x base input on every Claude model
@@ -626,11 +632,44 @@ impl PricingTable {
         Self::add_model(&mut models, "o3-mini", 1.1, 4.4, 0.55, 1.1);
         Self::add_model(&mut models, "o3-mini-2025-01-31", 1.1, 4.4, 0.55, 1.1);
 
-        // Google Gemini models
+        // Google Gemini standard text-token estimates, including thinking output.
+        // Session files do not identify audio rates, grounding charges, caching
+        // storage time, discounts, or subscription invoices. Those are not inferred.
+        // https://aistudio.google.com/docs/pricing
         Self::add_model(&mut models, "gemini-2.0-flash", 0.10, 0.40, 0.025, 0.10);
         Self::add_model(&mut models, "gemini-1.5-pro", 1.25, 5.0, 0.3125, 1.25);
         Self::add_model(&mut models, "gemini-1.5-flash", 0.075, 0.30, 0.01875, 0.075);
-        Self::add_model(&mut models, "gemini-3-pro-preview", 2.0, 8.0, 0.5, 2.0);
+        for (model, input, output, cached) in [
+            ("gemini-2.5-pro", 1.25, 10.0, 0.125),
+            ("gemini-2.5-flash", 0.30, 2.50, 0.03),
+            ("gemini-2.5-flash-lite", 0.10, 0.40, 0.01),
+            ("gemini-3-pro-preview", 2.0, 12.0, 0.20),
+            ("gemini-3-flash-preview", 0.50, 3.0, 0.05),
+            ("gemini-3.1-pro-preview", 2.0, 12.0, 0.20),
+            ("gemini-3.1-pro-preview-customtools", 2.0, 12.0, 0.20),
+            ("gemini-3.1-flash-lite", 0.25, 1.50, 0.025),
+            ("gemini-4-carbon", 4.0, 20.0, 0.20),
+            ("gemini-4-argon", 4.0, 20.0, 0.20),
+            ("gemini-4-neon", 3.0, 15.0, 0.15),
+        ] {
+            Self::add_model(&mut models, model, input, output, cached, input);
+        }
+        // The higher tariff applies to the entire request, including cache
+        // reads, once its input context exceeds 200,000 tokens.
+        for (model, input, output, cached) in [
+            ("gemini-2.5-pro", 2.50, 15.0, 0.25),
+            ("gemini-3-pro-preview", 4.0, 18.0, 0.40),
+            ("gemini-3.1-pro-preview", 4.0, 18.0, 0.40),
+            ("gemini-3.1-pro-preview-customtools", 4.0, 18.0, 0.40),
+        ] {
+            long_prompt.insert(
+                model.to_string(),
+                (
+                    200_000,
+                    ModelPricing::from_static(model, input, output, cached, input),
+                ),
+            );
+        }
 
         Self {
             models,
@@ -1067,6 +1106,84 @@ mod tests {
     use super::*;
     use crate::assert_float_eq;
     use std::collections::HashSet;
+
+    #[test]
+    fn gemini_prices_include_cached_input_and_thinking_output() {
+        let table = PricingTable::current();
+        let tokens = ResponseTokens {
+            input: 800,
+            cache_read: 200,
+            output: 150,
+            ..ResponseTokens::default()
+        };
+        assert_float_eq!(
+            table
+                .response_cost("models/gemini-2.5-flash", &tokens)
+                .unwrap(),
+            0.000_621,
+            1e-12
+        );
+        assert_float_eq!(
+            table
+                .response_cost("gemini-3-pro-preview", &tokens)
+                .unwrap(),
+            0.003_44,
+            1e-12
+        );
+        assert_float_eq!(
+            table.response_cost("gemini-4-neon", &tokens).unwrap(),
+            0.004_68,
+            1e-12
+        );
+        assert!(
+            table
+                .response_cost("gemini-unknown-new-model", &tokens)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn gemini_long_context_rates_use_each_responses_full_prompt() {
+        let table = PricingTable::current();
+        let mut tokens = ResponseTokens {
+            input: 150_000,
+            cache_read: 50_000,
+            output: 1_000,
+            ..ResponseTokens::default()
+        };
+        assert_float_eq!(
+            table.response_cost("gemini-2.5-pro", &tokens).unwrap(),
+            0.203_75,
+            1e-12
+        );
+        tokens.cache_read += 1;
+        assert_float_eq!(
+            table.response_cost("gemini-2.5-pro", &tokens).unwrap(),
+            0.402_500_25,
+            1e-12
+        );
+        assert_float_eq!(
+            table
+                .response_cost("models/gemini-3.1-pro-preview", &tokens)
+                .unwrap(),
+            0.638_000_4,
+            1e-12
+        );
+        let custom = PricingTable::with_overrides(
+            r#"[models."gemini-2.5-pro"]
+input_per_million = 1.0
+output_per_million = 2.0
+cache_read_per_million = 0.1
+cache_creation_per_million = 1.0
+"#,
+        )
+        .unwrap();
+        assert_float_eq!(
+            custom.response_cost("gemini-2.5-pro", &tokens).unwrap(),
+            0.157_000_1,
+            1e-12
+        );
+    }
 
     #[test]
     fn user_rates_override_snapshots_and_long_prompt_tiers_in_file_order() {

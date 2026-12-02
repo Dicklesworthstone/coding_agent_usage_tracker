@@ -1,7 +1,9 @@
 //! Session log discovery and parsing.
 //!
 //! Provides discovery of provider session logs and parsers for extracting
-//! per-session usage totals from JSONL files.
+//! per-session usage totals from native JSONL journals and JSON conversations.
+
+mod gemini;
 
 use crate::core::pricing::ResponseTokens;
 use crate::core::provider::Provider;
@@ -42,6 +44,7 @@ impl SessionLogPath {
 pub struct SessionLogFinder {
     claude_bases: Vec<PathBuf>,
     codex_base: PathBuf,
+    gemini_base: Option<PathBuf>,
 }
 
 impl SessionLogFinder {
@@ -53,6 +56,7 @@ impl SessionLogFinder {
         Ok(Self {
             claude_bases: claude_config_dirs()?,
             codex_base: codex_config_dir()?,
+            gemini_base: Some(gemini_config_dir()?),
         })
     }
 
@@ -62,6 +66,17 @@ impl SessionLogFinder {
         Self {
             claude_bases: vec![claude_base],
             codex_base,
+            gemini_base: None,
+        }
+    }
+
+    /// Create a finder with explicit roots for every supported local provider.
+    #[must_use]
+    pub fn with_all_paths(claude_base: PathBuf, codex_base: PathBuf, gemini_base: PathBuf) -> Self {
+        Self {
+            claude_bases: vec![claude_base],
+            codex_base,
+            gemini_base: Some(gemini_base),
         }
     }
 
@@ -76,6 +91,7 @@ impl SessionLogFinder {
         match provider {
             Provider::Claude => self.find_claude_sessions(since, until),
             Provider::Codex => self.find_codex_sessions(since, until),
+            Provider::Gemini => self.find_gemini_sessions(since, until),
             _ => Vec::new(),
         }
     }
@@ -92,6 +108,11 @@ impl SessionLogFinder {
             Provider::Codex => ["sessions", "archived_sessions"]
                 .iter()
                 .map(|directory| self.codex_base.join(directory))
+                .collect(),
+            Provider::Gemini => self
+                .gemini_base
+                .iter()
+                .map(|base| base.join("tmp"))
                 .collect(),
             _ => return (Vec::new(), Vec::new()),
         };
@@ -151,6 +172,27 @@ impl SessionLogFinder {
                 }
             }
         }
+        sort_logs_by_mtime(&mut results);
+        results
+    }
+
+    fn find_gemini_sessions(
+        &self,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    ) -> Vec<SessionLogPath> {
+        let mut paths = BTreeSet::new();
+        if let Some(base) = &self.gemini_base {
+            gemini::collect_logs(&base.join("tmp"), &mut paths, &mut Vec::new());
+        }
+        let mut results: Vec<_> = paths
+            .into_iter()
+            .map(|path| {
+                let project = gemini::project_path(&path);
+                SessionLogPath::new(Provider::Gemini, path, project)
+            })
+            .filter(|log| within_range(log.modified_at, since, until))
+            .collect();
         sort_logs_by_mtime(&mut results);
         results
     }
@@ -473,6 +515,27 @@ impl CodexSessionParser {
     }
 }
 
+/// Parser for Gemini CLI's JSONL journals and legacy JSON conversations.
+pub struct GeminiSessionParser;
+
+impl GeminiSessionParser {
+    /// Parse aggregate usage from a Gemini conversation.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be opened or contains invalid legacy JSON.
+    pub fn parse(&self, path: &Path) -> Result<SessionUsage> {
+        Ok(combine_log_sessions(self.parse_sessions(path)?, path))
+    }
+
+    /// Parse logical sessions while preserving stable Gemini message identities.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or contains invalid legacy JSON.
+    pub fn parse_sessions(&self, path: &Path) -> Result<Vec<SessionUsage>> {
+        parse_session_logs(path, Provider::Gemini)?.into_sessions()
+    }
+}
+
 fn combine_log_sessions(sessions: Vec<SessionUsage>, path: &Path) -> SessionUsage {
     let mut sessions = sessions.into_iter();
     let mut usage = sessions.next().unwrap_or_else(|| SessionUsage {
@@ -493,6 +556,7 @@ pub(super) struct ParsedSessionLog {
     pub sessions: Vec<SessionUsage>,
     pub malformed_lines: usize,
     invalid_utf8: bool,
+    issues: Vec<String>,
 }
 
 impl ParsedSessionLog {
@@ -511,6 +575,9 @@ impl ParsedSessionLog {
 }
 
 pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<ParsedSessionLog> {
+    if provider == Provider::Gemini {
+        return gemini::parse(path);
+    }
     let file = File::open(path)
         .map_err(|e| CautError::Config(format!("Failed to open session log: {e}")))?;
     let mut reader = BufReader::new(file);
@@ -1072,6 +1139,30 @@ pub(crate) fn collect_jsonl_files(root: &Path) -> Vec<PathBuf> {
 
 /// Discover transcripts while recording anything that may hide billable usage.
 pub(super) fn collect_logs(root: &Path, paths: &mut BTreeSet<PathBuf>, issues: &mut Vec<String>) {
+    collect_matching_logs(root, paths, issues, is_jsonl_file);
+}
+
+/// Provider-aware transcript discovery. Gemini roots are its runtime `tmp`
+/// directory; only project `chats` folders contain billable conversation logs.
+pub(super) fn collect_logs_for(
+    provider: Provider,
+    root: &Path,
+    paths: &mut BTreeSet<PathBuf>,
+    issues: &mut Vec<String>,
+) {
+    if provider == Provider::Gemini {
+        gemini::collect_logs(root, paths, issues);
+    } else {
+        collect_logs(root, paths, issues);
+    }
+}
+
+fn collect_matching_logs(
+    root: &Path,
+    paths: &mut BTreeSet<PathBuf>,
+    issues: &mut Vec<String>,
+    accepts: fn(&Path) -> bool,
+) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -1093,7 +1184,7 @@ pub(super) fn collect_logs(root: &Path, paths: &mut BTreeSet<PathBuf>, issues: &
             let path = entry.path();
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => stack.push(path),
-                Ok(kind) if kind.is_file() && is_jsonl_file(&path) => {
+                Ok(kind) if kind.is_file() && accepts(&path) => {
                     paths.insert(path);
                 }
                 Ok(kind) if kind.is_symlink() => issues.push(format!(
@@ -1148,7 +1239,7 @@ fn scan_directory_sessions(
     let mut observed = ScanCoverage::default();
     let mut paths = BTreeSet::new();
     for directory in directories {
-        collect_logs(directory, &mut paths, &mut observed.issues);
+        collect_logs_for(provider, directory, &mut paths, &mut observed.issues);
     }
     observed.log_files = paths.len();
     for path in paths {
@@ -1164,6 +1255,12 @@ fn scan_directory_sessions(
                         parsed.malformed_lines
                     ));
                 }
+                observed.issues.extend(
+                    parsed
+                        .issues
+                        .into_iter()
+                        .map(|issue| format!("{}: {issue}", path.display())),
+                );
                 consume(&path, parsed.sessions);
             }
             Err(error) => observed
@@ -1219,6 +1316,17 @@ pub(crate) fn codex_config_dir() -> Result<PathBuf> {
     dirs::home_dir()
         .map(|home| home.join(".codex"))
         .ok_or_else(|| CautError::Config("Cannot determine home directory".to_string()))
+}
+
+/// Gemini CLI's runtime directory, honoring its home and Seatbelt overrides.
+pub(crate) fn gemini_config_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("GEMINI_CLI_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| CautError::Config("Cannot determine Gemini home directory".into()))?;
+    let sandbox = std::env::var("SANDBOX").is_ok_and(|value| value == "sandbox-exec");
+    Ok(gemini::runtime_directory(&home, sandbox))
 }
 
 fn file_modified_at(path: &Path) -> Option<DateTime<Utc>> {

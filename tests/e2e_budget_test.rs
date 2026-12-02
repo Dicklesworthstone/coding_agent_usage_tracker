@@ -27,6 +27,12 @@ impl BudgetHome {
         self.root.path().join("claude/projects/work/session.jsonl")
     }
 
+    fn gemini_log(&self) -> PathBuf {
+        self.root
+            .path()
+            .join(".gemini/tmp/work/chats/session-budget.jsonl")
+    }
+
     fn run(&self, arguments: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_caut"))
             .arg("budget")
@@ -37,6 +43,8 @@ impl BudgetHome {
             .env("CAUT_DATA_DIR", self.root.path().join("data"))
             .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
             .env("CODEX_HOME", self.root.path().join("codex"))
+            .env("GEMINI_CLI_HOME", self.root.path())
+            .env_remove("SANDBOX")
             .env("NO_COLOR", "1")
             .args(arguments)
             .output()
@@ -54,6 +62,8 @@ impl BudgetHome {
             .env("CAUT_DATA_DIR", self.root.path().join("data"))
             .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
             .env("CODEX_HOME", self.root.path().join("codex"))
+            .env("GEMINI_CLI_HOME", self.root.path())
+            .env_remove("SANDBOX")
             .env_remove("CAUT_BUDGETS")
             .env_remove("CAUT_PRICING_PATH")
             .stdin(Stdio::piped())
@@ -151,6 +161,60 @@ impl BudgetHome {
             .collect::<Vec<_>>()
             .join("\n");
         fs::write(path, contents).unwrap();
+    }
+
+    fn write_gemini_responses(&self, extra_model: Option<&str>) {
+        let path = self.gemini_log();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let at = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .to_rfc3339();
+        let response = |id: &str, model: &str| {
+            serde_json::json!({
+                "id": id, "type": "gemini", "model": model, "timestamp": at,
+                "tokens": {
+                    "input": 1000, "cached": 200, "output": 100,
+                    "thoughts": 50, "tool": 0, "total": 1150
+                }
+            })
+        };
+        let known = response("budget-response", "gemini-2.5-flash");
+        let mut records = vec![
+            serde_json::json!({"sessionId": "budget-session", "startTime": at}),
+            known.clone(),
+            known,
+        ];
+        if let Some(model) = extra_model {
+            records.push(response("unpriced-response", model));
+        }
+        let contents = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(path, contents).unwrap();
+    }
+
+    fn gemini_cost(&self) -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_caut"))
+            .args(["cost", "--provider", "gemini", "--json", "--refresh"])
+            .env("CAUT_CONFIG_DIR", self.root.path())
+            .env_remove("CAUT_PRICING_PATH")
+            .env("CAUT_DATA_DIR", self.root.path().join("data"))
+            .env("GEMINI_CLI_HOME", self.root.path())
+            .env_remove("SANDBOX")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        json(&output)
     }
 
     fn observe(&self, label: &str, at: chrono::DateTime<Utc>, windows: Value) {
@@ -369,6 +433,100 @@ fn budget_status_prices_deduplicated_usage_and_supports_every_output_format() {
         assert!(text.contains("USD 0.0030"));
         assert!(text.contains("monthly"));
         assert!(text.contains("reset"));
+    }
+}
+
+#[test]
+fn gemini_budget_matches_native_costs_and_mcp_at_warning_and_exceeded_thresholds() {
+    let home = BudgetHome::new();
+    home.write_gemini_responses(None);
+    let costs = home.gemini_cost();
+    assert_eq!(costs["data"][0]["provider"], "gemini");
+    assert_eq!(costs["data"][0]["last30DaysTokens"], 1150);
+    let cost = costs["data"][0]["last30DaysCostUsd"].as_f64().unwrap();
+    // Cache hits are removed from input, and thought tokens are billed as output.
+    assert!((cost - 0.000_621).abs() < 1e-12);
+
+    for (limit, health, passes) in [
+        (0.002, "ok", true),
+        (0.001, "warning", false),
+        (0.0005, "exceeded", false),
+    ] {
+        fs::write(
+            home.config(),
+            format!(
+                "[settings]\ntimezone='utc'\n[gemini]\ndaily_cost_usd={limit}\nweekly_cost_usd={limit}\nmonthly_cost_usd={limit}\nalert_at_percent=[50,75,90]\n"
+            ),
+        )
+        .unwrap();
+        let output = home.run(&["--provider", "gemini", "--check", "--json"]);
+        assert_eq!(output.status.success(), passes);
+        let report = json(&output);
+        assert_eq!(report["health"], health);
+        assert_eq!(report["providers"][0]["provider"], "gemini");
+        let budgets = report["providers"][0]["budgets"].as_array().unwrap();
+        assert_eq!(budgets.len(), 3);
+        for budget in budgets {
+            assert_eq!(budget["health"], health);
+            assert!((budget["spentUsd"].as_f64().unwrap() - cost).abs() < 1e-12);
+            assert!((budget["knownCostUsd"].as_f64().unwrap() - cost).abs() < 1e-12);
+            assert_eq!(budget["pricedResponses"], 1);
+            assert_eq!(budget["coverageComplete"], true);
+            if health == "warning" {
+                assert_eq!(budget["reachedThresholdPercent"], 50);
+                assert_eq!(budget["nextAlertPercent"], 75);
+            }
+        }
+        let mcp = home.mcp_budget(Some("gemini"), true);
+        assert_eq!(mcp["checkPasses"], passes);
+        assert_eq!(mcp["health"], report["health"]);
+        assert_eq!(
+            mcp["providers"][0]["budgets"],
+            report["providers"][0]["budgets"]
+        );
+    }
+}
+
+#[test]
+fn gemini_budget_rejects_missing_malformed_and_unpriced_usage_without_fake_totals() {
+    for problem in ["missing", "malformed", "unpriced"] {
+        let home = BudgetHome::new();
+        fs::write(
+            home.config(),
+            "[settings]\ntimezone='utc'\n[gemini]\ndaily_cost_usd=1\n",
+        )
+        .unwrap();
+        match problem {
+            "malformed" => {
+                home.write_gemini_responses(None);
+                let contents = fs::read_to_string(home.gemini_log()).unwrap();
+                fs::write(home.gemini_log(), format!("{contents}\n{{broken-json\n")).unwrap();
+            }
+            "unpriced" => home.write_gemini_responses(Some("gemini-unpriced-future-model")),
+            _ => {}
+        }
+        let output = home.run(&["--provider", "gemini", "--check", "--json"]);
+        assert!(!output.status.success(), "{problem}");
+        let report = json(&output);
+        assert_eq!(report["health"], "unknown", "{problem}");
+        let provider = &report["providers"][0];
+        let budget = &provider["budgets"][0];
+        assert!(budget["spentUsd"].is_null(), "{problem}");
+        assert_eq!(budget["coverageComplete"], false, "{problem}");
+        let known_cost = if problem == "missing" { 0.0 } else { 0.000_621 };
+        assert!((budget["knownCostUsd"].as_f64().unwrap() - known_cost).abs() < 1e-12);
+        if problem == "unpriced" {
+            assert_eq!(
+                budget["unpricedModels"],
+                serde_json::json!(["gemini-unpriced-future-model"])
+            );
+        } else {
+            assert!(!provider["issues"].as_array().unwrap().is_empty());
+        }
+        let mcp = home.mcp_budget(Some("gemini"), true);
+        assert_eq!(mcp["checkPasses"], false);
+        assert_eq!(mcp["health"], report["health"]);
+        assert_eq!(mcp["providers"][0]["budgets"], provider["budgets"]);
     }
 }
 

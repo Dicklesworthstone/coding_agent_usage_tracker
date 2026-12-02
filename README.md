@@ -207,8 +207,11 @@ caut usage --provider gemini
 ### 2. View Cost Data
 
 ```bash
-# Claude and Codex local cost scan
+# Claude and Codex local cost scans (the default)
 caut cost
+
+# Include Gemini CLI conversations
+caut cost --provider all
 
 # Force refresh cached data
 caut cost --refresh
@@ -293,6 +296,11 @@ original error and nonzero exit status remain available to automation. Use
 `--offline` to explicitly read saved data without making network requests.
 Cached observations retain their original timestamps and do not create new
 history samples, renew the shell-prompt cache or drive account recommendations.
+Ambient z.ai and Copilot API credentials use the same validated credential and
+endpoint as live requests for this scope. Changing either prevents reuse of the
+previous login's data, including an observation still in flight. Copilot's
+`gh`-only login needs an explicit token for offline caching because the CLI's
+active account cannot be established by the passive credential check.
 
 Continuous watch and the direct terminal dashboard keep separate provider
 cooldowns. A provider's `Retry-After` delay pauses its requests while healthy
@@ -316,12 +324,21 @@ The optional JSON `forecasts` object contains `forecastAsOf`, `primaryForecast`,
 provider spending cap. Each forecast reports whether the limit is reached,
 likely to be reached before reset, or sustainable until reset. Human and Markdown
 output explain the evidence as **recent history** or **window pace**. Codex,
-Claude, OpenCode Go and Factory also expose `secondaryForecast` for their weekly
-allowance. Factory adds `tertiaryForecast` for its Standard 30-day allowance.
+Claude, OpenCode Go, Factory and z.ai also expose `secondaryForecast` for their
+weekly allowance; Kimi uses that field for its separate five-hour allowance.
+Factory, OpenCode Go and z.ai expose `tertiaryForecast` for their monthly allowance.
 Each uses that allowance's own observations and reset time. For example, watch
 can warn that weekly or monthly quota will run out even when the session limit
 is healthy. Model-specific Claude limits use named scoped forecasts so switching
 between Opus and Sonnet cannot mix their consumption histories.
+
+Gemini family summaries follow the exact selected model's named history, and
+Copilot premium summaries keep request and credit allowances separate. A change
+in which model leads a summary cannot manufacture a consumption trend. MiniMax
+preserves every named model's history, including models promoted into summary
+slots. Older captures without that identity cannot establish a model's trend;
+the report waits for usable named observations. Ambiguous summaries use only
+available window-pace evidence while named model forecasts remain independent.
 
 Recent-history estimates use only the selected account's observations from the
 six hours before the provider observation. `forecastAsOf` is that observation's
@@ -647,9 +664,9 @@ collection applies the additive migration and preserves existing usage data.
 
 ### `caut cost`
 
-Scan local Claude Code and Codex session logs for daily token counts and estimated
-USD costs, including today and the last 30 days. Alternate log locations honor
-`CLAUDE_CONFIG_DIR` and `CODEX_HOME`.
+Scan local Claude Code, Codex, and Gemini CLI session logs for daily token counts
+and estimated USD costs, including today and the last 30 days. Alternate log
+locations honor `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `GEMINI_CLI_HOME`.
 
 ```
 USAGE:
@@ -662,6 +679,8 @@ OPTIONS:
 
 ```bash
 caut cost --provider both --json
+caut cost --provider gemini --json
+caut cost --provider all --json
 ```
 
 Unchanged cost logs reuse a persistent scan cache. Appended, replaced, added or
@@ -679,6 +698,21 @@ Legacy-only records remain supported. Matching requires recorded response
 identity or a summary linked by the native counters; caut does not merge unrelated
 responses merely because their token counts are equal. Incomplete log fragments
 without that link can therefore retain separate records.
+
+Gemini scans native JSON sessions and append-only JSONL journals under
+`~/.gemini/tmp/<project>/chats`, including nested subagent sessions. When
+`GEMINI_CLI_HOME` is set, that directory replaces the home directory before
+`.gemini` is appended; Gemini's `SANDBOX=sandbox-exec` layout is also supported.
+Project attribution uses the recorded `.project_root` marker. Copied responses,
+token updates, and conversation checkpoints retain their original response IDs
+and are charged once. Rewinding a conversation does not erase consumed tokens.
+Cached prompt tokens use the cache-read rate, thinking tokens count as output,
+and tool prompt tokens count as input. Long-context rates apply to each
+response's full prompt, including cached tokens. The built-in Gemini rates
+estimate standard text usage; these logs do not establish audio tariffs, tool
+fees, cache storage charges, or subscription bills. Custom prices can override
+the estimates below. `both` keeps its Codex-and-Claude meaning; use `gemini` or
+`all` to include Gemini costs.
 
 These are API-price estimates from local records. Actual invoices and subscription
 charges can differ. `caut cost` includes unknown models in token counts but omits
@@ -829,9 +863,11 @@ monthly_cost_usd = 75.0
 weekly_usage_percent = 80.0
 ```
 
-Global limits are **per-provider defaults**: the example gives Claude and Codex
-separate budgets. Provider settings override individual global limits;
-`[claude.override]` or `[codex.override]` takes priority over both. Alert thresholds
+Global limits are **per-provider defaults**: selected providers receive separate
+budgets. Provider settings override individual global limits; sections such as
+`[claude.override]`, `[codex.override]`, or `[gemini.override]` take priority over
+both. Gemini dollar budgets use the same native response records and API-price
+estimates as `caut cost --provider gemini`. Alert thresholds
 are merged. Periods begin at calendar midnight, the configured start of the week,
 or the first day of the month; full months are counted, including 31-day months.
 The default calendar uses local time and Monday weeks.
@@ -903,16 +939,17 @@ warnings identify the tracked account and meter whose budget changed.
 
 ### `caut session`
 
-Inspect costs and token usage from local Claude Code and Codex transcripts, or
+Inspect costs and token usage from local Claude Code, Codex, and Gemini transcripts, or
 aggregate them by project or model. Without other options, `caut session` includes usage
 recorded in the preceding 24 hours. `--by-project` (also spelled `--project`)
 defaults to the preceding 30 days and ranks working directories by their combined
-estimated Claude and Codex costs. Both defaults are rolling time windows ending
+estimated costs across these providers. Both defaults are rolling time windows ending
 at the start of the report.
 
 ```bash
 caut session --today
 caut session --provider codex --list --limit 10 --json
+caut session --provider gemini --by-model --json
 caut session --id session-id-or-unique-prefix
 caut session --by-project --json
 caut session --by-project --since 2026-10-01 --until 2026-10-31 --format md
@@ -1544,7 +1581,8 @@ provider supplies no email or organization; the public account uses an observed
 UUID and keeps those identity fields empty. Observations without any usable
 identity or verified scope are omitted from `/accounts`. `/health`
 reports startup/degraded status, refresh times, error counts, and credential watch counts.
-`/cost` and `/session` expose local cost scans. `caut query` discovers the
+`/cost` exposes local scans for the daemon's selected providers, including Gemini;
+`/session` reports local sessions across supported providers. `caut query` discovers the
 listener's port automatically, including ports assigned by `--port 0`. Use
 `caut query health --pid-file PATH` for a separate monitor or supply `--host`
 or `--port` for a direct connection.
@@ -1592,7 +1630,7 @@ It runs independently of the HTTP server. The client can discover these tools:
 | `caut_forecast` | `{"provider":"zai","all_accounts":true}` | Forecast each saved account separately |
 | `caut_recommend_account` | `{"provider":"zai","min_remaining_percent":20}` | Find the saved account with the most headroom in its tightest window |
 | `caut_switch_account` | `{"provider":"zai","account":"team"}` | Set caut's active token account |
-| `caut_cost` | `{"provider":"both"}` | Scan local Claude and Codex costs |
+| `caut_cost` | `{"provider":"both"}` | Scan local costs; select `claude`, `codex`, `gemini`, `both`, or `all` |
 | `caut_history` | `{"provider":"claude","account":"Work","days":30,"resolution":"daily"}` | Read saved account observations or daily summaries |
 | `caut_budget` | `{"provider":"claude"}` | Check calendar spending limits and each account’s daily or weekly quota thresholds |
 
@@ -2130,7 +2168,7 @@ caut cost --refresh
 |------------|------------|
 | **No GUI** | Use [CodexBar](https://github.com/steipete/codexbar) for menu bar app |
 | **Web sources (macOS only)** | Use CLI or OAuth sources on Linux/Windows |
-| **Local cost scanning** | Only Codex and Claude support JSONL log scanning |
+| **Local cost scanning** | Available for Codex, Claude, and Gemini; other providers expose quota or credit usage |
 | **Token account sync** | Manual token management required |
 
 ---

@@ -726,6 +726,8 @@ fn isolated_local_command(command: &str, provider: &str, root: &Path) -> Command
         .args([command, "--provider", provider])
         .env("CODEX_HOME", root)
         .env("CLAUDE_CONFIG_DIR", root)
+        .env("GEMINI_CLI_HOME", root)
+        .env_remove("SANDBOX")
         .env("CAUT_CONFIG_DIR", root.join("caut-config"))
         .env("CAUT_CACHE_DIR", root.join("caut-cache"))
         .env("CAUT_DATA_DIR", root.join("caut-data"))
@@ -1477,7 +1479,7 @@ fn session_cli_rejects_invalid_ranges_and_unsupported_providers() {
     for args in [
         vec!["--since", "not-a-date"],
         vec!["--since", "2026-11-21", "--until", "2026-11-19"],
-        vec!["--provider", "gemini"],
+        vec!["--provider", "cursor"],
         vec!["--list", "--limit", "0"],
     ] {
         caut_cmd()
@@ -1757,4 +1759,284 @@ fn session_by_model_reports_mixed_sessions_and_deduplicated_response_costs() {
             .stdout(predicate::str::contains("Usage by Model"))
             .stdout(predicate::str::contains("includes fallback pricing"));
     }
+}
+
+fn gemini_chat_directory(root: &Path) -> (PathBuf, PathBuf) {
+    let project = root.join(".gemini/tmp/opaque-project-key");
+    let chats = project.join("chats");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&chats).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(project.join(".project_root"), workspace.to_str().unwrap()).unwrap();
+    (chats, workspace)
+}
+
+fn write_gemini_journal(path: &Path, records: &[serde_json::Value]) {
+    let mut journal = records
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    journal.push('\n');
+    fs::write(path, journal).unwrap();
+}
+
+#[test]
+fn gemini_native_conversations_reconcile_forks_subagents_and_billing_windows() {
+    let temp = tempfile::tempdir().unwrap();
+    let (chats, workspace) = gemini_chat_directory(temp.path());
+    let now = chrono::Utc::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let since = format!("{today}T00:00:00Z");
+    let until = format!(
+        "{}T00:00:00Z",
+        (now + chrono::Duration::days(1)).format("%Y-%m-%d")
+    );
+    let historical = (now - chrono::Duration::days(40)).to_rfc3339();
+    let first = serde_json::json!({
+        "id": "shared-response", "type": "gemini", "timestamp": since,
+        "model": "gemini-2.5-flash", "content": "Completed response",
+        "tokens": {"input": 1_000, "output": 200, "cached": 400,
+            "thoughts": 50, "tool": 100, "total": 1_350}
+    });
+    let old = serde_json::json!({
+        "id": "old-response", "type": "gemini", "timestamp": historical,
+        "model": "gemini-2.5-flash",
+        "tokens": {"input": 90_000, "output": 0, "cached": 0, "total": 90_000}
+    });
+    let outside = serde_json::json!({
+        "id": "next-day-response", "type": "gemini", "timestamp": until,
+        "model": "gemini-2.5-flash",
+        "tokens": {"input": 80_000, "output": 0, "cached": 0, "total": 80_000}
+    });
+    let legacy = serde_json::json!({
+        "sessionId": "parent", "projectHash": "opaque-project-key",
+        "startTime": historical, "lastUpdated": until,
+        "messages": [old, first.clone(), outside]
+    });
+    fs::write(chats.join("legacy.json"), legacy.to_string()).unwrap();
+    let mut pending = first.clone();
+    pending.as_object_mut().unwrap().remove("tokens");
+    write_gemini_journal(
+        &chats.join("fork.jsonl"),
+        &[
+            serde_json::json!({"$set": {
+                "sessionId": "fork", "projectHash": "opaque-project-key",
+                "startTime": historical, "lastUpdated": since,
+                "messages": [pending]
+            }}),
+            first.clone(),
+            first,
+            serde_json::json!({"$rewindTo": "earlier-user-message"}),
+            serde_json::json!({"$patch": {"removeIds": ["shared-response"]}}),
+        ],
+    );
+    let subagents = chats.join("parent");
+    fs::create_dir_all(&subagents).unwrap();
+    write_gemini_journal(
+        &subagents.join("child.jsonl"),
+        &[
+            serde_json::json!({
+                "sessionId": "child", "projectHash": "opaque-project-key",
+                "startTime": since, "lastUpdated": format!("{today}T12:00:00Z")
+            }),
+            serde_json::json!({
+                "id": "subagent-response", "type": "gemini",
+                "timestamp": format!("{today}T12:00:00Z"), "model": "gemini-2.5-pro",
+                "tokens": {"input": 2_000, "output": 300, "cached": 1_000,
+                    "thoughts": 100, "tool": 0, "total": 2_400}
+            }),
+        ],
+    );
+    // Prompt history and other JSON outside chats are not billing transcripts.
+    fs::write(
+        chats.parent().unwrap().join("logs.json"),
+        "not a conversation",
+    )
+    .unwrap();
+
+    let cost = isolated_local_json("cost", "gemini", temp.path());
+    assert_eq!(cost["errors"], serde_json::json!([]));
+    let data = &cost["data"][0];
+    assert_eq!(data["provider"], "gemini");
+    assert_eq!(data["last30DaysTokens"], 3_750);
+    assert_eq!(data["sessionTokens"], 3_750);
+    // Flash: 700 input, 250 output (including thoughts), 400 cached = $0.000847.
+    // Pro: 1,000 input, 400 output, 1,000 cached = $0.005375 at API rates.
+    assert_json_cost(&data["last30DaysCostUsd"], 0.006_222);
+    assert_json_cost(&data["sessionCostUsd"], 0.006_222);
+    assert_eq!(data["totals"]["inputTokens"], 1_700);
+    assert_eq!(data["totals"]["outputTokens"], 650);
+    assert_eq!(data["totals"]["cacheReadTokens"], 1_400);
+
+    let session = isolated_local_json_with(
+        "session",
+        "gemini",
+        temp.path(),
+        &["--by-project", "--since", &since, "--until", &until],
+    );
+    assert_eq!(session["coverageComplete"], true);
+    assert_eq!(session["totals"]["sessionCount"], 2);
+    assert_eq!(session["totals"]["totalInputTokens"], 1_700);
+    assert_eq!(session["totals"]["totalOutputTokens"], 650);
+    assert_eq!(session["totals"]["totalCacheReadTokens"], 1_400);
+    assert_eq!(session["totals"]["totalCacheCreationTokens"], 0);
+    assert_json_cost(&session["totals"]["totalCostUsd"], 0.006_222);
+    assert_json_cost(&session["totals"]["fallbackCostUsd"], 0.0);
+    let projects = session["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0]["projectPath"], workspace.to_str().unwrap());
+    assert_json_cost(&projects[0]["totalCostUsd"], 0.006_222);
+
+    let models = isolated_local_json_with(
+        "session",
+        "gemini",
+        temp.path(),
+        &["--by-model", "--since", &since, "--until", &until],
+    );
+    let rows = models["models"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (name, expected) in [
+        ("gemini-2.5-flash", 0.000_847),
+        ("gemini-2.5-pro", 0.005_375),
+    ] {
+        let row = rows.iter().find(|row| row["model"] == name).unwrap();
+        assert_eq!(row["provider"], "gemini");
+        assert_eq!(row["responseCount"], 1);
+        assert_json_cost(&row["totalCostUsd"], expected);
+    }
+}
+
+#[test]
+fn gemini_cost_cache_invalidates_when_a_journal_appends_completed_responses() {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (chats, _) = gemini_chat_directory(temp.path());
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let first = serde_json::json!({
+        "id": "first-response", "type": "gemini", "timestamp": timestamp,
+        "model": "gemini-2.5-flash",
+        "tokens": {"input": 1_000, "output": 200, "cached": 400,
+            "thoughts": 50, "tool": 100, "total": 1_350}
+    });
+    let path = chats.join("live.jsonl");
+    write_gemini_journal(
+        &path,
+        &[
+            serde_json::json!({"sessionId": "live", "startTime": timestamp}),
+            first.clone(),
+        ],
+    );
+    let initial = isolated_local_json("cost", "gemini", temp.path());
+    assert_eq!(initial["data"][0]["last30DaysTokens"], 1_350);
+    assert_json_cost(&initial["data"][0]["last30DaysCostUsd"], 0.000_847);
+    assert_eq!(
+        isolated_local_json("cost", "gemini", temp.path())["data"][0],
+        initial["data"][0],
+        "unchanged Gemini journals should reuse the cached scan"
+    );
+
+    let mut second = first.clone();
+    second["id"] = serde_json::json!("second-response");
+    let mut journal = fs::OpenOptions::new().append(true).open(path).unwrap();
+    // The first record repeats a prior response; an equally sized new response
+    // must count separately without waiting for the cache TTL to expire.
+    writeln!(journal, "{first}\n{second}").unwrap();
+    drop(journal);
+    let appended = isolated_local_json("cost", "gemini", temp.path());
+    assert_eq!(appended["data"][0]["last30DaysTokens"], 2_700);
+    assert_json_cost(&appended["data"][0]["last30DaysCostUsd"], 0.001_694);
+    let refreshed = isolated_local_json_with("cost", "gemini", temp.path(), &["--refresh"]);
+    assert_eq!(
+        refreshed["data"][0]["totals"],
+        appended["data"][0]["totals"]
+    );
+    let session = isolated_local_json_with("session", "gemini", temp.path(), &["--list"]);
+    assert_eq!(session["totals"]["sessionCount"], 1);
+    assert_eq!(session["totals"]["totalInputTokens"], 1_400);
+    assert_eq!(session["totals"]["totalOutputTokens"], 500);
+    assert_eq!(session["totals"]["totalCacheReadTokens"], 800);
+    assert_json_cost(&session["totals"]["totalCostUsd"], 0.001_694);
+}
+
+#[test]
+fn gemini_damaged_and_undated_records_preserve_known_subtotals_and_diagnostics() {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (chats, _) = gemini_chat_directory(temp.path());
+    let now = chrono::Utc::now();
+    let since = (now - chrono::Duration::hours(1)).to_rfc3339();
+    let until = (now + chrono::Duration::hours(1)).to_rfc3339();
+    let timestamp = now.to_rfc3339();
+    let path = chats.join("damaged.jsonl");
+    write_gemini_journal(
+        &path,
+        &[
+            serde_json::json!({
+                "sessionId": "damaged", "startTime": timestamp, "lastUpdated": timestamp
+            }),
+            serde_json::json!({
+                "id": "dated", "type": "gemini", "timestamp": timestamp,
+                "model": "gemini-2.5-flash",
+                "tokens": {"input": 1_000, "output": 200, "cached": 400,
+                    "thoughts": 50, "tool": 100, "total": 1_350}
+            }),
+            serde_json::json!({
+                "id": "undated", "type": "gemini", "model": "gemini-2.5-flash",
+                "tokens": {"input": 1_000, "output": 100, "cached": 0, "total": 1_100}
+            }),
+            serde_json::json!({
+                "id": "impossible", "type": "gemini", "timestamp": timestamp,
+                "model": "gemini-2.5-flash",
+                "tokens": {"input": 100, "output": 0, "cached": 200, "total": 100}
+            }),
+        ],
+    );
+    let mut journal = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(journal, "{{broken").unwrap();
+    drop(journal);
+
+    let cost = isolated_local_json("cost", "gemini", temp.path());
+    let data = &cost["data"][0];
+    assert_eq!(data["last30DaysTokens"], 1_350);
+    assert_json_cost(&data["last30DaysCostUsd"], 0.000_847);
+    assert_eq!(data["undatedUsage"]["responses"], 1);
+    assert_eq!(data["undatedUsage"]["totalTokens"], 1_100);
+    assert_json_cost(&data["undatedUsage"]["knownCostUsd"], 0.000_55);
+    let issues = data["sourceIssues"].as_array().unwrap();
+    assert!(
+        issues
+            .iter()
+            .any(|issue| { issue.as_str().unwrap().contains("malformed JSON") })
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|issue| { issue.as_str().unwrap().contains("cached tokens exceeding") })
+    );
+    let bounded = isolated_local_json_with(
+        "session",
+        "gemini",
+        temp.path(),
+        &["--since", &since, "--until", &until],
+    );
+    assert_eq!(bounded["coverageComplete"], false);
+    assert_eq!(bounded["totals"]["totalInputTokens"], 700);
+    assert_eq!(bounded["totals"]["totalOutputTokens"], 250);
+    assert_eq!(bounded["totals"]["totalCacheReadTokens"], 400);
+    assert_json_cost(&bounded["totals"]["totalCostUsd"], 0.000_847);
+    assert!(
+        bounded["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| { error.as_str().unwrap().contains("without timestamps") })
+    );
+    let all = isolated_local_json_with("session", "gemini", temp.path(), &["--list"]);
+    assert_eq!(all["coverageComplete"], false);
+    assert_eq!(all["totals"]["totalInputTokens"], 1_700);
+    assert_eq!(all["totals"]["totalOutputTokens"], 350);
+    assert_json_cost(&all["totals"]["totalCostUsd"], 0.001_397);
 }

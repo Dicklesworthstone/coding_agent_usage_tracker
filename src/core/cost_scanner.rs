@@ -1,4 +1,4 @@
-//! Local cost scanning for Claude and Codex.
+//! Local cost scanning for Claude, Codex and Gemini.
 //!
 //! Scans local JSONL history files and stats caches to compute
 //! usage statistics for the cost command.
@@ -9,7 +9,8 @@ use crate::core::models::{
 use crate::core::pricing::{PricingTable, canonical_model_id};
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
-    SessionResponse, claude_config_dirs, codex_config_dir, collect_logs, scan_directories,
+    SessionResponse, claude_config_dirs, codex_config_dir, collect_logs_for, gemini_config_dir,
+    scan_directories,
 };
 use crate::error::{CautError, Result};
 use crate::storage::{cache, paths::AppPaths};
@@ -96,10 +97,11 @@ fn cost_inputs(provider: Provider, roots: &[PathBuf]) -> std::io::Result<Vec<Cos
         let directories: &[&str] = match provider {
             Provider::Claude => &["projects"],
             Provider::Codex => &["sessions", "archived_sessions"],
+            Provider::Gemini => &["tmp"],
             _ => &[],
         };
         for directory in directories {
-            collect_logs(&root.join(directory), &mut files, &mut issues);
+            collect_logs_for(provider, &root.join(directory), &mut files, &mut issues);
         }
         if provider == Provider::Claude {
             let stats = root.join("stats-cache.json");
@@ -286,6 +288,7 @@ impl CostScanner {
         let roots = match provider {
             Provider::Claude => claude_config_dirs()?,
             Provider::Codex => vec![codex_config_dir()?],
+            Provider::Gemini => vec![gemini_config_dir()?],
             _ => {
                 return Err(CautError::Config(format!(
                     "Provider {} does not support local cost scanning",
@@ -340,6 +343,12 @@ impl CostScanner {
                     CautError::Config("Codex scan requires a source directory".to_string())
                 })?;
                 self.scan_codex_dir(root, now)?
+            }
+            Provider::Gemini => {
+                let root = roots.first().ok_or_else(|| {
+                    CautError::Config("Gemini scan requires a source directory".to_string())
+                })?;
+                self.scan_gemini_dir(root, now)?
             }
             _ => {
                 return Err(CautError::Config(format!(
@@ -547,6 +556,25 @@ impl CostScanner {
             )));
         }
         Ok(payload_from_logs("codex", &scan, now))
+    }
+
+    /// Scan native Gemini conversation files, including older JSON snapshots.
+    /// The shared parser reconciles repeated messages before event-time billing.
+    fn scan_gemini_dir(&self, gemini_dir: &Path, now: DateTime<Utc>) -> Result<CostPayload> {
+        let window = reporting_days(now);
+        let scan = scan_session_logs(
+            Provider::Gemini,
+            &[gemini_dir.join("tmp")],
+            &window,
+            &self.pricing,
+        );
+        if scan.log_files == 0 && scan.source_issues.is_empty() {
+            return Err(CautError::Config(format!(
+                "no Gemini usage data found: no session JSON or JSONL logs under {} (tmp/*/chats)",
+                gemini_dir.display()
+            )));
+        }
+        Ok(payload_from_logs("gemini", &scan, now))
     }
 }
 
@@ -864,8 +892,8 @@ mod tests {
     async fn test_scan_unsupported_provider() {
         let scanner = CostScanner::new();
 
-        // Gemini doesn't support cost scanning
-        let result = scanner.scan(Provider::Gemini, false).await;
+        // Cursor doesn't support local cost scanning.
+        let result = scanner.scan(Provider::Cursor, false).await;
         assert!(result.is_err());
 
         if let Err(CautError::Config(msg)) = result {
