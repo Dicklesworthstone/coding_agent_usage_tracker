@@ -53,7 +53,7 @@ struct Record {
 }
 
 impl Record {
-    fn recognizable(&self) -> bool {
+    const fn recognizable(&self) -> bool {
         self.session_id.is_some()
             || self.start_time.is_some()
             || self.last_updated.is_some()

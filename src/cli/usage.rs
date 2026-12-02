@@ -1179,46 +1179,7 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
     } else if let Some(token) = request.ctx.account_token() {
         material.push(("selected-token".to_string(), token.to_string()));
     } else {
-        match request.provider {
-            Provider::Claude => material = claude_cache_material(mode),
-            Provider::Codex => {
-                if mode != SourceMode::Web
-                    && !crate::providers::codex::native_file_source_available()
-                {
-                    return None;
-                }
-                if mode != SourceMode::Web
-                    && let Some(path) = request.provider.resolved_credentials_path()
-                    && let Ok(content) = std::fs::read_to_string(&path)
-                {
-                    material.push((path.to_string_lossy().into_owned(), content));
-                }
-                for name in ["CODEX_COOKIE", "CHATGPT_COOKIE"] {
-                    if let Some(value) = crate::providers::common::env_secret(&[name]) {
-                        material.push((name.to_string(), value));
-                    }
-                }
-            }
-            Provider::Gemini => {
-                material.push((
-                    "credentials".to_string(),
-                    crate::providers::gemini::credential_fingerprint(&request.ctx)?,
-                ));
-            }
-            Provider::KimiK2 => {
-                material.push((
-                    "wallet-key".to_string(),
-                    crate::providers::kimik2::resolve_key(&request.ctx)?,
-                ));
-            }
-            Provider::OpenCode => {
-                material.push((
-                    "go-api-key".to_string(),
-                    crate::providers::opencode::resolve_key(&request.ctx)?,
-                ));
-            }
-            _ => return None,
-        }
+        material = implicit_account_cache_material(request, mode)?;
     }
     if material.is_empty() {
         return None;
@@ -1237,6 +1198,47 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
         ));
     }
     Some(scope_fingerprint(request, mode, &material))
+}
+
+/// Resolve local login material only when no token account was selected.
+fn implicit_account_cache_material(
+    request: &FetchRequest,
+    mode: SourceMode,
+) -> Option<Vec<(String, String)>> {
+    let mut material = Vec::new();
+    match request.provider {
+        Provider::Claude => material = claude_cache_material(mode),
+        Provider::Codex => {
+            if mode != SourceMode::Web && !crate::providers::codex::native_file_source_available() {
+                return None;
+            }
+            if mode != SourceMode::Web
+                && let Some(path) = request.provider.resolved_credentials_path()
+                && let Ok(content) = std::fs::read_to_string(&path)
+            {
+                material.push((path.to_string_lossy().into_owned(), content));
+            }
+            for name in ["CODEX_COOKIE", "CHATGPT_COOKIE"] {
+                if let Some(value) = crate::providers::common::env_secret(&[name]) {
+                    material.push((name.to_string(), value));
+                }
+            }
+        }
+        Provider::Gemini => material.push((
+            "credentials".to_string(),
+            crate::providers::gemini::credential_fingerprint(&request.ctx)?,
+        )),
+        Provider::KimiK2 => material.push((
+            "wallet-key".to_string(),
+            crate::providers::kimik2::resolve_key(&request.ctx)?,
+        )),
+        Provider::OpenCode => material.push((
+            "go-api-key".to_string(),
+            crate::providers::opencode::resolve_key(&request.ctx)?,
+        )),
+        _ => return None,
+    }
+    Some(material)
 }
 
 fn claude_cache_material(mode: SourceMode) -> Vec<(String, String)> {
