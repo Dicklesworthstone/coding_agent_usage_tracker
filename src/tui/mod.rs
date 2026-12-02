@@ -64,7 +64,8 @@ pub fn restore_terminal(terminal: &mut Tui) -> io::Result<()> {
 /// Returns an error if the dashboard fails to run.
 pub async fn run_dashboard(args: &UsageArgs, refresh_interval_secs: u64) -> Result<()> {
     args.validate()?;
-    run_app(App::new(args.clone(), refresh_interval_secs)).await
+    let notifications = crate::storage::config::Config::load_for_invocation()?.notifications;
+    run_app(App::new(args.clone(), refresh_interval_secs).with_notifications(notifications)).await
 }
 
 /// Display saved account observations from a running daemon, without fetching

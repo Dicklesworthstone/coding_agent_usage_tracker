@@ -440,7 +440,7 @@ or invalid counters are marked conservatively. Panels retain their original
 observation time and coverage. A failed daemon read leaves the last observations
 visible with an explicit connection warning; it never refreshes their age.
 
-### Quota alerts in watch mode and the daemon
+### Quota alerts in watch mode, dashboards and the daemon
 
 Quota alerts are opt-in. Add this to `config.toml` to warn at usage thresholds
 and when recent history predicts an approaching limit:
@@ -463,6 +463,7 @@ critical_minutes = 10
 
 ```bash
 caut usage --provider both --watch --json
+caut dashboard --provider both
 # Or select a separate configuration for a background collector:
 CAUT_CONFIG=./monitor.toml caut daemon start --provider both
 caut daemon logs --lines 20
@@ -474,7 +475,15 @@ their normal format. Forecast alerts require measured recent history; window
 pace estimates do not trigger them. Cached or stale observations do not generate
 new alerts.
 
-Desktop delivery works in `caut serve`, `caut daemon start`, and `caut usage --watch`.
+Direct dashboards (`caut dashboard` and `caut usage --tui`) use the same opt-in
+threshold and forecast alerts. A panel shows the three most recent warnings
+with UTC observation times, separate from provider errors. Configured desktop
+and webhook delivery runs in background workers, and cooldowns survive
+restarts. Daemon-backed dashboards rely on their daemon's alerts and do not
+send them again when viewing saved observations.
+
+Desktop delivery works in `caut serve`, `caut daemon start`, `caut usage --watch`,
+and direct dashboards.
 Set `notifications.enabled` and `notifications.channels.desktop` to `true`, then
 restart the monitor in your signed-in desktop session. Linux uses `notify-send`
 (from `libnotify-bin` on Debian/Ubuntu) and the session notification service.

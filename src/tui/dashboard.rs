@@ -8,6 +8,7 @@ use ratatui::{
 };
 
 use crate::core::models::ProviderPayload;
+use crate::core::quota_alerts::QuotaAlert;
 
 use super::fleet::{FleetView, age_seconds};
 use super::history::HistoryState;
@@ -43,6 +44,8 @@ pub struct Dashboard<'a> {
     fleet: Option<&'a FleetView>,
     /// Account history replaces quota details without shrinking either panel.
     history: Option<(&'a HistoryState, bool)>,
+    /// Recent detections are historical warnings, not fetch failures.
+    alerts: &'a [QuotaAlert],
 }
 
 impl<'a> Dashboard<'a> {
@@ -64,6 +67,7 @@ impl<'a> Dashboard<'a> {
             show_details: false,
             fleet: None,
             history: None,
+            alerts: &[],
         }
     }
 
@@ -81,6 +85,11 @@ impl<'a> Dashboard<'a> {
 
     pub(super) const fn with_history(mut self, history: &'a HistoryState, pending: bool) -> Self {
         self.history = Some((history, pending));
+        self
+    }
+
+    pub(super) const fn with_alerts(mut self, alerts: &'a [QuotaAlert]) -> Self {
+        self.alerts = alerts;
         self
     }
 
@@ -271,6 +280,32 @@ impl<'a> Dashboard<'a> {
             .render(area, buf);
     }
 
+    fn render_alerts(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        if self.alerts.is_empty() {
+            return;
+        }
+        let lines: Vec<_> = self
+            .alerts
+            .iter()
+            .take(3)
+            .map(|alert| {
+                Line::from(format!(
+                    "{} {}",
+                    alert.observed_at.format("%m-%d %H:%M"),
+                    alert.message()
+                ))
+            })
+            .collect();
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" Recent quota alerts · UTC ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow)),
+            )
+            .render(area, buf);
+    }
+
     /// Render errors panel.
     fn render_errors(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
         if self.errors.is_empty() {
@@ -371,6 +406,11 @@ impl Widget for Dashboard<'_> {
         } else {
             0
         };
+        let alert_height = if self.alerts.is_empty() {
+            0
+        } else {
+            u16::try_from(self.alerts.len().min(3)).unwrap_or(3) + 2
+        };
 
         let constraints = [
             Constraint::Length(1), // Header
@@ -380,6 +420,7 @@ impl Widget for Dashboard<'_> {
                 0
             }),
             Constraint::Min(0), // Provider panels
+            Constraint::Length(alert_height),
             Constraint::Length(error_height),
             Constraint::Length(1), // Footer
         ];
@@ -394,12 +435,13 @@ impl Widget for Dashboard<'_> {
         self.render_fleet(chunks[1], buf);
 
         self.render_content(chunks[2], buf);
+        self.render_alerts(chunks[3], buf);
 
         // Render errors if present
         if has_errors {
-            self.render_errors(chunks[3], buf);
+            self.render_errors(chunks[4], buf);
         }
-        self.render_footer(chunks[4], buf);
+        self.render_footer(chunks[5], buf);
 
         // Render help overlay if active
         if self.show_help {
@@ -595,6 +637,56 @@ mod tests {
                 assert!(text.contains("11-30"));
                 assert!(text.contains("5.75"));
             }
+        }
+    }
+
+    #[test]
+    fn recent_alerts_are_bounded_dated_and_separate_from_provider_errors() {
+        use crate::core::quota_alerts::AlertCondition;
+        let payloads = accounts(2);
+        let alerts: Vec<_> = (0..5)
+            .map(|index| QuotaAlert {
+                provider: "claude".into(),
+                source: "oauth".into(),
+                account: None,
+                quota: format!("quota {index}"),
+                observed_at: "2026-11-30T12:00:00Z".parse().unwrap(),
+                used_percent: 95.0,
+                resets_at: None,
+                condition: AlertCondition::Threshold { percent: 95 },
+                scope_key: "private-scope-key".into(),
+            })
+            .collect();
+        let errors = vec!["provider fetch failed".into()];
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        Dashboard::new(&payloads, &errors, 1, None, false)
+            .with_alerts(&alerts)
+            .render(area, &mut buffer);
+        let text: String = buffer
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        for expected in [
+            "Recent quota alerts",
+            "UTC",
+            "11-30 12:00",
+            "95% threshold reached",
+            "quota 0",
+            "quota 2",
+            "provider fetch failed",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(!text.contains("quota 3"));
+        assert!(!text.contains("private-scope-key"));
+        for (width, height) in [(0, 0), (1, 1), (30, 8), (80, 24)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(area);
+            Dashboard::new(&payloads, &errors, 1, None, false)
+                .with_alerts(&alerts)
+                .render(area, &mut buffer);
         }
     }
 }

@@ -9,6 +9,7 @@ use crate::cli::args::UsageArgs;
 use crate::cli::polling::UsagePoller;
 use crate::cli::usage::UsageResults;
 use crate::core::models::ProviderPayload;
+use crate::core::quota_alerts::{AlertOrigin, QuotaAlert, QuotaAlertConfig, QuotaAlerts};
 use crate::error::{CautError, Result};
 
 use super::Tui;
@@ -68,6 +69,10 @@ pub struct App {
     history: Option<HistoryState>,
     /// At most one history read runs; navigation queues only the current account.
     history_pending: Option<AccountKey>,
+    /// Direct live monitoring shares watch's persistent detector and delivery workers.
+    quota_alerts: Option<QuotaAlerts>,
+    /// Most recent detections, separate from transient fetch errors.
+    recent_alerts: Vec<QuotaAlert>,
 }
 
 impl App {
@@ -93,11 +98,24 @@ impl App {
             refresh_pending: false,
             history: None,
             history_pending: None,
+            quota_alerts: None,
+            recent_alerts: Vec::new(),
         }
     }
 
     pub(super) fn with_daemon(mut self, source: DaemonSource) -> Self {
         self.daemon = Some(FleetState::new(source));
+        self.quota_alerts = None;
+        self.recent_alerts.clear();
+        self
+    }
+
+    pub(super) fn with_notifications(mut self, config: QuotaAlertConfig) -> Self {
+        // A daemon owns delivery for its saved observations. Opening a viewer
+        // must never create another detector or mutate alert history.
+        if self.daemon.is_none() && config.enabled {
+            self.quota_alerts = Some(QuotaAlerts::persistent(config, AlertOrigin::Watch));
+        }
         self
     }
 
@@ -132,7 +150,8 @@ impl App {
                         self.last_update,
                         self.show_help,
                     )
-                    .with_details(self.view != PanelView::Grid);
+                    .with_details(self.view != PanelView::Grid)
+                    .with_alerts(&self.recent_alerts);
                     if let Some(fleet) = &fleet {
                         dashboard = dashboard.with_fleet(fleet);
                     }
@@ -404,9 +423,26 @@ impl App {
         }
     }
 
+    /// Evaluate only this fetch's observations; a failure must not replay
+    /// retained data as new evidence. Cached/stale/invalid suppression and
+    /// cooldowns remain in the shared detector. Delivery submits to workers.
+    fn observe_alerts(&mut self, payloads: &[ProviderPayload], now: DateTime<Utc>) {
+        if self.daemon.is_some() || payloads.is_empty() {
+            return;
+        }
+        let Some(monitor) = &mut self.quota_alerts else {
+            return;
+        };
+        for alert in monitor.observe(payloads, now) {
+            self.recent_alerts.insert(0, alert);
+            self.recent_alerts.truncate(3);
+        }
+    }
+
     /// Update state from fetch results.
     fn update_from_results(&mut self, results: UsageResults) {
         self.refresh_pending = false;
+        self.observe_alerts(&results.payloads, Utc::now());
 
         // The coordinator owns scoped fallback retention. An empty result can
         // invalidate a previous login; the view must not resurrect its data.
@@ -839,5 +875,257 @@ mod tests {
         assert!(app.history_pending.is_none());
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
         server.verify().await;
+    }
+
+    fn notification_config() -> QuotaAlertConfig {
+        toml::from_str("enabled = true\nthresholds_percent = [70, 85, 95]\ncooldown_seconds = 900")
+            .unwrap()
+    }
+
+    fn notifying_app() -> App {
+        let mut app = App::new(test_args(), 30);
+        // In-memory injection exercises the real detector without configuring
+        // any external desktop or webhook destination.
+        app.quota_alerts = Some(QuotaAlerts::new(notification_config()));
+        app
+    }
+
+    fn alert_payload(account: &str, percent: f64, at: DateTime<Utc>) -> ProviderPayload {
+        let mut payload = make_test_provider_payload_minimal("claude", "oauth");
+        payload.account = Some(account.into());
+        payload.usage.updated_at = at;
+        payload.usage.primary = Some(crate::core::models::RateWindow {
+            resets_at: Some(at + chrono::Duration::hours(1)),
+            ..crate::core::models::RateWindow::new(percent)
+        });
+        payload
+    }
+
+    fn show_observation(app: &mut App, payload: ProviderPayload) {
+        app.update_from_results(UsageResults {
+            payloads: vec![payload],
+            errors: Vec::new(),
+        });
+    }
+
+    fn advance_observation(payload: &mut ProviderPayload) {
+        payload.usage.updated_at += chrono::Duration::seconds(1);
+        if let Some(forecasts) = &mut payload.forecasts {
+            forecasts.forecast_as_of = payload.usage.updated_at;
+        }
+    }
+
+    #[test]
+    fn direct_tui_threshold_alerts_escalate_per_account_and_remain_bounded() {
+        use crate::core::quota_alerts::AlertCondition;
+        let at = Utc::now() - chrono::Duration::seconds(10);
+        let mut app = notifying_app();
+        let mut current = alert_payload("work", 69.0, at);
+        show_observation(&mut app, current.clone());
+        assert!(app.recent_alerts.is_empty());
+        for (percent, expected) in [(70.0, 1), (85.0, 2), (85.0, 2)] {
+            advance_observation(&mut current);
+            current.usage.primary.as_mut().unwrap().used_percent = percent;
+            show_observation(&mut app, current.clone());
+            assert_eq!(app.recent_alerts.len(), expected);
+        }
+        show_observation(&mut app, alert_payload("personal", 90.0, at));
+        assert_eq!(app.recent_alerts.len(), 3);
+        assert_eq!(app.recent_alerts[0].account.as_deref(), Some("personal"));
+        current.usage.primary.as_mut().unwrap().used_percent = 95.0;
+        advance_observation(&mut current);
+        show_observation(&mut app, current);
+        assert_eq!(app.recent_alerts.len(), 3);
+        assert_eq!(app.recent_alerts[0].account.as_deref(), Some("work"));
+        assert!(matches!(
+            app.recent_alerts[0].condition,
+            AlertCondition::Threshold { percent: 95 }
+        ));
+        assert!(
+            !app.recent_alerts
+                .iter()
+                .any(|alert| matches!(alert.condition, AlertCondition::Threshold { percent: 70 }))
+        );
+    }
+
+    #[test]
+    fn direct_tui_forecast_alerts_require_recent_history_and_escalate() {
+        use crate::core::prediction::{
+            ForecastMethod, ForecastStatus, UsageForecast, UsageForecasts,
+        };
+        use crate::core::quota_alerts::AlertCondition;
+        let at = Utc::now() - chrono::Duration::seconds(10);
+        let mut current = alert_payload("work", 50.0, at);
+        current.forecasts = Some(UsageForecasts {
+            forecast_as_of: at,
+            primary_forecast: Some(UsageForecast {
+                status: ForecastStatus::Exhausting,
+                method: Some(ForecastMethod::WindowPace),
+                velocity_percent_per_hour: Some(20.0),
+                time_to_limit_seconds: Some(25.0 * 60.0),
+                will_last_to_reset: Some(false),
+            }),
+            secondary_forecast: None,
+            tertiary_forecast: None,
+            scoped_forecasts: Vec::new(),
+            provider_cost_forecast: None,
+            history_error: None,
+        });
+        let mut app = notifying_app();
+        show_observation(&mut app, current.clone());
+        assert!(app.recent_alerts.is_empty());
+        current
+            .forecasts
+            .as_mut()
+            .unwrap()
+            .primary_forecast
+            .as_mut()
+            .unwrap()
+            .method = Some(ForecastMethod::RecentHistory);
+        advance_observation(&mut current);
+        show_observation(&mut app, current.clone());
+        assert_eq!(app.recent_alerts.len(), 1);
+        assert!(matches!(
+            app.recent_alerts[0].condition,
+            AlertCondition::Forecast {
+                within_minutes: 30,
+                ..
+            }
+        ));
+        advance_observation(&mut current);
+        show_observation(&mut app, current.clone());
+        assert_eq!(app.recent_alerts.len(), 1);
+        current
+            .forecasts
+            .as_mut()
+            .unwrap()
+            .primary_forecast
+            .as_mut()
+            .unwrap()
+            .time_to_limit_seconds = Some(5.0 * 60.0);
+        advance_observation(&mut current);
+        show_observation(&mut app, current);
+        assert_eq!(app.recent_alerts.len(), 2);
+        assert!(matches!(
+            app.recent_alerts[0].condition,
+            AlertCondition::Forecast {
+                within_minutes: 10,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cached_stale_failed_and_future_results_do_not_create_or_rearm_tui_alerts() {
+        let at = Utc::now() - chrono::Duration::seconds(10);
+        let mut app = notifying_app();
+        let mut current = alert_payload("work", 85.0, at);
+        let mut cached = current.clone();
+        cached.cache = Some(UsageCacheInfo {
+            cached_at: at,
+            age_seconds: 10,
+            stale: false,
+            reason: "fallback".into(),
+            fetch_error: Some("offline".into()),
+        });
+        show_observation(&mut app, cached.clone());
+        let mut stale = current.clone();
+        stale.usage.updated_at = Utc::now() - chrono::Duration::hours(2);
+        show_observation(&mut app, stale);
+        let mut future = current.clone();
+        future.usage.updated_at = Utc::now() + chrono::Duration::minutes(1);
+        show_observation(&mut app, future);
+        assert!(app.recent_alerts.is_empty());
+        show_observation(&mut app, current.clone());
+        assert_eq!(app.recent_alerts.len(), 1);
+        app.update_from_results(UsageResults {
+            payloads: Vec::new(),
+            errors: vec!["offline".into()],
+        });
+        assert_eq!(app.recent_alerts.len(), 1);
+        assert!(
+            app.payloads.is_empty(),
+            "preserve authoritative polling semantics"
+        );
+        cached.usage.primary.as_mut().unwrap().used_percent = 20.0;
+        advance_observation(&mut cached);
+        show_observation(&mut app, cached);
+        current.usage.updated_at += chrono::Duration::seconds(2);
+        show_observation(&mut app, current);
+        assert_eq!(
+            app.recent_alerts.len(),
+            1,
+            "cached recovery must not rearm the threshold"
+        );
+    }
+
+    struct AlertDataDirectory(Option<std::ffi::OsString>);
+
+    impl AlertDataDirectory {
+        #[allow(unsafe_code)]
+        fn set(path: &std::path::Path) -> Self {
+            let previous = std::env::var_os("CAUT_DATA_DIR");
+            // The caller holds the shared environment lock for this guard's lifetime.
+            unsafe {
+                std::env::set_var("CAUT_DATA_DIR", path);
+            }
+            Self(previous)
+        }
+    }
+
+    impl Drop for AlertDataDirectory {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // Restore even if an assertion unwinds; the environment lock is still held.
+            unsafe {
+                if let Some(previous) = &self.0 {
+                    std::env::set_var("CAUT_DATA_DIR", previous);
+                } else {
+                    std::env::remove_var("CAUT_DATA_DIR");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_tui_uses_persistent_cooldowns_while_disabled_and_daemon_views_do_not_write() {
+        let _env = crate::test_utils::lock_env();
+        let temp = tempfile::tempdir().unwrap();
+        let _directory = AlertDataDirectory::set(temp.path());
+        let path = temp.path().join("usage-history.sqlite");
+        let at = Utc::now() - chrono::Duration::seconds(10);
+        let mut daemon = daemon_app().with_notifications(notification_config());
+        daemon.update_from_daemon(Ok(daemon_snapshot(&[("a", "claude", "work", 99.0)], at)));
+        assert!(daemon.quota_alerts.is_none());
+        assert!(daemon.recent_alerts.is_empty());
+        assert!(!path.exists());
+        let mut disabled =
+            App::new(test_args(), 30).with_notifications(QuotaAlertConfig::default());
+        show_observation(&mut disabled, alert_payload("work", 99.0, at));
+        assert!(disabled.recent_alerts.is_empty());
+        assert!(!path.exists());
+
+        let mut first = App::new(test_args(), 30).with_notifications(notification_config());
+        let mut current = alert_payload("work", 85.0, at);
+        show_observation(&mut first, current.clone());
+        assert_eq!(first.recent_alerts.len(), 1);
+        drop(first);
+        let mut restarted = App::new(test_args(), 30).with_notifications(notification_config());
+        advance_observation(&mut current);
+        show_observation(&mut restarted, current.clone());
+        assert!(restarted.recent_alerts.is_empty());
+        current.usage.primary.as_mut().unwrap().used_percent = 95.0;
+        advance_observation(&mut current);
+        show_observation(&mut restarted, current);
+        assert_eq!(restarted.recent_alerts.len(), 1);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let recorded: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM quota_alert_events WHERE origin='watch'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, 2);
     }
 }
