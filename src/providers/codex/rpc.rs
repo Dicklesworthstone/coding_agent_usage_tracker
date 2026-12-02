@@ -73,7 +73,7 @@ pub struct NativeAuthRefresh {
     pub plan: Option<String>,
 }
 
-/// Ask the installed Codex CLI to refresh its own managed ChatGPT credentials.
+/// Ask the installed Codex CLI to refresh its own managed `ChatGPT` credentials.
 ///
 /// No login flow is started, and caut never writes the native credential store.
 /// Codex owns refresh-token rotation, storage locking, and persistence. The
@@ -96,7 +96,7 @@ pub async fn refresh_native_auth() -> Result<NativeAuthRefresh> {
 }
 
 /// The caller holds the shared native-renewal lock and verifies persistence
-/// after this returns. CODEX_HOME is pinned to the file that supplied the token.
+/// after this returns. `CODEX_HOME` is pinned to the file that supplied the token.
 pub(super) async fn recover_native_auth(
     target: &RecoveryTarget<'_>,
     home: &Path,

@@ -14,7 +14,7 @@ pub(crate) mod statusline;
 pub use statusline::capture_stdin as capture_statusline;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use serde::Deserialize;
@@ -61,11 +61,11 @@ pub fn fetch_plan() -> FetchPlan {
                 // Explicit token accounts win over the environment, followed
                 // by the keyring and Claude Code's credential stores.
                 is_available: |ctx| oauth_credential_for(ctx).is_some(),
-                // The environment selects a specific login. Rejected or
-                // unavailable credentials must not silently become a cookie
-                // or CLI observation for an unrelated local account. Explicit
+                // An available OAuth credential selects a specific login.
+                // A failed quota read must not become identity-only CLI
+                // success or another account's cookie observation. Explicit
                 // --source web/cli still select those sources directly.
-                should_fallback: |_| environment_oauth_token().is_none(),
+                should_fallback: |_| false,
             },
             FetchStrategy {
                 id: "claude-web",
@@ -120,7 +120,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
                         .to_string(),
                 )
             })?;
-            credential.fetch(ctx.api_base.as_deref()).await
+            credential.fetch(ctx).await
         }
         "claude-web" => {
             let session_key = session_key_for(ctx).ok_or_else(|| {
@@ -161,6 +161,8 @@ fn is_oauth_access_token(token: &str) -> bool {
 struct OauthCredential {
     token: String,
     identity: Option<ProviderIdentity>,
+    expires_at: Option<i64>,
+    native_file: Option<NativeFileCredentials>,
 }
 
 impl OauthCredential {
@@ -168,13 +170,25 @@ impl OauthCredential {
         Self {
             token,
             identity: None,
+            expires_at: None,
+            native_file: None,
         }
     }
 
     fn from_local_payload(payload: &str) -> Option<Self> {
+        let oauth = oauth_from_credentials_json(payload)?;
+        let account = read_oauth_account_with_path();
+        let native_file = account
+            .as_ref()
+            .and_then(|(path, account)| NativeFileCredentials::capture(payload, path, account));
         Some(Self {
-            token: token_from_credentials_json(payload)?,
-            identity: Some(local_identity_with_method(SOURCE_OAUTH)),
+            token: oauth.access_token?,
+            identity: Some(identity_from_account(
+                account.as_ref().map(|(_, account)| account),
+                SOURCE_OAUTH,
+            )),
+            expires_at: oauth.expires_at,
+            native_file,
         })
     }
 
@@ -183,25 +197,137 @@ impl OauthCredential {
         // config directory is selected. Its token cannot establish ownership
         // of the identity stored in that relocated directory.
         let relocated = std::env::var("CLAUDE_CONFIG_DIR").is_ok_and(|dir| !dir.trim().is_empty());
+        let oauth = oauth_from_credentials_json(payload)?;
         Some(Self {
-            token: token_from_credentials_json(payload)?,
+            token: oauth.access_token?,
             identity: (!relocated).then(|| local_identity_with_method(SOURCE_OAUTH)),
+            expires_at: oauth.expires_at,
+            native_file: None,
         })
     }
 
-    async fn fetch(self, api_base: Option<&str>) -> Result<UsageSnapshot> {
+    fn validate(&self) -> Result<()> {
         if !oauth_token_is_well_formed(&self.token) {
             return Err(CautError::AuthInvalid {
                 provider: Provider::Claude.cli_name().to_string(),
                 reason: "OAuth access token is empty or contains invalid characters".to_string(),
             });
         }
-        let mut snapshot = fetch_oauth(&self.token, api_base).await?;
+        if oauth_token_is_expired(self.expires_at, Utc::now().timestamp_millis()) {
+            return Err(CautError::AuthExpired {
+                provider: Provider::Claude.cli_name().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn fetch(mut self, ctx: &FetchContext) -> Result<UsageSnapshot> {
+        self.validate()?;
+        let mut snapshot = match fetch_oauth_once(&self.token, ctx).await {
+            Ok(snapshot) => snapshot,
+            Err(failure) if failure.unauthorized && !ctx.auth_recovery_disabled => {
+                let Some(replacement) = self.replacement(ctx)? else {
+                    return Err(failure.error);
+                };
+                self = replacement;
+                // Another Claude process owns rotation. This retry only uses
+                // its persisted replacement and never initiates an exchange.
+                fetch_oauth_once(&self.token, ctx)
+                    .await
+                    .map_err(|failure| failure.error)?
+            }
+            Err(failure) => return Err(failure.error),
+        };
         if let Some(identity) = self.identity {
             snapshot.identity = Some(identity);
         }
         Ok(snapshot)
     }
+
+    fn replacement(&self, ctx: &FetchContext) -> Result<Option<Self>> {
+        let Some(original) = &self.native_file else {
+            return Ok(None);
+        };
+        let current = oauth_credential_for(ctx).ok_or_else(native_source_changed)?;
+        if current.native_file.as_ref() != Some(original) {
+            return Err(native_source_changed());
+        }
+        if current.token == self.token {
+            return Ok(None);
+        }
+        current.validate()?;
+        Ok(Some(current))
+    }
+}
+
+/// The exact native file and principal that supplied a failed quota request.
+/// No token or refresh material is included, logged, or serialized.
+#[derive(PartialEq, Eq)]
+struct NativeFileCredentials {
+    path: PathBuf,
+    canonical_path: PathBuf,
+    account_path: PathBuf,
+    canonical_account_path: PathBuf,
+    account_id: String,
+    organization_id: String,
+}
+
+impl NativeFileCredentials {
+    fn capture(payload: &str, account_path: &Path, account: &ClaudeOauthAccount) -> Option<Self> {
+        // Only a currently usable native credential can be retried after 401.
+        token_from_credentials_json(payload)?;
+        let path = get_claude_dir()?.join(".credentials.json");
+        let canonical_path = fs::canonicalize(&path).ok()?;
+        let canonical_account_path = fs::canonicalize(account_path).ok()?;
+        let account_id = account.account_uuid.as_deref()?.trim();
+        let organization_id = account.organization_uuid.as_deref()?.trim();
+        if account_id.is_empty() || organization_id.is_empty() {
+            return None;
+        }
+        // Capture metadata from the same stable file generation. A concurrent
+        // login switch must not bind the old token to the new user's identity.
+        let current_account =
+            parse_oauth_account(&fs::read_to_string(account_path).ok()?).ok()??;
+        if current_account.account_uuid.as_deref().map(str::trim) != Some(account_id)
+            || current_account.organization_uuid.as_deref().map(str::trim) != Some(organization_id)
+            || fs::read_to_string(&path).ok()?.as_str() != payload
+            || fs::canonicalize(&path).ok()? != canonical_path
+            || fs::canonicalize(account_path).ok()? != canonical_account_path
+        {
+            return None;
+        }
+        Some(Self {
+            path,
+            canonical_path,
+            account_path: account_path.to_path_buf(),
+            canonical_account_path,
+            account_id: account_id.to_string(),
+            organization_id: organization_id.to_string(),
+        })
+    }
+}
+
+fn native_source_changed() -> CautError {
+    CautError::AuthRecoveryFailed {
+        provider: Provider::Claude.cli_name().to_string(),
+        reason: "the native Claude credential source or account changed; retry the current login"
+            .to_string(),
+    }
+}
+
+/// Whether a fresh measurement can be bound to a native Claude file login.
+///
+/// Requires canonical credential/identity files, nonempty account and
+/// organization UUIDs, and a valid nonexpired access token. Selected accounts,
+/// environment tokens and the caut keyring are deliberately excluded. This
+/// reads access-token metadata only; it never renews or writes credentials.
+pub(crate) fn native_file_credentials_available(ctx: &FetchContext) -> bool {
+    ctx.account_token.is_none()
+        && ctx.account_id.is_none()
+        && ctx.account_label.is_none()
+        && oauth_credential_for(ctx).is_some_and(|credential| {
+            credential.native_file.is_some() && credential.validate().is_ok()
+        })
 }
 
 /// The OAuth credential to use for this fetch.
@@ -266,9 +392,9 @@ fn session_key_from_credential(raw: &str) -> Option<String> {
 /// 4. On macOS, the `Claude Code-credentials` Keychain entry (which holds the
 ///    same JSON payload as the credentials file).
 ///
-/// Tokens whose `claudeAiOauth.expiresAt` (epoch milliseconds) is in the past
-/// are skipped; a missing, zero, or negative `expiresAt` is a "no expiry
-/// recorded" sentinel and the token is used. See issues #8 and #10.
+/// Expired native tokens remain selected so their failure cannot become
+/// another login's observation. Fetching reports `AuthExpired`; a missing,
+/// zero, or negative `expiresAt` remains a "no expiry recorded" sentinel.
 fn get_oauth_credential() -> Option<OauthCredential> {
     environment_oauth_token()
         .or_else(get_keyring_token)
@@ -467,6 +593,16 @@ struct ClaudeOauthCredentials {
     expires_at: Option<i64>,
 }
 
+fn oauth_from_credentials_json(content: &str) -> Option<ClaudeOauthCredentials> {
+    let creds: ClaudeCredentialsFile = serde_json::from_str(content).ok()?;
+    let oauth = creds.claude_ai_oauth?;
+    oauth
+        .access_token
+        .as_ref()
+        .filter(|token| !token.is_empty())?;
+    Some(oauth)
+}
+
 /// Extract a non-expired access token from a credentials JSON payload
 /// (`claudeAiOauth.accessToken`, honoring `claudeAiOauth.expiresAt`).
 fn token_from_credentials_json(content: &str) -> Option<String> {
@@ -475,9 +611,8 @@ fn token_from_credentials_json(content: &str) -> Option<String> {
 
 /// [`token_from_credentials_json`] with an injectable clock (epoch ms).
 fn token_from_credentials_json_at(content: &str, now_ms: i64) -> Option<String> {
-    let creds: ClaudeCredentialsFile = serde_json::from_str(content).ok()?;
-    let oauth = creds.claude_ai_oauth?;
-    let token = oauth.access_token.filter(|t| !t.is_empty())?;
+    let oauth = oauth_from_credentials_json(content)?;
+    let token = oauth.access_token?;
     if oauth_token_is_expired(oauth.expires_at, now_ms) {
         tracing::debug!("Claude OAuth token is expired (expiresAt in the past), skipping");
         return None;
@@ -549,15 +684,19 @@ pub(crate) fn oauth_account_paths() -> Vec<PathBuf> {
     candidates
 }
 
-fn read_oauth_account() -> Option<ClaudeOauthAccount> {
+fn read_oauth_account_with_path() -> Option<(PathBuf, ClaudeOauthAccount)> {
     for path in oauth_account_paths() {
         if let Ok(content) = fs::read_to_string(&path)
             && let Ok(Some(account)) = parse_oauth_account(&content)
         {
-            return Some(account);
+            return Some((path, account));
         }
     }
     None
+}
+
+fn read_oauth_account() -> Option<ClaudeOauthAccount> {
+    read_oauth_account_with_path().map(|(_, account)| account)
 }
 
 /// Include the installed login identity in the local offline cache scope.
@@ -578,9 +717,13 @@ pub(crate) fn local_account_scope() -> Option<String> {
 /// given login method. Email/org are `None` when no account info is found.
 fn local_identity_with_method(method: &str) -> ProviderIdentity {
     let account = read_oauth_account();
+    identity_from_account(account.as_ref(), method)
+}
+
+fn identity_from_account(account: Option<&ClaudeOauthAccount>, method: &str) -> ProviderIdentity {
     ProviderIdentity {
-        account_email: account.as_ref().and_then(|a| a.email_address.clone()),
-        account_organization: account.and_then(|a| a.organization_name),
+        account_email: account.and_then(|a| a.email_address.clone()),
+        account_organization: account.and_then(|a| a.organization_name.clone()),
         login_method: Some(method.to_string()),
     }
 }
@@ -737,17 +880,78 @@ struct ClaudeUsageWindow {
 /// Returns an error if the HTTP client cannot be built, the request times out,
 /// the server returns a non-success status, or the response cannot be parsed.
 pub async fn fetch_oauth(token: &str, api_base: Option<&str>) -> Result<UsageSnapshot> {
-    let client = build_client(DEFAULT_TIMEOUT)?;
+    let ctx = FetchContext {
+        api_base: api_base.map(str::to_string),
+        ..FetchContext::default()
+    };
+    fetch_oauth_once(token, &ctx)
+        .await
+        .map_err(|failure| failure.error)
+}
 
-    let base = api_base.unwrap_or(API_BASE).trim_end_matches('/');
-    let data: ClaudeOauthUsageResponse = common::send_json(
-        Provider::Claude,
-        client
-            .get(format!("{base}/api/oauth/usage"))
-            .bearer_auth(token)
-            .header("anthropic-beta", "oauth-2025-04-20"),
-    )
-    .await?;
+struct OauthFailure {
+    error: CautError,
+    unauthorized: bool,
+}
+
+impl From<CautError> for OauthFailure {
+    fn from(error: CautError) -> Self {
+        Self {
+            error,
+            unauthorized: false,
+        }
+    }
+}
+
+async fn fetch_oauth_once(
+    token: &str,
+    ctx: &FetchContext,
+) -> std::result::Result<UsageSnapshot, OauthFailure> {
+    let client = build_client(DEFAULT_TIMEOUT)?;
+    let base = ctx
+        .api_base
+        .as_deref()
+        .unwrap_or(API_BASE)
+        .trim_end_matches('/');
+    let mut request = client
+        .get(format!("{base}/api/oauth/usage"))
+        .bearer_auth(token)
+        .header("anthropic-beta", "oauth-2025-04-20");
+    if let Some(deadline) = ctx.deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CautError::TimeoutWithProvider {
+                provider: Provider::Claude.cli_name().to_string(),
+                seconds: 0,
+            }
+            .into());
+        }
+        request = request.timeout(remaining.min(DEFAULT_TIMEOUT));
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| common::map_send_error(Provider::Claude, &error))?;
+    // Capture throttling before reading an optional body, which may stall.
+    if let Some(error) = common::rate_limit_error(Provider::Claude, &response) {
+        return Err(error.into());
+    }
+    let status = response.status();
+    if !status.is_success() {
+        // Provider diagnostics may repeat bearer material; status is enough
+        // to classify failure and only an actual 401 admits a native reread.
+        return Err(OauthFailure {
+            error: common::status_error(Provider::Claude, status, ""),
+            unauthorized: status == reqwest::StatusCode::UNAUTHORIZED,
+        });
+    }
+    let body = response
+        .text()
+        .await
+        .map_err(|error| common::map_send_error(Provider::Claude, &error))?;
+    let data: ClaudeOauthUsageResponse = serde_json::from_str(&body).map_err(|_| {
+        CautError::ParseResponse("Claude OAuth usage returned invalid JSON".to_string())
+    })?;
 
     Ok(parse_oauth_usage_response(&data))
 }
@@ -1190,9 +1394,9 @@ mod tests {
     fn fetch_plan_fallback_behavior() {
         let plan = fetch_plan();
 
-        // OAuth should fallback on any error
+        // Once OAuth selected a credential, its failure remains authoritative.
         let oauth_strategy = &plan.strategies[0];
-        assert!((oauth_strategy.should_fallback)(
+        assert!(!(oauth_strategy.should_fallback)(
             &crate::error::CautError::FetchFailed {
                 provider: "claude".to_string(),
                 reason: "test".to_string(),
@@ -2003,8 +2207,12 @@ mod tests {
                 let mut ctx = FetchContext::with_account("selected", "Bearer sk-ant-oat-selected");
                 ctx.api_base = Some(server.uri());
                 let selected = fetch("claude-oauth", &ctx).await.unwrap();
+                let native_ctx = FetchContext {
+                    api_base: Some(server.uri()),
+                    ..FetchContext::default()
+                };
                 let keyring = OauthCredential::from_token("sk-ant-oat-keyring".to_string())
-                    .fetch(Some(&server.uri()))
+                    .fetch(&native_ctx)
                     .await
                     .unwrap();
                 for snapshot in [selected, keyring] {
@@ -2022,7 +2230,7 @@ mod tests {
                     r#"{"oauthAccount":{"emailAddress":"switched@example.com","organizationName":"Switched Org"}}"#,
                 )
                 .unwrap();
-                let snapshot = local.fetch(Some(&server.uri())).await.unwrap();
+                let snapshot = local.fetch(&native_ctx).await.unwrap();
                 assert!((snapshot.primary.unwrap().used_percent - 37.0).abs() < f64::EPSILON);
                 let identity = snapshot.identity.unwrap();
                 assert_eq!(identity.account_email.as_deref(), Some("local@example.com"));

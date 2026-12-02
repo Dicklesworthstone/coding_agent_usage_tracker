@@ -221,6 +221,7 @@ pub struct ProjectSummary {
 }
 
 /// Attributed usage for one provider and recorded model across logical sessions.
+///
 /// A session using several models contributes once to each model's session count;
 /// its individual responses and token costs belong only to their recorded model.
 #[derive(Debug, Clone, Default, Serialize)]

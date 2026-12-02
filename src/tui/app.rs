@@ -135,12 +135,12 @@ impl App {
             // Render the current state
             terminal
                 .draw(|frame| {
-                    self.columns = if self.view != PanelView::Grid {
-                        1
-                    } else {
+                    self.columns = if self.view == PanelView::Grid {
                         grid_columns(frame.area().width)
                             .min(self.payloads.len())
                             .max(1)
+                    } else {
+                        1
                     };
                     let fleet = self.daemon.as_ref().map(|state| state.view(Utc::now()));
                     let mut dashboard = Dashboard::new(
@@ -181,7 +181,7 @@ impl App {
                             RefreshMessage::Providers(results) => self.update_from_results(results),
                             RefreshMessage::Daemon(result) => self.update_from_daemon(result),
                             RefreshMessage::History(key, result) => {
-                                self.update_history(&key, result)
+                                self.update_history(&key, result);
                             }
                         }
                     }

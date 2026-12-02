@@ -366,6 +366,18 @@ tokens carry no refresh credential: replace an expired token and restart caut,
 or unset the variable to return to the local Claude Code login. See the
 [Claude Code environment reference](https://code.claude.com/docs/en/env-vars).
 
+For native Claude file logins, a rejected access token can recover when Claude
+Code has already persisted a replacement. On HTTP `401`, caut rereads the same
+credential file once and retries only when the original account and organization
+IDs still match and the replacement token is well formed and not expired. It
+verifies a fresh quota measurement within the original timeout before saving
+history or offline data. Claude Code continues to own renewal and credential
+persistence. Expired logins remain authentication errors, and other OAuth failures
+stay visible to monitors. The corresponding failure or rate-limit cooldown
+applies, with cached observations retained only for the same credential scope.
+Use Claude Code's normal login flow when no replacement is available. Explicit
+`--source cli` and `--source web` remain available.
+
 Claude's CLI source reads authentication status without starting a conversation.
 caut checks `claude --help` and `claude auth --help` before invoking the supported
 `claude auth status` command; older CLIs fall back to local identity metadata.

@@ -26,7 +26,7 @@ impl RefreshRequest {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
     Scheduled,
     InFlight,

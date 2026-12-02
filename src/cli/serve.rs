@@ -319,19 +319,7 @@ async fn handle_request<B: Send>(
     }
 
     let response = match (method, route.as_str()) {
-        (Method::GET, "/accounts") => {
-            let state = state.read().await;
-            json_response(
-                StatusCode::OK,
-                &serde_json::json!({
-                    "schemaVersion": "caut.v1",
-                    "generatedAt": chrono::Utc::now(),
-                    "accounts": state.accounts,
-                    "lastRefresh": state.last_refresh,
-                    "errors": state.errors,
-                }),
-            )
-        }
+        (Method::GET, "/accounts") => accounts_response(&state).await,
         (Method::GET, "/events" | "/api/v1/events") => {
             events::response(state, req.uri().query()).await
         }
@@ -357,33 +345,51 @@ async fn handle_request<B: Send>(
             let state = state.read().await;
             json_response(StatusCode::OK, &health_response(&state, started_at))
         }
-        (Method::GET, "/") => json_response(
-            StatusCode::OK,
-            &serde_json::json!({
-                "endpoints": [
-                    { "path": "/usage", "method": "GET", "description": "Cached provider usage" },
-                    { "path": "/usage/{provider}", "method": "GET", "description": "Cached usage for every monitored account of one provider" },
-                    { "path": "/usage/{provider}/refresh", "method": "POST", "description": "Request a refresh through the provider scheduler" },
-                    { "path": "/status/{provider}", "method": "GET", "description": "Cached public service status; provider filter optional" },
-                    { "path": "/history/{provider}", "method": "GET", "description": "Retained observations and daily summaries for one provider" },
-                    { "path": "/accounts", "method": "GET", "description": "Last observation of each monitored account" },
-                    { "path": "/events", "method": "GET", "description": "Stream live usage updates; optional provider filter" },
-                    { "path": "/history", "method": "GET", "description": "Read bounded retained history; provider, account, days and resolution filters" },
-                    { "path": "/budget", "method": "GET", "description": "Latest background budget check" },
-                    { "path": "/cost", "method": "GET", "description": "Local cost scan" },
-                    { "path": "/session", "method": "GET", "description": "Recent session costs" },
-                    { "path": "/health", "method": "GET", "description": "Server and monitoring health" }
-                ],
-                "versionedPrefix": "/api/v1",
-                "version": env!("CARGO_PKG_VERSION"),
-            }),
-        ),
+        (Method::GET, "/") => discovery_response(),
         _ => json_response(
             StatusCode::NOT_FOUND,
             &serde_json::json!({ "error": "not found", "path": path }),
         ),
     };
     Ok(response)
+}
+
+async fn accounts_response(state: &RwLock<ServerState>) -> Response<ApiBody> {
+    let snapshot = {
+        let state = state.read().await;
+        serde_json::json!({
+            "schemaVersion": "caut.v1",
+            "generatedAt": chrono::Utc::now(),
+            "accounts": state.accounts,
+            "lastRefresh": state.last_refresh,
+            "errors": state.errors,
+        })
+    };
+    json_response(StatusCode::OK, &snapshot)
+}
+
+fn discovery_response() -> Response<ApiBody> {
+    json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "endpoints": [
+                { "path": "/usage", "method": "GET", "description": "Cached provider usage" },
+                { "path": "/usage/{provider}", "method": "GET", "description": "Cached usage for every monitored account of one provider" },
+                { "path": "/usage/{provider}/refresh", "method": "POST", "description": "Request a refresh through the provider scheduler" },
+                { "path": "/status/{provider}", "method": "GET", "description": "Cached public service status; provider filter optional" },
+                { "path": "/history/{provider}", "method": "GET", "description": "Retained observations and daily summaries for one provider" },
+                { "path": "/accounts", "method": "GET", "description": "Last observation of each monitored account" },
+                { "path": "/events", "method": "GET", "description": "Stream live usage updates; optional provider filter" },
+                { "path": "/history", "method": "GET", "description": "Read bounded retained history; provider, account, days and resolution filters" },
+                { "path": "/budget", "method": "GET", "description": "Latest background budget check" },
+                { "path": "/cost", "method": "GET", "description": "Local cost scan" },
+                { "path": "/session", "method": "GET", "description": "Recent session costs" },
+                { "path": "/health", "method": "GET", "description": "Server and monitoring health" }
+            ],
+            "versionedPrefix": "/api/v1",
+            "version": env!("CARGO_PKG_VERSION"),
+        }),
+    )
 }
 
 fn health_response(state: &ServerState, started_at: std::time::Instant) -> HealthResponse {
@@ -691,6 +697,7 @@ async fn schedule_refreshes(
         });
     }
     update_polling_state(&mut state, circuits, Instant::now(), chrono::Utc::now());
+    drop(state);
 }
 
 /// Admit providers before invoking the fetcher. This boundary lets tests verify

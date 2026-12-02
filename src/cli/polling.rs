@@ -25,7 +25,7 @@ use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 /// Clones share admission state; a manual dashboard refresh cannot bypass a
 /// cooldown or overlap another request using the same coordinator.
 #[derive(Clone, Default)]
-pub(crate) struct UsagePoller {
+pub struct UsagePoller {
     inner: Arc<Mutex<PollingState>>,
 }
 
@@ -41,7 +41,7 @@ impl UsagePoller {
             Ok(scopes) => scopes,
             Err(error) => {
                 invalidate_prompt(&state.selected);
-                state.selection_failed(error);
+                state.selection_failed(&error);
                 return state.snapshot(Instant::now(), Utc::now());
             }
         };
@@ -83,7 +83,7 @@ impl UsagePoller {
                 }
                 Err(error) => {
                     invalidate_prompt(&state.selected);
-                    state.selection_failed(error);
+                    state.selection_failed(&error);
                     continue;
                 }
             }
@@ -91,10 +91,10 @@ impl UsagePoller {
                 Ok(report) if current => state.apply(provider, report.commit(), now, wall_now),
                 Ok(_) => state.failed(
                     provider,
-                    "credentials or account selection changed during refresh; retrying the current selection".into(),
+                    "credentials or account selection changed during refresh; retrying the current selection",
                     wall_now,
                 ),
-                Err(error) => state.failed(provider, error.to_string(), wall_now),
+                Err(error) => state.failed(provider, &error.to_string(), wall_now),
             }
         }
         state.snapshot(Instant::now(), Utc::now())
@@ -164,7 +164,7 @@ impl PollingState {
         changed
     }
 
-    fn selection_failed(&mut self, error: CautError) {
+    fn selection_failed(&mut self, error: &CautError) {
         self.payloads.clear();
         self.errors.clear();
         self.selected.clear();
@@ -190,7 +190,7 @@ impl PollingState {
         permitted
     }
 
-    fn failed(&mut self, provider: Provider, message: String, now: DateTime<Utc>) {
+    fn failed(&mut self, provider: Provider, message: &str, now: DateTime<Utc>) {
         if let Some(circuit) = self.circuits.get_mut(&provider) {
             circuit.cancel_probe();
         }
@@ -199,7 +199,7 @@ impl PollingState {
         }
         for payload in &mut self.payloads {
             if payload.provider == provider.cli_name() {
-                mark_cached(payload, &message, now);
+                mark_cached(payload, message, now);
             }
         }
         self.errors.insert(
@@ -659,7 +659,7 @@ mod tests {
         let rows = state.snapshot(now, wall).payloads;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].account.as_deref(), Some("new native login"));
-        state.selection_failed(CautError::Config("selected account was removed".into()));
+        state.selection_failed(&CautError::Config("selected account was removed".into()));
         assert!(state.snapshot(now, wall).payloads.is_empty());
     }
 }

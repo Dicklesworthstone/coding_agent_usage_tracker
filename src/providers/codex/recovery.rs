@@ -24,7 +24,7 @@ pub(super) const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A stale auth.json must not stand in for a selected keyring or externally
 /// supplied Codex credential. File is Codex's documented default store.
-pub(crate) fn native_file_source_available() -> bool {
+pub fn native_file_source_available() -> bool {
     common::env_secret(&["CODEX_ACCESS_TOKEN", "CODEX_API_KEY"]).is_none()
         && codex_home().is_some_and(|home| file_store_config(&home).is_ok())
 }
@@ -214,11 +214,11 @@ impl NativeLogin {
 
 /// Used only by the collector to decide whether a fresh generation can be
 /// measured after native renewal. It never admits an old observation.
-pub(crate) fn native_managed_credentials_available(ctx: &FetchContext) -> bool {
+pub fn native_managed_credentials_available(ctx: &FetchContext) -> bool {
     native_context(ctx) && NativeLogin::load().is_some()
 }
 
-fn native_context(ctx: &FetchContext) -> bool {
+const fn native_context(ctx: &FetchContext) -> bool {
     ctx.account_token.is_none() && ctx.account_id.is_none() && ctx.account_label.is_none()
 }
 
@@ -359,6 +359,7 @@ async fn renew(original: &NativeLogin, ctx: &FetchContext) -> Result<CodexCreden
         ));
     }
     coordinator.last_attempt = None;
+    drop(coordinator);
     Ok(persisted.credentials)
 }
 

@@ -583,10 +583,11 @@ async fn fetch_usage_context(
     Ok(pending)
 }
 
-/// Native renewal changes the credential scope. Discard the first observation
-/// and measure once under the new scope, rather than attributing old data to
-/// replacement credentials. The normal commit guard still rejects a second
-/// change, and this retry shares the original provider timeout budget.
+/// Native renewal or a concurrent login-owner update changes the credential
+/// scope. Discard the first observation and measure once under the new scope,
+/// rather than attributing old data to replacement credentials. The normal
+/// commit guard still rejects a second change, and this retry shares the
+/// original provider timeout budget.
 async fn refetch_changed_native_credentials<F, Fut>(
     pending: &mut PendingUsageReport,
     timeout_override: Option<Duration>,
@@ -603,11 +604,21 @@ async fn refetch_changed_native_credentials<F, Fut>(
     }
     for (index, request) in pending.requests.iter().enumerate() {
         let outcome = &pending.fetched[index];
-        if request.provider != Provider::Codex
-            || !outcome.is_success()
-            || !matches!(outcome.source_label.as_str(), "oauth" | "cli")
-            || !crate::providers::codex::native_managed_credentials_available(&request.ctx)
-        {
+        if !outcome.is_success() {
+            continue;
+        }
+        let native_source = match request.provider {
+            Provider::Codex => {
+                matches!(outcome.source_label.as_str(), "oauth" | "cli")
+                    && crate::providers::codex::native_managed_credentials_available(&request.ctx)
+            }
+            Provider::Claude => {
+                outcome.source_label == crate::providers::claude::SOURCE_OAUTH
+                    && crate::providers::claude::native_file_credentials_available(&request.ctx)
+            }
+            _ => false,
+        };
+        if !native_source {
             continue;
         }
         let current_scope = cache_scope(request, pending.source_mode);

@@ -11,7 +11,7 @@ use crate::providers::codex::{self, NativeAuthRefresh};
 /// Native authentication commands.
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
-    /// Renew an existing native ChatGPT login using the installed Codex CLI
+    /// Renew an existing native `ChatGPT` login using the installed Codex CLI
     /// (honors `CODEX_HOME`; saved token accounts are managed separately)
     Refresh {
         /// Provider whose native login to refresh
@@ -23,7 +23,7 @@ pub enum AuthCommand {
 /// Providers with an explicit, noninteractive native refresh operation.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum RefreshProvider {
-    /// Codex CLI's managed ChatGPT login
+    /// Codex CLI's managed `ChatGPT` login
     Codex,
 }
 
