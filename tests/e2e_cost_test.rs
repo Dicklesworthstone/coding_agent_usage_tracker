@@ -741,6 +741,56 @@ fn assert_json_cost(value: &serde_json::Value, expected: f64) {
 }
 
 #[test]
+fn cost_scan_failures_return_nonzero_without_losing_partial_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for format in ["human", "json", "md"] {
+        let output = isolated_local_command("cost", "both", root)
+            .args(["--format", format])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        if format == "json" {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["command"], "cost");
+            assert_eq!(report["data"], serde_json::json!([]));
+            assert_eq!(report["errors"].as_array().unwrap().len(), 2);
+        }
+    }
+
+    let project = root.join("projects/work");
+    fs::create_dir_all(&project).unwrap();
+    let transcript = serde_json::json!({
+        "type": "assistant", "sessionId": "work", "requestId": "request",
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "message": {"id": "message", "model": "claude-sonnet-4-20250514", "usage": {
+            "input_tokens": 1000, "output_tokens": 100
+        }}
+    });
+    fs::write(project.join("session.jsonl"), transcript.to_string()).unwrap();
+
+    for format in ["human", "json", "md"] {
+        let output = isolated_local_command("cost", "both", root)
+            .args(["--format", format])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        if format == "json" {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["data"].as_array().unwrap().len(), 1);
+            assert_eq!(report["data"][0]["provider"], "claude");
+            assert_eq!(report["data"][0]["last30DaysTokens"], 1100);
+            let errors = report["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].as_str().unwrap().starts_with("codex:"));
+        }
+    }
+    let complete = isolated_local_json("cost", "claude", root);
+    assert_eq!(complete["data"][0]["last30DaysTokens"], 1100);
+    assert_eq!(complete["errors"], serde_json::json!([]));
+}
+
+#[test]
 fn configured_prices_reprice_cached_usage_session_and_budget() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

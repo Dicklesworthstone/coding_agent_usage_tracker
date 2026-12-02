@@ -67,6 +67,7 @@ pub async fn execute(
     strategy_id: &str,
     ctx: &FetchContext,
 ) -> Result<ProviderFetch> {
+    ctx.validate_account_token(provider)?;
     match provider {
         // These providers report a credit balance alongside their windows.
         Provider::Codex => codex::fetch(strategy_id, ctx).await,
@@ -113,6 +114,30 @@ pub fn unknown_strategy(provider: Provider, strategy_id: &str) -> crate::error::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_dispatch_rejects_missing_selected_credentials_before_any_strategy() {
+        for &provider in Provider::ALL {
+            for context in [
+                FetchContext::with_account("empty", ""),
+                FetchContext::with_account("blank", " \t\n"),
+                FetchContext {
+                    account_label: Some("missing-token".into()),
+                    ..FetchContext::default()
+                },
+                FetchContext::default().with_account_id("missing-token"),
+            ] {
+                let error = execute(provider, "must-not-run", &context)
+                    .await
+                    .expect_err("an invalid selection cannot reach provider dispatch");
+                assert!(matches!(
+                    error,
+                    crate::error::CautError::AuthInvalid { provider: name, reason }
+                        if name == provider.cli_name() && reason.contains("empty credential")
+                ));
+            }
+        }
+    }
 
     #[test]
     fn every_plan_belongs_to_its_provider_with_unique_ids() {

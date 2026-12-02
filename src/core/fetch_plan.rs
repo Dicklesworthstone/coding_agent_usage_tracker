@@ -114,9 +114,12 @@ impl FetchContext {
     /// must remain an error, including for imported or manually edited stores.
     ///
     /// # Errors
-    /// Returns an authentication error when a selected token is empty.
+    /// Returns an authentication error when a selected token is missing or empty.
     pub(crate) fn validate_account_token(&self, provider: Provider) -> Result<()> {
-        if self.account_token.is_some() && self.account_token().is_none() {
+        let selected = self.account_token.is_some()
+            || self.account_label.is_some()
+            || self.account_id.is_some();
+        if selected && self.account_token().is_none() {
             return Err(CautError::AuthInvalid {
                 provider: provider.cli_name().to_string(),
                 reason: "selected token account has an empty credential; replace its token"

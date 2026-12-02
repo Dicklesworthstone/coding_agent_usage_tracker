@@ -109,6 +109,7 @@ pub async fn execute(
     no_color: bool,
 ) -> Result<()> {
     let (results, errors) = scan(args).await?;
+    let failed = errors.len();
 
     // Render output based on format
     match format {
@@ -145,5 +146,8 @@ pub async fn execute(
         }
     }
 
+    if failed > 0 {
+        return Err(CautError::PartialFailure { failed });
+    }
     Ok(())
 }
