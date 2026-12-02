@@ -870,7 +870,10 @@ async fn quota_cooldown_fixture(home: &Path) -> wiremock::MockServer {
         .mount(&server)
         .await;
     TokenAccountStore::update(&home.join("token-accounts.json"), |store| {
-        store.add(Provider::Codex, TokenAccount::new("throttled", "codex-cooldown"))?;
+        store.add(
+            Provider::Codex,
+            TokenAccount::new("throttled", "codex-cooldown"),
+        )?;
         store.add(
             Provider::Claude,
             TokenAccount::new("healthy", "sk-ant-oat01-healthy"),

@@ -8,6 +8,10 @@ WITH parts AS (
     WHERE provider = ?1
       AND fetched_at >= date(?2, '-1 day') AND fetched_at < date(?3, '+2 days')
       AND julianday(fetched_at) BETWEEN julianday(?2) AND julianday(?3)
+      AND (?4 IS NULL
+           OR (?5 IS NOT NULL AND account_id = ?5)
+           OR (?5 IS NULL AND account_id IS NULL AND account_email = ?4))
+      AND (?6 IS NULL OR date(fetched_at) > ?6)
     GROUP BY day, account_id, account_email, account_org
 
     UNION ALL
@@ -21,6 +25,10 @@ WITH parts AS (
            primary_samples IS NULL AND sample_count <> 1 AND total_cost_usd IS NOT NULL
     FROM daily_aggregates
     WHERE provider = ?1 AND date BETWEEN date(?2) AND date(?3)
+      AND (?4 IS NULL
+           OR (?5 IS NOT NULL AND account_id = ?5)
+           OR (?5 IS NULL AND account_id IS NULL AND account_email = ?4))
+      AND (?6 IS NULL OR date > ?6)
 ), usage AS (
     SELECT day,
            CASE WHEN COUNT(weight) = COUNT(*)
@@ -46,3 +54,4 @@ SELECT day, avg_used, max_used,
        CASE WHEN NOT unknown_cost AND NOT ambiguous_cost THEN total END
 FROM usage JOIN costs USING (day)
 ORDER BY day
+LIMIT ?7

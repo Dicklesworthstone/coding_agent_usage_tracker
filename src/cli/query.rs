@@ -140,12 +140,23 @@ fn server_authority(args: &QueryArgs) -> Result<String> {
 
 /// Normalize the endpoint path (add leading slash if missing).
 fn normalize_endpoint(endpoint: &str) -> String {
-    let e = endpoint.trim().to_lowercase();
-    if e.starts_with('/') {
-        e
+    let endpoint = endpoint.trim();
+    let (path, query) = endpoint
+        .split_once('?')
+        .map_or((endpoint, None), |(path, query)| (path, Some(query)));
+    let path = path.to_ascii_lowercase();
+    let mut normalized = if path.starts_with('/') {
+        path
     } else {
-        format!("/{e}")
+        format!("/{path}")
+    };
+    // Account selectors and opaque cursors are case-sensitive. Only route
+    // names are normalized; preserve every encoded query byte verbatim.
+    if let Some(query) = query {
+        normalized.push('?');
+        normalized.push_str(query);
     }
+    normalized
 }
 
 /// Read the last published bind address, including stale discovery records.
@@ -191,6 +202,10 @@ mod tests {
         assert_eq!(normalize_endpoint("/usage"), "/usage");
         assert_eq!(normalize_endpoint("  health  "), "/health");
         assert_eq!(normalize_endpoint("/COST"), "/cost");
+        assert_eq!(
+            normalize_endpoint("HISTORY/CLAUDE?account=Work%2FTeam%2BOne&cursor=AbC_dEf"),
+            "/history/claude?account=Work%2FTeam%2BOne&cursor=AbC_dEf"
+        );
     }
 
     #[tokio::test]

@@ -431,3 +431,201 @@ fn daily_history_survives_compaction_and_combines_late_account_observations() {
         store.prune(&policy, false).unwrap();
     }
 }
+
+#[cfg(target_os = "linux")]
+mod http_history {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use caut::storage::{HistoryStore, SnapshotTrigger};
+    use caut::test_utils::make_test_provider_payload;
+    use serde_json::Value;
+
+    const TOKEN: &str = "history-test-api-token";
+
+    fn command(home: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_caut"));
+        command
+            .env_clear()
+            .env("HOME", home)
+            .env("CAUT_DATA_DIR", home.join("data"))
+            .env("CAUT_CONFIG_DIR", home.join("config"))
+            .env("CAUT_CACHE_DIR", home.join("cache"));
+        command
+    }
+
+    fn seed_history(home: &Path) -> Vec<i64> {
+        let store = HistoryStore::open(&home.join("data/usage-history.sqlite")).unwrap();
+        let observed_at = chrono::Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        [
+            ("claude", "work", "Work/Team+One", 20.0),
+            ("claude", "work", "Work/Team+One", 40.0),
+            ("claude", "personal", "Personal", 99.0),
+            ("codex", "work", "Work/Team+One", 50.0),
+        ]
+        .into_iter()
+        .map(|(provider, token_id, label, used)| {
+            let mut payload = make_test_provider_payload(provider, "oauth");
+            payload.account = Some(label.into());
+            payload.usage.updated_at = observed_at;
+            payload.usage.primary = Some(caut::core::models::RateWindow::new(used));
+            store
+                .record_fetch(&payload, SnapshotTrigger::Periodic, Some(token_id), None)
+                .unwrap()
+        })
+        .collect()
+    }
+
+    async fn start_monitor(home: &Path) -> (tokio::process::Child, String) {
+        let discovery = home.join("monitor.json");
+        std::fs::write(home.join("api-token"), TOKEN).unwrap();
+        let mut start = command(home);
+        start
+            .args([
+                "serve",
+                "--provider",
+                "zai",
+                "--source",
+                "api",
+                "--interval",
+                "900",
+                "--port",
+                "0",
+                "--pid-file",
+            ])
+            .arg(&discovery)
+            .arg("--api-token-file")
+            .arg(home.join("api-token"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = tokio::process::Command::from(start)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let base = tokio::time::timeout(Duration::from_secs(15), async {
+            let client = reqwest::Client::new();
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&discovery)
+                    && let Ok(info) = serde_json::from_str::<Value>(&text)
+                    && let Some(port) = info["port"].as_u64()
+                {
+                    let base = format!("http://127.0.0.1:{port}");
+                    if client
+                        .get(format!("{base}/health"))
+                        .bearer_auth(TOKEN)
+                        .send()
+                        .await
+                        .is_ok_and(|response| response.status().is_success())
+                    {
+                        break base;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("history monitor started");
+        (child, base)
+    }
+
+    async fn assert_daily_history_and_invalid_queries(client: &reqwest::Client, base: &str) {
+        let daily: Value = client
+            .get(format!(
+                "{base}/history?provider=claude&account=Work%2FTeam%2BOne&resolution=daily"
+            ))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(daily["data"][0]["averagePrimaryUsedPercent"], 30.0);
+        for invalid in [
+            "/history?days=0",
+            "/history?account=Work",
+            "/history/claude?provider=codex",
+        ] {
+            let response = client
+                .get(format!("{base}{invalid}"))
+                .bearer_auth(TOKEN)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_history_preserves_filters_paginates_and_remains_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let ids = seed_history(home);
+        let (mut daemon, base) = start_monitor(home).await;
+        let client = reqwest::Client::new();
+        let unauthenticated = client
+            .get(format!("{base}/history/claude"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let mut query = command(home);
+        query
+            .args([
+                "query",
+                "HISTORY/CLAUDE?account=Work%2FTeam%2BOne&limit=1",
+                "--pid-file",
+            ])
+            .arg(home.join("monitor.json"))
+            .arg("--api-token-file")
+            .arg(home.join("api-token"));
+        let output = tokio::process::Command::from(query).output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(first["data"].as_array().unwrap().len(), 1);
+        assert_eq!(first["data"][0]["snapshotId"], ids[1]);
+        assert_eq!(first["data"][0]["accountLabel"], "Work/Team+One");
+        let cursor = first["pagination"]["nextCursor"].as_str().unwrap();
+        let second: Value = client
+            .get(format!("{base}/api/v1/history/claude"))
+            .bearer_auth(TOKEN)
+            .query(&[
+                ("account", "Work/Team+One"),
+                ("limit", "1"),
+                ("cursor", cursor),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(second["data"].as_array().unwrap().len(), 1);
+        assert_eq!(second["data"][0]["snapshotId"], ids[0]);
+        assert_eq!(second["pagination"]["hasMore"], false);
+        assert_eq!(second["period"], first["period"]);
+
+        assert_daily_history_and_invalid_queries(&client, &base).await;
+        daemon.kill().await.unwrap();
+        daemon.wait().await.unwrap();
+        let conn = rusqlite::Connection::open(home.join("data/usage-history.sqlite")).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_snapshots", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 4);
+    }
+}

@@ -4,6 +4,7 @@
 //! history on both a timer and credential changes, and exposes cached data.
 
 mod events;
+mod history;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -282,6 +283,12 @@ async fn handle_request<B: Send>(
     let method = req.method().clone();
     tracing::debug!(%method, %path, "Handling request");
 
+    if method == Method::GET
+        && let Some(route) = history::route(&path)
+    {
+        return Ok(history::response(route, req.uri().query()).await);
+    }
+
     let response = match (method, path.as_str()) {
         (Method::GET, "/usage") => {
             let state = state.read().await;
@@ -337,6 +344,7 @@ async fn handle_request<B: Send>(
                     { "path": "/usage", "method": "GET", "description": "Cached provider usage" },
                     { "path": "/accounts", "method": "GET", "description": "Last observation of each monitored account" },
                     { "path": "/events", "method": "GET", "description": "Stream live usage updates; optional provider filter" },
+                    { "path": "/history", "method": "GET", "description": "Read bounded retained history; provider, account, days and resolution filters" },
                     { "path": "/budget", "method": "GET", "description": "Latest background budget check" },
                     { "path": "/cost", "method": "GET", "description": "Local cost scan" },
                     { "path": "/session", "method": "GET", "description": "Recent session costs" },
@@ -1185,7 +1193,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     let started_at = std::time::Instant::now();
     let registration = Registration::publish(args.pid_file.as_deref(), addr)?;
     eprintln!("caut server listening on http://{addr}");
-    eprintln!("Endpoints: /usage /accounts /events /budget /cost /session /health");
+    eprintln!("Endpoints: /usage /accounts /events /history /budget /cost /session /health");
     let refresh_task = spawn_refresh_task(
         Arc::clone(&state),
         Duration::from_secs(args.interval),
@@ -1336,6 +1344,9 @@ mod tests {
             "/",
             "/usage",
             "/accounts",
+            "/history",
+            "/history/claude",
+            "/api/v1/history/codex?account=Work",
             "/budget",
             "/cost",
             "/session",

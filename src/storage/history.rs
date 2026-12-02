@@ -17,8 +17,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
-use rusqlite::{Connection, Row, params};
-use serde::Serialize;
+use rusqlite::{Connection, OpenFlags, Row, params};
+use serde::{Deserialize, Serialize};
 
 use crate::core::models::{ProviderPayload, UsageSnapshot};
 use crate::core::provider::Provider;
@@ -164,6 +164,47 @@ pub struct HistoryStore {
     conn: Connection,
 }
 
+/// A bounded page of retained observations, including complete quota documents.
+pub(crate) struct HistoryObservation {
+    pub record: StoredSnapshot,
+    pub account_id: Option<String>,
+    pub account_label: Option<String>,
+    pub usage: StoredUsageSnapshot,
+}
+
+/// Keyset pagination preserves observation order without walking old pages.
+pub(crate) struct HistoryPageQuery<'a> {
+    pub provider: Option<Provider>,
+    pub account: Option<&'a str>,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub before: Option<(DateTime<Utc>, i64)>,
+    pub limit: u16,
+}
+
+pub(crate) struct DailyHistoryQuery<'a> {
+    pub provider: Provider,
+    pub account: Option<&'a str>,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub after: Option<NaiveDate>,
+    pub limit: u32,
+}
+
+/// Resolved identity for comparing an exact selector across paginated reads.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum HistoryAccountIdentity {
+    Registered { account_id: String },
+    Legacy { organization: Option<String> },
+    Missing,
+}
+
 /// A registered account's latest observation with its user-facing label.
 ///
 /// The serialized form adds `label` to the snapshot fields without exposing
@@ -211,6 +252,99 @@ impl HistoryStore {
         run_migrations(&mut conn)?;
 
         Ok(Self { conn })
+    }
+
+    /// Inspect one consistent history snapshot without creating directories,
+    /// changing journal mode, or applying migrations. Missing storage is empty.
+    pub(crate) fn open_read_only(path: &Path) -> Result<Option<Self>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| CautError::Other(anyhow::anyhow!("read history db: {error}")))?;
+        conn.execute_batch("BEGIN DEFERRED")
+            .map_err(|error| CautError::Other(anyhow::anyhow!("begin history read: {error}")))?;
+        Ok(Some(Self { conn }))
+    }
+
+    /// Read at most `limit` rows from retained detailed history. All selectors
+    /// are bound parameters, and the same read transaction supplies documents.
+    pub(crate) fn observation_page(
+        &self,
+        query: &HistoryPageQuery<'_>,
+    ) -> Result<Vec<HistoryObservation>> {
+        if query.from > query.to || query.limit == 0 {
+            return Err(CautError::Config("Invalid history page bounds".into()));
+        }
+        let account_id = match (query.provider, query.account) {
+            (Some(provider), Some(account)) => self.resolve_history_account(provider, account)?,
+            (None, Some(_)) => {
+                return Err(CautError::Config(
+                    "An account history filter requires a single provider".into(),
+                ));
+            }
+            (_, None) => None,
+        };
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT s.id, s.provider, s.fetched_at, s.source,
+                    s.primary_used_pct, s.primary_window_minutes, s.primary_resets_at,
+                    s.secondary_used_pct, s.secondary_window_minutes, s.secondary_resets_at,
+                    s.tertiary_used_pct, s.tertiary_window_minutes, s.tertiary_resets_at,
+                    s.cost_today_usd, s.cost_mtd_usd, s.credits_remaining,
+                    s.account_email, s.account_org, s.fetch_duration_ms, s.created_at,
+                    s.account_id, a.label
+                 FROM usage_snapshots s LEFT JOIN accounts a ON a.id = s.account_id
+                 WHERE (?1 IS NULL OR s.provider = ?1)
+                   AND s.fetched_at >= date(?2, '-1 day')
+                   AND s.fetched_at < date(?3, '+2 days')
+                   AND julianday(s.fetched_at) BETWEEN julianday(?2) AND julianday(?3)
+                   AND (?4 IS NULL
+                     OR (?5 IS NOT NULL AND s.account_id = ?5)
+                     OR (?5 IS NULL AND s.account_id IS NULL AND s.account_email = ?4))
+                   AND (?6 IS NULL OR julianday(s.fetched_at) < julianday(?6)
+                     OR (julianday(s.fetched_at) = julianday(?6) AND s.id < ?7))
+                 ORDER BY julianday(s.fetched_at) DESC, s.id DESC LIMIT ?8",
+            )
+            .map_err(|error| CautError::Other(anyhow::anyhow!("prepare history page: {error}")))?;
+        let indexed = stmt
+            .query_map(
+                params![
+                    query.provider.map(Provider::cli_name),
+                    query.from.to_rfc3339(),
+                    query.to.to_rfc3339(),
+                    query.account,
+                    account_id,
+                    query.before.map(|(at, _)| at.to_rfc3339()),
+                    query.before.map(|(_, id)| id),
+                    query.limit,
+                ],
+                |row| {
+                    Ok((
+                        map_row(row)?,
+                        row.get::<_, Option<String>>(20)?,
+                        row.get::<_, Option<String>>(21)?,
+                    ))
+                },
+            )
+            .map_err(|error| CautError::Other(anyhow::anyhow!("query history page: {error}")))?;
+        indexed
+            .map(|row| {
+                let (record, account_id, account_label) = row.map_err(|error| {
+                    CautError::Other(anyhow::anyhow!("read history page: {error}"))
+                })?;
+                let usage = self.get_usage_snapshot(record.id)?.ok_or_else(|| {
+                    CautError::Config(format!("History observation {} is missing", record.id))
+                })?;
+                Ok(HistoryObservation {
+                    record,
+                    account_id,
+                    account_label,
+                    usage,
+                })
+            })
+            .collect()
     }
 
     /// Open an in-memory history database (for testing).
@@ -381,13 +515,46 @@ impl HistoryStore {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<DailyUsage>> {
+        self.daily_history_page(&DailyHistoryQuery {
+            provider,
+            account: None,
+            from,
+            to,
+            after: None,
+            limit: u32::MAX,
+        })
+    }
+
+    /// Read a bounded run of UTC daily summaries from both retention tiers.
+    pub(crate) fn daily_history_page(
+        &self,
+        query: &DailyHistoryQuery<'_>,
+    ) -> Result<Vec<DailyUsage>> {
+        if query.from > query.to || query.limit == 0 {
+            return Err(CautError::Config(
+                "Invalid daily history page bounds".into(),
+            ));
+        }
+        let account_id = query
+            .account
+            .map(|account| self.resolve_history_account(query.provider, account))
+            .transpose()?
+            .flatten();
         let mut stmt = self
             .conn
             .prepare_cached(include_str!("history/daily.sql"))
             .map_err(|e| CautError::Other(anyhow::anyhow!("prepare daily history: {e}")))?;
         let rows = stmt
             .query_map(
-                params![provider.cli_name(), from.to_rfc3339(), to.to_rfc3339()],
+                params![
+                    query.provider.cli_name(),
+                    query.from.to_rfc3339(),
+                    query.to.to_rfc3339(),
+                    query.account,
+                    account_id,
+                    query.after.map(|date| date.to_string()),
+                    query.limit,
+                ],
                 |row| {
                     let day: String = row.get(0)?;
                     let date = NaiveDate::parse_from_str(&day, "%Y-%m-%d").map_err(|error| {
@@ -471,7 +638,22 @@ impl HistoryStore {
         .collect()
     }
 
-    fn resolve_history_account(&self, provider: Provider, account: &str) -> Result<Option<String>> {
+    pub(crate) fn resolve_history_account(
+        &self,
+        provider: Provider,
+        account: &str,
+    ) -> Result<Option<String>> {
+        Ok(match self.history_account_identity(provider, account)? {
+            HistoryAccountIdentity::Registered { account_id } => Some(account_id),
+            HistoryAccountIdentity::Legacy { .. } | HistoryAccountIdentity::Missing => None,
+        })
+    }
+
+    pub(crate) fn history_account_identity(
+        &self,
+        provider: Provider,
+        account: &str,
+    ) -> Result<HistoryAccountIdentity> {
         let mut statement = self
             .conn
             .prepare_cached(
@@ -496,26 +678,39 @@ impl HistoryStore {
                 provider.cli_name()
             )));
         }
-        if ids.is_empty() {
-            let organizations: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM (
-                        SELECT account_org FROM usage_snapshots
-                        WHERE provider = ?1 AND account_email = ?2 AND account_id IS NULL
-                        GROUP BY account_org LIMIT 2
-                     )",
-                    params![provider.cli_name(), account],
-                    |row| row.get(0),
-                )
-                .map_err(|e| CautError::Other(anyhow::anyhow!("check legacy account: {e}")))?;
-            if organizations > 1 {
-                return Err(CautError::Config(format!(
-                    "Legacy history account '{account}' has multiple organizations; account-specific data is required"
-                )));
-            }
+        if let Some((account_id, _)) = ids.into_iter().next() {
+            return Ok(HistoryAccountIdentity::Registered { account_id });
         }
-        Ok(ids.into_iter().next().map(|(id, _)| id))
+        let mut statement = self
+            .conn
+            .prepare_cached(
+                "SELECT account_org FROM (
+                SELECT account_org FROM usage_snapshots
+                WHERE provider = ?1 AND account_email = ?2 AND account_id IS NULL
+                UNION
+                SELECT account_org FROM daily_aggregates
+                WHERE provider = ?1 AND account_email = ?2 AND account_id IS NULL
+            ) LIMIT 2",
+            )
+            .map_err(|e| CautError::Other(anyhow::anyhow!("prepare legacy account: {e}")))?;
+        let organizations = statement
+            .query_map(params![provider.cli_name(), account], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .map_err(|e| CautError::Other(anyhow::anyhow!("query legacy account: {e}")))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| CautError::Other(anyhow::anyhow!("read legacy account: {e}")))?;
+        if organizations.len() > 1 {
+            return Err(CautError::Config(format!(
+                "Legacy history account '{account}' has multiple organizations; account-specific data is required"
+            )));
+        }
+        Ok(organizations
+            .into_iter()
+            .next()
+            .map_or(HistoryAccountIdentity::Missing, |organization| {
+                HistoryAccountIdentity::Legacy { organization }
+            }))
     }
 
     /// Get the latest snapshot for each provider.

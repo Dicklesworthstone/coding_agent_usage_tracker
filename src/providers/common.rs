@@ -222,17 +222,13 @@ pub(crate) fn rate_limit_error(provider: Provider, response: &Response) -> Optio
 
 fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
     let value = value.trim();
-    value
-        .parse()
-        .ok()
-        .map(Duration::from_secs)
-        .or_else(|| {
-            DateTime::parse_from_rfc2822(value).ok().map(|at| {
-                (at.with_timezone(&Utc) - now)
-                    .to_std()
-                    .unwrap_or(Duration::ZERO)
-            })
+    value.parse().ok().map(Duration::from_secs).or_else(|| {
+        DateTime::parse_from_rfc2822(value).ok().map(|at| {
+            (at.with_timezone(&Utc) - now)
+                .to_std()
+                .unwrap_or(Duration::ZERO)
         })
+    })
 }
 
 /// Send a request and return the response if the status is a success.
@@ -529,9 +525,7 @@ mod tests {
     async fn throttling_headers_are_returned_without_waiting_for_a_stalled_body() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (release, hold) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {

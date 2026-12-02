@@ -1287,6 +1287,44 @@ observation changes, a credential is invalidated, or a fetch fails. Slow
 readers receive the latest state and idle connections receive a keep-alive
 every 15 seconds.
 
+Query saved observations or daily summaries through the same listener:
+
+```bash
+caut query 'history/claude?days=30&limit=100'
+caut query 'history/claude?account=Work%2FTeam%2BOne&days=30'
+caut query 'history?resolution=daily&days=30'
+```
+
+HTTP clients can use `GET /history` or `GET /history/{provider}`; the
+`/api/v1/history` aliases return the same response. These routes share the
+server's authentication and request limits. Queries read saved history without
+contacting providers or changing the database. If no history database exists,
+the response has an empty `data` array and `storageAvailable: false`.
+
+| Parameter | Meaning |
+|-----------|---------|
+| `provider` | One provider, as an alternative to the provider in the path. |
+| `account` | Exact account ID, stable key, email, or label; requires one provider. Ambiguous selectors return an error. URL-encode labels and preserve their case. |
+| `days` | UTC calendar days including the current day; defaults to 7, from 1 to 3650. |
+| `resolution` | `snapshots` (default) or `daily`. |
+| `limit` | Rows per page; defaults to 100, from 1 to 1000. |
+| `cursor` | The previous response's `pagination.nextCursor`; keep the same provider, account, days, and resolution. |
+
+Detailed pages are ordered by observation time at millisecond precision, newest
+first, with snapshot IDs breaking ties. Each row includes the complete saved quota
+observation where available; `usageComplete: false` identifies older records whose original quota
+detail was not retained. Daily pages are ordered by provider and UTC date and
+include compacted history. Their usage averages are weighted by observation
+count, and costs use each account's highest cumulative daily reading. Unknown
+measurements remain `null`.
+
+Pagination retains the first page's time window and binds account filters to the
+resolved identity. If a label or email selects a different account between pages,
+the continuation returns HTTP `409`; restart the query or select the account ID.
+Continue until `pagination.hasMore` is false. Every response labels the data as
+historical and includes its period; saved observations do not establish current
+provider usage.
+
 To require authentication, put a bearer token in a private file and pass the
 same file to the server and client:
 

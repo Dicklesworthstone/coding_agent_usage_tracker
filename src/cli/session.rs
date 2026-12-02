@@ -489,7 +489,9 @@ fn aggregate_models(sessions: &[SessionSummary]) -> Vec<ModelSummary> {
             row.response_count = row.response_count.saturating_add(usage.responses);
             row.input_tokens = row.input_tokens.saturating_add(usage.input_tokens);
             row.output_tokens = row.output_tokens.saturating_add(usage.output_tokens);
-            row.cache_read_tokens = row.cache_read_tokens.saturating_add(usage.cache_read_tokens);
+            row.cache_read_tokens = row
+                .cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
             row.cache_creation_tokens = row
                 .cache_creation_tokens
                 .saturating_add(usage.cache_creation_tokens);
@@ -1819,7 +1821,10 @@ mod tests {
         };
         let report = build_session_output_with(&args, &finder, now).unwrap();
         assert!(report.coverage_complete);
-        assert_eq!(report.period.start_inclusive, Some(now - Duration::days(30)));
+        assert_eq!(
+            report.period.start_inclusive,
+            Some(now - Duration::days(30))
+        );
         assert_eq!(report.sessions.len(), 3);
         assert_eq!(report.models.len(), 3);
         let most_expensive = &report.models[0];
@@ -1837,7 +1842,10 @@ mod tests {
         assert!(gpt.fallback_cost_usd.abs() < 1e-9);
         let totals = report.totals.as_ref().unwrap();
         assert_eq!(totals.session_count, 3);
-        assert_eq!(report.models.iter().map(|m| m.session_count).sum::<usize>(), 4);
+        assert_eq!(
+            report.models.iter().map(|m| m.session_count).sum::<usize>(),
+            4
+        );
         assert_eq!(
             report.models.iter().map(|m| m.input_tokens).sum::<i64>(),
             totals.total_input_tokens
@@ -1847,7 +1855,11 @@ mod tests {
             totals.total_output_tokens
         );
         assert_eq!(
-            report.models.iter().map(|m| m.cache_read_tokens).sum::<i64>(),
+            report
+                .models
+                .iter()
+                .map(|m| m.cache_read_tokens)
+                .sum::<i64>(),
             totals.total_cache_read_tokens
         );
         let model_cost: f64 = report.models.iter().map(|m| m.total_cost_usd).sum();
@@ -1899,7 +1911,12 @@ mod tests {
         assert_eq!(model.output_tokens, 200);
         assert_eq!(model.cache_read_tokens, 200);
         assert!(report.errors.iter().any(|e| e.contains("malformed JSON")));
-        assert!(report.errors.iter().any(|e| e.contains("omitted 1 response")));
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("omitted 1 response"))
+        );
         assert!(render_human(&report, true).contains("observed subtotals"));
         assert!(render_markdown(&report).contains("observed subtotals"));
     }
