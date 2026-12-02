@@ -5,6 +5,7 @@
 //! here instead of being re-solved per module.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -205,6 +206,35 @@ pub fn status_error(provider: Provider, status: StatusCode, body: &str) -> CautE
     }
 }
 
+/// Capture a provider cooldown before reading an optional error body. A slow
+/// body must not turn an already received 429 into a timeout without its delay.
+pub(crate) fn rate_limit_error(provider: Provider, response: &Response) -> Option<CautError> {
+    (response.status() == StatusCode::TOO_MANY_REQUESTS).then(|| CautError::RateLimited {
+        provider: provider.cli_name().to_string(),
+        retry_after: response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| parse_retry_after(value, Utc::now())),
+        message: "HTTP 429".to_string(),
+    })
+}
+
+fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+    let value = value.trim();
+    value
+        .parse()
+        .ok()
+        .map(Duration::from_secs)
+        .or_else(|| {
+            DateTime::parse_from_rfc2822(value).ok().map(|at| {
+                (at.with_timezone(&Utc) - now)
+                    .to_std()
+                    .unwrap_or(Duration::ZERO)
+            })
+        })
+}
+
 /// Send a request and return the response if the status is a success.
 ///
 /// # Errors
@@ -217,6 +247,9 @@ pub async fn send_checked(provider: Provider, request: RequestBuilder) -> Result
     let status = response.status();
     if status.is_success() {
         return Ok(response);
+    }
+    if let Some(error) = rate_limit_error(provider, &response) {
+        return Err(error);
     }
     let body = response.text().await.unwrap_or_default();
     Err(status_error(provider, status, &body))
@@ -437,6 +470,94 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates_without_shortening_delays() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        assert_eq!(
+            parse_retry_after(" 3600 ", now),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(
+            parse_retry_after("Tue, 01 Dec 2026 13:00:00 GMT", now),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(
+            parse_retry_after("Tue, 01 Dec 2026 11:00:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("0", now), Some(Duration::ZERO));
+        for invalid in ["", "soon", "-1", "1.5", "18446744073709551616"] {
+            assert_eq!(parse_retry_after(invalid, now), None, "{invalid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_json_fetches_preserve_server_cooldowns_without_error_bodies() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "3600")
+                    .set_body_string("echoed-secret-must-not-appear"),
+            )
+            .expect(4)
+            .mount(&server)
+            .await;
+        for provider in [
+            Provider::Codex,
+            Provider::Claude,
+            Provider::Gemini,
+            Provider::Kiro,
+        ] {
+            let error =
+                send_json::<serde_json::Value>(provider, http_client().unwrap().get(server.uri()))
+                    .await
+                    .unwrap_err();
+            assert_eq!(error.retry_after(), Some(Duration::from_secs(3600)));
+            assert!(
+                matches!(&error, CautError::RateLimited { provider: name, .. } if name == provider.cli_name())
+            );
+            assert!(!error.to_string().contains("echoed-secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn throttling_headers_are_returned_without_waiting_for_a_stalled_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            assert!(connection.read(&mut request).await.unwrap() > 0);
+            connection
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7200\r\nContent-Length: 1000\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = hold.await;
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_checked(
+                Provider::Claude,
+                http_client().unwrap().get(format!("http://{address}/")),
+            ),
+        )
+        .await;
+        release.send(()).unwrap();
+        server.await.unwrap();
+        let error = result
+            .expect("a cooldown must not wait for the response body")
+            .unwrap_err();
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(7200)));
     }
 
     #[test]

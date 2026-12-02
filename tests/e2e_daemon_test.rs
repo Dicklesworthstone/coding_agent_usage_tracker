@@ -842,3 +842,130 @@ async fn query_events_delivers_frames_before_disconnect_and_outlives_handshake_t
     .await
     .unwrap();
 }
+
+async fn quota_cooldown_fixture(home: &Path) -> wiremock::MockServer {
+    use caut::core::provider::Provider;
+    use caut::storage::{TokenAccount, TokenAccountStore};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .and(header("authorization", "Bearer codex-cooldown"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "3600")
+                .set_body_string("private-provider-diagnostic"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/oauth/usage"))
+        .and(header("authorization", "Bearer sk-ant-oat01-healthy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "five_hour": {"utilization": 25}
+        })))
+        .mount(&server)
+        .await;
+    TokenAccountStore::update(&home.join("token-accounts.json"), |store| {
+        store.add(Provider::Codex, TokenAccount::new("throttled", "codex-cooldown"))?;
+        store.add(
+            Provider::Claude,
+            TokenAccount::new("healthy", "sk-ant-oat01-healthy"),
+        )
+    })
+    .unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[providers.codex]\napi_base = {:?}\n[providers.claude]\napi_base = {:?}\n",
+            server.uri(),
+            server.uri()
+        ),
+    )
+    .unwrap();
+    server
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_honors_server_retry_after_while_healthy_providers_keep_polling() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let server = quota_cooldown_fixture(home).await;
+    let discovery = home.join("monitor.json");
+    let mut command = isolated_command(home);
+    command
+        .env("CAUT_CONFIG", home.join("config.toml"))
+        .env("CAUT_CONFIG_DIR", home)
+        .env("PATH", home.join("bin"))
+        .args([
+            "serve",
+            "--provider",
+            "both",
+            "--all-accounts",
+            "--source",
+            "oauth",
+            "--interval",
+            "1",
+            "--port",
+            "0",
+            "--pid-file",
+        ])
+        .arg(&discovery);
+    let mut daemon = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let observed = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let requests = server.received_requests().await.unwrap();
+            let healthy_polls = requests
+                .iter()
+                .filter(|request| request.url.path() == "/api/oauth/usage")
+                .count();
+            if healthy_polls >= 3 {
+                let mut query = isolated_command(home);
+                query
+                    .args(["query", "health", "--pid-file"])
+                    .arg(&discovery);
+                let output = tokio::process::Command::from(query).output().await.unwrap();
+                if output.status.success() {
+                    break serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    daemon.kill().await.unwrap();
+    daemon.wait().await.unwrap();
+    let health = observed.expect("a throttled provider must not stop healthy provider polling");
+    let circuits = health["circuits"].as_array().unwrap();
+    let throttled = circuits
+        .iter()
+        .find(|circuit| circuit["provider"] == "codex")
+        .unwrap();
+    assert_eq!(throttled["state"], "open");
+    assert_eq!(throttled["lastFailureKind"], "rateLimited");
+    assert!(
+        (3540..=3600).contains(&throttled["retryAfterSeconds"].as_u64().unwrap()),
+        "the provider's one-hour delay must not become the default one-minute backoff: {health}"
+    );
+    let healthy = circuits
+        .iter()
+        .find(|circuit| circuit["provider"] == "claude")
+        .unwrap();
+    assert_eq!(healthy["state"], "closed");
+    assert!(healthy["retryAfterSeconds"].is_null());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/api/codex/usage")
+            .count(),
+        1
+    );
+    assert!(!health.to_string().contains("private-provider-diagnostic"));
+}

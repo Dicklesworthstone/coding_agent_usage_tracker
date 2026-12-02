@@ -352,6 +352,9 @@ async fn checked_json<T: DeserializeOwned>(request: RequestBuilder, oauth: bool)
         .await
         .map_err(|error| common::map_send_error(Provider::VertexAI, &error))?;
     let status = response.status();
+    if let Some(error) = common::rate_limit_error(Provider::VertexAI, &response) {
+        return Err(error);
+    }
     if !status.is_success() {
         if oauth && matches!(status.as_u16(), 400 | 401 | 403) {
             return Err(auth_error(
@@ -1225,6 +1228,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn monitoring_and_oauth_refresh_preserve_server_cooldowns() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "1800")
+                    .set_body_string("private-provider-diagnostic"),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        for oauth in [false, true] {
+            let error =
+                checked_json::<Value>(common::http_client().unwrap().get(server.uri()), oauth)
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                error.retry_after(),
+                Some(std::time::Duration::from_secs(1800))
+            );
+            assert!(matches!(&error, CautError::RateLimited { .. }));
+            assert!(!error.to_string().contains("private-provider-diagnostic"));
+        }
     }
 
     #[tokio::test]

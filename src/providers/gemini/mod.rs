@@ -591,6 +591,9 @@ async fn refresh_access_token(
         .await
         .map_err(|error| common::map_send_error(Provider::Gemini, &error))?;
     let status = response.status();
+    if let Some(error) = common::rate_limit_error(Provider::Gemini, &response) {
+        return Err(error);
+    }
     if !status.is_success() {
         // OAuth errors can echo supplied fields; never surface their bodies.
         return Err(if matches!(status.as_u16(), 400 | 401 | 403) {
@@ -1594,6 +1597,32 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, CautError::RateLimited { .. }));
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn token_refresh_preserves_the_providers_cooldown() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1800"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = refresh_access_token(
+            &common::http_client().unwrap(),
+            &server.uri(),
+            "refresh-token",
+            "client-id",
+            None,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("OAuth refresh must retain throttling");
+        };
+        assert_eq!(
+            error.retry_after(),
+            Some(std::time::Duration::from_secs(1800))
+        );
+        assert!(matches!(error, CautError::RateLimited { .. }));
     }
 
     #[tokio::test]
