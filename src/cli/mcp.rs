@@ -11,7 +11,7 @@
 //! stderr, so stdout carries protocol messages only.
 //!
 //! Tools: `caut_usage_status`, `caut_recommend_account`,
-//! `caut_switch_account`, `caut_forecast`, `caut_cost`, `caut_budget`.
+//! `caut_switch_account`, `caut_forecast`, `caut_cost`, `caut_budget`, `caut_history`.
 //! Resources expose provider metadata and stored account observations.
 //! Subscriptions observe local persistence only; they never fetch provider APIs.
 
@@ -273,6 +273,7 @@ impl PendingCalls {
                         | "caut_forecast"
                         | "caut_cost"
                         | "caut_budget"
+                        | "caut_history"
                 )
             )
         {
@@ -443,6 +444,7 @@ impl McpServer {
             "caut_forecast" => self.forecast(&args).await,
             "caut_cost" => cost(&args).await,
             "caut_budget" => budget(&args).await,
+            "caut_history" => self.history(&args).await,
             _ => return Err((code::INVALID_PARAMS, format!("Unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -459,6 +461,39 @@ impl McpServer {
         let usage_args = usage_args_from_tool(args)?;
         let results = fetch_usage(&usage_args).await?;
         Ok(usage_summary(&results, Utc::now()))
+    }
+
+    async fn history(&self, args: &Value) -> Result<Value> {
+        let mut parameters = BTreeMap::new();
+        let args = args
+            .as_object()
+            .ok_or_else(|| CautError::Config("History arguments must be an object".into()))?;
+        for (key, value) in args {
+            let value = match key.as_str() {
+                "provider" | "account" | "resolution" | "cursor" => {
+                    value.as_str().map(str::to_owned).ok_or_else(|| {
+                        CautError::Config(format!("History argument `{key}` must be a string"))
+                    })?
+                }
+                "days" | "limit" => value
+                    .as_u64()
+                    .map(|number| number.to_string())
+                    .ok_or_else(|| {
+                        CautError::Config(format!(
+                            "History argument `{key}` must be a positive integer"
+                        ))
+                    })?,
+                _ => {
+                    return Err(CautError::Config(format!("Unknown history argument `{key}`")));
+                }
+            };
+            parameters.insert(key.clone(), value);
+        }
+        let mut output =
+            crate::cli::serve::history::query_saved_history(self.history_path.clone(), parameters)
+                .await?;
+        output["meta"]["runtime"] = json!("mcp");
+        Ok(output)
     }
 
     async fn recommend_account(&self, args: &Value) -> Result<Value> {
@@ -1080,6 +1115,7 @@ fn tool_definitions() -> Value {
                 }
             }
         },
+        history_tool_definition(&providers),
         {
             "name": "caut_budget",
             "title": "Budget status",
@@ -1097,6 +1133,31 @@ fn tool_definitions() -> Value {
                 .expect("the embedded budget tool schema is valid JSON")
         }
     ])
+}
+
+fn history_tool_definition(providers: &[&str]) -> Value {
+    json!({
+        "name": "caut_history",
+        "title": "Saved usage history",
+        "description": "Read historical quota observations or UTC daily summaries without contacting providers or requiring a running daemon. Filter by one provider and exact observed account ID, email, or label. Continue with pagination.nextCursor and unchanged filters. Saved data is not live usage.",
+        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": { "type": "string", "enum": providers,
+                    "description": "One provider. Omit to inspect all providers with stored history." },
+                "account": { "type": "string", "minLength": 1, "maxLength": 1024,
+                    "description": "Exact observed registry account ID, stable key, email, or label. Requires provider; pass the literal value without URL encoding." },
+                "days": { "type": "integer", "minimum": 1, "maximum": 3650, "default": 7 },
+                "resolution": { "type": "string", "enum": ["snapshots", "daily"], "default": "snapshots" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 },
+                "cursor": { "type": "string", "maxLength": 8192,
+                    "description": "Opaque pagination.nextCursor from the previous page; preserve provider, account, days, and resolution." }
+            },
+            "dependentRequired": { "account": ["provider"] }
+        }
+    })
 }
 
 fn resource_definitions() -> Value {
@@ -1854,6 +1915,7 @@ mod tests {
                 "caut_switch_account",
                 "caut_forecast",
                 "caut_cost",
+                "caut_history",
                 "caut_budget"
             ]
         );
@@ -2334,6 +2396,214 @@ mod tests {
         store
             .record_fetch(&observation, SnapshotTrigger::Manual, Some(token_id), None)
             .unwrap();
+    }
+
+    async fn call_history(server: &McpServer, arguments: Value) -> Value {
+        server
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "caut_history", "arguments": arguments },
+            }))
+            .await
+            .unwrap()["result"]
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn history_tool_validates_arguments_without_creating_storage() {
+        let (server, _dir) = server();
+        let definition = history_tool_definition(&provider_names());
+        assert_eq!(definition["annotations"]["readOnlyHint"], true);
+        assert_eq!(definition["inputSchema"]["additionalProperties"], false);
+        let empty = call_history(&server, json!({})).await;
+        assert_eq!(empty["isError"], false);
+        assert_eq!(empty["structuredContent"]["data"], json!([]));
+        assert_eq!(empty["structuredContent"]["storageAvailable"], false);
+        assert_eq!(empty["structuredContent"]["live"], false);
+        assert_eq!(empty["structuredContent"]["meta"]["runtime"], "mcp");
+        let schema: Value =
+            serde_json::from_str(include_str!("../../schemas/caut-v1.schema.json")).unwrap();
+        assert!(
+            jsonschema::validator_for(&schema)
+                .unwrap()
+                .is_valid(&empty["structuredContent"])
+        );
+        let text: Value =
+            serde_json::from_str(empty["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, empty["structuredContent"]);
+        for args in [
+            json!({"provider": "both"}),
+            json!({"provider": false}),
+            json!({"account": "Work"}),
+            json!({"provider": "claude", "account": null}),
+            json!({"days": "7"}),
+            json!({"days": -1}),
+            json!({"days": 0}),
+            json!({"days": 3651}),
+            json!({"limit": 0}),
+            json!({"limit": 1001}),
+            json!({"resolution": "hourly"}),
+            json!({"cursor": "not-a-cursor"}),
+            json!({"cursor": "A".repeat(8200)}),
+            json!({"path": "/another/history.sqlite"}),
+        ] {
+            let result = call_history(&server, args.clone()).await;
+            assert_eq!(result["isError"], true, "{args}: {result}");
+            assert!(result["structuredContent"]["error"].is_string());
+        }
+        assert!(!server.history_path.exists());
+        assert!(!server.token_accounts_path.exists());
+    }
+
+    fn history_tool_fixture(server: &McpServer, label: &str) -> String {
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let midnight = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let recent = midnight - chrono::Duration::days(1);
+        persist_observation(
+            &store,
+            "claude",
+            label,
+            "work",
+            10.0,
+            recent - chrono::Duration::days(1),
+        );
+        persist_observation(&store, "claude", label, "work", 30.0, recent);
+        persist_observation(&store, "claude", "Personal", "personal", 95.0, recent);
+        persist_observation(&store, "codex", label, "elsewhere", 99.0, recent);
+        let connection = Connection::open(&server.history_path).unwrap();
+        let account_id: String = connection
+            .query_row(
+                "SELECT id FROM accounts WHERE provider='claude' AND email='token:work'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO daily_aggregates
+                 (provider,date,account_id,primary_avg_used_pct,primary_max_used_pct,
+                  total_cost_usd,sample_count,primary_samples)
+                 VALUES ('claude',?1,?2,20,25,6,3,3)",
+                rusqlite::params![
+                    (recent - chrono::Duration::days(2)).date_naive().to_string(),
+                    account_id,
+                ],
+            )
+            .unwrap();
+        account_id
+    }
+
+    #[tokio::test]
+    async fn history_tool_pages_exact_accounts_and_reads_compacted_daily_data() {
+        let (server, _dir) = server();
+        let label = "Work/Team+One%2F";
+        let account_id = history_tool_fixture(&server, label);
+        let first = call_history(
+            &server,
+            json!({"provider": "claude", "account": label, "limit": 1}),
+        )
+        .await;
+        assert_eq!(first["isError"], false, "{first}");
+        let first = &first["structuredContent"];
+        assert_eq!(first["data"].as_array().unwrap().len(), 1);
+        assert_eq!(first["data"][0]["accountId"], account_id);
+        assert_eq!(first["data"][0]["usageComplete"], true);
+        assert_eq!(first["data"][0]["usage"]["primary"]["usedPercent"], 30.0);
+        let second = call_history(
+            &server,
+            json!({
+                "provider": "claude", "account": label, "limit": 1,
+                "cursor": first["pagination"]["nextCursor"],
+            }),
+        )
+        .await;
+        assert_eq!(second["isError"], false, "{second}");
+        let second = &second["structuredContent"];
+        assert_eq!(second["data"].as_array().unwrap().len(), 1);
+        assert_eq!(second["data"][0]["usage"]["primary"]["usedPercent"], 10.0);
+        assert_eq!(second["pagination"]["hasMore"], false);
+        assert_eq!(second["period"], first["period"]);
+        let daily = call_history(
+            &server,
+            json!({"provider": "claude", "account": account_id, "resolution": "daily"}),
+        )
+        .await;
+        assert_eq!(daily["isError"], false, "{daily}");
+        let days = daily["structuredContent"]["data"].as_array().unwrap();
+        assert_eq!(days.len(), 3);
+        assert_eq!(days[0]["averagePrimaryUsedPercent"], 20.0);
+        assert_eq!(days[0]["costUsd"], 6.0);
+        assert_eq!(days[1]["averagePrimaryUsedPercent"], 10.0);
+        assert_eq!(days[2]["averagePrimaryUsedPercent"], 30.0);
+        let connection = Connection::open(&server.history_path).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM usage_snapshots", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 4);
+        assert!(!server.token_accounts_path.exists());
+    }
+
+    #[tokio::test]
+    async fn history_tool_rejects_account_reassignment_and_cursor_filter_changes() {
+        let (server, _dir) = server();
+        let account_id = history_tool_fixture(&server, "Work");
+        let first = call_history(
+            &server,
+            json!({"provider": "claude", "account": "Work", "limit": 1}),
+        )
+        .await;
+        let cursor = &first["structuredContent"]["pagination"]["nextCursor"];
+        assert!(cursor.is_string(), "{first}");
+        for args in [
+            json!({"provider": "codex", "account": "Work", "limit": 1, "cursor": cursor}),
+            json!({"provider": "claude", "account": "Personal", "limit": 1, "cursor": cursor}),
+            json!({"provider": "claude", "account": "Work", "days": 30, "cursor": cursor}),
+            json!({"provider": "claude", "account": "Work", "resolution": "daily", "cursor": cursor}),
+        ] {
+            let result = call_history(&server, args).await;
+            assert_eq!(result["isError"], true, "{result}");
+        }
+        let by_id = call_history(
+            &server,
+            json!({"provider": "claude", "account": account_id, "limit": 1}),
+        )
+        .await;
+        Connection::open(&server.history_path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE accounts SET label='Renamed' WHERE provider='claude' AND email='token:work';
+                 UPDATE accounts SET label='Work' WHERE provider='claude' AND email='token:personal';",
+            )
+            .unwrap();
+        let changed = call_history(
+            &server,
+            json!({"provider": "claude", "account": "Work", "limit": 1, "cursor": cursor}),
+        )
+        .await;
+        assert_eq!(changed["isError"], true);
+        assert!(
+            changed["structuredContent"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("restart pagination")
+        );
+        let stable = call_history(
+            &server,
+            json!({
+                "provider": "claude", "account": account_id, "limit": 1,
+                "cursor": by_id["structuredContent"]["pagination"]["nextCursor"],
+            }),
+        )
+        .await;
+        assert_eq!(stable["isError"], false, "{stable}");
+        assert_eq!(
+            stable["structuredContent"]["data"][0]["usage"]["primary"]["usedPercent"],
+            10.0
+        );
     }
 
     #[tokio::test]

@@ -1485,7 +1485,23 @@ It runs independently of the HTTP server. The client can discover these tools:
 | `caut_recommend_account` | `{"provider":"zai","min_remaining_percent":20}` | Find the saved account with the most headroom in its tightest window |
 | `caut_switch_account` | `{"provider":"zai","account":"team"}` | Set caut's active token account |
 | `caut_cost` | `{"provider":"both"}` | Scan local Claude and Codex costs |
+| `caut_history` | `{"provider":"claude","account":"Work","days":30,"resolution":"daily"}` | Read saved account observations or daily summaries |
 | `caut_budget` | `{"provider":"claude"}` | Check calendar spending limits and each account’s daily or weekly quota thresholds |
+
+Call `caut_history` with `{}` for the last seven UTC calendar days of saved
+observations across providers. It uses the same read-only history reader as the
+HTTP API, including compacted daily summaries, bounded pages, complete saved
+quota detail, and account identity checks. No daemon or provider requests are
+required. Account selectors are literal strings here: pass `Work/Team+One`
+without URL encoding. An account filter requires one provider.
+
+The optional `days` (1–3650), `limit` (1–1000), `resolution`
+(`snapshots` or `daily`), and `cursor` arguments match the HTTP history
+query. Continue with `pagination.nextCursor`, keeping the provider, account,
+days, and resolution unchanged. A reassigned label returns a tool error with
+instructions to restart pagination; selecting the registry account ID avoids
+label changes. Responses include their fixed period, `live: false`,
+`storageAvailable`, and `meta.runtime: "mcp"`.
 
 Call `caut_budget` with `{}` to inspect the default budget selection. It reads
 the same `CAUT_BUDGETS` or configuration-directory `budgets.toml` as

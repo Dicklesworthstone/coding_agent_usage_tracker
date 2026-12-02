@@ -1,10 +1,10 @@
-//! Bounded, read-only history queries for daemon clients.
+//! Bounded, read-only history queries shared by HTTP and MCP clients.
 //!
 //! Detailed pages retain the complete provider observation. Daily pages share
 //! the CLI's retention-aware aggregation and never add cumulative cost readings.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -94,13 +94,42 @@ impl ApiError {
     }
 
     fn response(&self) -> Response<ApiBody> {
-        json_response(self.status, &json!({"error": self.message}))
+        let mut response = json_response(self.status, &json!({"error": self.message}));
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            response.headers_mut().insert(
+                hyper::header::RETRY_AFTER,
+                hyper::header::HeaderValue::from_static("1"),
+            );
+        }
+        response
+    }
+
+    fn into_tool_error(self) -> CautError {
+        if self.status == StatusCode::BAD_REQUEST || self.status == StatusCode::CONFLICT {
+            CautError::Config(self.message)
+        } else {
+            CautError::Other(anyhow::anyhow!(self.message))
+        }
     }
 }
 
 impl HistoryQuery {
     fn parse(provider: Option<&str>, query: Option<&str>) -> Result<Self, ApiError> {
-        let mut params = query_parameters(query.unwrap_or_default())?;
+        Self::from_parameters(provider, query_parameters(query.unwrap_or_default())?)
+    }
+
+    fn from_parameters(
+        provider: Option<&str>,
+        mut params: BTreeMap<String, String>,
+    ) -> Result<Self, ApiError> {
+        if params
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum::<usize>()
+            > MAX_QUERY_BYTES
+        {
+            return Err(ApiError::bad_request("History query is too long"));
+        }
         let provider = selected_provider(provider, params.remove("provider").as_deref())?;
         let account = params.remove("account");
         if let Some(account) = &account {
@@ -327,28 +356,34 @@ pub(super) async fn response(route: HistoryRoute<'_>, query: Option<&str>) -> Re
         Ok(query) => query,
         Err(error) => return error.response(),
     };
-    let Ok(permit) = HISTORY_READS.try_acquire() else {
-        let mut response = json_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &json!({"error": "History reader is busy"}),
-        );
-        response.headers_mut().insert(
-            hyper::header::RETRY_AFTER,
-            hyper::header::HeaderValue::from_static("1"),
-        );
-        return response;
-    };
     let path = AppPaths::new().history_db_file();
-    match tokio::task::spawn_blocking(move || {
+    match read_query(path, query).await {
+        Ok(output) => json_response(StatusCode::OK, &output),
+        Err(error) => error.response(),
+    }
+}
+
+/// Read the same bounded history report without requiring an HTTP listener.
+/// Arguments are already decoded; exact labels and opaque cursors stay intact.
+pub(in crate::cli) async fn query_saved_history(
+    path: PathBuf,
+    parameters: BTreeMap<String, String>,
+) -> crate::error::Result<Value> {
+    let query = HistoryQuery::from_parameters(None, parameters).map_err(ApiError::into_tool_error)?;
+    read_query(path, query).await.map_err(ApiError::into_tool_error)
+}
+
+async fn read_query(path: PathBuf, query: HistoryQuery) -> Result<Value, ApiError> {
+    let permit = HISTORY_READS.try_acquire().map_err(|_| ApiError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: "History reader is busy; retry the query shortly".into(),
+    })?;
+    tokio::task::spawn_blocking(move || {
         let _permit = permit;
         read(&path, &query, Utc::now())
     })
     .await
-    {
-        Ok(Ok(output)) => json_response(StatusCode::OK, &output),
-        Ok(Err(error)) => error.response(),
-        Err(error) => ApiError::internal(format!("History reader failed: {error}")).response(),
-    }
+    .map_err(|error| ApiError::internal(format!("History reader failed: {error}")))?
 }
 
 fn read(path: &Path, query: &HistoryQuery, now: DateTime<Utc>) -> Result<Value, ApiError> {

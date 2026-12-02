@@ -178,7 +178,7 @@
         },
         "runtime": {
           "type": "string",
-          "enum": ["cli", "daemon", "watch"],
+          "enum": ["cli", "daemon", "watch", "mcp"],
           "description": "Runtime context"
         }
       }

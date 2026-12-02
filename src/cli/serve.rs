@@ -4,7 +4,7 @@
 //! history on both a timer and credential changes, and exposes cached data.
 
 mod events;
-mod history;
+pub(super) mod history;
 mod reads;
 mod refresh;
 
