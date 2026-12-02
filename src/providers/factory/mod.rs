@@ -421,7 +421,11 @@ fn parse_billing_response(billing: BillingResponse, now: DateTime<Utc>) -> Resul
             events: Vec::new(),
             updated_at: now,
         });
-    Ok(ProviderFetch { usage, credits })
+    Ok(ProviderFetch {
+        usage,
+        credits,
+        captured_scope: None,
+    })
 }
 
 #[cfg(test)]

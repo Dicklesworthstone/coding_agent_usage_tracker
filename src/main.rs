@@ -106,6 +106,8 @@ async fn run(cli: Cli) -> caut::Result<ExitCode> {
 
         Some(Commands::AntigravityStatusline) => caut::providers::antigravity::capture_stdin(),
 
+        Some(Commands::ClaudeStatusline) => caut::providers::claude::capture_statusline(),
+
         Some(Commands::Cost { args, codexbar }) => {
             if codexbar {
                 caut::cli::cost::execute_codexbar(&args, pretty).await

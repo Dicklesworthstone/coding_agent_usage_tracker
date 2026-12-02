@@ -530,7 +530,11 @@ fn map_usage_response(
         ..UsageSnapshot::empty()
     };
     let credits = value.get("credits").and_then(|c| credits_from(c, now));
-    ProviderFetch { usage, credits }
+    ProviderFetch {
+        usage,
+        credits,
+        captured_scope: None,
+    }
 }
 
 /// One `{used_percent, reset_at, limit_window_seconds}` window.

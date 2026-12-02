@@ -369,8 +369,51 @@ or unset the variable to return to the local Claude Code login. See the
 Claude's CLI source reads authentication status without starting a conversation.
 caut checks `claude --help` and `claude auth --help` before invoking the supported
 `claude auth status` command; older CLIs fall back to local identity metadata.
-This source reports identity only. Use OAuth or web sources for Claude quotas;
-authentication status alone leaves usage unknown.
+This source reports identity only. Use OAuth, web, or the local capture below
+for Claude quotas; authentication status alone leaves usage unknown.
+
+### Claude Code status line quota capture
+
+Claude Code can pass its observed subscription quotas directly to caut. Merge
+this setting into your Claude Code settings (normally `~/.claude/settings.json`),
+with `caut` available on the command's PATH:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "caut claude-statusline"
+  }
+}
+```
+
+After sending a message in Claude Code, read or watch the capture:
+
+```bash
+caut usage --provider claude --source local --json
+caut usage --provider claude --source local --watch
+caut usage --provider claude --source local --offline --json
+```
+
+The status line prints the known five-hour and seven-day percentages, plus a
+gateway spend-limit percentage when supplied. It uses Claude Code's documented
+[`rate_limits` fields](https://code.claude.com/docs/en/statusline#available-data).
+They are available after the first API response for supported subscription or
+gateway sessions. Context utilization and estimated session cost are separate
+measurements and are not treated as quota.
+
+This source requires explicit `--source local`. The latest reporting session in
+the resolved `CLAUDE_CONFIG_DIR` (default `~/.claude`) owns the capture; it is not
+attributed to an installed login or a selected saved token account. Use the same
+configuration directory when capturing and reading. Only normalized quota data
+and hashed profile/session identifiers are saved, without native credentials,
+transcript paths, or session metadata.
+
+Local reads discard reset windows and reject captures older than one hour.
+Repeated unchanged status line frames do not extend their age. An empty
+initialization frame invalidates the previous capture, so offline mode cannot
+revive it. Explicit offline reads return the last saved observation with its
+original timestamps, while the same reporting session still has current quota.
 
 ### `caut dashboard` and `caut usage --tui`
 
@@ -1271,9 +1314,11 @@ falling back to local credential discovery when none is configured.
 configured provider lists. Providers without saved accounts or token-account
 support use local credentials. Successful accounts remain in the output alongside
 errors from failed accounts. `--account` and `--account-index` require a single
-provider. `--source cli` and `--source local` use the installed login unless an
-account is explicitly selected. Activating an account changes caut's default;
-the provider's own CLI login remains independent.
+provider. `--source cli` and `--source local` use the provider's own local source
+unless an account is explicitly selected. Claude's local source reads the
+reporting session's quota capture and rejects saved-account selectors.
+Activating an account changes caut's default; the provider's own CLI login
+remains independent.
 
 Preview a quota-based rotation or apply it to caut's saved default:
 
@@ -1639,7 +1684,7 @@ in the check details.
 | Provider | CLI Name | Source Types | Features |
 |----------|----------|--------------|----------|
 | **Codex** | `codex` | oauth, web, cli | Session, weekly, credits |
-| **Claude** | `claude` | oauth, web, cli | Chat, weekly, opus tier |
+| **Claude** | `claude` | oauth, web, cli, local | Chat, weekly, opus tier; explicit status line captures |
 | **Gemini** | `gemini` | oauth | Pro, Flash, Flash Lite and model-specific quotas |
 | **Cursor** | `cursor` | web | Monthly and weekly allowances, legacy request quotas, on-demand spending |
 | **Copilot** | `copilot` | api | Premium requests/credits, chat and completions |

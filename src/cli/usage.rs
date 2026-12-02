@@ -766,11 +766,14 @@ impl PendingUsageReport {
         let mut prompt_data = Vec::new();
 
         for ((request, outcome), scope) in requests.iter().zip(fetched).zip(&cache_scopes) {
-            let duration_ms = total_fetch_duration_ms(&outcome.attempts);
             let status = request
                 .provider
                 .status_page_url()
                 .and_then(|url| statuses.get(url));
+            if let Some(error) = capture_error(request, source_mode, &outcome, scope.as_deref()) {
+                errors.push(error);
+                continue;
+            }
             match outcome.result {
                 Ok(snapshot) => {
                     let mut payload = build_payload(
@@ -806,15 +809,10 @@ impl PendingUsageReport {
                         request,
                         history.as_ref(),
                         trigger,
-                        duration_ms,
+                        total_fetch_duration_ms(&outcome.attempts),
                     );
-                    if update_prompt {
-                        let account = request
-                            .ctx
-                            .account_id
-                            .as_deref()
-                            .zip(request.ctx.account_token());
-                        prompt_data.push(ProviderPromptData::from_observation(&payload, account));
+                    if update_prompt && let Some(prompt) = prompt_observation(request, &payload) {
+                        prompt_data.push(prompt);
                     }
                     payloads.push(payload);
                     outcomes.push(ProviderFetchResult {
@@ -852,6 +850,51 @@ impl PendingUsageReport {
             outcomes,
         }
     }
+}
+
+/// Before/after file checks cannot detect A -> B -> A. Require the identity
+/// read with the exact snapshot; absent identities never authorize persistence.
+fn capture_error(
+    request: &FetchRequest,
+    mode: SourceMode,
+    outcome: &FetchOutcome,
+    prepared: Option<&str>,
+) -> Option<String> {
+    if !outcome.is_success()
+        || request.provider != Provider::Claude
+        || outcome.source_label != "local"
+    {
+        return None;
+    }
+    let captured_scope = outcome.captured_scope.as_deref().map(|captured| {
+        scope_fingerprint(
+            request,
+            mode,
+            &[("statusline".to_string(), captured.to_string())],
+        )
+    });
+    (captured_scope.is_none() || captured_scope.as_deref() != prepared).then(|| {
+        format!(
+            "{}: captured session changed during refresh; retry for the reporting session",
+            request_name(request)
+        )
+    })
+}
+
+fn prompt_observation(
+    request: &FetchRequest,
+    payload: &ProviderPayload,
+) -> Option<ProviderPromptData> {
+    // The prompt's active-login cache cannot verify a capture's session/profile.
+    if request.provider == Provider::Claude && payload.source == "local" {
+        return None;
+    }
+    let account = request
+        .ctx
+        .account_id
+        .as_deref()
+        .zip(request.ctx.account_token());
+    Some(ProviderPromptData::from_observation(payload, account))
 }
 
 /// Reuse a failed request's observation only while its credentials still match.
@@ -1176,6 +1219,13 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
 }
 
 fn claude_cache_material(mode: SourceMode) -> Vec<(String, String)> {
+    if mode == SourceMode::Local {
+        // Status-line frames identify their session, not the CLI's current
+        // account. Bind local cache/history to that session and profile.
+        return crate::providers::claude::statusline::fingerprint()
+            .map(|scope| vec![("statusline".to_string(), scope)])
+            .unwrap_or_default();
+    }
     // In auto/OAuth mode the explicit environment token prevents fallback to
     // unrelated local logins. CLI status also inherits this token. An explicit
     // web selection instead uses its cookie and ignores the OAuth override.
@@ -1437,6 +1487,154 @@ mod tests {
             assert_eq!(
                 statuses["https://status.example"].description.as_deref(),
                 Some("Elevated error rate")
+            );
+        }
+    }
+
+    fn write_claude_capture_fixture(profile: &std::path::Path, session: &str, used: Option<f64>) {
+        let profile = std::fs::canonicalize(profile).unwrap();
+        let profile = hex::encode(Sha256::digest(profile.as_os_str().as_encoded_bytes()));
+        let session = hex::encode(Sha256::digest(session.as_bytes()));
+        let now = chrono::Utc::now();
+        let frame = serde_json::json!({
+            "version": 1,
+            "profile": profile,
+            "session": session,
+            "observedAt": now,
+            "quotas": {
+                "fiveHour": used.map(|percent| serde_json::json!({
+                    "usedPercentage": percent,
+                    "resetsAt": now + chrono::TimeDelta::hours(2),
+                })),
+                "sevenDay": null,
+                "spendLimit": null,
+            },
+        });
+        let path = AppPaths::new()
+            .cache
+            .join("claude-statusline-v1")
+            .join(format!("{profile}.json"));
+        crate::storage::cache::write(&path, &frame).unwrap();
+    }
+
+    fn assert_claude_capture_persistence(
+        report: &UsageFetchReport,
+        history: &std::path::Path,
+        scope: &str,
+        should_persist: bool,
+    ) {
+        let store = HistoryStore::open(history).unwrap();
+        let latest = store.get_latest_all().unwrap();
+        let cached = OfflineCache::new().get_scoped("claude", scope, "offline", None);
+        if should_persist {
+            assert!(report.results.errors.is_empty());
+            assert_eq!(report.results.payloads.len(), 1);
+            let payload = &report.results.payloads[0];
+            assert_eq!(payload.observation_scope.as_deref(), Some(scope));
+            assert_eq!(payload.usage.primary.as_ref().unwrap().used_percent, 20.0);
+            let public = serde_json::to_value(payload).unwrap();
+            assert!(public.get("capturedScope").is_none());
+            assert!(public.get("observationScope").is_none());
+            assert_eq!(latest.len(), 1);
+            assert_eq!(store.get_account_summaries().unwrap().len(), 1);
+            assert_eq!(
+                report.outcomes[0].snapshot_id,
+                Some(latest[&Provider::Claude].id)
+            );
+            assert_eq!(
+                cached.unwrap().usage.primary.as_ref().unwrap().used_percent,
+                20.0
+            );
+        } else {
+            assert!(report.results.payloads.is_empty());
+            assert!(report.results.errors[0].contains("captured session changed"));
+            assert!(report.outcomes.is_empty());
+            assert!(latest.is_empty());
+            assert!(store.get_account_summaries().unwrap().is_empty());
+            assert!(cached.is_none());
+        }
+        assert!(!AppPaths::new().prompt_cache_file().exists());
+    }
+
+    #[tokio::test]
+    async fn claude_local_persistence_requires_the_identity_from_the_actual_capture() {
+        let _lock = crate::test_utils::lock_env();
+        for scenario in [
+            "matching",
+            "aba",
+            "missing-captured",
+            "missing-prepared",
+            "both-missing",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let _profile = CursorEnvGuard::set("CLAUDE_CONFIG_DIR", dir.path().to_str().unwrap());
+            let cache_dir = dir.path().join("cache");
+            let _cache = CursorEnvGuard::set("CAUT_CACHE_DIR", cache_dir.to_str().unwrap());
+            let history_path = dir.path().join("history.sqlite");
+            let request = FetchRequest::new(Provider::Claude);
+            write_claude_capture_fixture(dir.path(), "session-a", Some(20.0));
+            let prepared = cache_scope(&request, SourceMode::Local).unwrap();
+
+            // The fetch reads B while both outer fingerprint checks see A.
+            if scenario == "aba" {
+                write_claude_capture_fixture(dir.path(), "session-b", Some(80.0));
+            }
+            let mut fetched = crate::core::pipeline::fetch_provider_with_context(
+                Provider::Claude,
+                SourceMode::Local,
+                &request.ctx,
+            )
+            .await;
+            assert!(fetched.is_success(), "{scenario}: {:?}", fetched.result);
+            assert_eq!(
+                fetched.captured_scope,
+                crate::providers::claude::statusline::fingerprint()
+            );
+            assert!(fetched.captured_scope.is_some());
+            if scenario == "aba" {
+                assert_eq!(
+                    fetched
+                        .result
+                        .as_ref()
+                        .unwrap()
+                        .primary
+                        .as_ref()
+                        .unwrap()
+                        .used_percent,
+                    80.0
+                );
+                write_claude_capture_fixture(dir.path(), "session-a", Some(20.0));
+            }
+            assert_eq!(
+                cache_scope(&request, SourceMode::Local),
+                Some(prepared.clone())
+            );
+            if matches!(scenario, "missing-captured" | "both-missing") {
+                fetched.captured_scope = None;
+            }
+            if scenario == "both-missing" {
+                // None before and after must never authorize unscoped history.
+                write_claude_capture_fixture(dir.path(), "session-a", None);
+                assert!(cache_scope(&request, SourceMode::Local).is_none());
+            }
+            let prepared_scope = (!matches!(scenario, "missing-prepared" | "both-missing"))
+                .then(|| prepared.clone());
+            let pending = PendingUsageReport {
+                requests: vec![request],
+                cache_scopes: vec![prepared_scope],
+                source_mode: SourceMode::Local,
+                trigger: SnapshotTrigger::Periodic,
+                history: Some(HistoryStore::open(&history_path).unwrap()),
+                fetched: vec![fetched],
+                statuses: HashMap::new(),
+                offline: false,
+                monitored_accounts: None,
+            };
+            assert_claude_capture_persistence(
+                &pending.commit(),
+                &history_path,
+                &prepared,
+                scenario == "matching",
             );
         }
     }

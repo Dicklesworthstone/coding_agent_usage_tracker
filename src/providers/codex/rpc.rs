@@ -608,7 +608,11 @@ fn map_rpc_usage(
             "codex app-server returned no rate limits",
         ));
     }
-    Ok(ProviderFetch { usage, credits })
+    Ok(ProviderFetch {
+        usage,
+        credits,
+        captured_scope: None,
+    })
 }
 
 /// One `{usedPercent, windowDurationMins, resetsAt}` window.

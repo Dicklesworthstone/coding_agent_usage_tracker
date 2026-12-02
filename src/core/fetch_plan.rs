@@ -151,6 +151,8 @@ pub enum FetchKind {
     ApiToken,
     /// Local file probe.
     LocalProbe,
+    /// Captured local observations, available only with an explicit local source.
+    LocalCapture,
     /// Web dashboard scraping.
     WebDashboard,
 }
@@ -164,7 +166,7 @@ impl FetchKind {
             Self::Web => "web",
             Self::OAuth => "oauth",
             Self::ApiToken => "api",
-            Self::LocalProbe => "local",
+            Self::LocalProbe | Self::LocalCapture => "local",
             Self::WebDashboard => "web-dashboard",
         }
     }
@@ -220,6 +222,9 @@ pub struct FetchAttempt {
 pub struct ProviderFetch {
     pub usage: UsageSnapshot,
     pub credits: Option<CreditsSnapshot>,
+    /// Non-secret reporting identity read from the same capture as the usage.
+    /// Kept internal to the pipeline; never accepted from or emitted into JSON.
+    pub captured_scope: Option<String>,
 }
 
 impl From<UsageSnapshot> for ProviderFetch {
@@ -227,6 +232,7 @@ impl From<UsageSnapshot> for ProviderFetch {
         Self {
             usage,
             credits: None,
+            captured_scope: None,
         }
     }
 }
@@ -242,6 +248,8 @@ pub struct FetchOutcome {
     pub result: Result<UsageSnapshot>,
     /// Credit balance reported alongside the usage (Codex), if any.
     pub credits: Option<CreditsSnapshot>,
+    /// Reporting identity bound to the returned measurement, when supplied.
+    pub captured_scope: Option<String>,
     pub attempts: Vec<FetchAttempt>,
     pub source_label: String,
 }
@@ -259,6 +267,7 @@ impl FetchOutcome {
             provider,
             result: Ok(snapshot),
             credits: None,
+            captured_scope: None,
             attempts,
             source_label: source.to_string(),
         }
@@ -268,6 +277,13 @@ impl FetchOutcome {
     #[must_use]
     pub fn with_credits(mut self, credits: Option<CreditsSnapshot>) -> Self {
         self.credits = credits;
+        self
+    }
+
+    /// Attach the identity read from the same capture as the usage snapshot.
+    #[must_use]
+    pub fn with_captured_scope(mut self, captured_scope: Option<String>) -> Self {
+        self.captured_scope = captured_scope;
         self
     }
 
@@ -282,6 +298,7 @@ impl FetchOutcome {
             provider,
             result: Err(error),
             credits: None,
+            captured_scope: None,
             attempts,
             source_label: String::new(),
         }
@@ -319,7 +336,11 @@ impl FetchPlan {
     #[must_use]
     pub fn for_mode(&self, mode: SourceMode) -> Vec<&FetchStrategy> {
         match mode {
-            SourceMode::Auto => self.strategies.iter().collect(),
+            SourceMode::Auto => self
+                .strategies
+                .iter()
+                .filter(|s| s.kind != FetchKind::LocalCapture)
+                .collect(),
             SourceMode::Web => self
                 .strategies
                 .iter()
@@ -343,7 +364,7 @@ impl FetchPlan {
             SourceMode::Local => self
                 .strategies
                 .iter()
-                .filter(|s| s.kind == FetchKind::LocalProbe)
+                .filter(|s| matches!(s.kind, FetchKind::LocalProbe | FetchKind::LocalCapture))
                 .collect(),
         }
     }

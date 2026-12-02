@@ -5,8 +5,13 @@
 //!   `.credentials.json`, or the macOS Keychain)
 //! - Web usage API with a session cookie
 //! - Read-only CLI authentication status and local identity fallback
+//! - Explicit local quota captures from Claude Code's status line
 //!
-//! Source labels: `oauth`, `web`, `claude`, `cli-local`
+//! Source labels: `oauth`, `web`, `claude`, `cli-local`, `local`
+
+pub(crate) mod statusline;
+
+pub use statusline::capture_stdin as capture_statusline;
 
 use std::fs;
 use std::path::PathBuf;
@@ -15,7 +20,7 @@ use chrono::Utc;
 use serde::Deserialize;
 
 use crate::core::cli_runner::{CLI_TIMEOUT, CliOutput, run_command};
-use crate::core::fetch_plan::{FetchContext, FetchKind, FetchPlan, FetchStrategy};
+use crate::core::fetch_plan::{FetchContext, FetchKind, FetchPlan, FetchStrategy, ProviderFetch};
 use crate::core::http::{DEFAULT_TIMEOUT, build_client};
 use crate::core::models::{ProviderIdentity, RateWindow, ScopedWindow, UsageSnapshot};
 use crate::core::provider::Provider;
@@ -78,8 +83,27 @@ pub fn fetch_plan() -> FetchPlan {
                 is_available: |ctx| ctx.account_token().is_none() && is_cli_available(),
                 should_fallback: |_| false,
             },
+            FetchStrategy {
+                id: statusline::STRATEGY,
+                kind: FetchKind::LocalCapture,
+                is_available: statusline::is_available,
+                should_fallback: |_| false,
+            },
         ],
     )
+}
+
+/// Preserve capture identity for the shared pipeline while keeping the direct
+/// usage-only provider entry point available to callers.
+pub(crate) async fn fetch_with_scope(
+    strategy_id: &str,
+    ctx: &FetchContext,
+) -> Result<ProviderFetch> {
+    if strategy_id == statusline::STRATEGY {
+        statusline::fetch_with_scope(ctx)
+    } else {
+        fetch(strategy_id, ctx).await.map(ProviderFetch::from)
+    }
 }
 
 /// Run one strategy from [`fetch_plan`].
@@ -108,6 +132,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
             fetch_web(&session_key).await
         }
         "claude-cli-pty" => fetch_cli().await,
+        statusline::STRATEGY => statusline::fetch(ctx),
         _ => Err(crate::providers::unknown_strategy(
             Provider::Claude,
             strategy_id,
@@ -1077,7 +1102,7 @@ mod tests {
     #[test]
     fn fetch_plan_has_expected_strategies() {
         let plan = fetch_plan();
-        assert_eq!(plan.strategies.len(), 3);
+        assert_eq!(plan.strategies.len(), 4);
 
         // First strategy should be OAuth
         assert_eq!(plan.strategies[0].id, "claude-oauth");
@@ -1090,6 +1115,10 @@ mod tests {
         // Third strategy should be CLI
         assert_eq!(plan.strategies[2].id, "claude-cli-pty");
         assert!(matches!(plan.strategies[2].kind, FetchKind::Cli));
+
+        // Captures belong to the reporting session and require --source local.
+        assert_eq!(plan.strategies[3].id, statusline::STRATEGY);
+        assert!(matches!(plan.strategies[3].kind, FetchKind::LocalCapture));
     }
 
     #[test]
@@ -1099,6 +1128,7 @@ mod tests {
         assert!(!(plan.strategies[0].is_available)(&ctx), "oauth");
         assert!((plan.strategies[1].is_available)(&ctx), "web");
         assert!(!(plan.strategies[2].is_available)(&ctx), "cli");
+        assert!(!(plan.strategies[3].is_available)(&ctx), "local capture");
         assert_eq!(session_key_for(&ctx).as_deref(), Some("sk-ant-sid01-abc"));
     }
 
@@ -1109,6 +1139,7 @@ mod tests {
         assert!((plan.strategies[0].is_available)(&ctx), "oauth");
         assert!(!(plan.strategies[1].is_available)(&ctx), "web");
         assert!(!(plan.strategies[2].is_available)(&ctx), "cli");
+        assert!(!(plan.strategies[3].is_available)(&ctx), "local capture");
         let credential = oauth_credential_for(&ctx).expect("selected OAuth credential");
         assert_eq!(credential.token, "sk-ant-oat01-xyz");
         assert!(credential.identity.is_none());

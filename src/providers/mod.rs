@@ -73,6 +73,8 @@ pub async fn execute(
         Provider::Codex => codex::fetch(strategy_id, ctx).await,
         Provider::Factory => factory::fetch(strategy_id, ctx).await,
         Provider::KimiK2 => kimik2::fetch(strategy_id, ctx).await,
+        // Local captures must carry the identity from the same file read.
+        Provider::Claude => claude::fetch_with_scope(strategy_id, ctx).await,
         _ => execute_usage(provider, strategy_id, ctx)
             .await
             .map(ProviderFetch::from),

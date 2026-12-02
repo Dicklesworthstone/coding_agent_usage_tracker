@@ -128,6 +128,7 @@ where
             Ok(ProviderFetch {
                 usage: snapshot,
                 credits,
+                captured_scope,
             }) => {
                 // Differentiate "fetched rate-limit data" from "fetched identity
                 // only" so users understand why `primary`/`secondary` may be absent
@@ -153,7 +154,8 @@ where
                     strategy.kind.source_label(),
                     attempts,
                 )
-                .with_credits(credits);
+                .with_credits(credits)
+                .with_captured_scope(captured_scope);
             }
             Err(e) => {
                 tracing::warn!(
@@ -553,6 +555,7 @@ mod tests {
                         Ok(ProviderFetch {
                             usage: UsageSnapshot::empty(),
                             credits: None,
+                            captured_scope: None,
                         })
                     })
                 },
@@ -589,6 +592,7 @@ mod tests {
                     Ok(ProviderFetch {
                         usage: UsageSnapshot::empty(),
                         credits: None,
+                        captured_scope: None,
                     })
                 })
             },

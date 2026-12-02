@@ -185,6 +185,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<ProviderFetc
     Ok(ProviderFetch {
         credits: Some(credits),
         usage,
+        captured_scope: None,
     })
 }
 

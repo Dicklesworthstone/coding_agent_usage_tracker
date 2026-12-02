@@ -83,6 +83,9 @@ pub enum Commands {
     /// Capture a quota observation from Antigravity CLI's status line on stdin
     AntigravityStatusline,
 
+    /// Capture Claude Code quota JSON from stdin and print a compact status line
+    ClaudeStatusline,
+
     /// Check public provider service status without signing in
     Status(StatusArgs),
 
