@@ -399,6 +399,7 @@ fn read(path: &Path, query: &HistoryQuery, now: DateTime<Utc>) -> Result<Value, 
     }
     Ok(json!({
         "schemaVersion": "caut.v1", "command": "history", "generatedAt": now,
+        "errors": [], "meta": {"format": "json", "flags": [], "runtime": "daemon"},
         "dataSource": "history", "live": false, "storageAvailable": store.is_some(),
         "resolution": query.resolution,
         "provider": query.provider.map(Provider::cli_name), "account": query.account,
@@ -545,12 +546,19 @@ mod tests {
     }
 
     fn page(path: &Path, provider: Option<&str>, params: &str) -> Value {
-        read(
+        let value = read(
             path,
             &HistoryQuery::parse(provider, Some(params)).unwrap(),
             now(),
         )
-        .unwrap()
+        .unwrap();
+        let schema: Value =
+            serde_json::from_str(include_str!("../../../schemas/caut-v1.schema.json")).unwrap();
+        jsonschema::validator_for(&schema)
+            .unwrap()
+            .validate(&value)
+            .unwrap_or_else(|error| panic!("history response violates caut.v1: {error}"));
+        value
     }
 
     fn continuation(provider: &str, params: &str, previous: &Value) -> HistoryQuery {

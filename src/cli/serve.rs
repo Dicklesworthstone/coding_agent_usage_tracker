@@ -5,6 +5,8 @@
 
 mod events;
 mod history;
+mod reads;
+mod refresh;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -210,6 +212,8 @@ impl MonitoredBudget {
 /// Cached observations shared between refreshes and HTTP handlers.
 #[derive(Debug, Clone, Default)]
 struct ServerState {
+    providers: Vec<Provider>,
+    refresh_requests: Option<tokio::sync::mpsc::Sender<refresh::RefreshRequest>>,
     events: events::UsageEvents,
     budget: Arc<MonitoredBudget>,
     payloads: Vec<ProviderPayload>,
@@ -283,22 +287,38 @@ async fn handle_request<B: Send>(
     let method = req.method().clone();
     tracing::debug!(%method, %path, "Handling request");
 
-    if method == Method::GET
-        && let Some(route) = history::route(&path)
+    if method == Method::POST
+        && auth.token_digest.is_none()
+        && !refresh::allows_browser_mutation(req.headers())
     {
-        return Ok(history::response(route, req.uri().query()).await);
+        return Ok(json_response(
+            StatusCode::FORBIDDEN,
+            &serde_json::json!({ "error": "Browser refresh requests must come from the same origin" }),
+        ));
+    }
+    let route = path
+        .strip_prefix("/api/v1/")
+        .map_or_else(|| path.clone(), |suffix| format!("/{suffix}"));
+    if let Some(response) = refresh::response(&method, &route, req.uri().query(), &state).await {
+        return Ok(response);
+    }
+    if method == Method::GET
+        && let Some(history_route) = history::route(&route)
+    {
+        return Ok(history::response(history_route, req.uri().query()).await);
+    }
+    if method == Method::GET
+        && let Some(response) = reads::response(&route, req.uri().query(), Arc::clone(&state)).await
+    {
+        return Ok(response);
+    }
+    if method != Method::GET
+        && let Some(response) = reads::method_not_allowed(&route)
+    {
+        return Ok(response);
     }
 
-    let response = match (method, path.as_str()) {
-        (Method::GET, "/usage") => {
-            let state = state.read().await;
-            let output = crate::core::models::RobotOutput::usage(
-                state.payloads.clone(),
-                state.errors.clone(),
-            );
-            drop(state);
-            json_response(StatusCode::OK, &output)
-        }
+    let response = match (method, route.as_str()) {
         (Method::GET, "/accounts") => {
             let state = state.read().await;
             json_response(
@@ -342,6 +362,10 @@ async fn handle_request<B: Send>(
             &serde_json::json!({
                 "endpoints": [
                     { "path": "/usage", "method": "GET", "description": "Cached provider usage" },
+                    { "path": "/usage/{provider}", "method": "GET", "description": "Cached usage for every monitored account of one provider" },
+                    { "path": "/usage/{provider}/refresh", "method": "POST", "description": "Request a refresh through the provider scheduler" },
+                    { "path": "/status/{provider}", "method": "GET", "description": "Cached public service status; provider filter optional" },
+                    { "path": "/history/{provider}", "method": "GET", "description": "Retained observations and daily summaries for one provider" },
                     { "path": "/accounts", "method": "GET", "description": "Last observation of each monitored account" },
                     { "path": "/events", "method": "GET", "description": "Stream live usage updates; optional provider filter" },
                     { "path": "/history", "method": "GET", "description": "Read bounded retained history; provider, account, days and resolution filters" },
@@ -350,6 +374,7 @@ async fn handle_request<B: Send>(
                     { "path": "/session", "method": "GET", "description": "Recent session costs" },
                     { "path": "/health", "method": "GET", "description": "Server and monitoring health" }
                 ],
+                "versionedPrefix": "/api/v1",
                 "version": env!("CARGO_PKG_VERSION"),
             }),
         ),
@@ -562,7 +587,9 @@ async fn schedule_refreshes(
     circuits: &mut HashMap<Provider, CircuitBreaker>,
     refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
     changed_providers: Option<&HashMap<Provider, CredentialChange>>,
+    manual_request: Option<&refresh::RefreshRequest>,
 ) {
+    let mut changed_providers = changed_providers.cloned();
     let providers = match resolve_usage_providers(usage_args) {
         Ok(providers) => providers,
         Err(error) => {
@@ -604,6 +631,9 @@ async fn schedule_refreshes(
             }
         };
         invalidate_refreshes(&mut state, circuits, refreshes, &changes);
+        if let Some(selected) = &mut changed_providers {
+            selected.extend(changes);
+        }
     }
     let removed: Vec<_> = refreshes
         .running
@@ -618,22 +648,28 @@ async fn schedule_refreshes(
         .pending_switches
         .retain(|provider| providers.contains(provider));
     circuits.retain(|provider, _| providers.contains(provider));
-    {
-        let mut state = state.write().await;
-        state.payloads.retain(|payload| {
-            providers
-                .iter()
-                .any(|provider| provider.cli_name() == payload.provider)
-        });
-        state
-            .provider_errors
-            .retain(|provider, _| providers.contains(provider));
-        state
-            .account_errors
-            .retain(|provider, _| providers.contains(provider));
-    }
+    // All awaits precede admission. Once a manual request passes its deadline
+    // check, no contended lock can delay starting it and sending its receipt.
+    let mut state = state.write().await;
+    state.providers.clone_from(&providers);
+    state.payloads.retain(|payload| {
+        providers
+            .iter()
+            .any(|provider| provider.cli_name() == payload.provider)
+    });
+    state
+        .provider_errors
+        .retain(|provider, _| providers.contains(provider));
+    state
+        .account_errors
+        .retain(|provider, _| providers.contains(provider));
     for provider in providers {
-        if changed_providers.is_some_and(|changed| !changed.contains_key(&provider))
+        let changed = changed_providers
+            .as_ref()
+            .is_some_and(|changed| changed.contains_key(&provider));
+        let manual = manual_request
+            .is_some_and(|request| request.provider == provider && request.is_pending());
+        if (changed_providers.is_some() && !changed && !manual)
             || refreshes.running.contains_key(&provider)
             || !circuits
                 .entry(provider)
@@ -644,14 +680,16 @@ async fn schedule_refreshes(
         }
         // Keep the switch across cooldowns and failed fetches until its first
         // current-generation live observation actually reaches history.
-        let trigger = refreshes.capture_trigger(provider);
+        let trigger = match refreshes.capture_trigger(provider) {
+            SnapshotTrigger::Periodic if manual && !changed => SnapshotTrigger::Manual,
+            trigger => trigger,
+        };
         let mut args = usage_args.clone();
         args.provider = Some(provider.cli_name().to_string());
         refreshes.start(provider, async move {
             fetch_monitored_usage(&args, trigger, provider).await
         });
     }
-    let mut state = state.write().await;
     update_polling_state(&mut state, circuits, Instant::now(), chrono::Utc::now());
 }
 
@@ -990,12 +1028,68 @@ fn finish_refresh(
 
 /// Poll credentials while provider futures remain in flight. Each result is
 /// committed by this owning loop only while its credential generation is current.
+async fn request_refresh(
+    request: &refresh::RefreshRequest,
+    usage_args: &crate::cli::args::UsageArgs,
+    state: &Arc<RwLock<ServerState>>,
+    circuits: &mut HashMap<Provider, CircuitBreaker>,
+    refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
+    watcher: Option<&mut CredentialWatcher>,
+) -> refresh::Admission {
+    let provider = request.provider;
+    let changes = {
+        let mut state = state.write().await;
+        let changes = pending_credential_changes(watcher.as_deref(), usage_args.all_accounts);
+        if !changes.is_empty() {
+            invalidate_refreshes(&mut state, circuits, refreshes, &changes);
+        }
+        changes
+    };
+    let already_running = refreshes.running.contains_key(&provider);
+    // Real credential events remain independent of a caller's deadline. The
+    // scheduler admits synthetic manual work only while its reply is pending.
+    schedule_refreshes(
+        usage_args,
+        state,
+        circuits,
+        refreshes,
+        Some(&changes),
+        Some(request),
+    )
+    .await;
+    if !request.is_pending() {
+        return refresh::Admission::Unavailable;
+    }
+    if refreshes.running.contains_key(&provider) {
+        return if already_running {
+            refresh::Admission::InFlight
+        } else {
+            refresh::Admission::Scheduled
+        };
+    }
+    if !state.read().await.providers.contains(&provider) {
+        return refresh::Admission::NotMonitored;
+    }
+    if let Some(circuit) = circuits.get(&provider) {
+        let health = circuit.health(provider.cli_name(), Instant::now(), chrono::Utc::now());
+        if let Some(seconds) = health.retry_after_seconds {
+            return refresh::Admission::Cooldown {
+                seconds: seconds.max(1),
+                rate_limited: health.last_failure_kind
+                    == Some(crate::core::circuit_breaker::FailureKind::RateLimited),
+            };
+        }
+    }
+    refresh::Admission::Unavailable
+}
+
 fn spawn_refresh_task(
     state: Arc<RwLock<ServerState>>,
     refresh_interval: Duration,
     usage_args: crate::cli::args::UsageArgs,
-    watcher: Option<CredentialWatcher>,
+    mut watcher: Option<CredentialWatcher>,
     notifications: QuotaAlertConfig,
+    mut requests: tokio::sync::mpsc::Receiver<refresh::RefreshRequest>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = interval(refresh_interval);
@@ -1021,7 +1115,7 @@ fn spawn_refresh_task(
                         (published, changed)
                     };
                     if !changed.is_empty() {
-                        schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, Some(&changed)).await;
+                        schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, Some(&changed), None).await;
                     }
                     if published {
                         match HistoryStore::open(&AppPaths::new().history_db_file())
@@ -1044,11 +1138,19 @@ fn spawn_refresh_task(
                         changed
                     };
                     if !changed.is_empty() {
-                        schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, Some(&changed)).await;
+                        schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, Some(&changed), None).await;
                     }
                 }
                 _ = ticker.tick() => {
-                    schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, None).await;
+                    schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, None, None).await;
+                }
+                Some(request) = requests.recv() => {
+                    // A timed-out or disconnected HTTP caller cannot leave
+                    // a queued refresh to start later without a recipient.
+                    if request.is_pending() {
+                        let admission = request_refresh(&request, &usage_args, &state, &mut circuits, &mut refreshes, watcher.as_mut()).await;
+                        let _ = request.reply.send(admission);
+                    }
                 }
             }
         }
@@ -1162,7 +1264,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
 
     let watcher = match CredentialWatcher::new() {
         Ok(mut watcher) => {
-            for provider in providers {
+            for &provider in &providers {
                 if let Err(error) = watcher.watch_provider(provider) {
                     tracing::warn!(
                         provider = provider.cli_name(),
@@ -1178,7 +1280,10 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
         }
     };
     let budget_path = super::watch::budget_config_path();
+    let (refresh_requests, requests) = refresh::channel();
     let state = Arc::new(RwLock::new(ServerState {
+        providers,
+        refresh_requests: Some(refresh_requests),
         budget: Arc::new(if budget_path.is_some() {
             MonitoredBudget::Starting
         } else {
@@ -1193,13 +1298,16 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     let started_at = std::time::Instant::now();
     let registration = Registration::publish(args.pid_file.as_deref(), addr)?;
     eprintln!("caut server listening on http://{addr}");
-    eprintln!("Endpoints: /usage /accounts /events /history /budget /cost /session /health");
+    eprintln!(
+        "Endpoints: /usage /status /history /accounts /events /budget /cost /session /health"
+    );
     let refresh_task = spawn_refresh_task(
         Arc::clone(&state),
         Duration::from_secs(args.interval),
         usage_args,
         watcher,
         notifications,
+        requests,
     );
     tokio::select! {
         () = accept_loop(listener, Arc::clone(&state), started_at, &registration, auth, limits) => {}
@@ -1223,6 +1331,279 @@ mod tests {
         Arc::new(Mutex::new(
             ApiRateLimiter::new(&ApiRateLimitConfig::default()).unwrap(),
         ))
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_coalesces_and_obeys_provider_cooldowns() {
+        let _environment = crate::test_utils::lock_env();
+        let args = crate::cli::args::UsageArgs::parse_from(["usage", "--provider", "codex"]);
+        let state = Arc::new(RwLock::new(ServerState::default()));
+        let mut circuits = HashMap::new();
+        let mut refreshes = ProviderRefreshes::new();
+        let (request, _receiver) = manual_request(Provider::Codex);
+        let (other_request, _other_receiver) = manual_request(Provider::Claude);
+        assert_eq!(
+            request_refresh(&request, &args, &state, &mut circuits, &mut refreshes, None).await,
+            refresh::Admission::Scheduled
+        );
+        let generation = refreshes.generations[&Provider::Codex];
+        assert_eq!(
+            request_refresh(&request, &args, &state, &mut circuits, &mut refreshes, None).await,
+            refresh::Admission::InFlight
+        );
+        assert_eq!(refreshes.generations[&Provider::Codex], generation);
+        assert_eq!(refreshes.pending.len(), 1);
+        assert_eq!(
+            request_refresh(
+                &other_request,
+                &args,
+                &state,
+                &mut circuits,
+                &mut refreshes,
+                None
+            )
+            .await,
+            refresh::Admission::NotMonitored
+        );
+        assert_eq!(refreshes.pending.len(), 1);
+
+        refreshes.credentials_changed(Provider::Codex, CredentialChange::Switch);
+        let circuit = circuits.get_mut(&Provider::Codex).unwrap();
+        circuit.record_failure(
+            &CautError::RateLimited {
+                provider: "codex".into(),
+                retry_after: Some(Duration::from_secs(180)),
+                message: "back off".into(),
+            },
+            Instant::now(),
+            chrono::Utc::now(),
+        );
+        let result =
+            request_refresh(&request, &args, &state, &mut circuits, &mut refreshes, None).await;
+        assert!(matches!(
+            result,
+            refresh::Admission::Cooldown {
+                seconds: 1..=180,
+                rate_limited: true
+            }
+        ));
+        assert!(refreshes.running.is_empty());
+        assert_eq!(
+            refreshes.pending.len(),
+            1,
+            "cooldown must not add a provider request"
+        );
+        assert_eq!(
+            refreshes.capture_trigger(Provider::Codex),
+            SnapshotTrigger::Switch
+        );
+        assert_eq!(state.read().await.refresh_count, 0);
+    }
+
+    fn manual_request(
+        provider: Provider,
+    ) -> (
+        refresh::RefreshRequest,
+        tokio::sync::oneshot::Receiver<refresh::Admission>,
+    ) {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        (
+            refresh::RefreshRequest {
+                provider,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                reply,
+            },
+            receiver,
+        )
+    }
+
+    #[tokio::test]
+    async fn expired_manual_requests_cannot_acquire_circuits_after_waiting_for_state() {
+        let _environment = crate::test_utils::lock_env();
+        let args = crate::cli::args::UsageArgs::parse_from(["usage", "--provider", "codex"]);
+        let state = Arc::new(RwLock::new(ServerState::default()));
+        let mut circuits = HashMap::new();
+        let mut refreshes = ProviderRefreshes::new();
+        let (mut request, _receiver) = manual_request(Provider::Codex);
+        request.deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        let held = state.write().await;
+        let release = async {
+            tokio::time::sleep_until(request.deadline + Duration::from_millis(5)).await;
+            drop(held);
+        };
+        let admission =
+            request_refresh(&request, &args, &state, &mut circuits, &mut refreshes, None);
+        let (admission, ()) = tokio::join!(admission, release);
+        assert_eq!(admission, refresh::Admission::Unavailable);
+        assert!(refreshes.running.is_empty());
+        assert!(refreshes.pending.is_empty());
+        assert!(circuits.is_empty(), "expired work must not acquire a probe");
+
+        // A real login change still schedules work even if the coincident
+        // manual caller expired, and retains its switch provenance.
+        let changes = [(Provider::Codex, CredentialChange::Switch)].into();
+        refreshes.credentials_changed(Provider::Codex, CredentialChange::Switch);
+        schedule_refreshes(
+            &args,
+            &state,
+            &mut circuits,
+            &mut refreshes,
+            Some(&changes),
+            Some(&request),
+        )
+        .await;
+        assert!(refreshes.running.contains_key(&Provider::Codex));
+        assert_eq!(
+            refreshes.capture_trigger(Provider::Codex),
+            SnapshotTrigger::Switch
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_http_route_uses_the_shared_auth_boundary_and_scheduler() {
+        let (sender, mut receiver) = refresh::channel();
+        let state = Arc::new(RwLock::new(ServerState {
+            providers: vec![Provider::Codex],
+            refresh_requests: Some(sender),
+            ..ServerState::default()
+        }));
+        let auth = ApiAuth::for_bind("127.0.0.1".parse().unwrap(), Some("refresh-token")).unwrap();
+        let denied = handle_request(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/usage/codex/refresh")
+                .body(())
+                .unwrap(),
+            Arc::clone(&state),
+            Instant::now(),
+            auth,
+            default_limits(),
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(receiver.try_recv().is_err());
+        let request = handle_request(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/usage/codex/refresh")
+                .header(AUTHORIZATION, "Bearer refresh-token")
+                .header(HOST, "dashboard.example")
+                .header(hyper::header::ORIGIN, "https://dashboard.example")
+                .header("sec-fetch-site", "same-origin")
+                .body(())
+                .unwrap(),
+            state,
+            Instant::now(),
+            auth,
+            default_limits(),
+            "127.0.0.1".parse().unwrap(),
+        );
+        let scheduler = async {
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.provider, Provider::Codex);
+            request.reply.send(refresh::Admission::Scheduled).unwrap();
+        };
+        let (response, ()) = tokio::join!(request, scheduler);
+        assert_eq!(
+            response.unwrap().status(),
+            StatusCode::ACCEPTED,
+            "verified bearer clients can use an HTTPS reverse proxy"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_refresh_requests_cannot_cross_the_loopback_mutation_boundary() {
+        let (sender, mut receiver) = refresh::channel();
+        let state = Arc::new(RwLock::new(ServerState {
+            providers: vec![Provider::Codex],
+            refresh_requests: Some(sender),
+            ..ServerState::default()
+        }));
+        for (origin, site) in [
+            (Some("https://example.invalid"), None),
+            (Some("null"), None),
+            (Some("http://localhost:19486"), Some("same-site")),
+            (Some("http://localhost:19485"), Some("cross-site")),
+            (None, Some("cross-site")),
+            (None, Some("same-site")),
+        ] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/usage/codex/refresh")
+                .header(HOST, "localhost:19485");
+            if let Some(origin) = origin {
+                request = request.header(hyper::header::ORIGIN, origin);
+            }
+            if let Some(site) = site {
+                request = request.header("sec-fetch-site", site);
+            }
+            let response = handle_request(
+                request.body(()).unwrap(),
+                Arc::clone(&state),
+                Instant::now(),
+                ApiAuth::default(),
+                default_limits(),
+                "127.0.0.1".parse().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{origin:?} {site:?}"
+            );
+            assert!(
+                receiver.try_recv().is_err(),
+                "rejected POST must not enqueue work"
+            );
+        }
+        for origin in [None, Some("http://localhost:19485")] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/usage/codex/refresh")
+                .header(HOST, "localhost:19485");
+            if let Some(origin) = origin {
+                request = request
+                    .header(hyper::header::ORIGIN, origin)
+                    .header("sec-fetch-site", "same-origin");
+            }
+            let response = handle_request(
+                request.body(()).unwrap(),
+                Arc::clone(&state),
+                Instant::now(),
+                ApiAuth::default(),
+                default_limits(),
+                "127.0.0.1".parse().unwrap(),
+            );
+            let scheduler = async {
+                let request = receiver.recv().await.unwrap();
+                request.reply.send(refresh::Admission::Scheduled).unwrap();
+            };
+            let (response, ()) = tokio::join!(response, scheduler);
+            assert_eq!(response.unwrap().status(), StatusCode::ACCEPTED);
+        }
+        let response = handle_request(
+            Request::builder()
+                .uri("/api/v1/usage/codex")
+                .header(HOST, "localhost:19485")
+                .header(hyper::header::ORIGIN, "https://example.invalid")
+                .body(())
+                .unwrap(),
+            state,
+            Instant::now(),
+            ApiAuth::default(),
+            default_limits(),
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "read routes remain unchanged"
+        );
     }
 
     #[test]
@@ -1341,6 +1722,10 @@ mod tests {
         for path in [
             "/events",
             "/api/v1/events",
+            "/api/v1/usage/codex",
+            "/api/v1/status/claude",
+            "/api/v1/history/codex?account=private",
+            "/history",
             "/",
             "/usage",
             "/accounts",

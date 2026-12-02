@@ -1299,6 +1299,47 @@ caut query health
 caut query budget
 ```
 
+The REST API accepts both the short paths below and the `/api/v1` prefix. For
+example, `/usage/codex` and `/api/v1/usage/codex` return the same response. All
+routes use the same authentication and request limits.
+
+| Method | Path | Result |
+|--------|------|--------|
+| GET | `/usage` or `/usage/{provider}` | Latest cached usage, including every monitored account |
+| GET | `/status` or `/status/{provider}` | Last observed provider service status; `null` when unknown |
+| GET | `/history` or `/history/{provider}` | Retained observations and daily summaries, with account and time filters |
+| POST | `/usage/{provider}/refresh` | Request a refresh through the daemon's polling scheduler |
+
+`/accounts`, `/budget`, `/cost`, `/session`, `/health`, and `/events` also accept
+the versioned prefix. Usage, status, history, and accepted refresh responses use
+the `caut.v1` envelope with `command`, `data`, `errors`, and `meta`. Usage and
+status reads add `fromCache: true` and `lastRefresh`; they preserve observation
+timestamps rather than treating an HTTP read as a new measurement. Usage cache
+ages advance on each read, and expired observations are marked stale.
+
+```bash
+caut query 'usage/codex'
+caut query 'status/claude'
+```
+
+Request a refresh without waiting for the next interval:
+
+```bash
+curl -X POST http://127.0.0.1:19485/api/v1/usage/codex/refresh
+```
+
+Add the bearer authorization header when authentication is configured. A `202`
+response reports `data[0].status` as `scheduled` or `inFlight`; it acknowledges
+pending work, not a successful provider fetch. Read the returned `usageUrl` or
+subscribe to `eventsUrl` for results. Requests coalesce with an existing fetch,
+preserve credential-switch protections, and respect provider cooldowns. A
+provider rate limit returns `429` with `Retry-After`; other open cooldowns return
+`503` with the same header. An unavailable or full scheduler returns `503`.
+Admission has a five-second deadline, including time spent waiting for server
+state; expired requests cannot later start a manual fetch. Without bearer
+authentication, browser POST requests must come from the loopback listener's own
+origin. CLI requests need no Origin header.
+
 Follow the daemon from another terminal with `caut query events`, or follow a
 single provider with `caut query 'events?provider=claude'`. HTTP clients can
 open `GET /events` as a Server-Sent Events stream. Each `usage_updated` event

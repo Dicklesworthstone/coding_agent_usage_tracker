@@ -17,7 +17,7 @@
     },
     "command": {
       "type": "string",
-      "enum": ["usage", "cost", "status", "config", "doctor", "auth"],
+      "enum": ["usage", "cost", "status", "config", "doctor", "auth", "history", "refresh"],
       "description": "The command that generated this output"
     },
     "data": {
@@ -40,11 +40,96 @@
   "else": {
     "if": { "properties": { "command": { "const": "auth" } } },
     "then": { "properties": { "data": { "items": { "$ref": "#/$defs/AuthRefreshPayload" } } } },
-    "else": { "properties": { "data": { "items": {
-      "oneOf": [{ "$ref": "#/$defs/ProviderPayload" }, { "$ref": "#/$defs/CostPayload" }]
-    } } } }
+    "else": {
+      "if": { "properties": { "command": { "const": "history" } } },
+      "then": {
+        "required": ["dataSource", "live", "storageAvailable", "resolution", "provider", "account", "period", "pagination", "note"],
+        "properties": {
+          "dataSource": { "const": "history" },
+          "live": { "const": false },
+          "storageAvailable": { "type": "boolean" },
+          "resolution": { "enum": ["snapshots", "daily"] },
+          "provider": { "type": ["string", "null"] },
+          "account": { "type": ["string", "null"] },
+          "period": { "$ref": "#/$defs/HistoryPeriod" },
+          "pagination": { "$ref": "#/$defs/HistoryPagination" },
+          "note": { "type": "string" },
+          "data": { "maxItems": 1000 }
+        },
+        "if": { "properties": { "resolution": { "const": "snapshots" } } },
+        "then": { "properties": { "data": { "items": { "$ref": "#/$defs/HistorySnapshot" } } } },
+        "else": { "properties": { "data": { "items": { "$ref": "#/$defs/HistoryDay" } } } }
+      },
+      "else": {
+        "if": { "properties": { "command": { "const": "refresh" } } },
+        "then": { "properties": { "data": { "items": { "$ref": "#/$defs/RefreshReceipt" } } } },
+        "else": { "properties": { "data": { "items": {
+          "oneOf": [{ "$ref": "#/$defs/ProviderPayload" }, { "$ref": "#/$defs/CostPayload" }]
+        } } } }
+      }
+    }
   },
   "$defs": {
+    "RefreshReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "status", "usageUrl", "eventsUrl", "message"],
+      "properties": {
+        "provider": { "type": "string" },
+        "status": { "enum": ["scheduled", "inFlight"] },
+        "usageUrl": { "type": "string" },
+        "eventsUrl": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    },
+    "HistoryPeriod": {
+      "type": "object",
+      "required": ["from", "to", "days", "timezone"],
+      "properties": {
+        "from": { "type": "string", "format": "date-time" },
+        "to": { "type": "string", "format": "date-time" },
+        "days": { "type": "integer", "minimum": 1, "maximum": 3650 },
+        "timezone": { "const": "UTC" }
+      }
+    },
+    "HistoryPagination": {
+      "type": "object",
+      "required": ["limit", "hasMore", "nextCursor"],
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "hasMore": { "type": "boolean" },
+        "nextCursor": { "type": ["string", "null"] }
+      }
+    },
+    "HistorySnapshot": {
+      "type": "object",
+      "required": ["snapshotId", "provider", "accountId", "accountLabel", "source", "observedAt", "creditsRemaining", "costTodayUsd", "costMonthToDateUsd", "usage", "usageComplete"],
+      "properties": {
+        "snapshotId": { "type": "integer", "minimum": 1 },
+        "provider": { "type": "string" },
+        "accountId": { "type": ["string", "null"] },
+        "accountLabel": { "type": ["string", "null"] },
+        "source": { "type": "string" },
+        "observedAt": { "type": "string", "format": "date-time" },
+        "creditsRemaining": { "type": ["number", "null"] },
+        "costTodayUsd": { "type": ["number", "null"] },
+        "costMonthToDateUsd": { "type": ["number", "null"] },
+        "usage": { "$ref": "#/$defs/UsageSnapshot" },
+        "usageComplete": { "type": "boolean" }
+      }
+    },
+    "HistoryDay": {
+      "type": "object",
+      "required": ["provider", "date", "averagePrimaryUsedPercent", "maximumPrimaryUsedPercent", "costUsd", "hitLimit"],
+      "properties": {
+        "provider": { "type": "string" },
+        "date": { "type": "string", "format": "date" },
+        "averagePrimaryUsedPercent": { "type": ["number", "null"] },
+        "maximumPrimaryUsedPercent": { "type": ["number", "null"] },
+        "costUsd": { "type": ["number", "null"] },
+        "hitLimit": { "type": ["boolean", "null"] }
+      }
+    },
     "AuthRefreshPayload": {
       "type": "object",
       "additionalProperties": false,
