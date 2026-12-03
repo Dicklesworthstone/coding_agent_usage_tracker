@@ -5,7 +5,7 @@
 //! build on top of this schema.
 
 use chrono::{Duration, Utc};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::{CautError, Result};
 
@@ -39,25 +39,34 @@ const HISTORY_MIGRATIONS: &[Migration] = &[
 /// Default retention window for usage history.
 pub const DEFAULT_RETENTION_DAYS: i64 = 90;
 
-/// Run schema migrations for the usage history database.
+/// Upgrade history atomically, serializing concurrent database openers.
 ///
-/// Returns the latest schema version applied.
+/// The migration ledger must be an exact prefix of this binary's known schema.
+/// A failed upgrade rolls back every new migration and its ledger entries.
 ///
 /// # Errors
-/// Returns an error if creating the migrations table, reading the schema version,
-/// or applying any migration fails.
+/// Returns an error for an incompatible or incomplete migration ledger, a
+/// database lock failure, or a failed migration. Existing history is preserved.
 pub fn run_migrations(conn: &mut Connection) -> Result<i32> {
-    ensure_schema_migrations_table(conn)?;
+    run_migration_plan(conn, HISTORY_MIGRATIONS)
+}
 
-    let mut current_version = get_schema_version(conn)?;
-
-    for migration in HISTORY_MIGRATIONS {
+fn run_migration_plan(conn: &mut Connection, migrations: &[Migration]) -> Result<i32> {
+    // Acquire the write reservation before inspecting the version. Another
+    // opener must observe the committed upgrade rather than the same old head.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| CautError::Other(anyhow::anyhow!("begin history upgrade: {error}")))?;
+    ensure_schema_migrations_table(&tx)?;
+    let mut current_version = get_schema_version(&tx, migrations)?;
+    for migration in migrations {
         if migration.version > current_version {
-            apply_migration(conn, migration)?;
+            apply_migration(&tx, migration)?;
             current_version = migration.version;
         }
     }
-
+    tx.commit()
+        .map_err(|error| CautError::Other(anyhow::anyhow!("commit history upgrade: {error}")))?;
     Ok(current_version)
 }
 
@@ -111,42 +120,54 @@ fn ensure_schema_migrations_table(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn get_schema_version(conn: &Connection) -> Result<i32> {
-    let version: Option<i32> = conn
-        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-            row.get(0)
-        })
-        .map_err(|e| CautError::Other(anyhow::anyhow!("read schema version: {e}")))?;
-
-    Ok(version.unwrap_or(0))
+fn get_schema_version(conn: &Connection, migrations: &[Migration]) -> Result<i32> {
+    let newest = migrations.last().map_or(0, |migration| migration.version);
+    let mut statement = conn
+        .prepare("SELECT version FROM schema_migrations ORDER BY version")
+        .map_err(|error| CautError::Other(anyhow::anyhow!("read schema ledger: {error}")))?;
+    let versions = statement
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(|error| CautError::Other(anyhow::anyhow!("query schema ledger: {error}")))?;
+    let mut current = 0;
+    for (index, version) in versions.enumerate() {
+        let version = version
+            .map_err(|error| CautError::Other(anyhow::anyhow!("read schema version: {error}")))?;
+        if version > i64::from(newest) {
+            return Err(CautError::Config(format!(
+                "History schema version {version} is newer than supported version {newest}; upgrade caut before writing this database"
+            )));
+        }
+        let expected = migrations.get(index).map(|migration| migration.version);
+        if expected.map(i64::from) != Some(version) {
+            return Err(CautError::Config(
+                "History migration ledger is incomplete or invalid; preserve a backup and restore a consistent database before writing"
+                    .to_string(),
+            ));
+        }
+        // A matching known migration has an i32 version; do not narrow an
+        // unchecked version read from a database produced by another binary.
+        current = expected.unwrap_or(0);
+    }
+    Ok(current)
 }
 
-fn apply_migration(conn: &mut Connection, migration: &Migration) -> Result<()> {
-    let tx = conn
-        .transaction()
-        .map_err(|e| CautError::Other(anyhow::anyhow!("begin migration: {e}")))?;
-
-    tx.execute_batch(migration.sql).map_err(|e| {
+/// Apply one step inside the caller's transaction. The ledger and every step
+/// commit together, including table rebuilds and their copied observations.
+fn apply_migration(conn: &Connection, migration: &Migration) -> Result<()> {
+    conn.execute_batch(migration.sql).map_err(|e| {
         CautError::Other(anyhow::anyhow!(
             "apply migration {}: {e}",
             migration.version
         ))
     })?;
 
-    tx.execute(
+    conn.execute(
         "INSERT INTO schema_migrations (version) VALUES (?1)",
         [migration.version],
     )
     .map_err(|e| {
         CautError::Other(anyhow::anyhow!(
             "record migration {}: {e}",
-            migration.version
-        ))
-    })?;
-
-    tx.commit().map_err(|e| {
-        CautError::Other(anyhow::anyhow!(
-            "commit migration {}: {e}",
             migration.version
         ))
     })?;
@@ -213,7 +234,7 @@ mod tests {
             .iter()
             .filter(|migration| migration.version <= 4)
         {
-            apply_migration(&mut connection, migration).unwrap();
+            apply_migration(&connection, migration).unwrap();
         }
         connection
             .execute(
@@ -250,7 +271,7 @@ mod tests {
         let mut conn = open_in_memory();
         ensure_schema_migrations_table(&conn).unwrap();
         for migration in &HISTORY_MIGRATIONS[..5] {
-            apply_migration(&mut conn, migration).unwrap();
+            apply_migration(&conn, migration).unwrap();
         }
         conn.execute_batch(
             "INSERT INTO daily_aggregates (id, provider, date, sample_count, primary_avg_used_pct,
@@ -270,6 +291,152 @@ mod tests {
             )
             .unwrap();
         assert!(preserved);
+    }
+
+    #[test]
+    fn failed_upgrade_rolls_back_every_step_and_preserves_data() {
+        let mut conn = open_in_memory();
+        let plan = [
+            Migration {
+                version: 1,
+                sql: "CREATE TABLE preserved(value TEXT);
+                      INSERT INTO preserved VALUES ('original');",
+            },
+            Migration {
+                version: 2,
+                sql: "UPDATE preserved SET value='changed';
+                      CREATE TABLE intermediate(value TEXT);",
+            },
+            Migration {
+                version: 3,
+                sql: "CREATE TABLE partial(value TEXT);
+                      INSERT INTO missing_table VALUES ('fail');",
+            },
+        ];
+        assert_eq!(run_migration_plan(&mut conn, &plan[..1]).unwrap(), 1);
+        assert!(run_migration_plan(&mut conn, &plan).is_err());
+        let value: String = conn
+            .query_row("SELECT value FROM preserved", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "original");
+        assert_eq!(get_schema_version(&conn, &plan).unwrap(), 1);
+        let partial_tables: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type='table' AND name IN ('intermediate', 'partial')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(partial_tables, 0);
+        assert_eq!(run_migration_plan(&mut conn, &plan[..2]).unwrap(), 2);
+    }
+
+    #[test]
+    fn failed_initialization_leaves_no_partial_schema() {
+        let mut conn = open_in_memory();
+        let plan = [
+            Migration {
+                version: 1,
+                sql: "CREATE TABLE partial(value TEXT);",
+            },
+            Migration {
+                version: 2,
+                sql: "INSERT INTO missing_table VALUES ('fail');",
+            },
+        ];
+        assert!(run_migration_plan(&mut conn, &plan).is_err());
+        let tables: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+        assert_eq!(run_migrations(&mut conn).unwrap(), 6);
+    }
+
+    #[test]
+    fn future_and_gapped_migration_ledgers_are_refused_without_writes() {
+        for invalid_version in [-1_i64, 0, 7, i64::MAX] {
+            let mut conn = open_in_memory();
+            run_migrations(&mut conn).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations(version) VALUES (?1)",
+                [invalid_version],
+            )
+            .unwrap();
+            let before = conn.total_changes();
+            let error = run_migrations(&mut conn).unwrap_err();
+            assert!(matches!(error, CautError::Config(_)));
+            assert_eq!(conn.total_changes(), before);
+            let count: i32 = conn
+                .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 7);
+        }
+        for missing_version in [1, 3, 5] {
+            let mut conn = open_in_memory();
+            run_migrations(&mut conn).unwrap();
+            conn.execute(
+                "DELETE FROM schema_migrations WHERE version=?1",
+                [missing_version],
+            )
+            .unwrap();
+            let before = conn.total_changes();
+            assert!(matches!(run_migrations(&mut conn), Err(CautError::Config(_))));
+            assert_eq!(conn.total_changes(), before);
+        }
+    }
+
+    #[test]
+    fn simultaneous_openers_share_one_complete_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            run_migration_plan(&mut conn, &HISTORY_MIGRATIONS[..4]).unwrap(),
+            4
+        );
+        conn.execute(
+            "INSERT INTO usage_snapshots(provider, fetched_at, source, usage_json)
+             VALUES ('claude', '2026-11-30T12:00:00Z', 'oauth', 'preserved')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut conn = Connection::open(path).unwrap();
+                    conn.busy_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    barrier.wait();
+                    run_migrations(&mut conn)
+                })
+            })
+            .collect();
+        barrier.wait();
+        for worker in workers {
+            assert_eq!(worker.join().unwrap().unwrap(), 6);
+        }
+        let conn = Connection::open(path).unwrap();
+        let preserved: String = conn
+            .query_row("SELECT usage_json FROM usage_snapshots", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(preserved, "preserved");
+        let versions: i32 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(versions, 6);
     }
 
     #[test]
