@@ -1904,6 +1904,9 @@ an OAuth failure. Doctor checks also skip disabled sources. Claude's `statusline
 strategy still requires `--source local`; adding it to an allowlist does not make
 it an automatic fallback.
 
+For Kiro, `strategies = ["cli"]` also skips the CLI's optional direct API
+enrichment. Its displayed quota then comes entirely from the CLI report.
+
 Offline and failure-fallback caches are scoped to the effective source policy.
 Changing that policy requires a fresh observation before cached usage can be
 returned; equivalent full and short names share the same cache scope.

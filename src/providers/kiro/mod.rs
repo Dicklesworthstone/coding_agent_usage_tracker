@@ -103,7 +103,7 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
     // the pipeline's future shallow; without it, proving that future `Send`
     // overflows the compiler's recursion limit.
     let fetch: BoxedFetch<'_> = match strategy_id {
-        STRATEGY_CLI => Box::pin(fetch_cli()),
+        STRATEGY_CLI => Box::pin(fetch_cli(ctx)),
         STRATEGY_API => Box::pin(fetch_api(ctx)),
         _ => return Err(super::unknown_strategy(Provider::Kiro, strategy_id)),
     };
@@ -309,10 +309,23 @@ async fn enrich_best_effort() -> Option<KiroUsageLimits> {
     }
 }
 
-async fn fetch_cli() -> Result<UsageSnapshot> {
+async fn fetch_cli(ctx: &FetchContext) -> Result<UsageSnapshot> {
     let binary = resolve_cli_binary().ok_or_else(cli_not_found)?;
-    let report = run_cli_probe(&binary).await?;
-    let limits = enrich_best_effort().await;
+    fetch_cli_with_enrichment(&binary, ctx, enrich_best_effort()).await
+}
+
+async fn fetch_cli_with_enrichment(
+    binary: &Path,
+    ctx: &FetchContext,
+    enrichment: impl Future<Output = Option<KiroUsageLimits>>,
+) -> Result<UsageSnapshot> {
+    let report = run_cli_probe(binary).await?;
+    // Excluded enrichment must not read credentials or contact the API.
+    let limits = if ctx.permits_strategy(Provider::Kiro, STRATEGY_API) {
+        enrichment.await
+    } else {
+        None
+    };
     Ok(report
         .with_usage_limits(limits)
         .to_usage_snapshot(Utc::now()))
@@ -580,6 +593,71 @@ mod tests {
             assert!((report.credits_percent - 25.0).abs() < f64::EPSILON);
             assert_eq!(report.account_email.as_deref(), Some("person@example.com"));
             assert_eq!(report.auth_method.as_deref(), Some("Google"));
+        }
+
+        #[tokio::test]
+        async fn cli_only_policy_skips_api_enrichment_but_preserves_cli_usage() {
+            use wiremock::matchers::method;
+            use wiremock::{Mock, MockServer, ResponseTemplate};
+
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    include_str!("../../../tests/fixtures/kiro/get_usage_limits_overage.json"),
+                    "application/json",
+                ))
+                .expect(2)
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let binary = fake_cli(
+                dir.path(),
+                "printf 'Logged in with Google\\nEmail: person@example.com\\n'\nexit 0",
+                &format!("{USAGE_REPORT}exit 0"),
+            );
+            let database = limits::make_state_db(
+                dir.path(),
+                "arn:aws:codewhisperer:us-east-1:123456789012:profile/test",
+                Some("fixture-kiro-token"),
+            );
+            for (strategies, enriched) in [
+                (Some(vec!["cli".into()]), false),
+                (None, true),
+                (Some(vec!["kiro-cli".into(), "api".into()]), true),
+            ] {
+                let ctx = FetchContext {
+                    strategies,
+                    ..FetchContext::default()
+                };
+                let before = server.received_requests().await.unwrap().len();
+                let usage = fetch_cli_with_enrichment(&binary, &ctx, async {
+                    let identity = limits::read_identity(&database, None).unwrap();
+                    Some(
+                        limits::request_usage_limits(
+                            &reqwest::Client::new(),
+                            &server.uri(),
+                            &identity,
+                        )
+                        .await
+                        .unwrap(),
+                    )
+                })
+                .await
+                .unwrap();
+                let expected_percent = if enriched { 100.0 } else { 25.0 };
+                assert!((usage.primary.unwrap().used_percent - expected_percent).abs() < 1e-9);
+                assert_eq!(usage.provider_cost.is_some(), enriched);
+                assert_eq!(usage.scoped.len(), usize::from(enriched));
+                assert_eq!(
+                    usage.identity.unwrap().account_email.as_deref(),
+                    Some("person@example.com")
+                );
+                assert_eq!(
+                    server.received_requests().await.unwrap().len(),
+                    before + usize::from(enriched)
+                );
+            }
+            server.verify().await;
         }
 
         #[tokio::test]

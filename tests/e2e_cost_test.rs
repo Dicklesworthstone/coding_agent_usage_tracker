@@ -2076,6 +2076,7 @@ fn accounting_log(root: &Path, provider: &str) -> PathBuf {
 
 #[test]
 fn invalid_token_counters_preserve_subtotals_and_recover_after_source_repair() {
+    let empty: &[serde_json::Value] = &[];
     for provider in ["claude", "codex"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -2097,7 +2098,10 @@ fn invalid_token_counters_preserve_subtotals_and_recover_after_source_repair() {
         let expected = if provider == "claude" { 0.0045 } else { 0.0035 };
         assert_eq!(subtotal["last30DaysTokens"], 1_100, "{provider}");
         assert_json_cost(&subtotal["last30DaysCostUsd"], expected);
-        assert_ne!(subtotal["sourceIssues"].as_array().unwrap().as_slice(), []);
+        assert_ne!(
+            subtotal["sourceIssues"].as_array().unwrap().as_slice(),
+            empty
+        );
         assert!(!cost.to_string().contains("private-invalid-counter"));
         assert_eq!(
             isolated_local_json("cost", provider, root)["data"][0],
@@ -2109,7 +2113,7 @@ fn invalid_token_counters_preserve_subtotals_and_recover_after_source_repair() {
         assert_eq!(session["totals"]["totalInputTokens"], 1_000);
         assert_eq!(session["totals"]["totalOutputTokens"], 100);
         assert_json_cost(&session["totals"]["totalCostUsd"], expected);
-        assert_ne!(session["errors"].as_array().unwrap().as_slice(), []);
+        assert_ne!(session["errors"].as_array().unwrap().as_slice(), empty);
         assert!(!session.to_string().contains("private-invalid-counter"));
         isolated_local_command("cost", provider, root)
             .args(["--format", "human", "--no-color"])
@@ -2152,6 +2156,7 @@ fn invalid_token_counters_preserve_subtotals_and_recover_after_source_repair() {
 
 #[test]
 fn invalid_token_only_sources_cannot_establish_zero_usage() {
+    let empty: &[serde_json::Value] = &[];
     for provider in ["claude", "codex"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -2164,7 +2169,7 @@ fn invalid_token_only_sources_cannot_establish_zero_usage() {
         fs::write(&path, bad.to_string()).unwrap();
         let cost = isolated_local_json("cost", provider, root);
         let data = &cost["data"][0];
-        assert_ne!(data["sourceIssues"].as_array().unwrap().as_slice(), []);
+        assert_ne!(data["sourceIssues"].as_array().unwrap().as_slice(), empty);
         for field in [
             "sessionTokens",
             "sessionCostUsd",

@@ -1692,7 +1692,7 @@ mod tests {
                 "type": "assistant", "sessionId": id, "cwd": "/work/repo",
                 "timestamp": now - Duration::days(days),
                 "message": {"id": id, "model": "claude-sonnet-4-6", "usage": {
-                    "input_tokens": tokens, "cache_read_input_tokens": 20
+                    "input_tokens": tokens, "output_tokens": 0, "cache_read_input_tokens": 20
                 }}
             });
             let path = project_dir.join(format!("{id}.jsonl"));

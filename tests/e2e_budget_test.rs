@@ -489,6 +489,7 @@ fn gemini_budget_matches_native_costs_and_mcp_at_warning_and_exceeded_thresholds
 
 #[test]
 fn gemini_budget_rejects_missing_malformed_and_unpriced_usage_without_fake_totals() {
+    let empty: &[Value] = &[];
     for problem in ["missing", "malformed", "unpriced"] {
         let home = BudgetHome::new();
         fs::write(
@@ -521,7 +522,7 @@ fn gemini_budget_rejects_missing_malformed_and_unpriced_usage_without_fake_total
                 serde_json::json!(["gemini-unpriced-future-model"])
             );
         } else {
-            assert_ne!(provider["issues"].as_array().unwrap().as_slice(), []);
+            assert_ne!(provider["issues"].as_array().unwrap().as_slice(), empty);
         }
         let mcp = home.mcp_budget(Some("gemini"), true);
         assert_eq!(mcp["checkPasses"], false);
@@ -532,6 +533,7 @@ fn gemini_budget_rejects_missing_malformed_and_unpriced_usage_without_fake_total
 
 #[test]
 fn invalid_token_counters_cannot_pass_cli_or_mcp_budget_checks() {
+    let empty: &[Value] = &[];
     for provider in ["claude", "codex"] {
         for invalid in [
             serde_json::json!({"input_tokens": "invalid-private-value", "output_tokens": 100}),
@@ -597,7 +599,7 @@ fn invalid_token_counters_cannot_pass_cli_or_mcp_budget_checks() {
                     .as_array()
                     .unwrap()
                     .as_slice(),
-                []
+                empty
             );
             assert!(!report.to_string().contains("invalid-private-value"));
             let mcp = home.mcp_budget(Some(provider), true);
