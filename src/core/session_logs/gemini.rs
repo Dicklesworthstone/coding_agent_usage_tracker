@@ -18,8 +18,8 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use super::{
-    ParsedSessionLog, SessionResponse, SessionResponses, SessionUsage, collect_matching_logs,
-    parse_timestamp, session_id_from_path,
+    ParsedSessionLog, SessionResponse, SessionResponses, SessionUsage, UsageDiagnostics,
+    collect_matching_logs, parse_timestamp, session_id_from_path,
 };
 use crate::core::pricing::ResponseTokens;
 use crate::error::{CautError, Result};
@@ -70,8 +70,6 @@ struct Session {
     usage: SessionUsage,
     responses: SessionResponses,
     seen_messages: HashSet<String>,
-    complete_messages: HashSet<String>,
-    incomplete_messages: BTreeMap<String, &'static str>,
 }
 
 struct Parser {
@@ -79,6 +77,7 @@ struct Parser {
     project_path: Option<PathBuf>,
     sessions: BTreeMap<String, Session>,
     issues: Vec<String>,
+    usage_diagnostics: UsageDiagnostics,
 }
 
 impl Parser {
@@ -88,6 +87,7 @@ impl Parser {
             project_path: project_path(path),
             sessions: BTreeMap::new(),
             issues: Vec::new(),
+            usage_diagnostics: UsageDiagnostics::default(),
         }
     }
 
@@ -152,30 +152,33 @@ impl Parser {
             .model
             .filter(|model| !model.trim().is_empty())
             .unwrap_or_else(|| "unknown".into());
-        let identity = id
-            .clone()
-            .unwrap_or_else(|| format!("unidentified message {}", session.usage.message_count));
+        // The same ID survives forks, journal checkpoints and conversion from
+        // legacy JSON. Use the accounting deduplication key across all files.
+        let identity = id.map(|id| format!("gemini:message:{id}"));
         let Some(raw_tokens) = record.tokens else {
             // Gemini first appends a message without tokens and later repeats
             // its ID with the completed counters. Synthetic messages without
             // a model do not prove that an API request was made.
-            if model != "unknown" && !session.complete_messages.contains(&identity) {
-                session
-                    .incomplete_messages
-                    .insert(identity, "has no recorded token usage");
+            if model != "unknown" {
+                self.usage_diagnostics
+                    .invalid(identity, "have no recorded token usage", true);
             }
             return;
         };
         let tokens = match response_tokens(&raw_tokens) {
             Ok(tokens) => tokens,
             Err(reason) => {
-                session.incomplete_messages.insert(identity, reason);
+                // Gemini's recording service writes every required counter
+                // together. An existing malformed tokens object is a damaged
+                // receipt, not the ordinary tokenless streaming placeholder.
+                // A valid earlier/later replay cannot prove its billed amount.
+                self.usage_diagnostics.invalid(identity, reason, false);
                 return;
             }
         };
-        session.incomplete_messages.remove(&identity);
-        session.complete_messages.insert(identity);
-        if id.is_none() {
+        if let Some(key) = &identity {
+            self.usage_diagnostics.valid(key);
+        } else {
             self.issues.push(
                 "Gemini response has no message ID; replay deduplication is unavailable".into(),
             );
@@ -186,27 +189,23 @@ impl Parser {
             tokens,
             // IDs are generated as UUIDs by Gemini CLI and preserved when a
             // conversation is copied or forked. A replay is still billed once.
-            dedup_key: id.map(|id| format!("gemini:message:{id}")),
+            dedup_key: identity,
             dedup_aliases: Vec::new(),
         }]);
     }
 
-    fn finish(mut self, mut parsed: ParsedSessionLog) -> ParsedSessionLog {
+    fn finish(self, mut parsed: ParsedSessionLog) -> ParsedSessionLog {
         parsed.sessions = self
             .sessions
             .into_values()
             .map(|mut session| {
-                for (id, reason) in session.incomplete_messages {
-                    self.issues.push(format!(
-                        "Gemini message {id} {reason}; totals are incomplete"
-                    ));
-                }
                 session.usage.responses = session.responses.into_records();
                 session.usage.refresh_totals();
                 session.usage
             })
             .collect();
         parsed.issues.extend(self.issues);
+        parsed.usage_diagnostics.merge(self.usage_diagnostics);
         parsed
     }
 }
@@ -220,9 +219,9 @@ fn response_tokens(value: &Value) -> std::result::Result<ResponseTokens, &'stati
         Some(value) => value
             .as_i64()
             .filter(|count| *count >= 0)
-            .ok_or("contains an invalid token count"),
+            .ok_or("contain an invalid token count"),
         None if !required => Ok(0),
-        None => Err("is missing required token counts"),
+        None => Err("are missing required token counts"),
     };
     let input = count("input", true)?;
     let cached = count("cached", true)?;
@@ -230,21 +229,21 @@ fn response_tokens(value: &Value) -> std::result::Result<ResponseTokens, &'stati
     let thoughts = count("thoughts", false)?;
     let tool = count("tool", false)?;
     if cached > input {
-        return Err("has cached tokens exceeding its prompt tokens");
+        return Err("have cached tokens exceeding their prompt tokens");
     }
     let input = input
         .checked_add(tool)
         .and_then(|input| input.checked_sub(cached))
-        .ok_or("has token counts outside the supported range")?;
+        .ok_or("have token counts outside the supported range")?;
     let output = output
         .checked_add(thoughts)
-        .ok_or("has token counts outside the supported range")?;
+        .ok_or("have token counts outside the supported range")?;
     let total = input
         .checked_add(cached)
         .and_then(|input| input.checked_add(output))
-        .ok_or("has token counts outside the supported range")?;
+        .ok_or("have token counts outside the supported range")?;
     if value.get("total").is_some() && count("total", true)? != total {
-        return Err("has a total inconsistent with its token components");
+        return Err("have a total inconsistent with their token components");
     }
     Ok(ResponseTokens {
         input,
@@ -382,7 +381,8 @@ mod tests {
     use super::*;
     use crate::core::provider::Provider;
     use crate::core::session_logs::{
-        GeminiSessionParser, SessionLogFinder, merge_session_usages, scan_directories,
+        CostObservations, GeminiSessionParser, SessionLogFinder, merge_session_usages,
+        scan_directories,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -436,7 +436,9 @@ mod tests {
         assert_eq!(usage.responses[0].tokens.total_tokens(), 160);
         assert_eq!(usage.message_count, 2);
         assert!(usage.project_path.is_none());
-        assert!(parse(&path).unwrap().issues.is_empty());
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.issues, Vec::<String>::new());
+        assert_eq!(parsed.usage_diagnostics.into_issues(), Vec::<String>::new());
     }
 
     #[test]
@@ -453,7 +455,7 @@ mod tests {
                 json!({"sessionId": "session-a", "projectHash": "project"}),
                 pending,
                 first.clone(),
-                json!({"$set": {"messages": [first.clone(), second.clone()]}}),
+                json!({"$set": {"messages": [first, second]}}),
                 json!({"$rewindTo": "first"}),
                 json!({"$patch": {"removeIds": ["first", "second"]}}),
                 json!({"$set": {"messages": []}}),
@@ -463,7 +465,8 @@ mod tests {
         )
         .unwrap();
         let parsed = parse(&path).unwrap();
-        assert!(parsed.issues.is_empty());
+        assert_eq!(parsed.issues, Vec::<String>::new());
+        assert_eq!(parsed.usage_diagnostics.into_issues(), Vec::<String>::new());
         let usage = &parsed.sessions[0];
         assert_eq!(usage.responses.len(), 2);
         assert_eq!(usage.message_count, 2);
@@ -542,7 +545,7 @@ mod tests {
                 .all(|log| log.project_path == Some(workspace.clone()))
         );
         let (sessions, issues) = finder.scan_sessions(Provider::Gemini);
-        assert!(issues.is_empty());
+        assert_eq!(issues, Vec::<String>::new());
         assert_eq!(sessions.len(), 2);
         assert!(
             sessions
@@ -552,7 +555,7 @@ mod tests {
         let observed = scan_directories(Provider::Gemini, &[base.join("tmp")]);
         assert_eq!(observed.log_files, 2);
         assert_eq!(observed.responses.len(), 2);
-        assert!(observed.issues.is_empty());
+        assert_eq!(observed.issues, Vec::<String>::new());
     }
 
     #[test]
@@ -619,6 +622,108 @@ mod tests {
         ] {
             assert!(response_tokens(&tokens).is_err(), "{tokens}");
         }
+    }
+
+    fn scan_replays(first: &Value, second: &Value, split_files: bool) -> CostObservations {
+        let directory = TempDir::new().unwrap();
+        let chats = directory.path().join("project/chats");
+        fs::create_dir_all(&chats).unwrap();
+        if split_files {
+            fs::write(chats.join("a.jsonl"), format!("{first}\n")).unwrap();
+            fs::write(
+                chats.join("z.json"),
+                json!({"sessionId": "forked-session", "messages": [second]}).to_string(),
+            )
+            .unwrap();
+        } else {
+            fs::write(chats.join("a.jsonl"), format!("{first}\n{second}\n")).unwrap();
+        }
+        scan_directories(Provider::Gemini, &[directory.path().to_path_buf()])
+    }
+
+    #[test]
+    fn tokenless_placeholders_reconcile_across_journals_and_legacy_forks_in_any_order() {
+        let complete = message("shared-response", 100, 20);
+        for split_files in [false, true] {
+            for reversed in [false, true] {
+                for explicit_null in [false, true] {
+                    let mut pending = complete.clone();
+                    if explicit_null {
+                        pending["tokens"] = Value::Null;
+                    } else {
+                        pending.as_object_mut().unwrap().remove("tokens");
+                    }
+                    let (first, second) = if reversed {
+                        (&complete, &pending)
+                    } else {
+                        (&pending, &complete)
+                    };
+                    let observed = scan_replays(first, second, split_files);
+                    assert_eq!(observed.issues, Vec::<String>::new());
+                    assert_eq!(observed.responses.len(), 1);
+                    assert_eq!(observed.responses[0].tokens.total_tokens(), 120);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_receipts_cannot_be_repaired_by_replays_of_the_same_message() {
+        let complete = message("private-response-id", 100, 20);
+        for tokens in [
+            json!({"input": 100, "output": -1, "cached": 0}),
+            json!({"input": 100, "output": "private-invalid-count", "cached": 0}),
+            json!({"input": 100, "cached": 0}),
+            json!({"input": 100, "output": null, "cached": 0}),
+            json!({"input": 100, "output": 20, "cached": 101}),
+            json!({"input": 100, "output": 20, "cached": 0, "total": 999}),
+            json!({"input": i64::MAX, "output": 20, "cached": 0}),
+        ] {
+            let mut damaged = complete.clone();
+            damaged["tokens"] = tokens;
+            for split_files in [false, true] {
+                for reversed in [false, true] {
+                    let (first, second) = if reversed {
+                        (&complete, &damaged)
+                    } else {
+                        (&damaged, &complete)
+                    };
+                    let observed = scan_replays(first, second, split_files);
+                    assert_eq!(observed.responses.len(), 1);
+                    assert_eq!(observed.responses[0].tokens.total_tokens(), 120);
+                    assert_eq!(observed.issues.len(), 1, "{damaged}");
+                    assert!(observed.issues[0].starts_with("1 usage record(s)"));
+                    assert!(!observed.issues[0].contains("private"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_usage_is_grouped_without_exposing_message_ids() {
+        let mut first = message("private-message-a\ntranscript", 100, 20);
+        first["tokens"] = Value::Null;
+        let mut second = message("private-message-b\ntranscript", 100, 20);
+        second["tokens"] = Value::Null;
+        let observed = scan_replays(&first, &second, true);
+        assert_eq!(observed.responses.len(), 0);
+        assert_eq!(
+            observed.issues,
+            ["2 usage record(s) have no recorded token usage; totals are incomplete"]
+        );
+
+        first.as_object_mut().unwrap().remove("id");
+        let mut complete = message("", 100, 20);
+        complete.as_object_mut().unwrap().remove("id");
+        let anonymous = scan_replays(&first, &complete, false);
+        assert_eq!(anonymous.responses.len(), 1);
+        assert_eq!(anonymous.issues.len(), 2);
+        assert!(
+            anonymous
+                .issues
+                .iter()
+                .any(|issue| issue.contains("have no recorded token usage"))
+        );
     }
 
     #[test]

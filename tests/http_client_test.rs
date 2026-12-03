@@ -483,18 +483,16 @@ async fn fetch_json_connection_refused() {
     let log = TestLogger::new("fetch_json_connection_refused");
     log.phase("setup");
 
-    // Reserve a loopback port without listening, keeping it unavailable to
-    // other tests until the OS has returned the connection-refused result.
-    let socket = tokio::net::TcpSocket::new_v4().expect("create TCP socket");
-    socket
-        .bind(([127, 0, 0, 1], 0).into())
-        .expect("reserve loopback port");
-    let url = format!("http://{}/api/test", socket.local_addr().unwrap());
+    // Allocate an ephemeral port rather than guessing a currently unused one.
+    // A bound socket held without listening silently drops SYNs on macOS, so
+    // close the listener immediately before requesting the now-closed port.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
+    let url = format!("http://{}/api/test", listener.local_addr().unwrap());
 
     log.phase("execute");
     let client = build_client(DEFAULT_TIMEOUT).expect("client build");
+    drop(listener);
     let result: Result<TestPayload, CautError> = fetch_json(&client, &url).await;
-    drop(socket);
 
     log.phase("verify");
     assert!(result.is_err());
