@@ -483,12 +483,18 @@ async fn fetch_json_connection_refused() {
     let log = TestLogger::new("fetch_json_connection_refused");
     log.phase("setup");
 
-    // Use a port that's definitely not listening
-    let url = "http://127.0.0.1:59999/api/test";
+    // Reserve a loopback port without listening, keeping it unavailable to
+    // other tests until the OS has returned the connection-refused result.
+    let socket = tokio::net::TcpSocket::new_v4().expect("create TCP socket");
+    socket
+        .bind(([127, 0, 0, 1], 0).into())
+        .expect("reserve loopback port");
+    let url = format!("http://{}/api/test", socket.local_addr().unwrap());
 
     log.phase("execute");
-    let client = build_client(Duration::from_secs(2)).expect("client build");
-    let result: Result<TestPayload, CautError> = fetch_json(&client, url).await;
+    let client = build_client(DEFAULT_TIMEOUT).expect("client build");
+    let result: Result<TestPayload, CautError> = fetch_json(&client, &url).await;
+    drop(socket);
 
     log.phase("verify");
     assert!(result.is_err());

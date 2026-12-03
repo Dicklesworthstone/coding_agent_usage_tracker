@@ -689,6 +689,39 @@ pub(crate) fn invalidate_cache(providers: &[Provider]) -> Result<()> {
     invalidate_cache_at(&AppPaths::new().prompt_cache_file(), providers, Utc::now())
 }
 
+/// Retire every account's current prompt observation when its provider's
+/// selected policy or request scope changes.
+pub(crate) fn invalidate_provider_cache(providers: &[Provider]) -> Result<()> {
+    invalidate_provider_cache_at(&AppPaths::new().prompt_cache_file(), providers, Utc::now())
+}
+
+fn invalidate_provider_cache_at(
+    path: &Path,
+    providers: &[Provider],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    if providers.is_empty() {
+        return Ok(());
+    }
+    with_writer_lock(path, |target| {
+        let Some(mut cache) = read_prompt_cache(target)? else {
+            return Ok(());
+        };
+        let previous_count = cache.providers.len();
+        preserve_legacy_observation_times(&mut cache);
+        cache.providers.retain(|entry| {
+            !providers
+                .iter()
+                .any(|provider| provider.cli_name() == entry.provider)
+        });
+        if cache.providers.len() == previous_count {
+            return Ok(());
+        }
+        cache.cached_at = now;
+        write(target, &cache)
+    })
+}
+
 fn invalidate_cache_at(path: &Path, providers: &[Provider], now: DateTime<Utc>) -> Result<()> {
     if providers.is_empty() {
         return Ok(());
@@ -1042,6 +1075,60 @@ mod tests {
         let before = std::fs::read_to_string(&tokens).unwrap();
         std::fs::write(&tokens, before.replace("home-secret", "replacement")).unwrap();
         assert_eq!(display(), "");
+    }
+
+    #[test]
+    fn provider_policy_invalidation_clears_saved_and_environment_accounts_only_for_that_provider() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("prompt.json");
+        let old = cache_time();
+        let now = old + chrono::Duration::minutes(10);
+        let saved = account_key("saved-id", "saved-token");
+        let environment = account_key(crate::providers::claude::OAUTH_TOKEN_ENV, "env-token");
+        let mut entries: Vec<_> = [
+            None,
+            Some(LOCAL_LOGIN.to_owned()),
+            Some(saved),
+            Some(environment),
+        ]
+        .into_iter()
+        .map(|account_key| ProviderPromptData {
+            account_key,
+            ..cache_entry("claude", Some(40.0), Some(old))
+        })
+        .collect();
+        let peer_key = account_key("peer-id", "peer-token");
+        entries.push(ProviderPromptData {
+            account_key: Some(peer_key.clone()),
+            ..cache_entry("codex", Some(70.0), None)
+        });
+        write(
+            &path,
+            &PromptCache {
+                cached_at: old,
+                providers: entries,
+            },
+        )
+        .unwrap();
+        // Login changes still preserve separately selected saved/env accounts.
+        invalidate_cache_at(&path, &[Provider::Claude], now).unwrap();
+        assert_eq!(
+            read_prompt_cache(&path).unwrap().unwrap().providers.len(),
+            3
+        );
+        invalidate_provider_cache_at(&path, &[Provider::Claude], now).unwrap();
+        let cache = read_prompt_cache(&path).unwrap().unwrap();
+        assert_eq!(cache.providers.len(), 1);
+        let peer = &cache.providers[0];
+        assert_eq!(peer.provider, "codex");
+        assert_eq!(peer.account_key.as_deref(), Some(peer_key.as_str()));
+        assert_eq!(peer.observed_at, Some(old));
+        assert_eq!(peer.primary_pct, Some(70.0));
+        let unchanged = std::fs::read(&path).unwrap();
+        // A failed replacement fetch must not restore incompatible observations.
+        update_cache_at(&path, &[], now + chrono::Duration::minutes(1)).unwrap();
+        invalidate_provider_cache_at(&path, &[Provider::Claude], now).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), unchanged);
     }
 
     #[test]

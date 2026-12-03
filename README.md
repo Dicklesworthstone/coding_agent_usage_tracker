@@ -1911,6 +1911,14 @@ Offline and failure-fallback caches are scoped to the effective source policy.
 Changing that policy requires a fresh observation before cached usage can be
 returned; equivalent full and short names share the same cache scope.
 
+A running daemon checks for changed source policies and endpoints before
+refreshing and before publishing completed requests. It discards affected
+current observations and outdated in-flight results while retaining account
+history and provider cooldowns. Invalid configuration clears current usage and
+reports the error; correcting it allows collection to resume without a restart.
+Watch mode and direct dashboards also reject a refresh whose source policy
+changed in flight, including native providers without cacheable credentials.
+
 ### Token Accounts
 
 Multi-account support uses `token-accounts.json`:

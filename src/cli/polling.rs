@@ -91,7 +91,7 @@ impl UsagePoller {
                 Ok(report) if current => state.apply(provider, report.commit(), now, wall_now),
                 Ok(_) => state.failed(
                     provider,
-                    "credentials or account selection changed during refresh; retrying the current selection",
+                    "credentials, account selection, or provider policy changed during refresh; retrying the current selection",
                     wall_now,
                 ),
                 Err(error) => state.failed(provider, &error.to_string(), wall_now),
@@ -103,7 +103,7 @@ impl UsagePoller {
 
 fn invalidate_prompt(providers: &[Provider]) {
     if !providers.is_empty()
-        && let Err(error) = super::prompt::invalidate_cache(providers)
+        && let Err(error) = super::prompt::invalidate_provider_cache(providers)
     {
         tracing::warn!("Cannot invalidate previous account prompt data: {error}");
     }
@@ -246,7 +246,10 @@ impl PollingState {
             }
             if !old.observation_scope.as_ref().is_some_and(|scope| {
                 selected_scopes.is_some_and(|selected| {
-                    selected.iter().any(|value| value.as_ref() == Some(scope))
+                    selected
+                        .cache_scopes
+                        .iter()
+                        .any(|value| value.as_ref() == Some(scope))
                 })
             }) {
                 return false;
@@ -354,9 +357,22 @@ fn age_observation(payload: &mut ProviderPayload, now: DateTime<Utc>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::usage::ProviderFetchResult;
+    use crate::cli::usage::{ProviderFetchResult, ProviderPollingScope};
     use crate::test_utils::make_test_provider_payload;
     use std::time::Duration;
+
+    fn selected_scope(scopes: &[Option<&str>]) -> ProviderPollingScope {
+        ProviderPollingScope {
+            selection: scopes
+                .iter()
+                .map(|scope| format!("selected:{scope:?}"))
+                .collect(),
+            cache_scopes: scopes
+                .iter()
+                .map(|scope| scope.map(str::to_string))
+                .collect(),
+        }
+    }
 
     fn sample(
         provider: Provider,
@@ -451,8 +467,8 @@ mod tests {
         let mut state = PollingState::default();
         state.select(
             HashMap::from([
-                (Provider::Codex, vec![Some("codex-scope".into())]),
-                (Provider::Claude, vec![Some("claude-scope".into())]),
+                (Provider::Codex, selected_scope(&[Some("codex-scope")])),
+                (Provider::Claude, selected_scope(&[Some("claude-scope")])),
             ]),
             now,
             wall,
@@ -547,7 +563,8 @@ mod tests {
         let now = Instant::now();
         let wall = Utc::now();
         let mut state = PollingState::default();
-        let scopes = |scope: &str| HashMap::from([(Provider::Codex, vec![Some(scope.into())])]);
+        let scopes =
+            |scope: &str| HashMap::from([(Provider::Codex, selected_scope(&[Some(scope)]))]);
         state.select(scopes("old"), now, wall);
         state.admit(false, now, wall);
         state.apply(
@@ -597,7 +614,7 @@ mod tests {
         let wall = Utc::now();
         let mut state = PollingState::default();
         state.select(
-            HashMap::from([(Provider::Codex, vec![Some("a".into()), Some("b".into())])]),
+            HashMap::from([(Provider::Codex, selected_scope(&[Some("a"), Some("b")]))]),
             now,
             wall,
         );
@@ -644,7 +661,11 @@ mod tests {
                 .cache
                 .is_some()
         );
-        state.select(HashMap::from([(Provider::Codex, vec![None])]), now, wall);
+        state.select(
+            HashMap::from([(Provider::Codex, selected_scope(&[None]))]),
+            now,
+            wall,
+        );
         state.apply(
             Provider::Codex,
             report(

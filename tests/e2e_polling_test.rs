@@ -58,6 +58,63 @@ impl Watch {
         Self { child, lines }
     }
 
+    fn start_native_kiro(home: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let executable = home.join("kiro-cli");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+if [ "$1" = "whoami" ]; then
+  printf 'Logged in with Google\nEmail: fixture@example.com\n'
+  exit 0
+fi
+if [ ! -e "$HOME/first-request" ]; then
+  printf started > "$HOME/first-request"
+  while [ ! -e "$HOME/release" ]; do /bin/sleep 0.02; done
+  used=5
+  percent=10
+else
+  used=40
+  percent=80
+fi
+printf 'Estimated Usage | resets on 2026-06-01 | KIRO FREE\n'
+printf 'Credits (%s of 50 covered in plan)\n' "$used"
+printf '████████████████████ %s%%\n' "$percent"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_caut"))
+            .env_clear()
+            .env("HOME", home)
+            .env("CAUT_CONFIG", home.join("config.toml"))
+            .env("CAUT_CONFIG_DIR", home.join("config"))
+            .env("CAUT_DATA_DIR", home.join("data"))
+            .env("CAUT_CACHE_DIR", home.join("cache"))
+            .env("KIRO_CLI_PATH", executable)
+            .env("KIRO_DATA_DIR", home.join("no-native-api-credentials"))
+            .args([
+                "usage",
+                "--watch",
+                "--interval",
+                "1",
+                "--provider",
+                "kiro",
+                "--source",
+                "cli",
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        Self { child, lines }
+    }
+
     async fn next(&mut self) -> Value {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -323,4 +380,56 @@ async fn replaced_credentials_cannot_publish_or_persist_an_in_flight_old_account
         "automatic watch polls must use periodic provenance"
     );
     watch.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_policy_changes_cannot_publish_or_persist_an_in_flight_uncacheable_observation() {
+    for replacement in [
+        "[providers.kiro]\nstrategies = ['kiro-cli', 'api']\n",
+        "[providers.kiro]\nstrategies = ['cli']\napi_base = 'https://changed.example.invalid'\n",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let config = home.join("config.toml");
+        std::fs::write(&config, "[providers.kiro]\nstrategies = ['cli']\n").unwrap();
+        // Native Kiro credentials cannot be fingerprinted for offline cache
+        // reuse. Configuration must still distinguish successive requests.
+        let mut watch = Watch::start_native_kiro(home);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !home.join("first-request").is_file() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(&config, replacement).unwrap();
+        std::fs::write(home.join("release"), "continue").unwrap();
+        let superseded = watch.next().await;
+        assert_eq!(superseded["data"], json!([]), "{superseded}");
+        assert!(
+            superseded["errors"]
+                .to_string()
+                .contains("provider policy changed"),
+            "{superseded}"
+        );
+        let current = watch.next().await;
+        assert_eq!(
+            current["data"][0]["usage"]["primary"]["usedPercent"], 80.0,
+            "{current}"
+        );
+        let history = rusqlite::Connection::open_with_flags(
+            home.join("data/usage-history.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let obsolete: i64 = history
+            .query_row(
+                "SELECT COUNT(*) FROM usage_snapshots WHERE primary_used_pct=10",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(obsolete, 0, "old policy data must not reach history");
+        watch.stop().await;
+    }
 }

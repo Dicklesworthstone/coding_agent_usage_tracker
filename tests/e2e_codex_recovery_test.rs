@@ -396,7 +396,7 @@ async fn configured_oauth_only_policy_disables_implicit_native_cli_renewal() {
         assert!(!output.status.success());
         assert_eq!(document(&output)["data"], json!([]));
         assert!(!fixture.home.path().join("cli-starts").exists());
-        assert!(fixture.requests().is_empty());
+        assert_eq!(fixture.requests(), Vec::<Value>::new());
         assert_eq!(fixture.history(), (0, None));
         assert_eq!(fs::read(credential_path).unwrap(), original);
         assert_eq!(

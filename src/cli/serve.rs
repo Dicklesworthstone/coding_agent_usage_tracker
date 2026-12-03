@@ -35,7 +35,8 @@ use tokio::time::{Duration, interval};
 use crate::cli::args::ServeArgs;
 use crate::cli::daemon::Registration;
 use crate::cli::usage::{
-    PendingUsageReport, UsageFetchReport, fetch_monitored_usage, monitored_account_revisions,
+    MonitoredScopes, MonitoredSelection, PendingUsageReport, UsageFetchReport,
+    fetch_monitored_usage, monitored_account_revisions, monitored_selection,
     resolve_usage_providers,
 };
 use crate::core::api_rate_limit::{ApiRateLimiter, RateLimitExceeded};
@@ -227,6 +228,7 @@ struct ServerState {
     provider_errors: HashMap<Provider, String>,
     account_errors: HashMap<Provider, Vec<String>>,
     account_revisions: HashMap<Provider, [u8; 32]>,
+    selection_scopes: MonitoredScopes,
     refresh_error: Option<String>,
 }
 
@@ -587,6 +589,97 @@ impl<T: Send + 'static> ProviderRefreshes<T> {
     }
 }
 
+/// Configuration changes retire current observations, not historical account
+/// summaries. A verified native renewal may already have produced the current
+/// selection; preserve that completed generation while retiring its old cache.
+fn reconcile_selection<T: Send + 'static>(
+    state: &mut ServerState,
+    circuits: &mut HashMap<Provider, CircuitBreaker>,
+    refreshes: &mut ProviderRefreshes<T>,
+    selection: MonitoredSelection,
+    current_completion: Option<Provider>,
+) -> Vec<Provider> {
+    let MonitoredSelection { providers, scopes } = selection;
+    let changed: Vec<_> = Provider::ALL
+        .iter()
+        .copied()
+        .filter(|provider| {
+            state.selection_scopes.get(provider) != scopes.get(provider)
+                || (!scopes.contains_key(provider)
+                    && (state.providers.contains(provider)
+                        || refreshes.running.contains_key(provider)))
+        })
+        .collect();
+    let now = Instant::now();
+    let wall_now = chrono::Utc::now();
+    for provider in &changed {
+        if current_completion != Some(*provider) {
+            refreshes.invalidate(*provider);
+        }
+        if let Some(circuit) = circuits.get_mut(provider) {
+            circuit.cancel_probe();
+            circuit.credentials_changed(now);
+            if circuit.health(provider.cli_name(), now, wall_now).state
+                == crate::storage::CircuitState::Closed
+            {
+                state.provider_errors.remove(provider);
+            }
+        } else {
+            state.provider_errors.remove(provider);
+        }
+        state.account_errors.remove(provider);
+    }
+    state.payloads.retain(|payload| {
+        !changed
+            .iter()
+            .any(|provider| provider.cli_name() == payload.provider)
+    });
+    if !changed.is_empty()
+        && let Err(error) = crate::cli::prompt::invalidate_provider_cache(&changed)
+    {
+        tracing::warn!("Cannot invalidate previous selection prompt data: {error}");
+    }
+    retain_selected_provider_data(state, &providers);
+    state.providers = providers;
+    state.selection_scopes = scopes;
+    changed
+}
+
+fn reconcile_saved_accounts(
+    providers: &[Provider],
+    state: &mut ServerState,
+    circuits: &mut HashMap<Provider, CircuitBreaker>,
+    refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
+) -> Option<HashMap<Provider, CredentialChange>> {
+    let revisions = match monitored_account_revisions(providers) {
+        Ok(revisions) => revisions,
+        Err(error) => {
+            let changes = providers
+                .iter()
+                .copied()
+                .map(|provider| (provider, CredentialChange::Removed))
+                .collect();
+            invalidate_refreshes(state, circuits, refreshes, &changes);
+            state.refresh_error = Some(format!("Cannot monitor saved accounts: {error}"));
+            update_polling_state(state, circuits, Instant::now(), chrono::Utc::now());
+            return None;
+        }
+    };
+    let changes = revisions
+        .iter()
+        .filter(|(provider, revision)| {
+            state
+                .account_revisions
+                .get(*provider)
+                .is_some_and(|old| old != *revision)
+        })
+        .map(|(&provider, _)| (provider, CredentialChange::Refresh))
+        .collect();
+    state.account_revisions = revisions;
+    invalidate_refreshes(state, circuits, refreshes, &changes);
+    Some(changes)
+}
+
 /// Admit and start independent providers without waiting for their network
 /// requests. CLI, daemon and MCP still share observation persistence.
 async fn schedule_refreshes(
@@ -598,69 +691,50 @@ async fn schedule_refreshes(
     manual_request: Option<&refresh::RefreshRequest>,
 ) {
     let mut changed_providers = changed_providers.cloned();
-    let providers = match resolve_usage_providers(usage_args) {
-        Ok(providers) => providers,
+    let selection = match monitored_selection(usage_args) {
+        Ok(selection) => selection,
         Err(error) => {
             let mut state = state.write().await;
+            reconcile_selection(
+                &mut state,
+                circuits,
+                refreshes,
+                MonitoredSelection::default(),
+                None,
+            );
             state.refresh_error = Some(error.to_string());
             update_polling_state(&mut state, circuits, Instant::now(), chrono::Utc::now());
             drop(state);
             return;
         }
     };
+    let providers = selection.providers.clone();
     if usage_args.all_accounts {
-        let revisions = monitored_account_revisions(&providers);
         let mut state = state.write().await;
-        let changes = match revisions {
-            Ok(revisions) => {
-                let changes = revisions
-                    .iter()
-                    .filter(|(provider, revision)| {
-                        state
-                            .account_revisions
-                            .get(*provider)
-                            .is_some_and(|old| old != *revision)
-                    })
-                    .map(|(&provider, _)| (provider, CredentialChange::Refresh))
-                    .collect();
-                state.account_revisions = revisions;
-                changes
-            }
-            Err(error) => {
-                let changes = providers
-                    .iter()
-                    .copied()
-                    .map(|provider| (provider, CredentialChange::Removed))
-                    .collect();
-                invalidate_refreshes(&mut state, circuits, refreshes, &changes);
-                state.refresh_error = Some(format!("Cannot monitor saved accounts: {error}"));
-                update_polling_state(&mut state, circuits, Instant::now(), chrono::Utc::now());
-                return;
-            }
+        let Some(changes) = reconcile_saved_accounts(&providers, &mut state, circuits, refreshes)
+        else {
+            return;
         };
-        invalidate_refreshes(&mut state, circuits, refreshes, &changes);
         if let Some(selected) = &mut changed_providers {
             selected.extend(changes);
         }
     }
-    let removed: Vec<_> = refreshes
-        .running
-        .keys()
-        .copied()
-        .filter(|provider| !providers.contains(provider))
-        .collect();
-    for provider in removed {
-        refreshes.invalidate(provider);
-    }
     refreshes
         .pending_switches
         .retain(|provider| providers.contains(provider));
-    circuits.retain(|provider, _| providers.contains(provider));
     // All awaits precede admission. Once a manual request passes its deadline
     // check, no contended lock can delay starting it and sending its receipt.
     let mut state = state.write().await;
-    state.providers.clone_from(&providers);
-    retain_selected_provider_data(&mut state, &providers);
+    let selection_known = !state.selection_scopes.is_empty() || state.refresh_error.is_some();
+    let selection_changes = reconcile_selection(&mut state, circuits, refreshes, selection, None);
+    state.refresh_error = None;
+    if selection_known && let Some(selected) = &mut changed_providers {
+        for provider in selection_changes {
+            selected
+                .entry(provider)
+                .or_insert(CredentialChange::Refresh);
+        }
+    }
     for provider in providers {
         let changed = changed_providers
             .as_ref()
@@ -727,6 +801,7 @@ where
         .collect();
     {
         let mut state = state.write().await;
+        state.providers = providers.to_vec();
         update_polling_state(&mut state, circuits, now, chrono::Utc::now());
     }
     if permitted.is_empty() {
@@ -843,6 +918,7 @@ fn update_polling_state(
 ) {
     state.circuits = Provider::ALL
         .iter()
+        .filter(|provider| state.providers.contains(provider))
         .filter_map(|provider| {
             circuits
                 .get(provider)
@@ -986,21 +1062,39 @@ fn invalidate_refreshes(
     invalidate_credentials(state, circuits, changes, Instant::now(), chrono::Utc::now());
 }
 
+fn completion_matches_selection(
+    completed: &RefreshCompletion<Result<PendingUsageReport>>,
+    selection: &Result<MonitoredSelection>,
+) -> bool {
+    let (Ok(Ok(report)), Ok(selection)) = (&completed.result, selection) else {
+        return false;
+    };
+    report
+        .monitored_scopes()
+        .get(&completed.provider)
+        .is_some_and(|captured| Some(captured) == selection.scopes.get(&completed.provider))
+}
+
 /// This whole handoff is synchronous under the state lock. In particular, no
 /// queued login change can be handled between checking the generation and
 /// writing/publishing that generation's observations.
 fn finish_refresh(
     completed: RefreshCompletion<Result<PendingUsageReport>>,
+    usage_args: &crate::cli::args::UsageArgs,
     state: &mut ServerState,
     circuits: &mut HashMap<Provider, CircuitBreaker>,
     refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
     changes: &mut HashMap<Provider, CredentialChange>,
 ) -> bool {
     let provider = completed.provider;
+    let generation_current = refreshes.is_current(&completed);
+    let selection = monitored_selection(usage_args);
+    let selection_current =
+        generation_current && completion_matches_selection(&completed, &selection);
     if let Ok(Ok(report)) = &completed.result {
         // A superseded fetch cannot infer a new switch from its obsolete
         // credential scope, especially after the watcher already saw a logout.
-        if refreshes.is_current(&completed) {
+        if generation_current {
             for provider in report.changed_providers() {
                 changes.entry(provider).or_insert(CredentialChange::Switch);
             }
@@ -1008,7 +1102,7 @@ fn finish_refresh(
                 changes.entry(provider).or_insert(CredentialChange::Refresh);
             }
         }
-        if changes.contains_key(&provider)
+        if (!selection_current || changes.contains_key(&provider))
             && let Some(error) = report.rate_limit_error()
         {
             circuits.entry(provider).or_default().record_failure(
@@ -1022,7 +1116,47 @@ fn finish_refresh(
         }
     }
     invalidate_refreshes(state, circuits, refreshes, changes);
+    let selection = match selection {
+        Ok(selection) => selection,
+        Err(error) => {
+            let affected = reconcile_selection(
+                state,
+                circuits,
+                refreshes,
+                MonitoredSelection::default(),
+                None,
+            );
+            for provider in affected {
+                changes.entry(provider).or_insert(CredentialChange::Refresh);
+            }
+            state.refresh_error = Some(error.to_string());
+            update_polling_state(state, circuits, Instant::now(), chrono::Utc::now());
+            return false;
+        }
+    };
+    let affected = reconcile_selection(
+        state,
+        circuits,
+        refreshes,
+        selection,
+        selection_current.then_some(provider),
+    );
+    // Selection notifications schedule a retry; they do not fabricate a
+    // credential-change timestamp or an account-switch history event.
+    for provider in affected {
+        if provider != completed.provider || !selection_current {
+            changes.entry(provider).or_insert(CredentialChange::Refresh);
+        }
+    }
+    if generation_current && matches!(&completed.result, Ok(Ok(_))) && !selection_current {
+        // Compare with the actual captured request as well as the last selected
+        // state. A policy can change and change back while a request is pending.
+        refreshes.invalidate(provider);
+        changes.entry(provider).or_insert(CredentialChange::Refresh);
+    }
+    state.refresh_error = None;
     let Some(report) = refreshes.finish(completed) else {
+        update_polling_state(state, circuits, Instant::now(), chrono::Utc::now());
         return false;
     };
     let report = report.map(PendingUsageReport::commit);
@@ -1123,7 +1257,7 @@ fn spawn_refresh_task(
                         // Drain after acquiring the lock: waiting readers must
                         // not allow an already queued switch to publish old data.
                         let mut changed = pending_credential_changes(watcher.as_ref(), usage_args.all_accounts);
-                        let published = finish_refresh(completed, &mut state, &mut circuits, &mut refreshes, &mut changed);
+                        let published = finish_refresh(completed, &usage_args, &mut state, &mut circuits, &mut refreshes, &mut changed);
                         drop(state);
                         (published, changed)
                     };
@@ -2439,6 +2573,213 @@ mod tests {
         let completed = refreshes.pending.next().await.unwrap();
         refreshes.finish(completed).unwrap()();
         assert_eq!(writes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn hot_policy_change_rejects_completed_refresh_before_commit() {
+        let _lock = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let _config = CostEnvVar::set("CAUT_CONFIG", &config);
+        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path().join("cache"));
+        let _home = CostEnvVar::set("CODEX_HOME", directory.path().join("codex"));
+        let _access = CostEnvVar::set("CODEX_ACCESS_TOKEN", "");
+        let _api_key = CostEnvVar::set("CODEX_API_KEY", "");
+        let args = crate::cli::args::UsageArgs::parse_from([
+            "usage",
+            "--provider",
+            "codex",
+            "--source",
+            "oauth",
+            "--offline",
+        ]);
+        for replacement in ["[providers.codex]\nstrategies = ['web']\n", "[invalid TOML"] {
+            std::fs::write(&config, "[providers.codex]\nstrategies = ['oauth']\n").unwrap();
+            let selected = monitored_selection(&args).unwrap();
+            let pending = fetch_monitored_usage(&args, SnapshotTrigger::Periodic, Provider::Codex)
+                .await
+                .unwrap();
+            let mut refreshes = ProviderRefreshes::new();
+            refreshes.start(Provider::Codex, std::future::ready(Ok(pending)));
+            let completed = refreshes.pending.next().await.unwrap();
+            assert!(completion_matches_selection(&completed, &Ok(selected)));
+            let observed = chrono::Utc::now() - chrono::Duration::hours(2);
+            let mut state = ServerState {
+                providers: vec![Provider::Codex],
+                selection_scopes: monitored_selection(&args).unwrap().scopes,
+                payloads: vec![observation(Provider::Codex, observed)],
+                last_refresh: Some(observed),
+                refresh_count: 3,
+                ..ServerState::default()
+            };
+            // The response is ready, but the selected policy changes before
+            // the owning loop reaches the synchronous persistence boundary.
+            std::fs::write(&config, replacement).unwrap();
+            let mut changes = HashMap::new();
+            assert!(!finish_refresh(
+                completed,
+                &args,
+                &mut state,
+                &mut HashMap::new(),
+                &mut refreshes,
+                &mut changes,
+            ));
+            assert!(state.payloads.is_empty());
+            assert_eq!(state.refresh_count, 3);
+            assert_eq!(state.last_refresh, Some(observed));
+            assert!(state.last_credential_change.is_none());
+            assert!(changes.contains_key(&Provider::Codex));
+            assert!(!refreshes.running.contains_key(&Provider::Codex));
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_change_cancels_only_affected_refresh_and_preserves_cooldown() {
+        let _lock = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path());
+        let observed = chrono::Utc::now() - chrono::Duration::hours(2);
+        let mut state = ServerState {
+            providers: vec![Provider::Codex, Provider::Claude],
+            selection_scopes: HashMap::from([
+                (Provider::Codex, vec!["old-policy".into()]),
+                (Provider::Claude, vec!["unchanged".into()]),
+            ]),
+            payloads: vec![
+                observation(Provider::Codex, observed),
+                observation(Provider::Claude, observed),
+            ],
+            last_refresh: Some(observed),
+            last_credential_change: Some(observed),
+            ..ServerState::default()
+        };
+        let mut refreshes = ProviderRefreshes::new();
+        let (retired, retired_response) = tokio::sync::oneshot::channel::<()>();
+        let (peer, peer_response) = tokio::sync::oneshot::channel::<()>();
+        refreshes.start(
+            Provider::Codex,
+            async move { retired_response.await.unwrap() },
+        );
+        refreshes.start(
+            Provider::Claude,
+            async move { peer_response.await.unwrap() },
+        );
+        assert!(futures::poll!(refreshes.pending.next()).is_pending());
+        let now = Instant::now();
+        let mut circuits = HashMap::from([(Provider::Codex, CircuitBreaker::default())]);
+        circuits.get_mut(&Provider::Codex).unwrap().record_failure(
+            &CautError::RateLimited {
+                provider: "codex".into(),
+                retry_after: Some(Duration::from_secs(600)),
+                message: "wait before retrying".into(),
+            },
+            now,
+            chrono::Utc::now(),
+        );
+        let selection = MonitoredSelection {
+            providers: vec![Provider::Claude, Provider::Codex],
+            scopes: HashMap::from([
+                (Provider::Codex, vec!["new-policy".into()]),
+                (Provider::Claude, vec!["unchanged".into()]),
+            ]),
+        };
+        assert_eq!(
+            reconcile_selection(&mut state, &mut circuits, &mut refreshes, selection, None),
+            [Provider::Codex]
+        );
+        let canceled = refreshes.pending.next().await.unwrap();
+        assert!(refreshes.finish(canceled).is_none());
+        assert!(retired.is_closed());
+        assert!(!peer.is_closed());
+        assert!(refreshes.running.contains_key(&Provider::Claude));
+        assert_eq!(state.providers, [Provider::Claude, Provider::Codex]);
+        assert_eq!(state.payloads.len(), 1);
+        assert_eq!(state.payloads[0].provider, "claude");
+        assert_eq!(
+            state.payloads[0].account.as_deref(),
+            Some("observed-account")
+        );
+        assert_eq!(state.payloads[0].usage.updated_at, observed);
+        assert_eq!(state.last_refresh, Some(observed));
+        assert_eq!(state.last_credential_change, Some(observed));
+        assert!(
+            !circuits
+                .get_mut(&Provider::Codex)
+                .unwrap()
+                .try_acquire(now + Duration::from_secs(30))
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_renewal_keeps_its_completed_generation() {
+        let _lock = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path());
+        let mut state = ServerState {
+            providers: vec![Provider::Codex],
+            selection_scopes: HashMap::from([(Provider::Codex, vec!["old-credential".into()])]),
+            payloads: vec![observation(Provider::Codex, chrono::Utc::now())],
+            ..ServerState::default()
+        };
+        let mut refreshes = ProviderRefreshes::new();
+        refreshes.start(
+            Provider::Codex,
+            std::future::ready("verified renewed observation"),
+        );
+        let completed = refreshes.pending.next().await.unwrap();
+        reconcile_selection(
+            &mut state,
+            &mut HashMap::new(),
+            &mut refreshes,
+            MonitoredSelection {
+                providers: vec![Provider::Codex],
+                scopes: HashMap::from([(Provider::Codex, vec!["renewed-credential".into()])]),
+            },
+            Some(Provider::Codex),
+        );
+        assert!(state.payloads.is_empty());
+        assert_eq!(
+            refreshes.finish(completed),
+            Some("verified renewed observation")
+        );
+    }
+
+    #[test]
+    fn retired_provider_cooldown_remains_private_until_selected_again() {
+        let _lock = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path());
+        let mut state = ServerState::default();
+        let mut refreshes = ProviderRefreshes::<()>::new();
+        let now = Instant::now();
+        let wall = chrono::Utc::now();
+        let mut circuit = CircuitBreaker::default();
+        circuit.record_failure(
+            &CautError::RateLimited {
+                provider: "codex".into(),
+                retry_after: Some(Duration::from_secs(600)),
+                message: "retry later".into(),
+            },
+            now,
+            wall,
+        );
+        let mut circuits = HashMap::from([(Provider::Codex, circuit)]);
+        update_polling_state(&mut state, &circuits, now, wall);
+        assert!(state.circuits.is_empty());
+        reconcile_selection(
+            &mut state,
+            &mut circuits,
+            &mut refreshes,
+            MonitoredSelection {
+                providers: vec![Provider::Codex],
+                scopes: HashMap::from([(Provider::Codex, vec!["restored-policy".into()])]),
+            },
+            None,
+        );
+        update_polling_state(&mut state, &circuits, now, wall);
+        assert_eq!(state.circuits.len(), 1);
+        assert_eq!(state.circuits[0].state, crate::storage::CircuitState::Open);
+        assert!(!circuits.get_mut(&Provider::Codex).unwrap().try_acquire(now));
     }
 
     #[tokio::test]

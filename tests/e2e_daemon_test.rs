@@ -69,6 +69,182 @@ async fn saved_account_fixture(home: &Path) -> wiremock::MockServer {
     server
 }
 
+fn write_monitor_policy(home: &Path, endpoint: &str, strategies: &[&str]) {
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[api.rate_limit]\nenabled = false\n\n[providers.codex]\napi_base = {endpoint:?}\nstrategies = {strategies:?}\n"
+        ),
+    )
+    .unwrap();
+}
+
+async fn policy_monitor_fixture(
+    home: &Path,
+) -> (
+    wiremock::MockServer,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use caut::core::provider::Provider;
+    use caut::storage::{TokenAccount, TokenAccountStore};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let utilization = Arc::new(AtomicUsize::new(42));
+    let reported = Arc::clone(&utilization);
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .and(header("authorization", "Bearer policy-test-token"))
+        .respond_with(move |_: &Request| {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "rate_limit": {"primary_window": {
+                    "used_percent": reported.load(Ordering::Relaxed),
+                    "limit_window_seconds": 18000
+                }}
+            }))
+        })
+        .mount(&server)
+        .await;
+    TokenAccountStore::update(&home.join("token-accounts.json"), |store| {
+        store.add(
+            Provider::Codex,
+            TokenAccount::new("work", "policy-test-token"),
+        )
+    })
+    .unwrap();
+    write_monitor_policy(home, &server.uri(), &["oauth"]);
+    (server, utilization)
+}
+
+async fn wait_for_monitor_usage(
+    home: &Path,
+    discovery: &Path,
+    accept: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let mut query = isolated_command(home);
+            query.args(["query", "usage", "--pid-file"]).arg(discovery);
+            let output = tokio::process::Command::from(query).output().await.unwrap();
+            if output.status.success()
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                && accept(&value)
+            {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the running monitor must apply its current source configuration")
+}
+
+async fn monitor_prompt(home: &Path) -> String {
+    let mut command = isolated_command(home);
+    command
+        .env("CAUT_CONFIG_DIR", home)
+        .args(["prompt", "--provider", "codex", "--no-color"]);
+    let output = tokio::process::Command::from(command)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn monitor_reloads_source_policy_without_retaining_disabled_observations() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let (server, utilization) = policy_monitor_fixture(home).await;
+    let discovery = home.join("monitor.json");
+    let mut command = isolated_command(home);
+    command
+        .env("CAUT_CONFIG", home.join("config.toml"))
+        .env("CAUT_CONFIG_DIR", home)
+        .env("PATH", home.join("bin"))
+        .args([
+            "serve",
+            "--provider",
+            "codex",
+            "--all-accounts",
+            "--source",
+            "oauth",
+            "--interval",
+            "1",
+            "--port",
+            "0",
+            "--pid-file",
+        ])
+        .arg(&discovery);
+    let mut daemon = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let first = wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"][0]["usage"]["primary"]["usedPercent"] == 42.0
+    })
+    .await;
+    let observed = first["data"][0]["usage"]["updatedAt"].clone();
+    assert_ne!(monitor_prompt(home).await, "");
+
+    write_monitor_policy(home, &server.uri(), &["web"]);
+    let disabled = wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"] == serde_json::json!([])
+            && value["errors"]
+                .to_string()
+                .contains("does not allow source")
+    })
+    .await;
+    assert!(!disabled.to_string().contains("policy-test-token"));
+    assert_eq!(monitor_prompt(home).await, "");
+    let request_count = server.received_requests().await.unwrap().len();
+    let history = rusqlite::Connection::open(home.join("data/caut/usage-history.sqlite")).unwrap();
+    let history_count = || {
+        history
+            .query_row("SELECT COUNT(*) FROM usage_snapshots", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let retained_history = history_count();
+    assert!(retained_history > 0);
+
+    std::fs::write(home.join("config.toml"), "invalid TOML").unwrap();
+    wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"] == serde_json::json!([])
+            && value["errors"]
+                .as_array()
+                .is_some_and(|errors| !errors.is_empty())
+            && !value["errors"]
+                .to_string()
+                .contains("does not allow source")
+    })
+    .await;
+    assert_eq!(history_count(), retained_history);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        request_count
+    );
+
+    utilization.store(75, std::sync::atomic::Ordering::Relaxed);
+    write_monitor_policy(home, &server.uri(), &["codex-oauth"]);
+    let recovered = wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"][0]["usage"]["primary"]["usedPercent"] == 75.0
+    })
+    .await;
+    assert_eq!(recovered["data"][0]["account"], "work");
+    assert!(recovered["data"][0]["cache"].is_null());
+    assert_ne!(recovered["data"][0]["usage"]["updatedAt"], observed);
+    assert!(history_count() > retained_history);
+    assert_ne!(monitor_prompt(home).await, "");
+    daemon.kill().await.unwrap();
+    daemon.wait().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn monitor_saved_accounts_keeps_healthy_peers_and_reloads_the_registry() {
     use caut::core::provider::Provider;

@@ -356,23 +356,120 @@ pub(crate) async fn fetch_usage_with_trigger(
 
 /// Private credential-selection fingerprints for long-running direct monitors.
 /// These identify the selected account/source without exporting credentials.
-pub(crate) type PollingScopes = HashMap<Provider, Vec<Option<String>>>;
+pub(crate) type PollingScopes = HashMap<Provider, ProviderPollingScope>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProviderPollingScope {
+    /// Includes configuration even when native credentials cannot be fingerprinted.
+    pub(crate) selection: Vec<String>,
+    /// Only verified credential scopes may retain an account's prior observation.
+    pub(crate) cache_scopes: Vec<Option<String>>,
+}
 
 pub(crate) fn polling_selection_scopes(args: &UsageArgs) -> Result<PollingScopes> {
     let config = load_config()?;
     let mode = args.effective_source();
     let requests = prepare_usage_requests(args, &config, mode, true, load_token_accounts)?;
-    let mut scopes = PollingScopes::new();
-    for request in requests {
+    let scopes: Vec<_> = requests
+        .iter()
+        .map(|request| cache_scope(request, mode))
+        .collect();
+    Ok(polling_request_scopes(&requests, mode, &scopes))
+}
+
+/// Daemon request generations include policy even when a provider cannot
+/// fingerprint its native credentials. These are private admission markers,
+/// never substitutes for a credential-verified observation cache scope.
+pub(crate) type MonitoredScopes = HashMap<Provider, Vec<String>>;
+
+#[derive(Default)]
+pub(crate) struct MonitoredSelection {
+    pub(crate) providers: Vec<Provider>,
+    pub(crate) scopes: MonitoredScopes,
+}
+
+pub(crate) fn monitored_selection(args: &UsageArgs) -> Result<MonitoredSelection> {
+    let config = load_config()?;
+    let mode = args.effective_source();
+    // Match fetch_monitored_usage: native logins are the default, while an
+    // explicit all-account selection expands saved accounts with native fallback.
+    let requests = prepare_usage_requests(args, &config, mode, false, load_token_accounts)?;
+    let scopes: Vec<_> = requests
+        .iter()
+        .map(|request| cache_scope(request, mode))
+        .collect();
+    let mut providers = Vec::new();
+    for request in &requests {
+        if !providers.contains(&request.provider) {
+            providers.push(request.provider);
+        }
+    }
+    Ok(MonitoredSelection {
+        providers,
+        scopes: monitored_request_scopes(&requests, mode, &scopes),
+    })
+}
+
+fn monitored_request_scopes(
+    requests: &[FetchRequest],
+    mode: SourceMode,
+    credential_scopes: &[Option<String>],
+) -> MonitoredScopes {
+    let mut scopes = MonitoredScopes::new();
+    for (request, credentials) in requests.iter().zip(credential_scopes) {
+        // Request preparation canonicalizes aliases and ordering. Keep None
+        // distinct from a configured allowlist because it changes native
+        // credential discovery and recovery behavior for some providers.
+        let selection = serde_json::json!([
+            request.provider.cli_name(),
+            format!("{mode:?}"),
+            request.ctx.api_base,
+            request.ctx.account_id,
+            request.ctx.account_label,
+            request.ctx.strategies,
+            credentials,
+        ]);
         scopes
             .entry(request.provider)
             .or_default()
-            .push(cache_scope(&request, mode));
+            .push(hex::encode(Sha256::digest(
+                selection.to_string().as_bytes(),
+            )));
     }
     for selected in scopes.values_mut() {
         selected.sort();
     }
-    Ok(scopes)
+    scopes
+}
+
+fn polling_request_scopes(
+    requests: &[FetchRequest],
+    mode: SourceMode,
+    credential_scopes: &[Option<String>],
+) -> PollingScopes {
+    let mut scopes: PollingScopes = monitored_request_scopes(requests, mode, credential_scopes)
+        .into_iter()
+        .map(|(provider, selection)| {
+            (
+                provider,
+                ProviderPollingScope {
+                    selection,
+                    cache_scopes: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    for (request, scope) in requests.iter().zip(credential_scopes) {
+        scopes
+            .entry(request.provider)
+            .or_default()
+            .cache_scopes
+            .push(scope.clone());
+    }
+    for selected in scopes.values_mut() {
+        selected.cache_scopes.sort();
+    }
+    scopes
 }
 
 /// Preserve ordinary usage account selection while admitting only permitted
@@ -687,19 +784,15 @@ fn received_rate_limit(outcomes: &[FetchOutcome]) -> Option<&CautError> {
 }
 
 impl PendingUsageReport {
+    /// The configuration and credential generation actually used by this
+    /// report, including a successfully verified native credential renewal.
+    pub(crate) fn monitored_scopes(&self) -> MonitoredScopes {
+        monitored_request_scopes(&self.requests, self.source_mode, &self.cache_scopes)
+    }
+
     /// The actual request generation, including a verified native-login retry.
     pub(crate) fn polling_scopes(&self) -> PollingScopes {
-        let mut scopes = PollingScopes::new();
-        for (request, scope) in self.requests.iter().zip(&self.cache_scopes) {
-            scopes
-                .entry(request.provider)
-                .or_default()
-                .push(scope.clone());
-        }
-        for selected in scopes.values_mut() {
-            selected.sort();
-        }
-        scopes
+        polling_request_scopes(&self.requests, self.source_mode, &self.cache_scopes)
     }
 
     pub(crate) fn changed_account_registry(&self) -> Option<Provider> {
@@ -1875,6 +1968,18 @@ mod tests {
             .await;
             assert_eq!(calls, 1);
             assert_ne!(pending.cache_scopes[0].as_deref(), Some(scope.as_str()));
+            let current = monitored_request_scopes(
+                std::slice::from_ref(&request),
+                SourceMode::OAuth,
+                &[cache_scope(&request, SourceMode::OAuth)],
+            );
+            assert_eq!(pending.monitored_scopes() == current, !changes_again);
+            let current = polling_request_scopes(
+                std::slice::from_ref(&request),
+                SourceMode::OAuth,
+                &[cache_scope(&request, SourceMode::OAuth)],
+            );
+            assert_eq!(pending.polling_scopes() == current, !changes_again);
             let committed = pending.commit();
             if changes_again {
                 assert!(committed.results.payloads.is_empty());
@@ -2310,6 +2415,89 @@ mod tests {
                 .is_empty()
         );
         assert!(monitored_account_revisions(&[Provider::Antigravity, Provider::Codex]).is_err());
+    }
+
+    #[test]
+    fn monitored_selection_preserves_native_accounts_and_provider_order() {
+        let _lock = crate::test_utils::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let _config_dir = CursorEnvGuard::set("CAUT_CONFIG_DIR", dir.path().to_str().unwrap());
+        let _config = CursorEnvGuard::set(
+            "CAUT_CONFIG",
+            dir.path().join("config.toml").to_str().unwrap(),
+        );
+        let _native = CursorEnvGuard::set("ZAI_API_KEY", "native-token");
+        let _providers = CursorEnvGuard::set("CAUT_PROVIDERS", "zai,antigravity");
+        let path = AppPaths::new().token_accounts_file();
+        TokenAccountStore::update(&path, |store| {
+            store.add(
+                Provider::Zai,
+                TokenAccount::new("personal", "saved-personal"),
+            )?;
+            store.add(Provider::Zai, TokenAccount::new("team", "saved-team"))?;
+            store.set_active(Provider::Zai, "team")
+        })
+        .unwrap();
+        let mut args = UsageArgs::default();
+        let native = monitored_selection(&args).unwrap();
+        assert_eq!(native.providers, [Provider::Zai, Provider::Antigravity]);
+        assert_eq!(native.scopes[&Provider::Zai].len(), 1);
+        TokenAccountStore::update(&path, |store| store.set_active(Provider::Zai, "personal"))
+            .unwrap();
+        assert_eq!(monitored_selection(&args).unwrap().scopes, native.scopes);
+
+        args.all_accounts = true;
+        let selected = monitored_selection(&args).unwrap();
+        assert_eq!(selected.providers, native.providers);
+        assert_eq!(selected.scopes[&Provider::Zai].len(), 2);
+        assert_eq!(selected.scopes[&Provider::Antigravity].len(), 1);
+        assert_ne!(
+            selected.scopes[&Provider::Zai],
+            native.scopes[&Provider::Zai]
+        );
+        std::fs::write(path, "invalid saved-account file").unwrap();
+        assert!(monitored_selection(&args).is_err());
+        args.all_accounts = false;
+        assert_eq!(monitored_selection(&args).unwrap().scopes, native.scopes);
+    }
+
+    #[test]
+    fn monitored_scope_tracks_policy_without_cacheable_credentials() {
+        let _lock = crate::test_utils::lock_env();
+        let args = UsageArgs {
+            provider: Some("codex".into()),
+            source: Some("cli".into()),
+            ..UsageArgs::default()
+        };
+        let prepare = |strategies: &str| {
+            prepare_usage_requests(
+                &args,
+                &config_from(&format!("[providers.codex]\nstrategies = {strategies}\n")),
+                SourceMode::Cli,
+                false,
+                || panic!("native selection must not load saved accounts"),
+            )
+            .unwrap()
+        };
+        let requests = prepare("['web', 'oauth']");
+        assert!(cache_scope(&requests[0], SourceMode::Cli).is_none());
+        let original = monitored_request_scopes(&requests, SourceMode::Cli, &[None]);
+        let aliases = prepare("['codex-oauth', 'codex-web', 'oauth']");
+        assert_eq!(
+            monitored_request_scopes(&aliases, SourceMode::Cli, &[None]),
+            original
+        );
+        let mut restricted = prepare("['oauth']");
+        let policy = monitored_request_scopes(&restricted, SourceMode::Cli, &[None]);
+        assert_ne!(policy, original);
+        restricted[0].ctx.api_base = Some("http://127.0.0.1:3210".into());
+        let endpoint = monitored_request_scopes(&restricted, SourceMode::Cli, &[None]);
+        assert_ne!(endpoint, policy);
+        restricted[0].ctx.account_label = Some("different-account".into());
+        assert_ne!(
+            monitored_request_scopes(&restricted, SourceMode::Cli, &[None]),
+            endpoint
+        );
     }
 
     #[test]
