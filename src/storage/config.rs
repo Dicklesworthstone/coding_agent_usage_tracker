@@ -590,7 +590,9 @@ pub struct ProviderSettings {
     pub priority: Option<i32>,
     /// Override timeout for this provider specifically (in seconds).
     pub timeout_seconds: Option<u64>,
-    /// Override default strategies to try (e.g., [`oauth`, `cli-pty`]).
+    /// Allowed strategies, using full IDs or provider-local names such as
+    /// `oauth` and `cli-pty`. The provider's fallback order is preserved.
+    /// An explicit source must also be allowed; an empty list is invalid.
     pub strategies: Option<Vec<String>>,
     /// Custom API base URL (if different from default).
     pub api_base: Option<String>,
@@ -810,7 +812,8 @@ impl Config {
             })?;
         }
 
-        // Validate per-provider timeout bounds
+        // Validate per-provider timeout bounds and strategy policies before
+        // invoking any provider or consulting a saved observation.
         for (name, settings) in &self.providers.settings {
             if let Some(timeout) = settings.timeout_seconds
                 && (timeout == 0 || timeout > 300)
@@ -819,6 +822,9 @@ impl Config {
                     "Provider \"{name}\" timeout must be between 1 and 300 seconds, got {timeout}"
                 )));
             }
+            let provider = Provider::from_cli_name(name)?;
+            crate::providers::fetch_plan(provider)
+                .configured_strategies(settings.strategies.as_deref())?;
         }
 
         self.storage.retention_policy()?;
@@ -1900,6 +1906,29 @@ pretty = true
         // Just over maximum
         config.general.timeout_seconds = 301;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validate_provider_strategy_allowlists() {
+        for text in [
+            "[providers.claude]\nstrategies = ['oauth', 'cli-pty']",
+            "[providers.codex]\nstrategies = ['codex-oauth', 'web']",
+            "[providers.kiro]\nstrategies = ['api']",
+        ] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(config.validate().is_ok(), "{text}");
+        }
+        for text in [
+            "[providers.codex]\nstrategies = []",
+            "[providers.claude]\nstrategies = ['oauth', '']",
+            "[providers.claude]\nstrategies = ['codex-oauth']",
+            "[providers.gemini]\nstrategies = ['web']",
+            "[providers.amp]\nenabled = false\nstrategies = ['unknown']",
+        ] {
+            let config: Config = toml::from_str(text).unwrap();
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("strategies"), "{text}: {error}");
+        }
     }
 
     // -------------------------------------------------------------------------

@@ -751,7 +751,12 @@ impl PendingUsageReport {
         if self.offline || self.requests.is_empty() {
             // Offline reads never create history or renew prompt cache TTLs.
             return UsageFetchReport {
-                results: cached_usage_results(&cache, &self.requests, &self.cache_scopes),
+                results: cached_usage_results(
+                    &cache,
+                    &self.requests,
+                    &self.cache_scopes,
+                    self.source_mode,
+                ),
                 outcomes: Vec::new(),
             };
         }
@@ -877,7 +882,7 @@ fn capture_error(
     {
         return None;
     }
-    let captured_scope = outcome.captured_scope.as_deref().map(|captured| {
+    let captured_scope = outcome.captured_scope.as_deref().and_then(|captured| {
         scope_fingerprint(
             request,
             mode,
@@ -1009,11 +1014,18 @@ fn prepare_usage_requests(
         .filter(|secs| *secs > 0);
     for request in &mut requests {
         request.timeout = configured_timeout(request.provider, config, env_timeout);
-        request.ctx.api_base = config
-            .providers
-            .settings
-            .get(request.provider.cli_name())
-            .and_then(|settings| settings.api_base.clone());
+        if let Some(settings) = config.providers.settings.get(request.provider.cli_name()) {
+            request.ctx.api_base.clone_from(&settings.api_base);
+            if let Some(configured) = &settings.strategies {
+                request.ctx.strategies = Some(
+                    crate::providers::fetch_plan(request.provider)
+                        .configured_strategies(Some(configured))?
+                        .iter()
+                        .map(|strategy| strategy.id.to_string())
+                        .collect(),
+                );
+            }
+        }
     }
     Ok(requests)
 }
@@ -1022,11 +1034,19 @@ fn cached_usage_results(
     cache: &OfflineCache,
     requests: &[FetchRequest],
     scopes: &[Option<String>],
+    mode: SourceMode,
 ) -> UsageResults {
     let mut payloads = Vec::new();
     let mut errors = Vec::new();
     for (request, scope) in requests.iter().zip(scopes) {
         if let Err(error) = request.ctx.validate_account_token(request.provider) {
+            errors.push(fetch_error_message(request, &error, None));
+            continue;
+        }
+        if request.ctx.strategies.is_some()
+            && let Err(error) =
+                crate::providers::fetch_plan(request.provider).for_context(mode, &request.ctx)
+        {
             errors.push(fetch_error_message(request, &error, None));
             continue;
         }
@@ -1128,6 +1148,11 @@ fn guard_observation_scope<'a>(
 /// than reusing another login's provider-wide observation.
 fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
     request.ctx.validate_account_token(request.provider).ok()?;
+    if request.ctx.strategies.is_some() {
+        crate::providers::fetch_plan(request.provider)
+            .for_context(mode, &request.ctx)
+            .ok()?;
+    }
     let mut material = Vec::new();
     if request.provider == Provider::Cursor {
         material.push((
@@ -1197,7 +1222,7 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
             crate::providers::codex::usage_endpoint(&request.ctx),
         ));
     }
-    Some(scope_fingerprint(request, mode, &material))
+    scope_fingerprint(request, mode, &material)
 }
 
 /// Resolve local login material only when no token account was selected.
@@ -1207,20 +1232,41 @@ fn implicit_account_cache_material(
 ) -> Option<Vec<(String, String)>> {
     let mut material = Vec::new();
     match request.provider {
-        Provider::Claude => material = claude_cache_material(mode),
+        Provider::Claude => {
+            material = if request.ctx.strategies.is_some() {
+                claude_cache_material_for_policy(mode, &request.ctx)?
+            } else {
+                claude_cache_material(mode)
+            };
+        }
         Provider::Codex => {
-            if mode != SourceMode::Web && !crate::providers::codex::native_file_source_available() {
+            let configured = crate::providers::codex::fetch_plan();
+            let selected = configured.for_context(mode, &request.ctx).ok()?;
+            let native = mode != SourceMode::Web
+                && (request.ctx.strategies.is_none()
+                    || selected.iter().any(|strategy| {
+                        matches!(
+                            strategy.kind,
+                            crate::core::fetch_plan::FetchKind::OAuth
+                                | crate::core::fetch_plan::FetchKind::Cli
+                        )
+                    }));
+            if native && !crate::providers::codex::native_file_source_available() {
                 return None;
             }
-            if mode != SourceMode::Web
+            if native
                 && let Some(path) = request.provider.resolved_credentials_path()
                 && let Ok(content) = std::fs::read_to_string(&path)
             {
                 material.push((path.to_string_lossy().into_owned(), content));
             }
-            for name in ["CODEX_COOKIE", "CHATGPT_COOKIE"] {
-                if let Some(value) = crate::providers::common::env_secret(&[name]) {
-                    material.push((name.to_string(), value));
+            if request.ctx.strategies.is_none()
+                || selected.iter().any(|strategy| strategy.id == "codex-web")
+            {
+                for name in ["CODEX_COOKIE", "CHATGPT_COOKIE"] {
+                    if let Some(value) = crate::providers::common::env_secret(&[name]) {
+                        material.push((name.to_string(), value));
+                    }
                 }
             }
         }
@@ -1237,6 +1283,65 @@ fn implicit_account_cache_material(
             crate::providers::opencode::resolve_key(&request.ctx)?,
         )),
         _ => return None,
+    }
+    Some(material)
+}
+
+/// A disabled OAuth strategy must not hide a configured cookie behind an
+/// unrelated environment token. Hash every credential that an allowed
+/// fallback can actually observe, without probing disabled credential stores.
+fn claude_cache_material_for_policy(
+    mode: SourceMode,
+    ctx: &FetchContext,
+) -> Option<Vec<(String, String)>> {
+    use crate::core::fetch_plan::FetchKind;
+
+    if mode == SourceMode::Local {
+        return Some(claude_cache_material(mode));
+    }
+    let plan = crate::providers::claude::fetch_plan();
+    let selected = plan.for_context(mode, ctx).ok()?;
+    let oauth = selected
+        .iter()
+        .any(|strategy| strategy.kind == FetchKind::OAuth);
+    let cli = selected
+        .iter()
+        .any(|strategy| strategy.kind == FetchKind::Cli);
+    let web = selected
+        .iter()
+        .any(|strategy| strategy.kind == FetchKind::Web);
+    let mut material = Vec::new();
+    if (oauth || cli)
+        && let Some(token) = crate::providers::claude::environment_oauth_token()
+    {
+        material.push((crate::providers::claude::OAUTH_TOKEN_ENV.to_string(), token));
+        // OAuth is first and never falls back after selecting an account.
+        if oauth || !web {
+            return Some(material);
+        }
+    }
+    if oauth || cli {
+        if let Some((_, content)) = crate::providers::claude::read_credentials_payload() {
+            material.push(("credentials".to_string(), content));
+        }
+        if let Ok(entry) = keyring::Entry::new("caut", "claude-oauth-token")
+            && let Ok(token) = entry.get_password()
+            && !token.is_empty()
+        {
+            material.push(("keyring".to_string(), token));
+        }
+        if !material.is_empty()
+            && let Some(scope) = crate::providers::claude::local_account_scope()
+        {
+            material.push(("local-account".to_string(), scope));
+        }
+    }
+    if web {
+        for name in ["CLAUDE_SESSION_KEY", "CLAUDE_COOKIE"] {
+            if let Some(value) = crate::providers::common::env_secret(&[name]) {
+                material.push((name.to_string(), value));
+            }
+        }
     }
     Some(material)
 }
@@ -1284,17 +1389,25 @@ fn scope_fingerprint(
     request: &FetchRequest,
     mode: SourceMode,
     material: &[(String, String)],
-) -> String {
+) -> Option<String> {
     // JSON supplies unambiguous framing for variable-length components.
-    let scope = serde_json::json!([
-        request.provider.cli_name(),
-        format!("{mode:?}"),
-        request.ctx.api_base,
-        request.ctx.account_id,
-        request.ctx.account_label,
-        material,
-    ]);
-    hex::encode(Sha256::digest(scope.to_string().as_bytes()))
+    let mut scope = vec![
+        serde_json::json!(request.provider.cli_name()),
+        serde_json::json!(format!("{mode:?}")),
+        serde_json::json!(request.ctx.api_base),
+        serde_json::json!(request.ctx.account_id),
+        serde_json::json!(request.ctx.account_label),
+        serde_json::json!(material),
+    ];
+    if request.ctx.strategies.is_some() {
+        let plan = crate::providers::fetch_plan(request.provider);
+        let selected = plan.for_context(mode, &request.ctx).ok()?;
+        let strategies: Vec<_> = selected.iter().map(|strategy| strategy.id).collect();
+        scope.push(serde_json::json!(strategies));
+    }
+    Some(hex::encode(Sha256::digest(
+        serde_json::Value::Array(scope).to_string().as_bytes(),
+    )))
 }
 
 /// Project quotas are shared resources. A saved credential reused for another
@@ -2557,6 +2670,64 @@ mod tests {
         request.ctx.account_id = Some("stable-id".to_string());
         request.ctx.account_token = Some("rotated-token".to_string());
         assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), initial);
+    }
+
+    #[test]
+    fn configured_strategy_cache_scope_tracks_policy_but_not_aliases_or_order() {
+        let mut request = FetchRequest::new(Provider::Codex);
+        request.ctx = FetchContext::with_account("selected", "selected-token");
+        let unrestricted = cache_scope(&request, SourceMode::Auto).unwrap();
+        request.ctx.strategies = Some(vec!["web".into(), "oauth".into()]);
+        let restricted = cache_scope(&request, SourceMode::Auto).unwrap();
+        assert_ne!(unrestricted, restricted);
+        request.ctx.strategies = Some(vec![
+            "codex-oauth".into(),
+            "codex-web".into(),
+            "oauth".into(),
+        ]);
+        assert_eq!(cache_scope(&request, SourceMode::Auto).unwrap(), restricted);
+        request.ctx.strategies = Some(vec!["oauth".into()]);
+        assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), restricted);
+        assert!(cache_scope(&request, SourceMode::Web).is_none());
+        assert!(cache_scope(&request, SourceMode::Cli).is_none());
+        request.ctx.strategies = Some(vec!["unknown".into()]);
+        assert!(cache_scope(&request, SourceMode::Auto).is_none());
+    }
+
+    #[test]
+    fn claude_web_policy_tracks_cookie_rotation_without_an_unrelated_oauth_login() {
+        let _env = crate::test_utils::lock_env();
+        let _oauth = CursorEnvGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-unrelated");
+        let _cookie_header = CursorEnvGuard::set("CLAUDE_COOKIE", "");
+        let _cookie = CursorEnvGuard::set("CLAUDE_SESSION_KEY", "sk-ant-session-first");
+        let mut request = FetchRequest::new(Provider::Claude);
+        request.ctx.strategies = Some(vec!["web".into()]);
+        let first = cache_scope(&request, SourceMode::Auto).unwrap();
+        let _different_oauth = CursorEnvGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "malformed token");
+        assert_eq!(cache_scope(&request, SourceMode::Auto).unwrap(), first);
+        let _different_cookie = CursorEnvGuard::set("CLAUDE_SESSION_KEY", "sk-ant-session-second");
+        assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), first);
+    }
+
+    #[test]
+    fn codex_web_policy_does_not_require_the_native_file_credential_store() {
+        let _env = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("config.toml"),
+            "cli_auth_credentials_store = 'keyring'\n",
+        )
+        .unwrap();
+        let _home = CursorEnvGuard::set("CODEX_HOME", directory.path().to_str().unwrap());
+        let _cookie = CursorEnvGuard::set("CODEX_COOKIE", "__Secure-next-auth.session-token=first");
+        let _other_cookie = CursorEnvGuard::set("CHATGPT_COOKIE", "");
+        let mut request = FetchRequest::new(Provider::Codex);
+        request.ctx.strategies = Some(vec!["web".into()]);
+        let first = cache_scope(&request, SourceMode::Auto).unwrap();
+        let _replacement =
+            CursorEnvGuard::set("CODEX_COOKIE", "__Secure-next-auth.session-token=second");
+        assert_ne!(cache_scope(&request, SourceMode::Auto).unwrap(), first);
+        assert!(cache_scope(&request, SourceMode::OAuth).is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use super::{CheckStatus, DiagnosticCheck, ProviderHealth};
 use crate::core::cli_runner::run_command;
 use crate::core::credential_health::{AuthHealthAggregator, OverallHealth};
 use crate::core::provider::Provider;
-use crate::providers::{self, FetchContext, FetchKind, FetchPlan, claude};
+use crate::providers::{self, FetchContext, FetchKind, FetchStrategy, claude};
 use crate::storage::token_accounts::TokenAccountStore;
 use crate::storage::{AppPaths, Config};
 use std::time::{Duration, Instant};
@@ -17,15 +17,39 @@ const CLI_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Check binaries used by the provider's actual fetch strategies.
 pub async fn check_cli_installed(provider: Provider) -> (DiagnosticCheck, Option<String>) {
+    let context = provider_context(provider);
+    check_configured_cli(provider, &context).await
+}
+
+async fn check_configured_cli(
+    provider: Provider,
+    context: &crate::error::Result<FetchContext>,
+) -> (DiagnosticCheck, Option<String>) {
     let start = Instant::now();
-    let plan = providers::fetch_plan(provider);
-    let has_cli = plan.strategies.iter().any(|s| s.kind == FetchKind::Cli);
-    let requires_cli = has_cli && plan.strategies.iter().all(|s| s.kind == FetchKind::Cli);
     let name = if provider == Provider::Kiro {
         "kiro-cli"
     } else {
         provider.cli_name()
     };
+    let plan = providers::fetch_plan(provider);
+    let strategies = context
+        .as_ref()
+        .ok()
+        .and_then(|ctx| plan.configured_strategies(ctx.strategies.as_deref()).ok());
+    let Some(strategies) = strategies else {
+        return (
+            DiagnosticCheck::new(
+                format!("{name} CLI installed"),
+                CheckStatus::Skipped {
+                    reason: "Cannot resolve the configured quota strategies; check the configuration and account store".into(),
+                },
+            )
+            .with_duration(start.elapsed()),
+            None,
+        );
+    };
+    let has_cli = strategies.iter().any(|s| s.kind == FetchKind::Cli);
+    let requires_cli = has_cli && strategies.iter().all(|s| s.kind == FetchKind::Cli);
     let mut version = None;
     let status = if has_cli {
         let path = if provider == Provider::Kiro {
@@ -148,11 +172,10 @@ fn provider_context(provider: Provider) -> crate::error::Result<FetchContext> {
                 .with_account_id(&account.id);
         }
     }
-    ctx.api_base = config
-        .providers
-        .settings
-        .get(provider.cli_name())
-        .and_then(|settings| settings.api_base.clone());
+    if let Some(settings) = config.providers.settings.get(provider.cli_name()) {
+        ctx.api_base.clone_from(&settings.api_base);
+        ctx.strategies.clone_from(&settings.strategies);
+    }
     Ok(ctx)
 }
 
@@ -188,11 +211,21 @@ fn missing(provider: Provider) -> CheckStatus {
 
 async fn source_status(provider: Provider, ctx: &FetchContext) -> CheckStatus {
     let plan = providers::fetch_plan(provider);
-    if let Some(local) = plan
-        .strategies
-        .iter()
-        .find(|s| s.kind == FetchKind::LocalProbe)
+    let strategies = match ctx
+        .validate_account_token(provider)
+        .and_then(|()| plan.configured_strategies(ctx.strategies.as_deref()))
     {
+        Ok(strategies) => strategies,
+        Err(error) => {
+            return CheckStatus::Fail {
+                reason: error.to_string(),
+                suggestion: Some(
+                    "Check the provider's strategies and selected token account".into(),
+                ),
+            };
+        }
+    };
+    if let Some(local) = strategies.iter().find(|s| s.kind == FetchKind::LocalProbe) {
         // Both local providers read their own capture/IDE file. The regular
         // fetcher checks format, observation age and quota reset times.
         return match providers::execute(provider, local.id, ctx).await {
@@ -222,7 +255,7 @@ async fn source_status(provider: Provider, ctx: &FetchContext) -> CheckStatus {
         return if configured {
             pass(format!(
                 "{}: API credential and endpoint configured; provider access unverified",
-                plan.strategies[0].id
+                strategies[0].id
             ))
         } else {
             missing(provider)
@@ -276,11 +309,18 @@ async fn source_status(provider: Provider, ctx: &FetchContext) -> CheckStatus {
         }
         _ => {}
     }
-    available_plan_status(provider, ctx, &plan)
+    available_plan_status(provider, ctx, &strategies)
 }
 
-fn available_plan_status(provider: Provider, ctx: &FetchContext, plan: &FetchPlan) -> CheckStatus {
+fn available_plan_status(
+    provider: Provider,
+    ctx: &FetchContext,
+    strategies: &[&FetchStrategy],
+) -> CheckStatus {
     if provider == Provider::Claude
+        && strategies
+            .iter()
+            .any(|strategy| strategy.id == "claude-oauth")
         && ctx.account_token().is_none()
         && let Some(token) = claude::environment_oauth_token()
     {
@@ -299,8 +339,7 @@ fn available_plan_status(provider: Provider, ctx: &FetchContext, plan: &FetchPla
             }
         };
     }
-    let sources: Vec<_> = plan
-        .strategies
+    let sources: Vec<_> = strategies
         .iter()
         .filter(|s| s.kind != FetchKind::Cli && (s.is_available)(ctx))
         .map(|s| s.id)
@@ -320,8 +359,7 @@ fn available_plan_status(provider: Provider, ctx: &FetchContext, plan: &FetchPla
             sources.join(", ")
         ));
     }
-    if plan
-        .strategies
+    if strategies
         .iter()
         .any(|s| s.kind == FetchKind::Cli && (s.is_available)(ctx))
     {
@@ -478,7 +516,7 @@ pub async fn check_provider_health(provider: Provider) -> ProviderHealth {
     let context = provider_context(provider);
     let source_check = configured_source_status(provider, &context);
     let ((cli_installed, cli_version), status) =
-        tokio::join!(check_cli_installed(provider), source_check);
+        tokio::join!(check_configured_cli(provider, &context), source_check);
     let authenticated =
         DiagnosticCheck::new(format!("{} quota source", provider.display_name()), status)
             .with_duration(start.elapsed());
@@ -488,15 +526,19 @@ pub async fn check_provider_health(provider: Provider) -> ProviderHealth {
         .ok()
         .filter(|ctx| ctx.account_token().is_none())
         .and_then(|ctx| {
+            let plan = providers::fetch_plan(provider);
+            let strategies = plan.configured_strategies(ctx.strategies.as_deref()).ok()?;
             let oauth = matches!(
                 provider,
                 Provider::Gemini | Provider::Claude | Provider::Codex
-            ) && ((provider == Provider::Claude
-                && claude::environment_oauth_token().is_some())
-                || !providers::fetch_plan(provider).strategies.iter().any(|s| {
-                    matches!(s.kind, FetchKind::Web | FetchKind::WebDashboard)
-                        && (s.is_available)(&ctx)
-                }));
+            ) && strategies
+                .iter()
+                .any(|strategy| strategy.kind == FetchKind::OAuth)
+                && ((provider == Provider::Claude && claude::environment_oauth_token().is_some())
+                    || !strategies.iter().any(|s| {
+                        matches!(s.kind, FetchKind::Web | FetchKind::WebDashboard)
+                            && (s.is_available)(&ctx)
+                    }));
             oauth.then(|| check_credential_health(provider)).flatten()
         });
     ProviderHealth {

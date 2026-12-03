@@ -351,6 +351,69 @@ async fn usage_offline_fallback_preserves_account_scope_and_observation_time() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_strategy_policy_is_enforced_before_live_and_offline_reads() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let (temp, server, codex_home, config_path) = setup_offline_usage().await;
+    let command = |offline| offline_usage_command(&temp, &config_path, &codex_home, offline);
+    let configure = |strategies: &str| {
+        fs::write(
+            &config_path,
+            format!(
+                "[providers.codex]\napi_base = '{}'\nstrategies = {strategies}\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+    };
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "rate_limit": {"primary_window": {"used_percent": 42, "limit_window_seconds": 18000}}
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    assert_successful_json(&command(false).output().unwrap());
+    configure("['oauth']");
+    assert_no_cached_account(&command(true).output().unwrap());
+    let live = assert_successful_json(&command(false).output().unwrap());
+    let observed_at = &live["data"][0]["usage"]["updatedAt"];
+    let cached = assert_successful_json(&command(true).output().unwrap());
+    assert_eq!(&cached["data"][0]["usage"]["updatedAt"], observed_at);
+    assert_eq!(cached["data"][0]["cache"]["reason"], "offline");
+
+    // Equivalent selectors retain their cache identity after normalization.
+    configure("['codex-oauth', 'oauth']");
+    let cached = assert_successful_json(&command(true).output().unwrap());
+    assert_eq!(&cached["data"][0]["usage"]["updatedAt"], observed_at);
+
+    // Explicit source selection cannot override policy, even for offline data.
+    configure("['web']");
+    for offline in [false, true] {
+        let output = command(offline).output().unwrap();
+        assert_no_cached_account(&output);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            report["errors"]
+                .to_string()
+                .contains("does not allow source")
+        );
+    }
+    configure("['unknown-source']");
+    let invalid = command(false).output().unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Valid strategies"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    server.verify().await;
+}
+
+#[cfg(target_os = "linux")]
 fn ambient_api_usage_command(
     directory: &std::path::Path,
     provider: &str,

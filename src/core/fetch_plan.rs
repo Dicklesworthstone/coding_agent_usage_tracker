@@ -74,6 +74,9 @@ pub struct FetchContext {
     pub account_id: Option<String>,
     /// API base URL override from the config file (`providers.<name>.api_base`).
     pub api_base: Option<String>,
+    /// Configured strategy allowlist. Entries may be full strategy IDs or
+    /// provider-local names; the provider's fallback order is preserved.
+    pub strategies: Option<Vec<String>>,
     /// Overall fetch deadline, supplied by the pipeline. Providers can stop
     /// optional enrichment before it would discard an already usable response.
     pub deadline: Option<tokio::time::Instant>,
@@ -91,6 +94,7 @@ impl FetchContext {
             account_label: Some(label.into()),
             account_id: None,
             api_base: None,
+            strategies: None,
             deadline: None,
             auth_recovery_disabled: false,
         }
@@ -110,6 +114,16 @@ impl FetchContext {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty())
+    }
+
+    /// Whether configuration permits a strategy, including work performed
+    /// inside another strategy (such as native CLI credential renewal).
+    pub(crate) fn permits_strategy(&self, provider: Provider, id: &str) -> bool {
+        self.strategies.as_ref().is_none_or(|configured| {
+            configured
+                .iter()
+                .any(|name| strategy_name_matches(provider, id, name))
+        })
     }
 
     /// Reject an empty selected credential before discovering another login.
@@ -170,6 +184,26 @@ impl FetchKind {
             Self::WebDashboard => "web-dashboard",
         }
     }
+
+    const fn supports_mode(self, mode: SourceMode) -> bool {
+        match mode {
+            SourceMode::Auto => !matches!(self, Self::LocalCapture),
+            SourceMode::Web => matches!(self, Self::Web | Self::WebDashboard),
+            SourceMode::Cli => matches!(self, Self::Cli),
+            SourceMode::OAuth => matches!(self, Self::OAuth),
+            SourceMode::Api => matches!(self, Self::ApiToken),
+            SourceMode::Local => matches!(self, Self::LocalProbe | Self::LocalCapture),
+        }
+    }
+}
+
+fn strategy_name_matches(provider: Provider, id: &str, configured: &str) -> bool {
+    let configured = configured.trim();
+    configured == id
+        || id
+            .strip_prefix(provider.cli_name())
+            .and_then(|suffix| suffix.strip_prefix('-'))
+            == Some(configured)
 }
 
 // =============================================================================
@@ -335,41 +369,171 @@ impl FetchPlan {
     /// Filter strategies by source mode.
     #[must_use]
     pub fn for_mode(&self, mode: SourceMode) -> Vec<&FetchStrategy> {
-        match mode {
-            SourceMode::Auto => self
-                .strategies
-                .iter()
-                .filter(|s| s.kind != FetchKind::LocalCapture)
-                .collect(),
-            SourceMode::Web => self
-                .strategies
-                .iter()
-                .filter(|s| matches!(s.kind, FetchKind::Web | FetchKind::WebDashboard))
-                .collect(),
-            SourceMode::Cli => self
-                .strategies
-                .iter()
-                .filter(|s| s.kind == FetchKind::Cli)
-                .collect(),
-            SourceMode::OAuth => self
-                .strategies
-                .iter()
-                .filter(|s| s.kind == FetchKind::OAuth)
-                .collect(),
-            SourceMode::Api => self
-                .strategies
-                .iter()
-                .filter(|s| s.kind == FetchKind::ApiToken)
-                .collect(),
-            SourceMode::Local => self
-                .strategies
-                .iter()
-                .filter(|s| matches!(s.kind, FetchKind::LocalProbe | FetchKind::LocalCapture))
-                .collect(),
+        self.strategies
+            .iter()
+            .filter(|strategy| strategy.kind.supports_mode(mode))
+            .collect()
+    }
+
+    /// Apply a configured allowlist without probing credentials or changing
+    /// the provider's fallback order. Full IDs and provider-local names name
+    /// the same strategy; duplicates do not cause repeated requests.
+    ///
+    /// # Errors
+    /// Returns a configuration error for an empty list or an unknown strategy.
+    pub fn configured_strategies(
+        &self,
+        configured: Option<&[String]>,
+    ) -> Result<Vec<&FetchStrategy>> {
+        let Some(configured) = configured else {
+            return Ok(self.strategies.iter().collect());
+        };
+        let provider = self.provider.cli_name();
+        if configured.is_empty() {
+            return Err(CautError::Config(format!(
+                "[providers.{provider}].strategies must contain at least one strategy; use enabled = false to disable the provider"
+            )));
         }
+        for name in configured {
+            if !self
+                .strategies
+                .iter()
+                .any(|strategy| strategy_name_matches(self.provider, strategy.id, name))
+            {
+                let valid = self
+                    .strategies
+                    .iter()
+                    .map(|strategy| strategy.id)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(CautError::Config(format!(
+                    "Unknown strategy {name:?} in [providers.{provider}].strategies. Valid strategies: {valid} (provider prefix optional)"
+                )));
+            }
+        }
+        Ok(self
+            .strategies
+            .iter()
+            .filter(|strategy| {
+                configured
+                    .iter()
+                    .any(|name| strategy_name_matches(self.provider, strategy.id, name))
+            })
+            .collect())
+    }
+
+    /// Select strategies using both the configured allowlist and the source
+    /// flag. An explicit source never re-enables a disabled strategy, and a
+    /// local capture still requires an explicit local source.
+    ///
+    /// # Errors
+    /// Returns a configuration error for an invalid allowlist or when it
+    /// excludes every strategy for the requested source.
+    pub fn for_context(&self, mode: SourceMode, ctx: &FetchContext) -> Result<Vec<&FetchStrategy>> {
+        let configured = self.configured_strategies(ctx.strategies.as_deref())?;
+        let selected: Vec<_> = configured
+            .iter()
+            .copied()
+            .filter(|strategy| strategy.kind.supports_mode(mode))
+            .collect();
+        if selected.is_empty() && ctx.strategies.is_some() {
+            let provider = self.provider.cli_name();
+            let source = format!("{mode:?}").to_lowercase();
+            let allowed = configured
+                .iter()
+                .map(|strategy| strategy.id)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(CautError::Config(format!(
+                "[providers.{provider}].strategies does not allow source {source:?}; permitted strategies: {allowed}. Choose a matching --source or update the allowlist"
+            )));
+        }
+        Ok(selected)
     }
 }
 
 /// Type alias for async fetch function.
 pub type FetchFn =
     Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<UsageSnapshot>> + Send>> + Send + Sync>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_strategy_names_preserve_fallback_order_and_deduplicate_aliases() {
+        let plan = crate::providers::codex::fetch_plan();
+        let names = ["web", "codex-cli-rpc", "oauth", "codex-oauth"].map(String::from);
+        let configured = plan.configured_strategies(Some(&names)).unwrap();
+        assert_eq!(
+            configured
+                .iter()
+                .map(|strategy| strategy.id)
+                .collect::<Vec<_>>(),
+            ["codex-oauth", "codex-cli-rpc", "codex-web"]
+        );
+        for &provider in Provider::ALL {
+            let plan = crate::providers::fetch_plan(provider);
+            for strategy in &plan.strategies {
+                let names = [strategy.id.to_string()];
+                let configured = plan.configured_strategies(Some(&names)).unwrap();
+                assert_eq!(configured.len(), 1);
+                assert_eq!(configured[0].id, strategy.id);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_strategy_configuration_fails_before_any_availability_probe() {
+        let plan = FetchPlan::new(
+            Provider::Codex,
+            vec![FetchStrategy {
+                id: "codex-oauth",
+                kind: FetchKind::OAuth,
+                is_available: |_| panic!("configuration validation must not probe credentials"),
+                should_fallback: |_| true,
+            }],
+        );
+        for names in [
+            vec![],
+            vec![""],
+            vec!["   "],
+            vec!["claude-oauth"],
+            vec!["cli-rpc"],
+        ] {
+            let configured = names.into_iter().map(String::from).collect::<Vec<_>>();
+            let error = plan.configured_strategies(Some(&configured)).unwrap_err();
+            assert!(matches!(error, CautError::Config(_)));
+            assert!(error.to_string().contains("[providers.codex].strategies"));
+        }
+    }
+
+    #[test]
+    fn source_selection_intersects_strategy_policy_and_keeps_captures_explicit() {
+        let plan = crate::providers::claude::fetch_plan();
+        let ctx = FetchContext {
+            strategies: Some(vec!["oauth".into()]),
+            ..FetchContext::default()
+        };
+        let selected = plan.for_context(SourceMode::Auto, &ctx).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "claude-oauth");
+        assert!(plan.for_context(SourceMode::Web, &ctx).is_err());
+        assert!(plan.for_context(SourceMode::Cli, &ctx).is_err());
+
+        let ctx = FetchContext {
+            strategies: Some(vec!["statusline".into()]),
+            ..FetchContext::default()
+        };
+        assert!(plan.for_context(SourceMode::Auto, &ctx).is_err());
+        assert_eq!(
+            plan.for_context(SourceMode::Local, &ctx).unwrap()[0].id,
+            "claude-statusline"
+        );
+        assert!(
+            plan.for_mode(SourceMode::Auto)
+                .iter()
+                .all(|strategy| strategy.kind != FetchKind::LocalCapture)
+        );
+    }
+}

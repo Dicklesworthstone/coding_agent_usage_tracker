@@ -72,7 +72,10 @@ where
     if let Err(error) = ctx.validate_account_token(provider) {
         return FetchOutcome::failure(provider, error, Vec::new());
     }
-    let strategies = plan.for_mode(mode);
+    let strategies = match plan.for_context(mode, ctx) {
+        Ok(strategies) => strategies,
+        Err(error) => return FetchOutcome::failure(provider, error, Vec::new()),
+    };
 
     if strategies.is_empty() {
         let error = if plan.strategies.is_empty() {
@@ -604,6 +607,83 @@ mod tests {
         assert!(!outcome.attempts[0].success);
         assert!(outcome.attempts[1].success);
         assert_eq!(outcome.source_label, "cli");
+    }
+
+    #[tokio::test]
+    async fn configured_strategy_policy_never_probes_or_runs_disabled_fallbacks() {
+        let plan = FetchPlan::new(
+            Provider::Codex,
+            vec![
+                FetchStrategy {
+                    id: "codex-oauth",
+                    kind: FetchKind::OAuth,
+                    is_available: |_| true,
+                    should_fallback: |_| true,
+                },
+                FetchStrategy {
+                    id: "codex-cli-rpc",
+                    kind: FetchKind::Cli,
+                    is_available: |_| panic!("disabled CLI must not be probed"),
+                    should_fallback: |_| false,
+                },
+            ],
+        );
+        let ctx = FetchContext {
+            strategies: Some(vec!["oauth".into()]),
+            ..FetchContext::default()
+        };
+        let mut executed = Vec::new();
+        let outcome = execute_fetch_plan(&plan, SourceMode::Auto, &ctx, |strategy| {
+            executed.push(strategy);
+            std::future::ready(Err(CautError::AuthExpired {
+                provider: "codex".into(),
+            }))
+        })
+        .await;
+        assert_eq!(executed, ["codex-oauth"]);
+        assert!(matches!(outcome.result, Err(CautError::AuthExpired { .. })));
+        assert_eq!(outcome.attempts.len(), 1);
+
+        let outcome = execute_fetch_plan(&plan, SourceMode::Cli, &ctx, |_| async {
+            panic!("an explicit source cannot bypass configured policy")
+        })
+        .await;
+        assert!(matches!(outcome.result, Err(CautError::Config(_))));
+        assert!(outcome.attempts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn configuration_can_skip_the_default_strategy_and_use_an_allowed_source() {
+        let plan = FetchPlan::new(
+            Provider::Claude,
+            vec![
+                FetchStrategy {
+                    id: "claude-oauth",
+                    kind: FetchKind::OAuth,
+                    is_available: |_| panic!("disabled OAuth must not read credentials"),
+                    should_fallback: |_| false,
+                },
+                FetchStrategy {
+                    id: "claude-web",
+                    kind: FetchKind::Web,
+                    is_available: |_| true,
+                    should_fallback: |_| false,
+                },
+            ],
+        );
+        let ctx = FetchContext {
+            strategies: Some(vec!["web".into()]),
+            ..FetchContext::default()
+        };
+        let mut executed = Vec::new();
+        let outcome = execute_fetch_plan(&plan, SourceMode::Auto, &ctx, |strategy| {
+            executed.push(strategy);
+            std::future::ready(Ok(UsageSnapshot::empty().into()))
+        })
+        .await;
+        assert!(outcome.is_success());
+        assert_eq!(executed, ["claude-web"]);
+        assert_eq!(outcome.source_label, "web");
     }
 
     #[test]

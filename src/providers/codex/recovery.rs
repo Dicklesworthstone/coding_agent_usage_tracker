@@ -306,6 +306,13 @@ pub(super) async fn fetch_oauth(ctx: &FetchContext) -> Result<ProviderFetch> {
         })?;
     match super::fetch_oauth_once(&credentials, ctx).await {
         Ok(fetched) => Ok(fetched),
+        Err(failure)
+            if failure.can_refresh && !ctx.permits_strategy(Provider::Codex, "codex-cli-rpc") =>
+        {
+            // Renewal starts the native CLI just like the CLI fetch strategy.
+            // A configured OAuth-only policy must not start it indirectly.
+            Err(failure.error)
+        }
         Err(failure) if failure.can_refresh && ctx.auth_recovery_disabled => {
             Err(stop_recovery_fallback(failure.error))
         }

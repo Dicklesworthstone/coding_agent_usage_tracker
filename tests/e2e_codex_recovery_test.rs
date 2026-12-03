@@ -366,6 +366,49 @@ async fn selected_expired_credentials_never_touch_the_ambient_login() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_oauth_only_policy_disables_implicit_native_cli_renewal() {
+    for expired in [true, false] {
+        let server = MockServer::start().await;
+        let fixture = Fixture::new(&server.uri(), expired);
+        fs::write(
+            fixture.home.path().join("monitor.toml"),
+            format!(
+                "[providers.codex]\napi_base = '{}'\nstrategies = ['oauth']\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        if !expired {
+            Mock::given(method("GET"))
+                .and(path("/api/codex/usage"))
+                .and(header(
+                    "Authorization",
+                    format!("Bearer {}", fixture.before),
+                ))
+                .respond_with(ResponseTemplate::new(401))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let credential_path = fixture.home.path().join("codex/auth.json");
+        let original = fs::read(&credential_path).unwrap();
+        let output = fixture.usage().output().unwrap();
+        assert!(!output.status.success());
+        assert_eq!(document(&output)["data"], json!([]));
+        assert!(!fixture.home.path().join("cli-starts").exists());
+        assert!(fixture.requests().is_empty());
+        assert_eq!(fixture.history(), (0, None));
+        assert_eq!(fs::read(credential_path).unwrap(), original);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            usize::from(!expired)
+        );
+        fixture.assert_no_secrets(&output);
+        server.verify().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permission_rate_limit_and_server_failures_do_not_launch_renewal() {
     for status in [403, 429, 503] {
         let server = MockServer::start().await;

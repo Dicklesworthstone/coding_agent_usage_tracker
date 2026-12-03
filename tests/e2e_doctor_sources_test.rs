@@ -155,3 +155,83 @@ fn amp_probes_the_required_binary_only_for_its_version() {
         "--version\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn configured_oauth_only_policy_prevents_doctor_from_invoking_the_cli() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("token-accounts.json"),
+        json!({"version":1,"providers":{"codex":{
+            "version":1,"activeIndex":0,"accounts":[{
+                "id":"selected","label":"test","token":"fixture-access-token","addedAt":"2026-11-01T00:00:00Z"
+            }]
+        }}}).to_string(),
+    ).unwrap();
+    std::fs::write(
+        temp.path().join("monitor.toml"),
+        "[providers.codex]\nstrategies = ['oauth']\n",
+    )
+    .unwrap();
+    let executable = temp.path().join("codex");
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$CALLS\"\nprintf 'codex 1.2.3\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let calls = temp.path().join("calls");
+    let output = command(temp.path())
+        .env("CALLS", &calls)
+        .args(["--json", "doctor", "--provider", "codex"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let entry = provider(&output);
+    assert_eq!(entry["cliInstalled"]["status"]["status"], "skipped");
+    assert_eq!(entry["authenticated"]["status"]["status"], "pass");
+    assert!(
+        !calls.exists(),
+        "a disabled strategy must not invoke its CLI"
+    );
+}
+
+#[test]
+fn configured_web_only_policy_ignores_unrelated_oauth_authentication_health() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("monitor.toml"),
+        "[providers.claude]\nstrategies = ['web']\n",
+    )
+    .unwrap();
+    let output = command(temp.path())
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "malformed unrelated oauth token")
+        .env("CLAUDE_SESSION_KEY", "sk-ant-session-test")
+        .env_remove("CLAUDE_COOKIE")
+        .args(["--json", "doctor", "--provider", "claude"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let entry = provider(&output);
+    assert_eq!(entry["cliInstalled"]["status"]["status"], "skipped");
+    assert_eq!(entry["authenticated"]["status"]["status"], "pass");
+    let details = entry["authenticated"]["status"]["details"]
+        .as_str()
+        .unwrap();
+    assert!(details.contains("claude-web"));
+    assert!(!details.contains("claude-oauth"));
+    assert!(entry["credentialHealth"].is_null());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("malformed unrelated oauth token"));
+}
