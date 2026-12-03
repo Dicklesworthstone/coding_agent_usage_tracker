@@ -1772,7 +1772,7 @@ malformed-line
         assert_eq!(usage.input_tokens, 0);
     }
 
-    fn usage_record(provider: Provider, id: &str, tokens: Value) -> Value {
+    fn usage_record(provider: Provider, id: &str, tokens: &Value) -> Value {
         match provider {
             Provider::Claude => serde_json::json!({
                 "type": "assistant", "sessionId": "session", "requestId": id,
@@ -1817,10 +1817,10 @@ malformed-line
             let valid = usage_record(
                 provider,
                 "valid",
-                serde_json::json!({"input_tokens": 1000, "output_tokens": 100}),
+                &serde_json::json!({"input_tokens": 1000, "output_tokens": 100}),
             );
             for tokens in invalid_common_usage() {
-                let invalid = usage_record(provider, "secret-response-id", tokens);
+                let invalid = usage_record(provider, "secret-response-id", &tokens);
                 std::fs::write(
                     directory.path().join("usage.jsonl"),
                     format!("{valid}\n{invalid}\n{valid}\n"),
@@ -1845,7 +1845,7 @@ malformed-line
                 let mut incomplete = usage_record(
                     provider,
                     "streamed",
-                    serde_json::json!({"input_tokens": 1000}),
+                    &serde_json::json!({"input_tokens": 1000}),
                 );
                 if provider == Provider::Codex {
                     incomplete["type"] = serde_json::json!("response.in_progress");
@@ -1853,7 +1853,7 @@ malformed-line
                 let complete = usage_record(
                     provider,
                     "streamed",
-                    serde_json::json!({"input_tokens": 1000, "output_tokens": 100}),
+                    &serde_json::json!({"input_tokens": 1000, "output_tokens": 100}),
                 );
                 let records = if reversed {
                     [complete, incomplete]
@@ -1883,11 +1883,11 @@ malformed-line
                     let mut partial = usage_record(
                         provider,
                         "same",
-                        serde_json::json!({
+                        &serde_json::json!({
                             "input_tokens": 1000, "output_tokens": 0
                         }),
                     );
-                    let mut completed = usage_record(provider, "same", broken.clone());
+                    let mut completed = usage_record(provider, "same", &broken);
                     if provider == Provider::Claude {
                         partial["message"]["stop_reason"] = Value::Null;
                         completed["message"]["stop_reason"] = serde_json::json!("end_turn");
@@ -1918,14 +1918,14 @@ malformed-line
             let mut good = usage_record(
                 provider,
                 "same",
-                serde_json::json!({
+                &serde_json::json!({
                     "input_tokens": 1000, "output_tokens": 0
                 }),
             );
             let mut bad = usage_record(
                 provider,
                 "same",
-                serde_json::json!({
+                &serde_json::json!({
                     "input_tokens": 1000, "output_tokens": -1
                 }),
             );
@@ -1973,12 +1973,12 @@ malformed-line
                 usage_record(
                     provider,
                     "zero",
-                    serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
+                    &serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
                 ),
                 usage_record(
                     provider,
                     "aliases",
-                    serde_json::json!({"prompt_tokens": 10, "completion_tokens": 2,
+                    &serde_json::json!({"prompt_tokens": 10, "completion_tokens": 2,
                     "cache_creation": null, "input_tokens_details": null, "output_tokens_details": null}),
                 ),
                 serde_json::json!({"type": "user", "message": {"content": "text"}}),
@@ -2017,7 +2017,7 @@ malformed-line
             assert!(parser.parse(&native).is_none());
             assert!(
                 parser
-                    .parse(&usage_record(Provider::Codex, "direct", usage))
+                    .parse(&usage_record(Provider::Codex, "direct", &usage))
                     .is_none()
             );
             let issues = parser.diagnostics.into_issues();
@@ -2033,7 +2033,7 @@ malformed-line
             let direct = usage_record(
                 Provider::Codex,
                 "direct",
-                serde_json::json!({
+                &serde_json::json!({
                     "input_tokens": 1000, "output_tokens": 100, "input_tokens_details": details
                 }),
             );
@@ -2107,11 +2107,11 @@ malformed-line
     fn unidentified_usage_errors_cannot_be_repaired_by_an_empty_response_id() {
         for provider in [Provider::Claude, Provider::Codex] {
             let directory = TempDir::new().unwrap();
-            let invalid = usage_record(provider, "", serde_json::json!({"input_tokens": 1000}));
+            let invalid = usage_record(provider, "", &serde_json::json!({"input_tokens": 1000}));
             let valid = usage_record(
                 provider,
                 "",
-                serde_json::json!({"input_tokens": 1000, "output_tokens": 100}),
+                &serde_json::json!({"input_tokens": 1000, "output_tokens": 100}),
             );
             std::fs::write(
                 directory.path().join("usage.jsonl"),

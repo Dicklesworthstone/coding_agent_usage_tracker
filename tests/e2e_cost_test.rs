@@ -1785,18 +1785,13 @@ fn write_gemini_journal(path: &Path, records: &[serde_json::Value]) {
     fs::write(path, journal).unwrap();
 }
 
-#[test]
-fn gemini_native_conversations_reconcile_forks_subagents_and_billing_windows() {
-    let temp = tempfile::tempdir().unwrap();
-    let (chats, workspace) = gemini_chat_directory(temp.path());
-    let now = chrono::Utc::now();
-    let today = now.format("%Y-%m-%d").to_string();
-    let since = format!("{today}T00:00:00Z");
-    let until = format!(
-        "{}T00:00:00Z",
-        (now + chrono::Duration::days(1)).format("%Y-%m-%d")
-    );
-    let historical = (now - chrono::Duration::days(40)).to_rfc3339();
+fn write_gemini_conversation_forks(
+    chats: &Path,
+    since: &str,
+    until: &str,
+    historical: &str,
+    subagent_timestamp: &str,
+) {
     let first = serde_json::json!({
         "id": "shared-response", "type": "gemini", "timestamp": since,
         "model": "gemini-2.5-flash", "content": "Completed response",
@@ -1816,7 +1811,7 @@ fn gemini_native_conversations_reconcile_forks_subagents_and_billing_windows() {
     let legacy = serde_json::json!({
         "sessionId": "parent", "projectHash": "opaque-project-key",
         "startTime": historical, "lastUpdated": until,
-        "messages": [old, first.clone(), outside]
+        "messages": [old, first, outside]
     });
     fs::write(chats.join("legacy.json"), legacy.to_string()).unwrap();
     let mut pending = first.clone();
@@ -1842,11 +1837,11 @@ fn gemini_native_conversations_reconcile_forks_subagents_and_billing_windows() {
         &[
             serde_json::json!({
                 "sessionId": "child", "projectHash": "opaque-project-key",
-                "startTime": since, "lastUpdated": format!("{today}T12:00:00Z")
+                "startTime": since, "lastUpdated": subagent_timestamp
             }),
             serde_json::json!({
                 "id": "subagent-response", "type": "gemini",
-                "timestamp": format!("{today}T12:00:00Z"), "model": "gemini-2.5-pro",
+                "timestamp": subagent_timestamp, "model": "gemini-2.5-pro",
                 "tokens": {"input": 2_000, "output": 300, "cached": 1_000,
                     "thoughts": 100, "tool": 0, "total": 2_400}
             }),
@@ -1858,6 +1853,27 @@ fn gemini_native_conversations_reconcile_forks_subagents_and_billing_windows() {
         "not a conversation",
     )
     .unwrap();
+}
+
+#[test]
+fn gemini_native_conversations_reconcile_forks_subagents_and_billing_windows() {
+    let temp = tempfile::tempdir().unwrap();
+    let (chats, workspace) = gemini_chat_directory(temp.path());
+    let now = chrono::Utc::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let since = format!("{today}T00:00:00Z");
+    let until = format!(
+        "{}T00:00:00Z",
+        (now + chrono::Duration::days(1)).format("%Y-%m-%d")
+    );
+    let historical = (now - chrono::Duration::days(40)).to_rfc3339();
+    write_gemini_conversation_forks(
+        &chats,
+        &since,
+        &until,
+        &historical,
+        &format!("{today}T12:00:00Z"),
+    );
 
     let cost = isolated_local_json("cost", "gemini", temp.path());
     assert_eq!(cost["errors"], serde_json::json!([]));
@@ -2045,7 +2061,64 @@ fn gemini_damaged_and_undated_records_preserve_known_subtotals_and_diagnostics()
     assert_json_cost(&all["totals"]["totalCostUsd"], 0.001_397);
 }
 
-fn accounting_record(provider: &str, id: &str, usage: serde_json::Value) -> serde_json::Value {
+#[test]
+fn gemini_pending_forks_reconcile_without_hiding_corrupt_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let (chats, _) = gemini_chat_directory(temp.path());
+    let complete = serde_json::json!({
+        "id": "private-response-identifier", "type": "gemini",
+        "timestamp": chrono::Utc::now().to_rfc3339(), "model": "gemini-2.5-flash",
+        "tokens": {"input": 1_000, "output": 100, "cached": 0, "total": 1_100}
+    });
+    let mut pending = complete.clone();
+    pending["tokens"] = serde_json::Value::Null;
+    fs::write(
+        chats.join("archive.json"),
+        serde_json::json!({"sessionId": "archive", "messages": [pending]}).to_string(),
+    )
+    .unwrap();
+    let current = chats.join("live.jsonl");
+    write_gemini_journal(&current, std::slice::from_ref(&complete));
+
+    let initial = isolated_local_json("cost", "gemini", temp.path());
+    assert!(initial["data"][0]["sourceIssues"].is_null());
+    assert_eq!(initial["data"][0]["last30DaysTokens"], 1_100);
+    assert_json_cost(&initial["data"][0]["last30DaysCostUsd"], 0.000_55);
+    let sessions = isolated_local_json_with("session", "gemini", temp.path(), &["--list"]);
+    assert_eq!(sessions["coverageComplete"], true);
+    assert_json_cost(&sessions["totals"]["totalCostUsd"], 0.000_55);
+
+    let mut damaged = complete.clone();
+    damaged["tokens"]["output"] = serde_json::json!("private-invalid-token-count");
+    write_gemini_journal(&current, &[complete.clone(), damaged, complete.clone()]);
+    let cost = isolated_local_json("cost", "gemini", temp.path());
+    let subtotal = &cost["data"][0];
+    assert_eq!(subtotal["last30DaysTokens"], 1_100);
+    assert_json_cost(&subtotal["last30DaysCostUsd"], 0.000_55);
+    assert_eq!(subtotal["sourceIssues"].as_array().unwrap().len(), 1);
+    assert!(!cost.to_string().contains("private"));
+    assert_eq!(
+        isolated_local_json("cost", "gemini", temp.path())["data"][0],
+        *subtotal,
+        "a cached subtotal must retain corrupted-receipt diagnostics"
+    );
+    let sessions = isolated_local_json_with("session", "gemini", temp.path(), &["--list"]);
+    assert_eq!(sessions["coverageComplete"], false);
+    assert_eq!(sessions["errors"].as_array().unwrap().len(), 1);
+    assert_json_cost(&sessions["totals"]["totalCostUsd"], 0.000_55);
+    assert!(!sessions.to_string().contains("private"));
+
+    // Only an actual source repair removes the damaged receipt. A replay does not.
+    write_gemini_journal(&current, std::slice::from_ref(&complete));
+    let repaired = isolated_local_json("cost", "gemini", temp.path());
+    assert!(repaired["data"][0]["sourceIssues"].is_null());
+    assert_eq!(repaired["data"][0]["last30DaysTokens"], 1_100);
+    assert_json_cost(&repaired["data"][0]["last30DaysCostUsd"], 0.000_55);
+    let sessions = isolated_local_json_with("session", "gemini", temp.path(), &["--list"]);
+    assert_eq!(sessions["coverageComplete"], true);
+}
+
+fn accounting_record(provider: &str, id: &str, usage: &serde_json::Value) -> serde_json::Value {
     let at = chrono::Utc::now().to_rfc3339();
     if provider == "claude" {
         serde_json::json!({
@@ -2084,12 +2157,12 @@ fn invalid_token_counters_preserve_subtotals_and_recover_after_source_repair() {
         let good = accounting_record(
             provider,
             "known",
-            serde_json::json!({"input_tokens": 1_000, "output_tokens": 100}),
+            &serde_json::json!({"input_tokens": 1_000, "output_tokens": 100}),
         );
         let bad = accounting_record(
             provider,
             "damaged",
-            serde_json::json!({"input_tokens": "private-invalid-counter", "output_tokens": 100}),
+            &serde_json::json!({"input_tokens": "private-invalid-counter", "output_tokens": 100}),
         );
         fs::write(&path, format!("{good}\n{bad}\n")).unwrap();
 
@@ -2140,7 +2213,7 @@ fn invalid_token_counters_preserve_subtotals_and_recover_after_source_repair() {
         let repaired = accounting_record(
             provider,
             "damaged",
-            serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
+            &serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
         );
         fs::write(path, format!("{good}\n{repaired}\n")).unwrap();
         let cost = isolated_local_json("cost", provider, root);
@@ -2164,7 +2237,7 @@ fn invalid_token_only_sources_cannot_establish_zero_usage() {
         let bad = accounting_record(
             provider,
             "damaged",
-            serde_json::json!({"input_tokens": -1, "output_tokens": 100}),
+            &serde_json::json!({"input_tokens": -1, "output_tokens": 100}),
         );
         fs::write(&path, bad.to_string()).unwrap();
         let cost = isolated_local_json("cost", provider, root);
@@ -2182,7 +2255,7 @@ fn invalid_token_only_sources_cannot_establish_zero_usage() {
         let zero = accounting_record(
             provider,
             "damaged",
-            serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
+            &serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
         );
         fs::write(path, zero.to_string()).unwrap();
         let cost = isolated_local_json("cost", provider, root);

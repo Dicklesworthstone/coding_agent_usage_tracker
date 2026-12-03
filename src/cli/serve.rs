@@ -803,6 +803,7 @@ where
         let mut state = state.write().await;
         state.providers = providers.to_vec();
         update_polling_state(&mut state, circuits, now, chrono::Utc::now());
+        drop(state);
     }
     if permitted.is_empty() {
         return false;
@@ -1570,7 +1571,7 @@ mod tests {
             assert_eq!(cost.provider, "gemini");
             assert_eq!(cost.last_30_days_tokens, Some(1150));
             crate::assert_float_eq!(cost.last_30_days_cost_usd.unwrap(), 0.000_621, 1e-12);
-            assert!(cost.source_issues.is_empty());
+            assert_eq!(cost.source_issues, Vec::<String>::new());
         }
     }
 

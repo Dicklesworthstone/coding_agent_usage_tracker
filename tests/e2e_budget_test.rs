@@ -532,6 +532,75 @@ fn gemini_budget_rejects_missing_malformed_and_unpriced_usage_without_fake_total
 }
 
 #[test]
+fn gemini_replays_repair_pending_usage_but_cannot_authorize_budgets_after_corruption() {
+    let home = BudgetHome::new();
+    fs::write(
+        home.config(),
+        "[settings]\ntimezone='utc'\n[gemini]\ndaily_cost_usd=1\nweekly_cost_usd=1\nmonthly_cost_usd=1\n",
+    )
+    .unwrap();
+    let path = home.gemini_log();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let complete = serde_json::json!({
+        "id": "private-response-identifier", "type": "gemini",
+        "timestamp": Utc::now().to_rfc3339(), "model": "gemini-2.5-flash",
+        "tokens": {"input": 1_000, "output": 100, "cached": 0, "total": 1_100}
+    });
+    let mut pending = complete.clone();
+    pending["tokens"] = Value::Null;
+    fs::write(
+        path.with_file_name("pending.json"),
+        serde_json::json!({"sessionId": "pending-fork", "messages": [pending]}).to_string(),
+    )
+    .unwrap();
+    fs::write(&path, format!("{complete}\n")).unwrap();
+    let args = ["--provider", "gemini", "--check", "--json"];
+    let healthy = home.run(&args);
+    assert!(healthy.status.success());
+    assert_eq!(json(&healthy)["health"], "ok");
+    assert_eq!(home.mcp_budget(Some("gemini"), true)["checkPasses"], true);
+
+    for tokens in [
+        serde_json::json!({"input": 1_000, "output": -1, "cached": 0}),
+        serde_json::json!({"input": 1_000, "output": "private-invalid-counter", "cached": 0}),
+        serde_json::json!({"input": 1_000, "cached": 0}),
+        serde_json::json!({"input": 1_000, "output": null, "cached": 0}),
+        serde_json::json!({"input": 1_000, "output": 100, "cached": 1_001}),
+        serde_json::json!({"input": 1_000, "output": 100, "cached": 0, "total": 10_000}),
+        serde_json::json!({"input": i64::MAX, "output": 1, "cached": 0}),
+    ] {
+        let mut damaged = complete.clone();
+        damaged["tokens"] = tokens;
+        fs::write(&path, format!("{complete}\n{damaged}\n{complete}\n")).unwrap();
+        let output = home.run(&args);
+        assert!(!output.status.success(), "{damaged}");
+        let report = json(&output);
+        assert_eq!(report["health"], "unknown");
+        for budget in report["providers"][0]["budgets"].as_array().unwrap() {
+            assert_eq!(budget["coverageComplete"], false);
+            assert_eq!(budget["pricedResponses"], 1);
+            assert!(budget["spentUsd"].is_null());
+            assert!(budget["remainingUsd"].is_null());
+            assert!((budget["knownCostUsd"].as_f64().unwrap() - 0.000_55).abs() < 1e-9);
+        }
+        assert_eq!(
+            report["providers"][0]["issues"].as_array().unwrap().len(),
+            1
+        );
+        assert!(!report.to_string().contains("private"));
+        let mcp = home.mcp_budget(Some("gemini"), true);
+        assert_eq!(mcp["checkPasses"], false);
+        assert_eq!(mcp["health"], "unknown");
+        assert_eq!(mcp["providers"], report["providers"]);
+        assert!(!mcp.to_string().contains("private"));
+    }
+
+    fs::write(path, format!("{complete}\n")).unwrap();
+    assert!(home.run(&args).status.success());
+    assert_eq!(home.mcp_budget(Some("gemini"), true)["checkPasses"], true);
+}
+
+#[test]
 fn invalid_token_counters_cannot_pass_cli_or_mcp_budget_checks() {
     let empty: &[Value] = &[];
     for provider in ["claude", "codex"] {
