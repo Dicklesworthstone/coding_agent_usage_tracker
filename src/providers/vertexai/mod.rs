@@ -405,8 +405,7 @@ struct CachedToken {
 
 impl CachedToken {
     fn is_fresh(&self, now: DateTime<Utc>) -> bool {
-        now >= self.obtained_at
-            && self.expires_at > now + Duration::seconds(REFRESH_MARGIN_SECONDS)
+        now >= self.obtained_at && self.expires_at > now + Duration::seconds(REFRESH_MARGIN_SECONDS)
     }
 }
 
@@ -1683,7 +1682,11 @@ mod tests {
         let observed = Utc::now() - Duration::minutes(2);
         healthy_quota(&server, "renewed", observed).await;
         let (first, second) = tokio::join!(session.fetch(), session.fetch());
-        for snapshot in [first.unwrap(), second.unwrap(), session.fetch().await.unwrap()] {
+        for snapshot in [
+            first.unwrap(),
+            second.unwrap(),
+            session.fetch().await.unwrap(),
+        ] {
             assert_eq!(snapshot.updated_at, observed);
             assert_eq!(snapshot.scoped.len(), 1);
             assert!((snapshot.scoped[0].window.used_percent - 45.0).abs() < 0.001);
@@ -1819,15 +1822,18 @@ mod tests {
             .mount(&server)
             .await;
         let slot = session.slot().await;
-        assert_eq!(session.access_token(&slot, None).await.unwrap().0, "issued-1");
+        assert_eq!(
+            session.access_token(&slot, None).await.unwrap().0,
+            "issued-1"
+        );
         slot.lock().await.cached.as_mut().unwrap().expires_at =
             Utc::now() + Duration::seconds(REFRESH_MARGIN_SECONDS);
-        assert_eq!(session.access_token(&slot, None).await.unwrap().0, "issued-2");
         assert_eq!(
-            session
-                .access_token(&slot, Some("issued-1"))
-                .await
-                .unwrap(),
+            session.access_token(&slot, None).await.unwrap().0,
+            "issued-2"
+        );
+        assert_eq!(
+            session.access_token(&slot, Some("issued-1")).await.unwrap(),
             ("issued-2".to_string(), false)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);

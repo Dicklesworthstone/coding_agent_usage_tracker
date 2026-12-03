@@ -387,7 +387,10 @@ mod tests {
             )
             .unwrap();
             let before = conn.total_changes();
-            assert!(matches!(run_migrations(&mut conn), Err(CautError::Config(_))));
+            assert!(matches!(
+                run_migrations(&mut conn),
+                Err(CautError::Config(_))
+            ));
             assert_eq!(conn.total_changes(), before);
         }
     }
@@ -428,7 +431,9 @@ mod tests {
         }
         let conn = Connection::open(path).unwrap();
         let preserved: String = conn
-            .query_row("SELECT usage_json FROM usage_snapshots", [], |row| row.get(0))
+            .query_row("SELECT usage_json FROM usage_snapshots", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(preserved, "preserved");
         let versions: i32 = conn
