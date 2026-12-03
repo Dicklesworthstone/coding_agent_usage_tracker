@@ -11,16 +11,19 @@
 //! <https://cloud.google.com/monitoring/api/metrics_gcp_p_z#serviceruntime>
 //! <https://cloud.google.com/docs/authentication/application-default-credentials>
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Duration, Utc};
+use futures::{StreamExt, stream::FuturesUnordered};
 use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
 
 use crate::core::fetch_plan::{FetchContext, FetchKind, FetchPlan, FetchStrategy};
 use crate::core::models::{ProviderIdentity, RateWindow, ScopedWindow, UsageSnapshot};
@@ -42,6 +45,8 @@ const PROJECT_ENV: &[&str] = &[
     "CLOUDSDK_CORE_PROJECT",
 ];
 const MAX_PAGES: usize = 32;
+const REFRESH_MARGIN_SECONDS: i64 = 30;
+const MAX_REFRESH_SLOTS: usize = 256;
 const RATE_USAGE_MAX_AGE_MINUTES: i64 = 15;
 // Allocation gauges repeat at least daily when unchanged, as do quota limits.
 const SPARSE_GAUGE_MAX_AGE_HOURS: i64 = 25;
@@ -342,8 +347,14 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
     let source = credential_source(ctx)?;
     let base = monitoring_base(ctx)?;
     let client = common::http_client()?;
-    let token = access_token(&client, &source.credentials, TOKEN_URL, Utc::now()).await?;
-    fetch_quotas(&client, &token, &source, base, Utc::now()).await
+    OAuthSession {
+        client: &client,
+        source: &source,
+        monitoring_base: base,
+        token_url: TOKEN_URL,
+    }
+    .fetch()
+    .await
 }
 
 async fn checked_json<T: DeserializeOwned>(request: RequestBuilder, oauth: bool) -> Result<T> {
@@ -360,6 +371,11 @@ async fn checked_json<T: DeserializeOwned>(request: RequestBuilder, oauth: bool)
             return Err(auth_error(
                 "Google OAuth refresh was rejected; sign in again with the intended account",
             ));
+        }
+        if status.as_u16() == 401 {
+            return Err(CautError::AuthExpired {
+                provider: Provider::VertexAI.cli_name().to_string(),
+            });
         }
         if status.as_u16() == 403 {
             return Err(auth_error(
@@ -381,19 +397,167 @@ struct TokenResponse {
     expires_in: i64,
 }
 
-async fn access_token(
+struct CachedToken {
+    access_token: String,
+    obtained_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+impl CachedToken {
+    fn is_fresh(&self, now: DateTime<Utc>) -> bool {
+        now >= self.obtained_at
+            && self.expires_at > now + Duration::seconds(REFRESH_MARGIN_SECONDS)
+    }
+}
+
+#[derive(Default)]
+struct TokenState {
+    cached: Option<CachedToken>,
+    original_rejected: bool,
+}
+
+impl TokenState {
+    fn reject(&mut self, rejected: &str, original: Option<&str>) {
+        self.original_rejected |= original == Some(rejected);
+        if self
+            .cached
+            .as_ref()
+            .is_some_and(|token| token.access_token == rejected)
+        {
+            self.cached = None;
+        }
+    }
+}
+
+type TokenSlot = Arc<Mutex<TokenState>>;
+static REFRESH_CACHE: OnceLock<Mutex<HashMap<String, TokenSlot>>> = OnceLock::new();
+
+/// Keep refreshes scoped to the exact selected credential, project and endpoints.
+/// Tokens stay in memory; gcloud and the caller retain ownership of their files.
+struct OAuthSession<'a> {
+    client: &'a Client,
+    source: &'a CredentialSource,
+    monitoring_base: &'a str,
+    token_url: &'a str,
+}
+
+impl OAuthSession<'_> {
+    async fn slot(&self) -> TokenSlot {
+        let mut digest = Sha256::new();
+        for value in [
+            self.source.raw.as_str(),
+            self.source.project.as_str(),
+            self.monitoring_base,
+            self.token_url,
+        ] {
+            // Length prefixes keep arbitrary credential JSON unambiguous.
+            digest.update(value.len().to_le_bytes());
+            digest.update(value.as_bytes());
+        }
+        let key = hex::encode(digest.finalize());
+        let mut cache = REFRESH_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .await;
+        if cache.len() >= MAX_REFRESH_SLOTS && !cache.contains_key(&key) {
+            // Never evict a slot held by an in-flight fetch. Idle eviction only
+            // causes a later renewal; it cannot change the chosen credential.
+            cache.retain(|_, slot| Arc::strong_count(slot) > 1);
+        }
+        cache
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(TokenState::default())))
+            .clone()
+    }
+
+    /// Return the token and whether this call exchanged the refresh credential.
+    async fn access_token(
+        &self,
+        slot: &TokenSlot,
+        rejected: Option<&str>,
+    ) -> Result<(String, bool)> {
+        let credentials = &self.source.credentials;
+        let mut state = slot.lock().await;
+        if let Some(rejected) = rejected {
+            state.reject(rejected, credentials.access_token.as_deref());
+        }
+        let now = Utc::now();
+        if let Some(token) = state.cached.as_ref().filter(|token| token.is_fresh(now)) {
+            return Ok((token.access_token.clone(), false));
+        }
+        if rejected.is_none()
+            && !state.original_rejected
+            && let Some(token) = credentials.access_token.as_ref()
+            && credentials.expires_at().is_none_or(|expiry| {
+                expiry > now + Duration::seconds(REFRESH_MARGIN_SECONDS)
+                    || credentials.refresh_token.is_none() && expiry > now
+            })
+        {
+            return Ok((token.clone(), false));
+        }
+        state.cached = None;
+        let token = refresh_access_token(self.client, credentials, self.token_url, now).await?;
+        if rejected == Some(token.access_token.as_str())
+            || state.original_rejected
+                && credentials.access_token.as_deref() == Some(token.access_token.as_str())
+        {
+            return Err(auth_error(
+                "Google OAuth returned the access token already rejected by Cloud Monitoring",
+            ));
+        }
+        let access_token = token.access_token.clone();
+        state.cached = Some(token);
+        Ok((access_token, true))
+    }
+
+    async fn fetch(&self) -> Result<UsageSnapshot> {
+        let slot = self.slot().await;
+        let (token, renewed) = self.access_token(&slot, None).await?;
+        let result = self.fetch_quotas(&token).await;
+        if !matches!(result, Err(CautError::AuthExpired { .. })) {
+            return result;
+        }
+        // A freshly exchanged token has already used this fetch's one renewal.
+        // Remember its rejection without starting another OAuth request.
+        if renewed {
+            slot.lock()
+                .await
+                .reject(&token, self.source.credentials.access_token.as_deref());
+            return result;
+        }
+        // Only a Monitoring 401 can trigger one renewal and a fresh read of
+        // every quota series. Permission failures and throttles never do.
+        if self.source.credentials.refresh_token.is_none() {
+            return result;
+        }
+        let (token, _) = self.access_token(&slot, Some(&token)).await?;
+        let result = self.fetch_quotas(&token).await;
+        if matches!(result, Err(CautError::AuthExpired { .. })) {
+            slot.lock()
+                .await
+                .reject(&token, self.source.credentials.access_token.as_deref());
+        }
+        result
+    }
+
+    async fn fetch_quotas(&self, token: &str) -> Result<UsageSnapshot> {
+        fetch_quotas(
+            self.client,
+            token,
+            self.source,
+            self.monitoring_base,
+            Utc::now(),
+        )
+        .await
+    }
+}
+
+async fn refresh_access_token(
     client: &Client,
     credentials: &Credentials,
     token_url: &str,
     now: DateTime<Utc>,
-) -> Result<String> {
-    if let Some(token) = credentials.access_token.as_ref()
-        && credentials
-            .expires_at()
-            .is_none_or(|expiry| expiry > now + Duration::seconds(30))
-    {
-        return Ok(token.clone());
-    }
+) -> Result<CachedToken> {
     let refresh_token = credentials.refresh_token.as_deref().ok_or_else(|| {
         auth_error("OAuth access token expired and no refresh token is available")
     })?;
@@ -431,12 +595,16 @@ async fn access_token(
         .ok_or_else(|| {
             auth_error("Google OAuth refresh returned an empty or invalid access token")
         })?;
-    if response.expires_in <= 0 {
-        return Err(auth_error(
-            "Google OAuth refresh returned an expired access token",
-        ));
-    }
-    Ok(token)
+    let expires_at = Duration::try_seconds(response.expires_in)
+        .filter(|lifetime| *lifetime > Duration::zero())
+        .and_then(|lifetime| now.checked_add_signed(lifetime))
+        .filter(|expires| *expires > Utc::now())
+        .ok_or_else(|| auth_error("Google OAuth refresh returned an invalid token lifetime"))?;
+    Ok(CachedToken {
+        access_token: token,
+        obtained_at: now,
+        expires_at,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -934,12 +1102,43 @@ async fn fetch_quotas(
     };
     let recent = Duration::minutes(RATE_USAGE_MAX_AGE_MINUTES);
     let daily = Duration::hours(SPARSE_GAUGE_MAX_AGE_HOURS);
-    let (allocation_usage, allocation_limits, rate_usage, rate_limits) = tokio::try_join!(
-        query.fetch(ALLOCATION_USAGE, daily),
-        query.fetch(ALLOCATION_LIMIT, daily),
-        query.fetch(RATE_USAGE, recent),
-        query.fetch(RATE_LIMIT, daily),
-    )?;
+    let mut pending = FuturesUnordered::new();
+    for (index, (metric, lookback)) in [
+        (ALLOCATION_USAGE, daily),
+        (ALLOCATION_LIMIT, daily),
+        (RATE_USAGE, recent),
+        (RATE_LIMIT, daily),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let query = &query;
+        pending.push(async move { (index, query.fetch(metric, lookback).await) });
+    }
+    let mut series: [Vec<TimeSeries>; 4] = std::array::from_fn(|_| Vec::new());
+    let mut failure = None;
+    while let Some((index, result)) = pending.next().await {
+        match result {
+            // Preserve a received cooldown immediately, even when a sibling
+            // query has returned a 401 or is still waiting for its body.
+            Err(error @ CautError::RateLimited { .. }) => return Err(error),
+            Err(error) => {
+                // A 401 may be repaired only when no other failure rules out
+                // a refresh. Do not treat IAM or server failures as token expiry.
+                if failure
+                    .as_ref()
+                    .is_none_or(|previous| matches!(previous, CautError::AuthExpired { .. }))
+                {
+                    failure = Some(error);
+                }
+            }
+            Ok(result) => series[index] = result,
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let [allocation_usage, allocation_limits, rate_usage, rate_limits] = series;
     make_snapshot(
         source,
         &allocation_usage,
@@ -1391,7 +1590,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let token = access_token(
+        let token = refresh_access_token(
             &common::http_client().unwrap(),
             &credentials,
             &format!("{}/token", server.uri()),
@@ -1399,7 +1598,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(token, "refreshed-token");
+        assert_eq!(token.access_token, "refreshed-token");
+        assert_eq!(token.expires_at - token.obtained_at, Duration::hours(1));
         Mock::given(method("POST"))
             .and(path("/invalid"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1408,7 +1608,7 @@ mod tests {
             .mount(&server)
             .await;
         assert!(
-            access_token(
+            refresh_access_token(
                 &common::http_client().unwrap(),
                 &credentials,
                 &format!("{}/invalid", server.uri()),
@@ -1417,5 +1617,367 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    fn refresh_source(access: Option<&str>, refresh: &str) -> CredentialSource {
+        let raw = json!({
+            "type": "authorized_user", "access_token": access,
+            "refresh_token": refresh, "client_id": "fixture-client",
+            "client_secret": "fixture-secret", "project_id": "project-a"
+        })
+        .to_string();
+        CredentialSource {
+            credentials: Credentials::parse(&raw).unwrap(),
+            project: "project-a".to_string(),
+            raw,
+        }
+    }
+
+    async fn healthy_quota(server: &MockServer, token: &str, observed: DateTime<Utc>) {
+        for metric in [ALLOCATION_USAGE, ALLOCATION_LIMIT, RATE_USAGE, RATE_LIMIT] {
+            let body = match metric {
+                ALLOCATION_USAGE => {
+                    json!({"timeSeries": [series(metric, "global", "capacity", 45.0, observed)]})
+                }
+                ALLOCATION_LIMIT => {
+                    json!({"timeSeries": [series(metric, "global", "capacity", 100.0, observed)]})
+                }
+                _ => json!({}),
+            };
+            Mock::given(method("GET"))
+                .and(header("authorization", format!("Bearer {token}")))
+                .and(query_param(
+                    "filter",
+                    monitoring_filter("project-a", metric),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(server)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_and_repeated_adc_reads_share_one_refresh() {
+        let server = MockServer::start().await;
+        let source = refresh_source(None, "refresh-concurrent");
+        let raw = source.raw.clone();
+        let client = common::http_client().unwrap();
+        let base = server.uri();
+        let token_url = format!("{base}/token");
+        let session = OAuthSession {
+            client: &client,
+            source: &source,
+            monitoring_base: &base,
+            token_url: &token_url,
+        };
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"access_token": "renewed", "expires_in": 3600}))
+                    .set_delay(std::time::Duration::from_millis(50)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let observed = Utc::now() - Duration::minutes(2);
+        healthy_quota(&server, "renewed", observed).await;
+        let (first, second) = tokio::join!(session.fetch(), session.fetch());
+        for snapshot in [first.unwrap(), second.unwrap(), session.fetch().await.unwrap()] {
+            assert_eq!(snapshot.updated_at, observed);
+            assert_eq!(snapshot.scoped.len(), 1);
+            assert!((snapshot.scoped[0].window.used_percent - 45.0).abs() < 0.001);
+        }
+        assert_eq!(source.raw, raw);
+        assert!(source.credentials.access_token.is_none());
+        assert_eq!(server.received_requests().await.unwrap().len(), 13);
+    }
+
+    #[tokio::test]
+    async fn rejected_original_is_replaced_once_and_not_reused_on_the_next_poll() {
+        let server = MockServer::start().await;
+        let source = refresh_source(Some("revoked-original"), "refresh-revoked");
+        let client = common::http_client().unwrap();
+        let base = server.uri();
+        let token_url = format!("{base}/token");
+        let session = OAuthSession {
+            client: &client,
+            source: &source,
+            monitoring_base: &base,
+            token_url: &token_url,
+        };
+        Mock::given(method("GET"))
+            .and(header("authorization", "Bearer revoked-original"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(4)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "replacement", "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        healthy_quota(&server, "replacement", Utc::now() - Duration::minutes(1)).await;
+        assert_eq!(session.fetch().await.unwrap().scoped.len(), 1);
+        assert_eq!(session.fetch().await.unwrap().scoped.len(), 1);
+        assert_eq!(server.received_requests().await.unwrap().len(), 13);
+    }
+
+    #[tokio::test]
+    async fn refresh_cache_isolated_by_credential_project_and_both_endpoints() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        let source = refresh_source(None, "refresh-first");
+        let other_source = refresh_source(None, "refresh-second");
+        let mut other_project = refresh_source(None, "refresh-first");
+        other_project.project = "project-b".to_string();
+        let client = common::http_client().unwrap();
+        let base = server.uri();
+        let other_base = format!("{base}/other-monitor");
+        let token_url = format!("{base}/token");
+        let other_token_url = format!("{base}/other-token");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                let sequence = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": format!("issued-{sequence}"), "expires_in": 3600
+                }))
+            })
+            .expect(5)
+            .mount(&server)
+            .await;
+        let first = OAuthSession {
+            client: &client,
+            source: &source,
+            monitoring_base: &base,
+            token_url: &token_url,
+        };
+        let slot = first.slot().await;
+        assert_eq!(first.access_token(&slot, None).await.unwrap().0, "issued-1");
+        for (index, session) in [
+            OAuthSession {
+                source: &other_source,
+                ..first
+            },
+            OAuthSession {
+                source: &other_project,
+                ..first
+            },
+            OAuthSession {
+                monitoring_base: &other_base,
+                ..first
+            },
+            OAuthSession {
+                token_url: &other_token_url,
+                ..first
+            },
+        ]
+        .iter()
+        .enumerate()
+        {
+            let slot = session.slot().await;
+            assert_eq!(
+                session.access_token(&slot, None).await.unwrap().0,
+                format!("issued-{}", index + 2)
+            );
+        }
+        assert_eq!(first.access_token(&slot, None).await.unwrap().0, "issued-1");
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn expired_cache_renews_and_late_rejection_keeps_the_new_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        let source = refresh_source(None, "refresh-expiry");
+        let client = common::http_client().unwrap();
+        let base = server.uri();
+        let token_url = format!("{base}/token");
+        let session = OAuthSession {
+            client: &client,
+            source: &source,
+            monitoring_base: &base,
+            token_url: &token_url,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                let sequence = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": format!("issued-{sequence}"), "expires_in": 3600
+                }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let slot = session.slot().await;
+        assert_eq!(session.access_token(&slot, None).await.unwrap().0, "issued-1");
+        slot.lock().await.cached.as_mut().unwrap().expires_at =
+            Utc::now() + Duration::seconds(REFRESH_MARGIN_SECONDS);
+        assert_eq!(session.access_token(&slot, None).await.unwrap().0, "issued-2");
+        assert_eq!(
+            session
+                .access_token(&slot, Some("issued-1"))
+                .await
+                .unwrap(),
+            ("issued-2".to_string(), false)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_new_token_is_evicted_without_a_second_refresh() {
+        for original in [None, Some("original")] {
+            let server = MockServer::start().await;
+            let source = refresh_source(original, "refresh-rejected");
+            let client = common::http_client().unwrap();
+            let base = server.uri();
+            let token_url = format!("{base}/token");
+            let session = OAuthSession {
+                client: &client,
+                source: &source,
+                monitoring_base: &base,
+                token_url: &token_url,
+            };
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(401))
+                .expect(if original.is_some() { 8 } else { 4 })
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "also-rejected", "expires_in": 3600
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let error = session.fetch().await.unwrap_err();
+            assert!(matches!(error, CautError::AuthExpired { .. }));
+            let slot = session.slot().await;
+            assert!(slot.lock().await.cached.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_server_and_malformed_responses_never_trigger_refresh() {
+        for status in [403, 500, 200] {
+            let server = MockServer::start().await;
+            let source = refresh_source(Some("original"), "refresh-no-retry");
+            let client = common::http_client().unwrap();
+            let base = server.uri();
+            let token_url = format!("{base}/token");
+            let session = OAuthSession {
+                client: &client,
+                source: &source,
+                monitoring_base: &base,
+                token_url: &token_url,
+            };
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("private-invalid-body"))
+                .expect(4)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let error = session.fetch().await.unwrap_err();
+            assert!(!matches!(error, CautError::AuthExpired { .. }));
+            assert!(!error.to_string().contains("private-invalid-body"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sibling_cooldown_prevents_refresh_even_after_a_401() {
+        let server = MockServer::start().await;
+        let source = refresh_source(Some("original"), "refresh-cooldown");
+        let client = common::http_client().unwrap();
+        let base = server.uri();
+        let token_url = format!("{base}/token");
+        let session = OAuthSession {
+            client: &client,
+            source: &source,
+            monitoring_base: &base,
+            token_url: &token_url,
+        };
+        Mock::given(method("GET"))
+            .and(query_param(
+                "filter",
+                monitoring_filter("project-a", ALLOCATION_USAGE),
+            ))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        for metric in [ALLOCATION_LIMIT, RATE_USAGE, RATE_LIMIT] {
+            Mock::given(method("GET"))
+                .and(query_param(
+                    "filter",
+                    monitoring_filter("project-a", metric),
+                ))
+                .respond_with(
+                    ResponseTemplate::new(429)
+                        .insert_header("Retry-After", "1800")
+                        .set_delay(std::time::Duration::from_millis(50)),
+                )
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let error = session.fetch().await.unwrap_err();
+        assert!(matches!(error, CautError::RateLimited { .. }));
+        assert_eq!(
+            error.retry_after(),
+            Some(std::time::Duration::from_secs(1800))
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_lifetimes_must_be_positive_and_representable() {
+        let server = MockServer::start().await;
+        let source = refresh_source(None, "refresh-lifetime");
+        let client = common::http_client().unwrap();
+        for expires_in in [0_i64, -1, i64::MAX] {
+            let endpoint = format!("/token-{expires_in}");
+            Mock::given(method("POST"))
+                .and(path(&endpoint))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "new-token", "expires_in": expires_in
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert!(
+                refresh_access_token(
+                    &client,
+                    &source.credentials,
+                    &format!("{}{endpoint}", server.uri()),
+                    Utc::now(),
+                )
+                .await
+                .is_err()
+            );
+        }
+        let now = Utc::now();
+        let token = CachedToken {
+            access_token: "example".to_string(),
+            obtained_at: now,
+            expires_at: now + Duration::hours(1),
+        };
+        assert!(token.is_fresh(now));
+        assert!(!token.is_fresh(now - Duration::seconds(1)));
+        assert!(!token.is_fresh(now + Duration::hours(1)));
     }
 }
