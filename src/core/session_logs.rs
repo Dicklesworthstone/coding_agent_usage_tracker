@@ -557,9 +557,127 @@ pub(super) struct ParsedSessionLog {
     pub malformed_lines: usize,
     invalid_utf8: bool,
     issues: Vec<String>,
+    usage_diagnostics: UsageDiagnostics,
+}
+
+/// Reconcile missing streaming counters with usable observations of the same
+/// response. Corrupt counters or damaged completed receipts remain incomplete:
+/// a valid earlier partial observation cannot prove the final billed amount.
+/// Reports group fixed reasons instead of exposing transcript contents or IDs.
+#[derive(Default)]
+struct UsageDiagnostics {
+    unresolved: HashMap<String, &'static str>,
+    valid: HashSet<String>,
+    unidentified: BTreeMap<&'static str, usize>,
+}
+
+impl UsageDiagnostics {
+    fn invalid(&mut self, key: Option<String>, reason: &'static str, recoverable: bool) {
+        if let Some(key) = key.filter(|_| recoverable) {
+            if !self.valid.contains(&key) {
+                self.unresolved.insert(key, reason);
+            }
+        } else {
+            let count = self.unidentified.entry(reason).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+
+    fn valid(&mut self, key: &str) {
+        self.unresolved.remove(key);
+        self.valid.insert(key.to_string());
+    }
+
+    fn merge(&mut self, other: Self) {
+        for key in other.valid {
+            self.valid(&key);
+        }
+        for (key, reason) in other.unresolved {
+            self.invalid(Some(key), reason, true);
+        }
+        for (reason, count) in other.unidentified {
+            let total = self.unidentified.entry(reason).or_default();
+            *total = total.saturating_add(count);
+        }
+    }
+
+    fn into_issues(mut self) -> Vec<String> {
+        for reason in self.unresolved.into_values() {
+            let count = self.unidentified.entry(reason).or_default();
+            *count = count.saturating_add(1);
+        }
+        self.unidentified
+            .into_iter()
+            .map(|(reason, count)| {
+                format!("{count} usage record(s) {reason}; totals are incomplete")
+            })
+            .collect()
+    }
+}
+
+fn recoverable_usage_failure(provider: Provider, value: &Value, reason: &str) -> bool {
+    matches!(
+        reason,
+        "are missing required input or output token counts" | "have no recorded token usage"
+    ) && !completed_usage_record(provider, value)
+}
+
+fn completed_usage_record(provider: Provider, value: &Value) -> bool {
+    if provider == Provider::Claude {
+        return value
+            .get("message")
+            .unwrap_or(value)
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !reason.is_empty());
+    }
+    codex_direct_records(value).any(|record| {
+        matches!(
+            record.get("type").and_then(Value::as_str),
+            Some("token_usage_record" | "response.completed" | "response.incomplete")
+        ) || matches!(
+            record.get("status").and_then(Value::as_str),
+            Some("completed" | "incomplete")
+        ) || record.get("object").and_then(Value::as_str) == Some("chat.completion")
+    })
+}
+
+fn explicitly_partial_usage(value: &Value) -> bool {
+    codex_direct_records(value).any(|record| {
+        record.get("isPartial").and_then(Value::as_bool) == Some(true)
+            || matches!(
+                record.get("status").and_then(Value::as_str),
+                Some("in_progress" | "queued")
+            )
+            || matches!(
+                record.get("type").and_then(Value::as_str),
+                Some("response.created" | "response.in_progress" | "message_start")
+            )
+    })
 }
 
 impl ParsedSessionLog {
+    fn claude_response(&mut self, value: &Value) -> Option<SessionResponse> {
+        match claude_response(value) {
+            Ok(response) => {
+                if !explicitly_partial_usage(value)
+                    && let Some(key) = response.as_ref().and_then(|r| r.dedup_key.as_deref())
+                {
+                    self.usage_diagnostics.valid(key);
+                }
+                response
+            }
+            Err(reason) => {
+                self.usage_diagnostics.invalid(
+                    claude_response_key(value),
+                    reason,
+                    recoverable_usage_failure(Provider::Claude, value, reason),
+                );
+                None
+            }
+        }
+    }
+
     // Session callers reject non-UTF-8 files. Cost and budget reports use the
     // diagnostics path so they can retain valid records with partial coverage.
     fn into_sessions(self) -> Result<Vec<SessionUsage>> {
@@ -651,13 +769,14 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
         let response = if provider == Provider::Codex {
             codex.parse(&value)
         } else {
-            claude_response(&value)
+            parsed.claude_response(&value)
         };
         if let Some(timestamp) = response.as_ref().and_then(|r| r.timestamp) {
             usage.record_timestamp(timestamp);
         }
         responses.extend(response);
     }
+    parsed.usage_diagnostics.merge(codex.diagnostics);
     parsed.sessions = sessions
         .into_values()
         .map(|(mut usage, responses)| {
@@ -669,67 +788,144 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
     Ok(parsed)
 }
 
-fn response_tokens(value: &Value) -> ResponseTokens {
-    let count = |keys: &[&str]| first_i64(value, keys).unwrap_or(0).max(0);
-    let creation = count(&["cache_creation_input_tokens", "cache_creation_tokens"]);
-    let split = value.get("cache_creation");
-    let short = split
-        .and_then(|v| first_i64(v, &["ephemeral_5m_input_tokens"]))
-        .unwrap_or(0)
-        .max(0);
-    let long = split
-        .and_then(|v| first_i64(v, &["ephemeral_1h_input_tokens"]))
-        .unwrap_or(0)
-        .max(0);
-    ResponseTokens {
-        input: count(&["input_tokens", "prompt_tokens"]),
-        output: count(&["output_tokens", "completion_tokens"]),
-        cache_read: count(&["cache_read_input_tokens", "cache_read_tokens"]),
-        cache_write_5m: short
-            .saturating_add(creation.saturating_sub(short).saturating_sub(long).max(0)),
-        cache_write_1h: long,
-        fast: value.get("speed").and_then(Value::as_str) == Some("fast"),
-        us_only_inference: value.get("inference_geo").and_then(Value::as_str) == Some("us"),
+/// Validate every supplied alias. A malformed counter cannot turn into zero
+/// or fall through to another alias. Billable counts must fit signed storage.
+fn token_count(value: &Value, keys: &[&str]) -> std::result::Result<Option<i64>, &'static str> {
+    let mut count = None;
+    for key in keys {
+        if let Some(raw) = value.get(*key) {
+            let parsed = raw
+                .as_i64()
+                .filter(|count| *count >= 0)
+                .ok_or("contain invalid, negative, or out-of-range token counts")?;
+            if count.is_some_and(|previous| previous != parsed) {
+                return Err("contain conflicting token count aliases");
+            }
+            count = Some(parsed);
+        }
+    }
+    Ok(count)
+}
+
+fn required_token_count(value: &Value, keys: &[&str]) -> std::result::Result<i64, &'static str> {
+    token_count(value, keys)?.ok_or("are missing required input or output token counts")
+}
+
+fn optional_details<'a>(
+    value: &'a Value,
+    key: &str,
+) -> std::result::Result<Option<&'a Value>, &'static str> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(details) if details.is_object() => Ok(Some(details)),
+        Some(_) => Err("contain invalid token detail objects"),
     }
 }
 
-fn claude_response(value: &Value) -> Option<SessionResponse> {
+fn response_tokens(value: &Value) -> std::result::Result<ResponseTokens, &'static str> {
+    if !value.is_object() {
+        return Err("have a non-object usage payload");
+    }
+    let input = required_token_count(value, &["input_tokens", "prompt_tokens"])?;
+    let output = required_token_count(value, &["output_tokens", "completion_tokens"])?;
+    let creation = token_count(
+        value,
+        &["cache_creation_input_tokens", "cache_creation_tokens"],
+    )?;
+    let split = optional_details(value, "cache_creation")?;
+    let short = split
+        .map(|v| token_count(v, &["ephemeral_5m_input_tokens"]))
+        .transpose()?
+        .flatten()
+        .unwrap_or_default();
+    let long = split
+        .map(|v| token_count(v, &["ephemeral_1h_input_tokens"]))
+        .transpose()?
+        .flatten()
+        .unwrap_or_default();
+    let split_total = short
+        .checked_add(long)
+        .ok_or("have token totals outside the supported range")?;
+    if creation.is_some_and(|total| total < split_total) {
+        return Err("have cache-write components exceeding their total");
+    }
+    validate_reasoning_tokens(value, output)?;
+    token_count(value, &["total_tokens"])?;
+    let tokens = ResponseTokens {
+        input,
+        output,
+        cache_read: token_count(value, &["cache_read_input_tokens", "cache_read_tokens"])?
+            .unwrap_or_default(),
+        cache_write_5m: creation.map_or(short, |total| total - long),
+        cache_write_1h: long,
+        fast: value.get("speed").and_then(Value::as_str) == Some("fast"),
+        us_only_inference: value.get("inference_geo").and_then(Value::as_str) == Some("us"),
+    };
+    tokens
+        .input
+        .checked_add(tokens.output)
+        .and_then(|total| total.checked_add(tokens.cache_read))
+        .and_then(|total| total.checked_add(tokens.cache_write_5m))
+        .and_then(|total| total.checked_add(tokens.cache_write_1h))
+        .ok_or("have token totals outside the supported range")?;
+    Ok(tokens)
+}
+
+fn validate_reasoning_tokens(value: &Value, output: i64) -> std::result::Result<(), &'static str> {
+    let mut reasoning = vec![token_count(value, &["reasoning_output_tokens"])?];
+    for key in ["output_tokens_details", "completion_tokens_details"] {
+        if let Some(details) = optional_details(value, key)? {
+            reasoning.push(token_count(details, &["reasoning_tokens"])?);
+        }
+    }
+    if reasoning.into_iter().flatten().any(|count| count > output) {
+        return Err("have reasoning tokens exceeding their output tokens");
+    }
+    Ok(())
+}
+
+fn claude_response_key(value: &Value) -> Option<String> {
+    let id = value
+        .get("message")?
+        .get("id")?
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    Some(format!(
+        "claude:{:?}",
+        (
+            id,
+            value.get("requestId").and_then(Value::as_str).unwrap_or("")
+        )
+    ))
+}
+
+fn claude_response(value: &Value) -> std::result::Result<Option<SessionResponse>, &'static str> {
     if value
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|kind| kind != "assistant")
     {
-        return None;
+        return Ok(None);
     }
     let model = extract_model(value).unwrap_or("unknown");
     if model.starts_with('<') {
-        return None;
+        return Ok(None);
     }
-    let tokens = response_tokens(
-        extract_usage_candidates(value)
-            .into_iter()
-            .find(|v| v.is_object())?,
-    );
-    let dedup_key = value
-        .get("message")
-        .and_then(|message| message.get("id"))
-        .and_then(Value::as_str)
-        .map(|id| {
-            format!(
-                "claude:{:?}",
-                (
-                    id,
-                    value.get("requestId").and_then(Value::as_str).unwrap_or("")
-                )
-            )
-        });
-    Some(SessionResponse {
+    let Some(usage) = extract_usage_candidates(value).into_iter().next() else {
+        return if value.get("type").and_then(Value::as_str) == Some("assistant") {
+            Err("have no recorded token usage")
+        } else {
+            Ok(None)
+        };
+    };
+    let tokens = response_tokens(usage)?;
+    Ok(Some(SessionResponse {
         timestamp: extract_timestamp(value),
         model: model.to_string(),
         tokens,
-        dedup_key,
+        dedup_key: claude_response_key(value),
         dedup_aliases: Vec::new(),
-    })
+    }))
 }
 
 /// Codex's raw counters include cached input and reasoning output.
@@ -743,21 +939,30 @@ struct CodexTokenTotals {
 }
 
 impl CodexTokenTotals {
-    fn parse(value: &Value) -> Option<Self> {
-        if !value.is_object()
-            || !["input_tokens", "output_tokens", "cached_input_tokens"]
-                .iter()
-                .any(|key| value.get(key).is_some())
-        {
-            return None;
+    fn parse(value: &Value) -> std::result::Result<Self, &'static str> {
+        if !value.is_object() {
+            return Err("have a non-object usage payload");
         }
-        let count = |key| value.get(key).and_then(Value::as_i64).unwrap_or(0).max(0);
-        Some(Self {
-            input: count("input_tokens"),
-            cached: count("cached_input_tokens"),
-            cache_write: count("cache_write_input_tokens"),
-            output: count("output_tokens"),
-        })
+        let totals = Self {
+            input: required_token_count(value, &["input_tokens"])?,
+            cached: token_count(value, &["cached_input_tokens"])?.unwrap_or_default(),
+            cache_write: token_count(value, &["cache_write_input_tokens"])?.unwrap_or_default(),
+            output: required_token_count(value, &["output_tokens"])?,
+        };
+        validate_reasoning_tokens(value, totals.output)?;
+        // Context estimates are independent of Codex's billable components.
+        // Validate the total's shape, not equality with those components.
+        token_count(value, &["total_tokens"])?;
+        totals.tokens()?;
+        Ok(totals)
+    }
+
+    fn optional(value: &Value, key: &str) -> std::result::Result<Option<Self>, &'static str> {
+        value
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(Self::parse)
+            .transpose()
     }
 
     fn delta(self, previous: Self) -> Self {
@@ -769,16 +974,20 @@ impl CodexTokenTotals {
         }
     }
 
-    fn tokens(self) -> ResponseTokens {
-        let cached = self.cached.min(self.input);
-        let cache_write = self.cache_write.min(self.input - cached);
-        ResponseTokens {
-            input: self.input - cached - cache_write,
-            output: self.output,
-            cache_read: cached,
-            cache_write_5m: cache_write,
-            ..ResponseTokens::default()
+    fn tokens(self) -> std::result::Result<ResponseTokens, &'static str> {
+        if self.cached > self.input || self.cache_write > self.input - self.cached {
+            return Err("have cached or cache-write tokens exceeding their input tokens");
         }
+        self.input
+            .checked_add(self.output)
+            .ok_or("have token totals outside the supported range")?;
+        Ok(ResponseTokens {
+            input: self.input - self.cached - self.cache_write,
+            output: self.output,
+            cache_read: self.cached,
+            cache_write_5m: self.cache_write,
+            ..ResponseTokens::default()
+        })
     }
 }
 
@@ -789,6 +998,7 @@ struct CodexUsageParser {
     seen: HashSet<String>,
     pending_responses: HashMap<String, SessionResponses>,
     pending_thread_totals: HashMap<String, (String, CodexTokenTotals)>,
+    diagnostics: UsageDiagnostics,
 }
 
 impl CodexUsageParser {
@@ -800,10 +1010,41 @@ impl CodexUsageParser {
             seen: HashSet::new(),
             pending_responses: HashMap::new(),
             pending_thread_totals: HashMap::new(),
+            diagnostics: UsageDiagnostics::default(),
         }
     }
 
     fn parse(&mut self, value: &Value) -> Option<SessionResponse> {
+        match self.parse_record(value) {
+            Ok(response) => {
+                if !explicitly_partial_usage(value)
+                    && let Some(response) = &response
+                {
+                    for key in response.dedup_keys() {
+                        self.diagnostics.valid(key);
+                    }
+                }
+                response
+            }
+            Err(reason) => {
+                // A damaged usage event breaks pairing with a later legacy
+                // snapshot. Already collected responses remain billable.
+                self.pending_responses.remove(&self.session);
+                self.pending_thread_totals.remove(&self.session);
+                self.diagnostics.invalid(
+                    codex_response_key(value),
+                    reason,
+                    recoverable_usage_failure(Provider::Codex, value, reason),
+                );
+                None
+            }
+        }
+    }
+
+    fn parse_record(
+        &mut self,
+        value: &Value,
+    ) -> std::result::Result<Option<SessionResponse>, &'static str> {
         let payload = value.get("payload").unwrap_or(value);
         let is_response_record =
             value.get("type").and_then(Value::as_str) == Some("token_usage_record");
@@ -822,7 +1063,7 @@ impl CodexUsageParser {
             if let Some(model) = extract_model(value) {
                 self.models.insert(self.session.clone(), model.to_string());
             }
-            return None;
+            return Ok(None);
         }
         if let Some(model) = extract_model(value) {
             self.models.insert(self.session.clone(), model.to_string());
@@ -836,12 +1077,16 @@ impl CodexUsageParser {
             let response_id = payload
                 .get("response_id")
                 .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())?;
+                .filter(|id| !id.is_empty())
+                .ok_or("have no response identifier")?;
             let response_key = format!("codex:response:{response_id}");
+            let usage = payload.get("usage").ok_or("have no recorded token usage")?;
+            let tokens = CodexTokenTotals::parse(usage)?.tokens()?;
+            let thread_total = CodexTokenTotals::optional(payload, "thread_token_usage")?;
             let response = SessionResponse {
                 timestamp: extract_timestamp(value),
                 model,
-                tokens: CodexTokenTotals::parse(payload.get("usage")?)?.tokens(),
+                tokens,
                 dedup_key: Some(response_key.clone()),
                 dedup_aliases: Vec::new(),
             };
@@ -849,16 +1094,13 @@ impl CodexUsageParser {
                 .entry(self.session.clone())
                 .or_default()
                 .extend([response.clone()]);
-            if let Some(total) = payload
-                .get("thread_token_usage")
-                .and_then(CodexTokenTotals::parse)
-            {
+            if let Some(total) = thread_total {
                 self.pending_thread_totals
                     .insert(self.session.clone(), (response_key, total));
             } else {
                 self.pending_thread_totals.remove(&self.session);
             }
-            return Some(response);
+            return Ok(Some(response));
         }
         if payload.get("type").and_then(Value::as_str) == Some("token_count") {
             return self.token_count_response(value, model);
@@ -866,21 +1108,30 @@ impl CodexUsageParser {
         Self::direct_response(value, &model)
     }
 
-    fn token_count_response(&mut self, value: &Value, model: String) -> Option<SessionResponse> {
+    fn token_count_response(
+        &mut self,
+        value: &Value,
+        model: String,
+    ) -> std::result::Result<Option<SessionResponse>, &'static str> {
         let payload = value.get("payload").unwrap_or(value);
-        let info = payload.get("info")?;
-        let total = info
-            .get("total_token_usage")
-            .and_then(CodexTokenTotals::parse);
-        let last = info
-            .get("last_token_usage")
-            .and_then(CodexTokenTotals::parse);
+        let Some(info) = payload.get("info").filter(|info| !info.is_null()) else {
+            // Rate-limit-only notifications have no billable usage snapshot.
+            return Ok(None);
+        };
+        if !info.is_object() {
+            return Err("have a non-object usage payload");
+        }
+        let total = CodexTokenTotals::optional(info, "total_token_usage")?;
+        let last = CodexTokenTotals::optional(info, "last_token_usage")?;
+        if total.is_none() && last.is_none() {
+            return Err("have no recorded token usage");
+        }
         let key = format!(
             "codex:{:?}",
             (&self.session, extract_timestamp(value), total, last)
         );
         if !self.seen.insert(key.clone()) {
-            return None;
+            return Ok(None);
         }
         let previous = total.and_then(|total| self.cumulative.insert(self.session.clone(), total));
         let increment = total
@@ -888,10 +1139,10 @@ impl CodexUsageParser {
             .filter(|(total, previous)| {
                 total.input >= previous.input && total.output >= previous.output
             })
-            .map(|(total, previous)| total.delta(previous).tokens());
+            .and_then(|(total, previous)| total.delta(previous).tokens().ok());
         let delta = if let Some(total) = total {
             match previous {
-                Some(previous) if previous == total => return None,
+                Some(previous) if previous == total => return Ok(None),
                 Some(previous)
                     if total.input >= previous.input && total.output >= previous.output =>
                 {
@@ -905,8 +1156,33 @@ impl CodexUsageParser {
                 _ => last.unwrap_or(total),
             }
         } else {
-            last?
+            last.ok_or("have no recorded token usage")?
         };
+        let tokens = delta.tokens()?;
+        if let Some(mut response) = self.reconcile_pending(total, increment, tokens) {
+            response.dedup_aliases.push(key);
+            return Ok(Some(response));
+        }
+        // Context-window estimates use total_tokens only; every billable
+        // component is zero. They are neither responses nor spending.
+        if tokens.total_tokens() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(SessionResponse {
+            timestamp: extract_timestamp(value),
+            model,
+            tokens,
+            dedup_key: Some(key),
+            dedup_aliases: Vec::new(),
+        }))
+    }
+
+    fn reconcile_pending(
+        &mut self,
+        total: Option<CodexTokenTotals>,
+        increment: Option<ResponseTokens>,
+        tokens: ResponseTokens,
+    ) -> Option<SessionResponse> {
         let pending = self
             .pending_responses
             .remove(&self.session)
@@ -932,10 +1208,10 @@ impl CodexUsageParser {
         // Pair only that session's pending responses with matching usage;
         // older or unmatched summaries remain independently billable.
         // Sources: openai/codex codex-rs/core/src/session/{turn,mod}.rs.
-        if let Some(mut response) = pending
+        pending
             .last()
             .filter(|r| {
-                r.tokens == delta.tokens()
+                r.tokens == tokens
                     || increment.is_some_and(|tokens| tokens == r.tokens || tokens == pending_tokens)
                     // A truncated SpendingOnly fragment has no legacy
                     // baseline. Exact equality with this response's native
@@ -949,71 +1225,53 @@ impl CodexUsageParser {
                         })
             })
             .cloned()
-        {
-            response.dedup_aliases.push(key);
-            return Some(response);
-        }
-        // Context-window estimates use total_tokens only; every billable
-        // component is zero. They are neither responses nor spending.
-        if delta.tokens().total_tokens() == 0 {
-            return None;
-        }
-        Some(SessionResponse {
-            timestamp: extract_timestamp(value),
-            model,
-            tokens: delta.tokens(),
-            dedup_key: Some(key),
-            dedup_aliases: Vec::new(),
-        })
     }
 
-    fn direct_response(event: &Value, context_model: &str) -> Option<SessionResponse> {
-        let payload = event.get("payload");
-        let (record, usage) = [
-            Some(event),
-            event.get("message"),
-            event.get("response"),
-            payload,
-            payload.and_then(|p| p.get("response")),
-        ]
-        .into_iter()
-        .flatten()
-        .find_map(|record| {
+    fn direct_response(
+        event: &Value,
+        context_model: &str,
+    ) -> std::result::Result<Option<SessionResponse>, &'static str> {
+        let Some((record, usage)) = codex_direct_records(event).find_map(|record| {
             ["usage", "token_usage", "usage_stats", "tokens"]
                 .iter()
-                .find_map(|key| record.get(key).filter(|usage| usage.is_object()))
+                .find_map(|key| record.get(key))
                 .map(|usage| (record, usage))
-        })?;
+        }) else {
+            return if codex_response_key(event).is_some()
+                || completed_usage_record(Provider::Codex, event)
+            {
+                Err("have no recorded token usage")
+            } else {
+                Ok(None)
+            };
+        };
 
         // The Responses and Chat Completions APIs both include cache hits in
         // their input counters and reasoning in their output counters. Legacy
         // records with explicit disjoint cache_read_tokens keep that convention.
-        let mut tokens = response_tokens(usage);
-        let cached = first_i64(usage, &["cached_input_tokens"]).or_else(|| {
-            ["input_tokens_details", "prompt_tokens_details"]
-                .iter()
-                .find_map(|key| first_i64(usage.get(key)?, &["cached_tokens"]))
-        });
+        let mut tokens = response_tokens(usage)?;
+        let mut cached = token_count(usage, &["cached_input_tokens"])?;
+        for key in ["input_tokens_details", "prompt_tokens_details"] {
+            if let Some(details) = optional_details(usage, key)?
+                && let Some(count) = token_count(details, &["cached_tokens"])?
+            {
+                if cached.is_some_and(|previous| previous != count) {
+                    return Err("contain conflicting cached token counts");
+                }
+                cached = Some(count);
+            }
+        }
+        let cache_write = token_count(usage, &["cache_write_input_tokens"])?;
         if cached.is_some() || usage.get("cache_write_input_tokens").is_some() {
             tokens = CodexTokenTotals {
                 input: tokens.input,
                 output: tokens.output,
-                cached: cached.unwrap_or_default().max(0),
-                cache_write: first_i64(usage, &["cache_write_input_tokens"])
-                    .unwrap_or_default()
-                    .max(0),
+                cached: cached.unwrap_or_default(),
+                cache_write: cache_write.unwrap_or_default(),
             }
-            .tokens();
+            .tokens()?;
         }
-        let response_id = record.get("id").and_then(Value::as_str).filter(|id| {
-            id.starts_with("resp_")
-                || id.starts_with("chatcmpl-")
-                || matches!(
-                    record.get("object").and_then(Value::as_str),
-                    Some("response" | "chat.completion" | "chat.completion.chunk")
-                )
-        });
-        Some(SessionResponse {
+        Ok(Some(SessionResponse {
             timestamp: extract_timestamp(event)
                 .or_else(|| extract_timestamp(record))
                 .or_else(|| record.get("created").and_then(parse_timestamp)),
@@ -1023,10 +1281,52 @@ impl CodexUsageParser {
                 .unwrap_or(context_model)
                 .to_string(),
             tokens,
-            dedup_key: response_id.map(|id| format!("codex:response:{id}")),
+            dedup_key: codex_direct_response_key(record),
             dedup_aliases: Vec::new(),
-        })
+        }))
     }
+}
+
+fn codex_direct_records(event: &Value) -> impl Iterator<Item = &Value> {
+    let payload = event.get("payload");
+    [
+        Some(event),
+        event.get("message"),
+        event.get("response"),
+        payload,
+        payload.and_then(|p| p.get("response")),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn codex_direct_response_key(record: &Value) -> Option<String> {
+    record
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .filter(|id| {
+            id.starts_with("resp_")
+                || id.starts_with("chatcmpl-")
+                || matches!(
+                    record.get("object").and_then(Value::as_str),
+                    Some("response" | "chat.completion" | "chat.completion.chunk")
+                )
+        })
+        .map(|id| format!("codex:response:{id}"))
+}
+
+fn codex_response_key(event: &Value) -> Option<String> {
+    if event.get("type").and_then(Value::as_str) == Some("token_usage_record") {
+        return event
+            .get("payload")
+            .unwrap_or(event)
+            .get("response_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("codex:response:{id}"));
+    }
+    codex_direct_records(event).find_map(codex_direct_response_key)
 }
 
 fn extract_usage_candidates(value: &Value) -> Vec<&Value> {
@@ -1113,18 +1413,6 @@ fn parse_timestamp(value: &Value) -> Option<DateTime<Utc>> {
         }
         _ => None,
     }
-}
-
-#[allow(clippy::cast_possible_wrap)] // u64 token counts won't exceed i64::MAX
-fn first_i64(value: &Value, keys: &[&str]) -> Option<i64> {
-    for key in keys {
-        if let Some(v) = value.get(*key)
-            && let Some(num) = v.as_i64().or_else(|| v.as_u64().map(|u| u as i64))
-        {
-            return Some(num);
-        }
-    }
-    None
 }
 
 fn is_jsonl_file(path: &Path) -> bool {
@@ -1237,6 +1525,7 @@ fn scan_directory_sessions(
     mut consume: impl FnMut(&Path, Vec<SessionUsage>),
 ) -> ScanCoverage {
     let mut observed = ScanCoverage::default();
+    let mut usage_diagnostics = UsageDiagnostics::default();
     let mut paths = BTreeSet::new();
     for directory in directories {
         collect_logs_for(provider, directory, &mut paths, &mut observed.issues);
@@ -1261,6 +1550,7 @@ fn scan_directory_sessions(
                         .into_iter()
                         .map(|issue| format!("{}: {issue}", path.display())),
                 );
+                usage_diagnostics.merge(parsed.usage_diagnostics);
                 consume(&path, parsed.sessions);
             }
             Err(error) => observed
@@ -1277,6 +1567,7 @@ fn scan_directory_sessions(
             ));
         }
     }
+    observed.issues.extend(usage_diagnostics.into_issues());
     observed.issues.sort();
     observed
 }
@@ -1479,6 +1770,373 @@ malformed-line
 
         assert_eq!(usage.message_count, 0);
         assert_eq!(usage.input_tokens, 0);
+    }
+
+    fn usage_record(provider: Provider, id: &str, tokens: Value) -> Value {
+        match provider {
+            Provider::Claude => serde_json::json!({
+                "type": "assistant", "sessionId": "session", "requestId": id,
+                "timestamp": "2026-11-20T10:00:00Z",
+                "message": {"id": id, "model": "claude-sonnet-4-6", "usage": tokens}
+            }),
+            Provider::Codex => serde_json::json!({
+                "type": "response.completed", "timestamp": "2026-11-20T10:00:00Z",
+                "response": {"id": id, "object": "response", "model": "gpt-4o", "usage": tokens}
+            }),
+            _ => unreachable!(),
+        }
+    }
+
+    fn invalid_common_usage() -> Vec<Value> {
+        vec![
+            serde_json::json!({"input_tokens": "secret-not-a-count", "output_tokens": 100}),
+            serde_json::json!({"input_tokens": -1, "output_tokens": 100}),
+            serde_json::json!({"input_tokens": u64::MAX, "output_tokens": 100}),
+            serde_json::json!({"input_tokens": i64::MAX, "output_tokens": 100}),
+            serde_json::json!({"input_tokens": 1000}),
+            serde_json::json!({"output_tokens": 100}),
+            serde_json::json!({"input_tokens": 1000, "output_tokens": null}),
+            serde_json::json!({"input_tokens": 1000, "output_tokens": 1.5}),
+            serde_json::json!({"input_tokens": 1000, "prompt_tokens": 2000, "output_tokens": 100}),
+            serde_json::json!({"input_tokens": 1000, "output_tokens": 100, "cache_read_tokens": -1}),
+            serde_json::json!({"input_tokens": 1000, "output_tokens": 100, "cache_creation": "secret"}),
+            serde_json::json!({"input_tokens": 1000, "output_tokens": 100,
+                "cache_creation_input_tokens": 10, "cache_creation": {"ephemeral_1h_input_tokens": 20}}),
+            serde_json::json!({"input_tokens": 1000, "output_tokens": 100, "reasoning_output_tokens": 101}),
+            serde_json::json!({"input_tokens": 1000, "output_tokens": 100,
+                "output_tokens_details": {"reasoning_tokens": -1}}),
+            serde_json::json!([1000, 100]),
+            Value::Null,
+        ]
+    }
+
+    #[test]
+    fn invalid_usage_is_omitted_with_diagnostics_while_valid_responses_survive() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let directory = TempDir::new().unwrap();
+            let valid = usage_record(
+                provider,
+                "valid",
+                serde_json::json!({"input_tokens": 1000, "output_tokens": 100}),
+            );
+            for tokens in invalid_common_usage() {
+                let invalid = usage_record(provider, "secret-response-id", tokens);
+                std::fs::write(
+                    directory.path().join("usage.jsonl"),
+                    format!("{valid}\n{invalid}\n{valid}\n"),
+                )
+                .unwrap();
+                let scan = scan_directories(provider, &[directory.path().to_path_buf()]);
+                assert_eq!(scan.responses.len(), 1, "{provider:?}: {invalid}");
+                assert_eq!(scan.responses[0].tokens.input, 1000);
+                assert_eq!(scan.responses[0].tokens.output, 100);
+                assert_eq!(scan.issues.len(), 1, "{provider:?}: {invalid}");
+                assert!(scan.issues[0].contains("totals are incomplete"));
+                assert!(!scan.issues[0].contains("secret"));
+            }
+        }
+    }
+
+    #[test]
+    fn complete_replays_resolve_missing_usage_across_files_in_any_order() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            for reversed in [false, true] {
+                let directory = TempDir::new().unwrap();
+                let mut incomplete = usage_record(
+                    provider,
+                    "streamed",
+                    serde_json::json!({"input_tokens": 1000}),
+                );
+                if provider == Provider::Codex {
+                    incomplete["type"] = serde_json::json!("response.in_progress");
+                }
+                let complete = usage_record(
+                    provider,
+                    "streamed",
+                    serde_json::json!({"input_tokens": 1000, "output_tokens": 100}),
+                );
+                let records = if reversed {
+                    [complete, incomplete]
+                } else {
+                    [incomplete, complete]
+                };
+                for (name, record) in ["a.jsonl", "z.jsonl"].into_iter().zip(records) {
+                    std::fs::write(directory.path().join(name), record.to_string()).unwrap();
+                }
+                let scan = scan_directories(provider, &[directory.path().to_path_buf()]);
+                assert!(scan.issues.is_empty(), "{provider:?}: {:?}", scan.issues);
+                assert_eq!(scan.responses.len(), 1);
+                assert_eq!(scan.responses[0].tokens.total_tokens(), 1100);
+            }
+        }
+    }
+
+    #[test]
+    fn earlier_partial_counters_never_hide_damaged_completed_usage() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            for broken in [
+                serde_json::json!({"input_tokens": 1000, "output_tokens": "damaged"}),
+                serde_json::json!({"input_tokens": 1000}),
+            ] {
+                for reversed in [false, true] {
+                    let directory = TempDir::new().unwrap();
+                    let mut partial = usage_record(
+                        provider,
+                        "same",
+                        serde_json::json!({
+                            "input_tokens": 1000, "output_tokens": 0
+                        }),
+                    );
+                    let mut completed = usage_record(provider, "same", broken.clone());
+                    if provider == Provider::Claude {
+                        partial["message"]["stop_reason"] = Value::Null;
+                        completed["message"]["stop_reason"] = serde_json::json!("end_turn");
+                    } else {
+                        partial["type"] = serde_json::json!("response.in_progress");
+                    }
+                    let records = if reversed {
+                        [completed, partial]
+                    } else {
+                        [partial, completed]
+                    };
+                    for (name, record) in ["a.jsonl", "z.jsonl"].into_iter().zip(records) {
+                        std::fs::write(directory.path().join(name), record.to_string()).unwrap();
+                    }
+                    let scan = scan_directories(provider, &[directory.path().to_path_buf()]);
+                    assert_eq!(scan.responses.len(), 1);
+                    assert_eq!(scan.responses[0].tokens.input, 1000);
+                    assert_eq!(scan.issues.len(), 1, "{provider:?}, reversed: {reversed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_usage_is_not_repaired_by_a_well_shaped_legacy_observation() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let directory = TempDir::new().unwrap();
+            let mut good = usage_record(
+                provider,
+                "same",
+                serde_json::json!({
+                    "input_tokens": 1000, "output_tokens": 0
+                }),
+            );
+            let mut bad = usage_record(
+                provider,
+                "same",
+                serde_json::json!({
+                    "input_tokens": 1000, "output_tokens": -1
+                }),
+            );
+            if provider == Provider::Codex {
+                good["type"] = serde_json::json!("response");
+                bad["type"] = serde_json::json!("response");
+            }
+            std::fs::write(
+                directory.path().join("usage.jsonl"),
+                format!("{good}\n{bad}\n{good}\n"),
+            )
+            .unwrap();
+            let scan = scan_directories(provider, &[directory.path().to_path_buf()]);
+            assert_eq!(scan.responses.len(), 1);
+            assert_eq!(scan.issues.len(), 1);
+        }
+    }
+
+    #[test]
+    fn anonymous_codex_completion_requires_usage_but_ordinary_messages_do_not() {
+        let directory = TempDir::new().unwrap();
+        let records = [
+            serde_json::json!({"type": "response.completed"}),
+            serde_json::json!({"type": "response.completed", "response": {"model": "gpt-4o"}}),
+            serde_json::json!({"payload": {"response": {"object": "response", "status": "completed"}}}),
+            serde_json::json!({"type": "response", "payload": {"text": "legacy message"}}),
+            serde_json::json!({"type": "response.created", "response": {"status": "in_progress"}}),
+        ];
+        std::fs::write(
+            directory.path().join("usage.jsonl"),
+            records.map(|record| record.to_string()).join("\n"),
+        )
+        .unwrap();
+        let scan = scan_directories(Provider::Codex, &[directory.path().to_path_buf()]);
+        assert!(scan.responses.is_empty());
+        assert_eq!(scan.issues.len(), 1);
+        assert!(scan.issues[0].starts_with("3 usage record(s)"));
+    }
+
+    #[test]
+    fn zero_usage_and_absent_optional_details_are_complete_observations() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let directory = TempDir::new().unwrap();
+            let records = [
+                usage_record(
+                    provider,
+                    "zero",
+                    serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
+                ),
+                usage_record(
+                    provider,
+                    "aliases",
+                    serde_json::json!({"prompt_tokens": 10, "completion_tokens": 2,
+                    "cache_creation": null, "input_tokens_details": null, "output_tokens_details": null}),
+                ),
+                serde_json::json!({"type": "user", "message": {"content": "text"}}),
+                serde_json::json!({"type": "assistant", "message": {"model": "<synthetic>", "content": []}}),
+                serde_json::json!({"type": "event_msg", "payload": {"type": "token_count", "info": null, "rate_limits": {}}}),
+            ];
+            std::fs::write(
+                directory.path().join("usage.jsonl"),
+                records.map(|record| record.to_string()).join("\n"),
+            )
+            .unwrap();
+            let scan = scan_directories(provider, &[directory.path().to_path_buf()]);
+            assert!(scan.issues.is_empty(), "{provider:?}: {:?}", scan.issues);
+            assert_eq!(scan.responses.len(), 2);
+            assert_eq!(
+                scan.responses
+                    .iter()
+                    .map(|response| response.tokens.total_tokens())
+                    .sum::<i64>(),
+                12
+            );
+        }
+    }
+
+    #[test]
+    fn codex_rejects_impossible_cache_details_in_native_and_direct_records() {
+        for usage in [
+            serde_json::json!({"input_tokens": 1000, "output_tokens": 100, "cached_input_tokens": 1001}),
+            serde_json::json!({"input_tokens": 1000, "output_tokens": 100, "cached_input_tokens": 500, "cache_write_input_tokens": 501}),
+            serde_json::json!({"input_tokens": 1000, "output_tokens": 100, "cached_input_tokens": "secret"}),
+        ] {
+            let mut parser = CodexUsageParser::new("session".into());
+            let native = serde_json::json!({"type": "token_usage_record", "payload": {
+                "thread_id": "session", "response_id": "native", "model": "gpt-4o", "usage": usage
+            }});
+            assert!(parser.parse(&native).is_none());
+            assert!(
+                parser
+                    .parse(&usage_record(Provider::Codex, "direct", usage))
+                    .is_none()
+            );
+            let issues = parser.diagnostics.into_issues();
+            assert_eq!(issues.len(), 1);
+            assert!(issues[0].starts_with("2 usage record(s)"));
+        }
+        for details in [
+            serde_json::json!({"cached_tokens": 1001}),
+            serde_json::json!({"cached_tokens": -1}),
+            serde_json::json!(false),
+        ] {
+            let mut parser = CodexUsageParser::new("session".into());
+            let direct = usage_record(
+                Provider::Codex,
+                "direct",
+                serde_json::json!({
+                    "input_tokens": 1000, "output_tokens": 100, "input_tokens_details": details
+                }),
+            );
+            assert!(parser.parse(&direct).is_none());
+            assert_eq!(parser.diagnostics.into_issues().len(), 1);
+        }
+    }
+
+    #[test]
+    fn codex_invalid_summary_does_not_update_cumulative_baseline() {
+        let mut parser = CodexUsageParser::new("session".into());
+        let summary = |total, last| {
+            serde_json::json!({"type": "event_msg", "payload": {
+                "type": "token_count", "info": {"total_token_usage": total, "last_token_usage": last}
+            }})
+        };
+        let first = serde_json::json!({"input_tokens": 100, "output_tokens": 20});
+        assert_eq!(
+            parser
+                .parse(&summary(first, Value::Null))
+                .unwrap()
+                .tokens
+                .total_tokens(),
+            120
+        );
+        let broken = serde_json::json!({"input_tokens": 250, "output_tokens": -1});
+        assert!(parser.parse(&summary(broken, Value::Null)).is_none());
+        let next = serde_json::json!({"input_tokens": 300, "output_tokens": 50});
+        assert_eq!(
+            parser
+                .parse(&summary(next, Value::Null))
+                .unwrap()
+                .tokens
+                .total_tokens(),
+            230
+        );
+        let last = serde_json::json!({"input_tokens": 10, "output_tokens": 2});
+        assert_eq!(
+            parser
+                .parse(&summary(Value::Null, last))
+                .unwrap()
+                .tokens
+                .total_tokens(),
+            12
+        );
+        assert_eq!(parser.diagnostics.into_issues().len(), 1);
+    }
+
+    #[test]
+    fn codex_invalid_record_breaks_pending_summary_pairing() {
+        let mut parser = CodexUsageParser::new("session".into());
+        let mut responses = SessionResponses::default();
+        let native = |id, tokens| {
+            serde_json::json!({"type": "token_usage_record", "payload": {
+                "response_id": id, "model": "gpt-4o", "usage": tokens
+            }})
+        };
+        let valid = serde_json::json!({"input_tokens": 100, "output_tokens": 20});
+        responses.extend(parser.parse(&native("first", valid.clone())));
+        assert!(parser.parse(&native("broken", Value::Null)).is_none());
+        responses.extend(
+            parser.parse(&serde_json::json!({"type": "event_msg", "payload": {
+                "type": "token_count", "info": {"last_token_usage": valid}
+            }})),
+        );
+        assert_eq!(responses.into_records().len(), 2);
+        assert_eq!(parser.diagnostics.into_issues().len(), 1);
+    }
+
+    #[test]
+    fn unidentified_usage_errors_cannot_be_repaired_by_an_empty_response_id() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let directory = TempDir::new().unwrap();
+            let invalid = usage_record(provider, "", serde_json::json!({"input_tokens": 1000}));
+            let valid = usage_record(
+                provider,
+                "",
+                serde_json::json!({"input_tokens": 1000, "output_tokens": 100}),
+            );
+            std::fs::write(
+                directory.path().join("usage.jsonl"),
+                format!("{invalid}\n{valid}\n"),
+            )
+            .unwrap();
+            let scan = scan_directories(provider, &[directory.path().to_path_buf()]);
+            assert_eq!(scan.responses.len(), 1);
+            assert_eq!(scan.issues.len(), 1);
+        }
+    }
+
+    #[test]
+    fn usage_diagnostics_group_repeated_unidentified_errors_without_raw_records() {
+        let mut diagnostics = UsageDiagnostics::default();
+        for _ in 0..100 {
+            diagnostics.invalid(
+                None,
+                "are missing required input or output token counts",
+                true,
+            );
+        }
+        let issues = diagnostics.into_issues();
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].starts_with("100 usage record(s)"));
     }
 
     #[test]

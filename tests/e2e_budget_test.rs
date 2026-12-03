@@ -521,12 +521,90 @@ fn gemini_budget_rejects_missing_malformed_and_unpriced_usage_without_fake_total
                 serde_json::json!(["gemini-unpriced-future-model"])
             );
         } else {
-            assert!(!provider["issues"].as_array().unwrap().is_empty());
+            assert_ne!(provider["issues"].as_array().unwrap().as_slice(), []);
         }
         let mcp = home.mcp_budget(Some("gemini"), true);
         assert_eq!(mcp["checkPasses"], false);
         assert_eq!(mcp["health"], report["health"]);
         assert_eq!(mcp["providers"][0]["budgets"], provider["budgets"]);
+    }
+}
+
+#[test]
+fn invalid_token_counters_cannot_pass_cli_or_mcp_budget_checks() {
+    for provider in ["claude", "codex"] {
+        for invalid in [
+            serde_json::json!({"input_tokens": "invalid-private-value", "output_tokens": 100}),
+            serde_json::json!({"input_tokens": -1, "output_tokens": 100}),
+            serde_json::json!({"input_tokens": 9_223_372_036_854_775_808_u64, "output_tokens": 100}),
+            serde_json::json!({"input_tokens": 1.5, "output_tokens": 100}),
+            serde_json::json!({"input_tokens": 1_000}),
+            serde_json::json!({"input_tokens": 1_000, "output_tokens": null}),
+        ] {
+            let home = BudgetHome::new();
+            fs::write(
+                home.config(),
+                format!("[settings]\ntimezone='utc'\n[{provider}]\ndaily_cost_usd=1\n"),
+            )
+            .unwrap();
+            let path = if provider == "claude" {
+                home.log()
+            } else {
+                home.root.path().join("codex/sessions/session.jsonl")
+            };
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let at = Utc::now()
+                .date_naive()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .to_rfc3339();
+            let record = |id: &str, usage: &Value| {
+                if provider == "claude" {
+                    serde_json::json!({
+                        "type": "assistant", "sessionId": "budget-session", "timestamp": at,
+                        "requestId": id, "message": {
+                            "id": id, "model": "claude-sonnet-4-6", "usage": usage
+                        }
+                    })
+                } else {
+                    serde_json::json!({
+                        "type": "response.completed", "timestamp": at,
+                        "payload": {"response": {
+                            "id": id, "model": "gpt-4o", "usage": usage
+                        }}
+                    })
+                }
+            };
+            let good = record(
+                "known",
+                &serde_json::json!({"input_tokens": 1_000, "output_tokens": 100}),
+            );
+            let damaged = record("damaged", &invalid);
+            fs::write(path, format!("{good}\n{damaged}\n")).unwrap();
+            let output = home.run(&["--provider", provider, "--check", "--json"]);
+            assert!(!output.status.success(), "{provider}: {invalid}");
+            let report = json(&output);
+            assert_eq!(report["health"], "unknown", "{provider}: {invalid}");
+            let budget = &report["providers"][0]["budgets"][0];
+            assert_eq!(budget["coverageComplete"], false);
+            assert!(budget["spentUsd"].is_null());
+            assert!(budget["remainingUsd"].is_null());
+            let expected = if provider == "claude" { 0.0045 } else { 0.0035 };
+            assert!((budget["knownCostUsd"].as_f64().unwrap() - expected).abs() < 1e-12);
+            assert_ne!(
+                report["providers"][0]["issues"]
+                    .as_array()
+                    .unwrap()
+                    .as_slice(),
+                []
+            );
+            assert!(!report.to_string().contains("invalid-private-value"));
+            let mcp = home.mcp_budget(Some(provider), true);
+            assert_eq!(mcp["checkPasses"], false);
+            assert_eq!(mcp["health"], "unknown");
+            assert_eq!(mcp["providers"][0]["budgets"][0], *budget);
+        }
     }
 }
 

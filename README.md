@@ -739,6 +739,15 @@ omits an affected provider and exits with a diagnostic because its format
 cannot represent incomplete source coverage. Repairing or replacing a damaged
 log invalidates the cost cache automatically.
 
+Claude and Codex usage records must contain valid, nonnegative integer input
+and output counts. Missing required counters, invalid numbers and inconsistent
+cache counts leave source coverage incomplete; they cannot establish zero
+spending. A complete replay of the same response can supply the missing usage.
+The shared accounting path applies these checks to cost and session reports,
+CLI budget checks, and MCP budget results. Valid responses remain visible as
+subtotals, while `caut budget --check` fails until every applicable budget has
+complete evidence below its limits and alert thresholds.
+
 Claude's stats-cache fallback also reports incomplete coverage when its
 `lastComputedDate` is older than today, invalid, or in the future, or when an
 activity day has no per-model token counts. Available token subtotals remain
@@ -1870,6 +1879,34 @@ policy is applied to CLI, watch, dashboard, daemon and MCP collection. Compactio
 is opt-in and operates on complete UTC days; the current daily-summary schema
 cannot safely combine multiple accounts or late samples, so those cases preserve
 the raw records and report an error instead of discarding them.
+
+### Restricting provider sources
+
+Each provider can have a nonempty strategy allowlist. Use full strategy IDs or
+names without the provider prefix:
+
+```toml
+[providers.claude]
+strategies = ["oauth", "cli-pty"]
+
+[providers.codex]
+strategies = ["codex-oauth"]
+```
+
+The provider's normal fallback order is preserved; array order does not change
+it, and duplicate aliases run only once. Invalid names produce a configuration
+error listing the provider's supported strategies. Use `enabled = false` to
+disable a provider instead of an empty allowlist.
+
+`--source` selects from the permitted strategies. For example, the Codex policy
+above rejects `--source cli` and prevents implicit CLI credential renewal after
+an OAuth failure. Doctor checks also skip disabled sources. Claude's `statusline`
+strategy still requires `--source local`; adding it to an allowlist does not make
+it an automatic fallback.
+
+Offline and failure-fallback caches are scoped to the effective source policy.
+Changing that policy requires a fresh observation before cached usage can be
+returned; equivalent full and short names share the same cache scope.
 
 ### Token Accounts
 

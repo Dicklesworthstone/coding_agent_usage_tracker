@@ -342,7 +342,11 @@ mod tests {
         let schema: Value =
             serde_json::from_str(include_str!("../../../schemas/caut-v1.schema.json")).unwrap();
         let validator = jsonschema::validator_for(&schema).unwrap();
-        let observed = Utc::now() - Duration::hours(1);
+        // The cache TTL is inclusive and ages use whole seconds. Place this
+        // observation beyond the TTL instead of depending on a slow request
+        // to advance an observation exactly at the boundary into staleness.
+        let expired_age = DEFAULT_OFFLINE_TTL_SECS + 1;
+        let observed = Utc::now() - Duration::seconds(i64::try_from(expired_age).unwrap());
         let mut a = make_test_provider_payload("codex", "oauth");
         a.account = Some("personal".into());
         a.usage.updated_at = observed;
@@ -375,7 +379,9 @@ mod tests {
             assert_eq!(body["data"][1]["account"], "work");
             assert_eq!(body["data"][0]["usage"]["updatedAt"], json!(observed));
             assert_eq!(body["data"][0]["cache"]["stale"], true);
-            assert!(body["data"][0]["cache"]["ageSeconds"].as_u64().unwrap() >= 3600);
+            assert!(
+                body["data"][0]["cache"]["ageSeconds"].as_u64().unwrap() > DEFAULT_OFFLINE_TTL_SECS
+            );
             assert_eq!(body["errors"], json!(["third Codex account unavailable"]));
             assert_eq!(body["fromCache"], true);
             assert_eq!(body["lastRefresh"], json!(observed));

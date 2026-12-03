@@ -803,7 +803,9 @@ fn configured_prices_reprice_cached_usage_session_and_budget() {
     let transcript = serde_json::json!({
         "type": "assistant", "sessionId": "project", "requestId": "request",
         "timestamp": chrono::Utc::now().to_rfc3339(),
-        "message": {"id": "message", "model": "claude-team-model", "usage": {"input_tokens": 1000}}
+        "message": {"id": "message", "model": "claude-team-model", "usage": {
+            "input_tokens": 1000, "output_tokens": 0
+        }}
     });
     fs::write(project.join("session.jsonl"), transcript.to_string()).unwrap();
     fs::write(
@@ -950,7 +952,9 @@ fn cost_separates_undated_usage_from_dated_and_compatibility_totals() {
     let record = |id: &str, model: &str, tokens: i64, time: Option<String>| {
         serde_json::json!({
             "type": "assistant", "timestamp": time, "sessionId": "stream",
-            "message": {"id": id, "model": model, "usage": {"input_tokens": tokens}}
+            "message": {"id": id, "model": model, "usage": {
+                "input_tokens": tokens, "output_tokens": 0
+            }}
         })
         .to_string()
     };
@@ -2039,4 +2043,145 @@ fn gemini_damaged_and_undated_records_preserve_known_subtotals_and_diagnostics()
     assert_eq!(all["totals"]["totalInputTokens"], 1_700);
     assert_eq!(all["totals"]["totalOutputTokens"], 350);
     assert_json_cost(&all["totals"]["totalCostUsd"], 0.001_397);
+}
+
+fn accounting_record(provider: &str, id: &str, usage: serde_json::Value) -> serde_json::Value {
+    let at = chrono::Utc::now().to_rfc3339();
+    if provider == "claude" {
+        serde_json::json!({
+            "type": "assistant", "sessionId": "accounting", "timestamp": at,
+            "requestId": id, "message": {
+                "id": id, "model": "claude-sonnet-4-6", "usage": usage
+            }
+        })
+    } else {
+        serde_json::json!({
+            "type": "response.completed", "timestamp": at,
+            "payload": {"response": {
+                "id": id, "model": "gpt-4o", "usage": usage
+            }}
+        })
+    }
+}
+
+fn accounting_log(root: &Path, provider: &str) -> PathBuf {
+    let directory = root.join(if provider == "claude" {
+        "projects/accounting"
+    } else {
+        "sessions"
+    });
+    fs::create_dir_all(&directory).unwrap();
+    directory.join("session.jsonl")
+}
+
+#[test]
+fn invalid_token_counters_preserve_subtotals_and_recover_after_source_repair() {
+    for provider in ["claude", "codex"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = accounting_log(root, provider);
+        let good = accounting_record(
+            provider,
+            "known",
+            serde_json::json!({"input_tokens": 1_000, "output_tokens": 100}),
+        );
+        let bad = accounting_record(
+            provider,
+            "damaged",
+            serde_json::json!({"input_tokens": "private-invalid-counter", "output_tokens": 100}),
+        );
+        fs::write(&path, format!("{good}\n{bad}\n")).unwrap();
+
+        let cost = isolated_local_json("cost", provider, root);
+        let subtotal = &cost["data"][0];
+        let expected = if provider == "claude" { 0.0045 } else { 0.0035 };
+        assert_eq!(subtotal["last30DaysTokens"], 1_100, "{provider}");
+        assert_json_cost(&subtotal["last30DaysCostUsd"], expected);
+        assert_ne!(subtotal["sourceIssues"].as_array().unwrap().as_slice(), []);
+        assert!(!cost.to_string().contains("private-invalid-counter"));
+        assert_eq!(
+            isolated_local_json("cost", provider, root)["data"][0],
+            *subtotal,
+            "cached scans must retain their source diagnostics"
+        );
+        let session = isolated_local_json_with("session", provider, root, &["--list"]);
+        assert_eq!(session["coverageComplete"], false);
+        assert_eq!(session["totals"]["totalInputTokens"], 1_000);
+        assert_eq!(session["totals"]["totalOutputTokens"], 100);
+        assert_json_cost(&session["totals"]["totalCostUsd"], expected);
+        assert_ne!(session["errors"].as_array().unwrap().as_slice(), []);
+        assert!(!session.to_string().contains("private-invalid-counter"));
+        isolated_local_command("cost", provider, root)
+            .args(["--format", "human", "--no-color"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Incomplete source:"));
+        isolated_local_command("cost", provider, root)
+            .args(["--format", "md"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "period_coverage: observed_subtotals_only",
+            ));
+        let compatibility = isolated_local_command("cost", provider, root)
+            .arg("--codexbar")
+            .output()
+            .unwrap();
+        assert!(!compatibility.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&compatibility.stdout).unwrap(),
+            serde_json::json!([])
+        );
+
+        let repaired = accounting_record(
+            provider,
+            "damaged",
+            serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
+        );
+        fs::write(path, format!("{good}\n{repaired}\n")).unwrap();
+        let cost = isolated_local_json("cost", provider, root);
+        assert!(cost["data"][0]["sourceIssues"].is_null());
+        assert_eq!(cost["data"][0]["last30DaysTokens"], 1_100);
+        assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], expected);
+        let session = isolated_local_json_with("session", provider, root, &["--list"]);
+        assert_eq!(session["coverageComplete"], true);
+        assert!(session["errors"].is_null());
+        assert_json_cost(&session["totals"]["totalCostUsd"], expected);
+    }
+}
+
+#[test]
+fn invalid_token_only_sources_cannot_establish_zero_usage() {
+    for provider in ["claude", "codex"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = accounting_log(root, provider);
+        let bad = accounting_record(
+            provider,
+            "damaged",
+            serde_json::json!({"input_tokens": -1, "output_tokens": 100}),
+        );
+        fs::write(&path, bad.to_string()).unwrap();
+        let cost = isolated_local_json("cost", provider, root);
+        let data = &cost["data"][0];
+        assert_ne!(data["sourceIssues"].as_array().unwrap().as_slice(), []);
+        for field in [
+            "sessionTokens",
+            "sessionCostUsd",
+            "last30DaysTokens",
+            "last30DaysCostUsd",
+            "totals",
+        ] {
+            assert!(data[field].is_null(), "{provider}: {field} must be unknown");
+        }
+        let zero = accounting_record(
+            provider,
+            "damaged",
+            serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
+        );
+        fs::write(path, zero.to_string()).unwrap();
+        let cost = isolated_local_json("cost", provider, root);
+        assert!(cost["data"][0]["sourceIssues"].is_null());
+        assert_eq!(cost["data"][0]["last30DaysTokens"], 0);
+    }
 }

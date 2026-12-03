@@ -10,7 +10,7 @@ use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use tokio::time::{Duration, timeout_at};
 
 use super::fetch_plan::{
-    FetchAttempt, FetchContext, FetchOutcome, FetchPlan, ProviderFetch, SourceMode,
+    FetchAttempt, FetchContext, FetchOutcome, FetchPlan, FetchStrategy, ProviderFetch, SourceMode,
 };
 use super::provider::Provider;
 use crate::error::CautError;
@@ -69,25 +69,10 @@ where
     Fut: Future<Output = crate::error::Result<ProviderFetch>>,
 {
     let provider = plan.provider;
-    if let Err(error) = ctx.validate_account_token(provider) {
-        return FetchOutcome::failure(provider, error, Vec::new());
-    }
-    let strategies = match plan.for_context(mode, ctx) {
+    let strategies = match select_strategies(plan, mode, ctx) {
         Ok(strategies) => strategies,
         Err(error) => return FetchOutcome::failure(provider, error, Vec::new()),
     };
-
-    if strategies.is_empty() {
-        let error = if plan.strategies.is_empty() {
-            CautError::NoAvailableStrategy(provider.cli_name().to_string())
-        } else {
-            CautError::UnsupportedSource {
-                provider: provider.cli_name().to_string(),
-                source_type: format!("{mode:?}").to_lowercase(),
-            }
-        };
-        return FetchOutcome::failure(provider, error, vec![]);
-    }
 
     let mut attempts = Vec::new();
     let mut last_error: Option<CautError> = None;
@@ -188,6 +173,27 @@ where
     let error = last_error
         .unwrap_or_else(|| CautError::NoAvailableStrategy(provider.cli_name().to_string()));
     FetchOutcome::failure(provider, error, attempts)
+}
+
+/// Resolve source policy and account selection before any availability probe.
+fn select_strategies<'a>(
+    plan: &'a FetchPlan,
+    mode: SourceMode,
+    ctx: &FetchContext,
+) -> crate::error::Result<Vec<&'a FetchStrategy>> {
+    ctx.validate_account_token(plan.provider)?;
+    let strategies = plan.for_context(mode, ctx)?;
+    if !strategies.is_empty() {
+        return Ok(strategies);
+    }
+    Err(if plan.strategies.is_empty() {
+        CautError::NoAvailableStrategy(plan.provider.cli_name().to_string())
+    } else {
+        CautError::UnsupportedSource {
+            provider: plan.provider.cli_name().to_string(),
+            source_type: format!("{mode:?}").to_lowercase(),
+        }
+    })
 }
 
 const fn is_rate_limited(error: &CautError) -> bool {
