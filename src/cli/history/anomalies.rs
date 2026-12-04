@@ -98,7 +98,9 @@ impl AnomalyArgs {
     }
 
     fn meter(&self) -> &str {
-        self.scope.as_deref().unwrap_or(self.window.column())
+        self.scope
+            .as_deref()
+            .unwrap_or_else(|| self.window.column())
     }
 
     fn unsupported_reason(&self, provider: &str) -> Option<&'static str> {
@@ -457,7 +459,8 @@ fn parse_time(value: &str) -> Result<DateTime<Utc>> {
 }
 
 fn db_error(error: rusqlite::Error) -> CautError {
-    CautError::Other(anyhow::anyhow!("read usage anomalies: {error}"))
+    let message = format!("read usage anomalies: {error}");
+    CautError::Other(anyhow::Error::new(error).context(message))
 }
 
 pub(super) fn execute(args: &AnomalyArgs, format: OutputFormat, pretty: bool) -> Result<()> {

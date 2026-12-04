@@ -312,7 +312,7 @@ async fn fetch_monitor_health(
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) if body.len().saturating_add(chunk.len()) <= 65_536 => {
-                body.extend_from_slice(&chunk)
+                body.extend_from_slice(&chunk);
             }
             Ok(None) => break,
             Err(error) if error.is_timeout() => return CheckStatus::Timeout { after: timeout },
@@ -324,13 +324,15 @@ async fn fetch_monitor_health(
             }
         }
     }
-    match serde_json::from_slice::<MonitorHealth>(&body) {
-        Ok(health) => health.diagnostic(Utc::now()),
-        Err(_) => monitor_failure(
-            "Monitor returned an invalid health document",
-            "Check that the discovery record belongs to a compatible caut monitor",
-        ),
-    }
+    serde_json::from_slice::<MonitorHealth>(&body).map_or_else(
+        |_| {
+            monitor_failure(
+                "Monitor returned an invalid health document",
+                "Check that the discovery record belongs to a compatible caut monitor",
+            )
+        },
+        |health| health.diagnostic(Utc::now()),
+    )
 }
 
 fn monitor_failure(reason: &str, suggestion: &str) -> CheckStatus {

@@ -506,6 +506,7 @@ impl OAuthSession<'_> {
         }
         let access_token = token.access_token.clone();
         state.cached = Some(token);
+        drop(state);
         Ok((access_token, true))
     }
 

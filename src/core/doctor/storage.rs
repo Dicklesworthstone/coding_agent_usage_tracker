@@ -12,7 +12,7 @@ const RECOVERY: &str = "Preserve a backup of the database and its WAL before res
 
 /// Interrupt long scans rather than leaving a detached worker holding a WAL
 /// snapshot after the diagnostic deadline expires.
-pub(crate) async fn check_history(path: PathBuf, timeout: Duration) -> Vec<DiagnosticCheck> {
+pub async fn check_history(path: PathBuf, timeout: Duration) -> Vec<DiagnosticCheck> {
     let start = Instant::now();
     let (interrupt_sender, mut interrupt_receiver) = tokio::sync::oneshot::channel();
     let mut task = tokio::task::spawn_blocking(move || {

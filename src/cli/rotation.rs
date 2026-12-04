@@ -304,13 +304,13 @@ pub(super) async fn execute(
             Some((&credential.id, &credential.token)),
         );
         let quota = SwitchQuota {
-            minimum_remaining_percent: minimum,
-            from_used_percent: rotation
+            minimum_remaining: minimum,
+            from_used: rotation
                 .candidates
                 .iter()
                 .find(|candidate| candidate.account == active)
                 .map(|candidate| candidate.used_percent),
-            to_remaining_percent: rotation
+            to_remaining: rotation
                 .candidates
                 .iter()
                 .find(|candidate| candidate.account == target)
@@ -454,9 +454,9 @@ mod tests {
         })
         .unwrap();
         let quota = SwitchQuota {
-            minimum_remaining_percent: 20.0,
-            from_used_percent: Some(95.0),
-            to_remaining_percent: Some(70.0),
+            minimum_remaining: 20.0,
+            from_used: Some(95.0),
+            to_remaining: Some(70.0),
         };
         assert!(
             activate(

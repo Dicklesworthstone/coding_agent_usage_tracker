@@ -11,7 +11,7 @@ use crate::storage::SwitchTrigger;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct AuditAccount {
+pub struct AuditAccount {
     pub id: String,
     pub label: Option<String>,
 }
@@ -20,13 +20,16 @@ pub(crate) struct AuditAccount {
 /// token-store record, arbitrary metadata or raw error is persisted here.
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SwitchQuota {
-    pub minimum_remaining_percent: f64,
-    pub from_used_percent: Option<f64>,
-    pub to_remaining_percent: Option<f64>,
+pub struct SwitchQuota {
+    #[serde(rename = "minimumRemainingPercent")]
+    pub minimum_remaining: f64,
+    #[serde(rename = "fromUsedPercent")]
+    pub from_used: Option<f64>,
+    #[serde(rename = "toRemainingPercent")]
+    pub to_remaining: Option<f64>,
 }
 
-pub(crate) struct SwitchContext {
+pub struct SwitchContext {
     pub origin: &'static str,
     pub operation: &'static str,
     pub trigger: SwitchTrigger,
@@ -44,7 +47,7 @@ impl SwitchContext {
     }
 }
 
-pub(crate) struct TokenSwitchAttempt<'a> {
+pub struct TokenSwitchAttempt<'a> {
     pub provider: Provider,
     pub previous: Option<&'a AuditAccount>,
     pub selected: Option<&'a AuditAccount>,
@@ -54,7 +57,7 @@ pub(crate) struct TokenSwitchAttempt<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SwitchEvent {
+pub struct SwitchEvent {
     #[serde(skip)]
     sequence: i64,
     pub event_id: String,
@@ -72,14 +75,14 @@ pub(crate) struct SwitchEvent {
     pub failure_code: Option<String>,
 }
 
-pub(crate) struct SwitchFilter {
+pub struct SwitchFilter {
     pub provider: Option<Provider>,
     pub since: DateTime<Utc>,
     pub until: DateTime<Utc>,
     pub limit: u32,
 }
 
-pub(crate) struct SwitchHistory<'a> {
+pub struct SwitchHistory<'a> {
     conn: &'a Connection,
 }
 

@@ -189,9 +189,9 @@ fn render_text(output: &SwitchOutput, markdown: bool) -> String {
             let _ = writeln!(
                 text,
                 "  Required headroom: {:.1}%; selected headroom: {}",
-                quota.minimum_remaining_percent,
+                quota.minimum_remaining,
                 quota
-                    .to_remaining_percent
+                    .to_remaining
                     .map_or_else(|| "unavailable".into(), |value| format!("{value:.1}%"))
             );
         }
