@@ -309,20 +309,14 @@ struct BudgetSignal {
 }
 
 impl BudgetSignal {
-    fn observe(
-        &mut self,
-        context: &str,
-        health: BudgetHealth,
-        threshold: Option<u8>,
-        reset: Option<DateTime<Utc>>,
-        observed_at: Option<DateTime<Utc>>,
-    ) -> bool {
-        if self.context != context {
-            context.clone_into(&mut self.context);
+    fn observe(&mut self, reading: &Reading) -> bool {
+        if self.context != reading.context {
+            self.context.clone_from(&reading.context);
             self.level = None;
             self.unknown = false;
             self.period_reset = None;
         }
+        let (reset, observed_at) = reading.quota_period();
         if let (Some(reset), Some(observed)) = (reset, observed_at) {
             // A corrected future reset estimate is not a new quota period.
             // Missing or stale evidence cannot erase a known period boundary.
@@ -335,20 +329,24 @@ impl BudgetSignal {
             }
             self.period_reset = Some(reset);
         }
-        match health {
+        match reading.health {
             BudgetHealth::Unknown => {
                 let notify = !self.unknown;
                 self.unknown = true;
                 notify
             }
             BudgetHealth::Warning | BudgetHealth::Exceeded => {
-                let level = if health == BudgetHealth::Exceeded {
+                let level = if reading.health == BudgetHealth::Exceeded {
                     100
                 } else {
-                    threshold.unwrap_or(0)
+                    reading.threshold().unwrap_or(0)
                 };
                 let notify = self.level.is_none_or(|previous| level > previous);
-                self.level = Some(level);
+                // An incomplete cost lower bound can prove escalation, but a
+                // smaller lower bound cannot establish recovery from a prior band.
+                if notify || reading.proves_recovery() {
+                    self.level = Some(level);
+                }
                 self.unknown = false;
                 notify
             }
@@ -445,14 +443,7 @@ impl BudgetAlertCheckpoint {
             if state.missing_quota.is_none() {
                 state.missing_quota = reading.missing_quota_scope().cloned();
             }
-            let (reset, observed_at) = reading.quota_period();
-            if !state.observe(
-                &reading.context,
-                reading.health,
-                reading.threshold(),
-                reset,
-                observed_at,
-            ) {
+            if !state.observe(&reading) {
                 continue;
             }
             self.sequence = self
@@ -480,6 +471,15 @@ struct Reading {
 }
 
 impl Reading {
+    const fn proves_recovery(&self) -> bool {
+        match &self.details {
+            BudgetAlertDetails::Cost(cost) => cost.coverage_complete,
+            BudgetAlertDetails::Quota(quota) => {
+                matches!(quota.evidence, BudgetQuotaEvidence::Current)
+            }
+        }
+    }
+
     const fn missing_quota_scope(&self) -> Option<&QuotaRecoveryScope> {
         if matches!(&self.details, BudgetAlertDetails::Quota(quota) if quota.window.is_none()) {
             self.quota_scope.as_ref()
@@ -1299,6 +1299,47 @@ mod tests {
         assert_eq!(alerts.len(), 1);
         assert!(alerts[0].is_critical());
         assert!(alerts[0].message().contains("at least $110.00"));
+    }
+
+    #[test]
+    fn incomplete_cost_warnings_preserve_prior_bands_until_verified_recovery() {
+        for initial_complete in [false, true] {
+            let fixture = Fixture::new();
+            let monitor = fixture.monitor(AlertOrigin::Watch);
+            let observations = [
+                (75.0, BudgetHealth::Warning, Some(75), false, 1),
+                (90.0, BudgetHealth::Warning, Some(90), false, 1),
+                (110.0, BudgetHealth::Exceeded, Some(90), initial_complete, 1),
+                (75.0, BudgetHealth::Warning, Some(75), false, 0),
+                (90.0, BudgetHealth::Warning, Some(90), false, 0),
+                (110.0, BudgetHealth::Exceeded, Some(90), false, 0),
+                (75.0, BudgetHealth::Warning, Some(75), true, 0),
+                (90.0, BudgetHealth::Warning, Some(90), false, 1),
+                (110.0, BudgetHealth::Exceeded, Some(90), true, 1),
+                (10.0, BudgetHealth::Ok, None, true, 0),
+                (75.0, BudgetHealth::Warning, Some(75), false, 1),
+            ];
+            for (index, (known, health, threshold, complete, expected)) in
+                observations.into_iter().enumerate()
+            {
+                let mut report = cost_report(
+                    &fixture.config,
+                    clock(i64::try_from(index).unwrap()),
+                    known,
+                    health,
+                    threshold,
+                );
+                if !complete {
+                    incomplete(&mut report);
+                }
+                assert_eq!(
+                    monitor.observe(&report).unwrap().len(),
+                    expected,
+                    "observation {index}, initial complete coverage {initial_complete}"
+                );
+            }
+            assert_eq!(fixture.event_count(), 6);
+        }
     }
 
     #[test]

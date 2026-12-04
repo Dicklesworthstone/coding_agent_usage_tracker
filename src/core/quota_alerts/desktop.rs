@@ -10,6 +10,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use super::{AlertCondition, QuotaAlert, QuotaAlertConfig};
+use crate::core::budget_alerts::BudgetAlert;
 
 const COALESCE: Duration = Duration::from_millis(600);
 const MIN_INTERVAL: Duration = Duration::from_secs(15);
@@ -61,15 +62,35 @@ struct Batch {
     count: usize,
     urgency: Urgency,
     lead: String,
+    budget: bool,
+    has_budget: bool,
+    has_quota: bool,
 }
 
 impl Batch {
     fn add(&mut self, alert: &QuotaAlert, config: &QuotaAlertConfig) {
-        let urgency = Urgency::for_alert(alert, config);
+        self.add_message(&alert.message(), Urgency::for_alert(alert, config), false);
+    }
+
+    fn add_budget(&mut self, alert: &BudgetAlert) {
+        let urgency = if alert.is_critical() {
+            Urgency::Critical
+        } else {
+            Urgency::Normal
+        };
+        self.add_message(&alert.message(), urgency, true);
+    }
+
+    fn add_message(&mut self, message: &str, urgency: Urgency, budget: bool) {
+        self.has_budget |= budget;
+        self.has_quota |= !budget;
         if self.count == 0 || urgency > self.urgency {
             self.urgency = urgency;
-            let message = alert.message();
-            let mut chars = message.trim_start_matches("[quota] ").chars();
+            self.budget = budget;
+            let mut chars = message
+                .trim_start_matches("[quota] ")
+                .trim_start_matches("[budget] ")
+                .chars();
             self.lead = chars.by_ref().take(240).collect();
             if chars.next().is_some() {
                 self.lead.push('…');
@@ -80,11 +101,14 @@ impl Batch {
 
     fn body(&self) -> String {
         if self.count > 1 {
-            format!(
-                "{}\n+{} more. See caut alerts list.",
-                self.lead,
-                self.count - 1
-            )
+            let command = if self.has_budget && self.has_quota {
+                "caut alerts list and caut alerts budgets"
+            } else if self.has_budget {
+                "caut alerts budgets"
+            } else {
+                "caut alerts list"
+            };
+            format!("{}\n+{} more. See {command}.", self.lead, self.count - 1)
         } else {
             self.lead.clone()
         }
@@ -100,10 +124,11 @@ enum Backend {
 impl Backend {
     fn command(self, batch: &Batch) -> Command {
         let body = batch.body();
-        let title = if batch.urgency == Urgency::Critical {
-            "caut · Critical quota alert"
-        } else {
-            "caut · Quota alert"
+        let title = match (batch.budget, batch.urgency == Urgency::Critical) {
+            (true, true) => "caut · Budget exceeded",
+            (true, false) => "caut · Budget alert",
+            (false, true) => "caut · Critical quota alert",
+            (false, false) => "caut · Quota alert",
         };
         match self {
             Self::Linux => {
@@ -179,7 +204,7 @@ impl DesktopDelivery {
             "linux" => Backend::Linux,
             "macos" => Backend::Mac,
             _ => {
-                tracing::warn!("Desktop quota notifications are supported on Linux and macOS");
+                tracing::warn!("Desktop notifications are supported on Linux and macOS");
                 return None;
             }
         };
@@ -202,7 +227,7 @@ impl DesktopDelivery {
                     Ok(()) => failed = false,
                     Err(error) => {
                         if !failed {
-                            tracing::warn!("Desktop quota notification failed: {error}");
+                            tracing::warn!("Desktop notification failed: {error}");
                         }
                         failed = true;
                     }
@@ -226,6 +251,21 @@ impl DesktopDelivery {
         }
         drop(pending);
         // A full channel already has a wakeup for this same shared summary.
+        let _ = self.wake.try_send(());
+    }
+
+    pub(super) fn submit_budgets(&self, alerts: &[BudgetAlert]) {
+        if alerts.is_empty() {
+            return;
+        }
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for alert in alerts {
+            pending.add_budget(alert);
+        }
+        drop(pending);
         let _ = self.wake.try_send(());
     }
 }
@@ -277,6 +317,7 @@ mod tests {
             count: 1,
             urgency: Urgency::Normal,
             lead: "-- <x>& \" & do shell script".into(),
+            ..Batch::default()
         };
         let linux = Backend::Linux.command(&batch);
         let args: Vec<_> = linux
@@ -300,6 +341,21 @@ mod tests {
             !args[..args.len() - 1]
                 .iter()
                 .any(|arg| arg.contains("shell script"))
+        );
+    }
+
+    #[test]
+    fn mixed_batches_preserve_both_history_destinations() {
+        let mut batch = Batch::default();
+        batch.add_message("[quota] low quota warning", Urgency::Low, false);
+        batch.add_message("[budget] monthly cost exceeded", Urgency::Critical, true);
+        assert_eq!(batch.urgency, Urgency::Critical);
+        assert!(batch.budget);
+        assert!(batch.body().contains("monthly cost exceeded"));
+        assert!(
+            batch
+                .body()
+                .contains("caut alerts list and caut alerts budgets")
         );
     }
 }

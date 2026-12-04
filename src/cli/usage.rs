@@ -50,7 +50,7 @@ fn load_config() -> Result<Config> {
 /// # Errors
 /// Returns an error for an unknown provider name or when every listed
 /// provider is disabled.
-fn resolve_providers(
+pub(super) fn resolve_providers(
     arg: Option<&str>,
     env: Option<&str>,
     config: &Config,
@@ -375,6 +375,32 @@ pub(crate) fn polling_selection_scopes(args: &UsageArgs) -> Result<PollingScopes
         .map(|request| cache_scope(request, mode))
         .collect();
     Ok(polling_request_scopes(&requests, mode, &scopes))
+}
+
+/// Reconstruct each saved credential's exact private observation fingerprint
+/// without fetching or persisting anything. Automatic selection uses this with
+/// the token store held under its writer lock before accepting quota evidence.
+pub(super) fn saved_account_scopes(
+    args: &UsageArgs,
+    config: &Config,
+    store: TokenAccountStore,
+) -> Result<HashMap<(Provider, String), String>> {
+    let mode = args.effective_source();
+    let requests = prepare_usage_requests(args, config, mode, true, || Ok(store))?;
+    let mut scopes = HashMap::new();
+    for request in requests {
+        if let Some(id) = request.ctx.account_id.as_ref()
+            && let Some(scope) = cache_scope(&request, mode)
+            && scopes
+                .insert((request.provider, id.clone()), scope)
+                .is_some()
+        {
+            return Err(CautError::Config(
+                "Saved account identifiers must be unique to authorize automatic selection".into(),
+            ));
+        }
+    }
+    Ok(scopes)
 }
 
 /// Daemon request generations include policy even when a provider cannot

@@ -1,4 +1,6 @@
-//! Inspect and export detected quota alerts without contacting providers.
+//! Inspect detected quota and budget alerts without contacting providers.
+
+mod budgets;
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
@@ -21,13 +23,15 @@ use crate::storage::alerts::{AlertFilter, AlertHistory, AlertKind, RecordedAlert
 
 const NOTE: &str = "Recorded alerts describe usage when each warning was detected.";
 
-/// Inspect historical quota warnings or export them for analysis.
+/// Inspect historical quota/budget warnings or export quota alerts for analysis.
 #[derive(Debug, Subcommand)]
 pub enum AlertsCommand {
     /// List recent alerts, newest first
     List(AlertListArgs),
     /// Export matching alerts to JSON or CSV without a default time cutoff
     Export(AlertExportArgs),
+    /// List recorded cost and quota budget warnings, breaches, and coverage gaps
+    Budgets(budgets::BudgetAlertArgs),
 }
 
 #[derive(Debug, Clone, Default, Args)]
@@ -127,6 +131,7 @@ pub fn execute(command: &AlertsCommand, format: OutputFormat, pretty: bool) -> R
                 eprintln!("Exported {count} quota alerts to {}", output.display());
             }
         }
+        AlertsCommand::Budgets(args) => budgets::execute(args, format, pretty)?,
     }
     Ok(())
 }
@@ -168,7 +173,7 @@ fn parse_date(value: &str, end_of_day: bool) -> Result<DateTime<Utc>> {
     let date = NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .map_err(|_| CautError::Config("Alert dates must be RFC3339 or YYYY-MM-DD".into()))?;
     let time = if end_of_day {
-        date.and_hms_milli_opt(23, 59, 59, 999)
+        date.and_hms_nano_opt(23, 59, 59, 999_999_999)
     } else {
         date.and_hms_opt(0, 0, 0)
     };
@@ -431,7 +436,7 @@ mod tests {
         let since = parse_date("2026-11-30", false).unwrap();
         let until = parse_date("2026-11-30", true).unwrap();
         assert_eq!(since.to_rfc3339(), "2026-11-30T00:00:00+00:00");
-        assert_eq!(until.to_rfc3339(), "2026-11-30T23:59:59.999+00:00");
+        assert_eq!(until.to_rfc3339(), "2026-11-30T23:59:59.999999999+00:00");
         assert_eq!(
             parse_date("2026-11-30T13:00:00+01:00", false).unwrap(),
             now()

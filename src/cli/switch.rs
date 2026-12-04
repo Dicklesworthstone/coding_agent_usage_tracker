@@ -227,57 +227,102 @@ impl AuditedSelection<'_> {
         edit: impl FnOnce(&mut TokenAccountStore) -> Result<T>,
         after_save: impl FnOnce(),
     ) -> Result<T> {
+        self.apply_guarded(|_| Ok(()), edit, after_save)
+    }
+
+    /// Evaluate automatic-selection prerequisites under the same writer lock
+    /// as the mutation. A rejected prerequisite is not a switch attempt and
+    /// does not manufacture a failed audit event on every monitor refresh.
+    pub fn apply_guarded<T>(
+        &self,
+        guard: impl FnOnce(&TokenAccountStore) -> Result<()>,
+        edit: impl FnOnce(&mut TokenAccountStore) -> Result<T>,
+        after_save: impl FnOnce(),
+    ) -> Result<T> {
         TokenAccountStore::with_locked_file(self.token_path, |store, target| {
-            let original = store.data().clone();
-            let previous = store.get_active(self.provider).map(audit_account);
-            let requested = self
-                .requested_label
-                .and_then(|label| store.get_by_label(self.provider, label))
-                .map(audit_account);
-            let edited = edit(store);
-            let selected = if edited.is_ok() {
-                store.get_active(self.provider).map(audit_account)
-            } else {
-                requested
-            };
-            // Editing an inactive credential and idempotent selection do not
-            // claim an account switch or manufacture an audit database.
-            let audit = if edited.is_err() || previous != selected {
-                let history = HistoryStore::open(self.history_path)?;
-                let id = history
-                    .switch_history()
-                    .begin_token_switch(&TokenSwitchAttempt {
-                        provider: self.provider,
-                        previous: previous.as_ref(),
-                        selected: selected.as_ref(),
-                        requested_label: self.requested_label,
-                        context: &self.context,
-                    })?;
-                Some((history, id))
-            } else {
-                None
-            };
-            let result = match edited {
-                Ok(result) => result,
-                Err(error) => {
-                    finish_failed(audit.as_ref(), &error);
-                    return Err(error);
-                }
-            };
-            if store.data() != &original {
-                if let Err(error) = store.save_locked(target) {
-                    finish_failed(audit.as_ref(), &error);
-                    return Err(error);
-                }
-                after_save();
+            self.apply_locked(store, target, guard, edit, || Ok(()), after_save)
+        })
+    }
+
+    /// Nonblocking automatic selection. `None` means a competing writer owns
+    /// the credential file; the monitor can retry on its next ordinary poll.
+    pub fn try_apply_guarded<T>(
+        &self,
+        guard: impl FnOnce(&TokenAccountStore) -> Result<()>,
+        edit: impl FnOnce(&mut TokenAccountStore) -> Result<T>,
+        before_save: impl FnOnce() -> Result<()>,
+        after_save: impl FnOnce(),
+    ) -> Result<Option<T>> {
+        TokenAccountStore::try_with_locked_file(self.token_path, |store, target| {
+            self.apply_locked(store, target, guard, edit, before_save, after_save)
+        })
+    }
+
+    fn apply_locked<T>(
+        &self,
+        store: &mut TokenAccountStore,
+        target: &Path,
+        guard: impl FnOnce(&TokenAccountStore) -> Result<()>,
+        edit: impl FnOnce(&mut TokenAccountStore) -> Result<T>,
+        before_save: impl FnOnce() -> Result<()>,
+        after_save: impl FnOnce(),
+    ) -> Result<T> {
+        guard(store)?;
+        let original = store.data().clone();
+        let previous = store.get_active(self.provider).map(audit_account);
+        let requested = self
+            .requested_label
+            .and_then(|label| store.get_by_label(self.provider, label))
+            .map(audit_account);
+        let edited = edit(store);
+        let selected = if edited.is_ok() {
+            store.get_active(self.provider).map(audit_account)
+        } else {
+            requested
+        };
+        // Editing an inactive credential and idempotent selection do not
+        // claim an account switch or manufacture an audit database.
+        let audit = if edited.is_err() || previous != selected {
+            let history = HistoryStore::open(self.history_path)?;
+            let id = history
+                .switch_history()
+                .begin_token_switch(&TokenSwitchAttempt {
+                    provider: self.provider,
+                    previous: previous.as_ref(),
+                    selected: selected.as_ref(),
+                    requested_label: self.requested_label,
+                    context: &self.context,
+                })?;
+            Some((history, id))
+        } else {
+            None
+        };
+        let result = match edited {
+            Ok(result) => result,
+            Err(error) => {
+                finish_failed(audit.as_ref(), &error);
+                return Err(error);
             }
-            if let Some((history, id)) = audit {
-                history.switch_history().finish_token_switch(id, None).map_err(|_| {
+        };
+        if store.data() != &original {
+            // Audit intent may wait for SQLite. Validate time-sensitive
+            // automatic evidence again immediately before publishing.
+            if let Err(error) = before_save() {
+                finish_failed(audit.as_ref(), &error);
+                return Err(error);
+            }
+            if let Err(error) = store.save_locked(target) {
+                finish_failed(audit.as_ref(), &error);
+                return Err(error);
+            }
+            after_save();
+        }
+        if let Some((history, id)) = audit {
+            history.switch_history().finish_token_switch(id, None).map_err(|_| {
                     CautError::Config("The saved account selection changed, but its audit outcome could not be finalized. Inspect `caut switch log`; the event remains pending.".into())
                 })?;
-            }
-            Ok(result)
-        })
+        }
+        Ok(result)
     }
 }
 
@@ -400,6 +445,53 @@ mod tests {
             .unwrap();
         assert!(!history.exists());
         assert_eq!(std::fs::read(&tokens).unwrap(), before);
+    }
+
+    #[test]
+    fn switch_guard_rejection_precedes_edits_and_does_not_create_audit_events() {
+        let (_dir, tokens, history) = fixture();
+        let before = std::fs::read(&tokens).unwrap();
+        assert!(
+            select(&tokens, &history, "second")
+                .apply_guarded::<()>(
+                    |locked| {
+                        assert_eq!(locked.get_active(Provider::Zai).unwrap().label, "first");
+                        Err(CautError::Config("cooldown has not elapsed".into()))
+                    },
+                    |_| panic!("a rejected prerequisite cannot edit credentials"),
+                    || panic!("a rejected prerequisite cannot publish a selection"),
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&tokens).unwrap(), before);
+        assert!(!history.exists());
+    }
+
+    #[test]
+    fn automatic_final_guard_runs_after_audit_intent_and_can_reject_expired_evidence() {
+        let (_dir, tokens, history) = fixture();
+        let before = std::fs::read(&tokens).unwrap();
+        assert!(
+            select(&tokens, &history, "second")
+                .try_apply_guarded(
+                    |_| Ok(()),
+                    |store| store.set_active(Provider::Zai, "second"),
+                    || {
+                        assert_eq!(events(&history)[0].status, "pending");
+                        assert_eq!(std::fs::read(&tokens).unwrap(), before);
+                        Err(CautError::Config(
+                            "quota reset while the intent was being saved".into(),
+                        ))
+                    },
+                    || panic!("expired evidence cannot publish a selection"),
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&tokens).unwrap(), before);
+        let recorded = events(&history);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].status, "failed");
+        assert!(recorded[0].failure_code.is_some());
     }
 
     #[test]

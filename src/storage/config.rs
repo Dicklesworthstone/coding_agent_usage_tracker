@@ -417,8 +417,10 @@ pub struct Config {
     pub display: DisplayConfig,
     /// History retention and optional compaction settings.
     pub storage: StorageConfig,
-    /// Opt-in quota warnings for continuous monitoring.
+    /// Opt-in quota and budget warnings for continuous monitoring.
     pub notifications: crate::core::quota_alerts::QuotaAlertConfig,
+    /// Explicitly enabled rotation of caut's saved-token defaults.
+    pub auto_switch: AutoSwitchConfig,
     /// HTTP monitor request limits.
     pub api: ApiConfig,
 }
@@ -444,6 +446,85 @@ pub enum ResetTime {
 #[serde(default, deny_unknown_fields)]
 pub struct ApiConfig {
     pub rate_limit: crate::core::api_rate_limit::ApiRateLimitConfig,
+}
+
+/// Automatic selection is disabled until an individual provider is enabled.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoSwitchConfig {
+    pub providers: std::collections::BTreeMap<String, AutoSwitchPolicy>,
+}
+
+/// A fresh current account must cross the threshold, and its replacement must
+/// have enough headroom to fall strictly below that threshold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoSwitchPolicy {
+    pub enabled: bool,
+    pub threshold_percent: f64,
+    pub minimum_remaining_percent: f64,
+    pub cooldown_seconds: u32,
+    pub max_switches_per_hour: u32,
+}
+
+impl Default for AutoSwitchPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_percent: 90.0,
+            minimum_remaining_percent: 20.0,
+            cooldown_seconds: 600,
+            max_switches_per_hour: 5,
+        }
+    }
+}
+
+impl AutoSwitchConfig {
+    /// Validate all policy entries, including disabled entries, before a
+    /// monitor can begin making provider requests.
+    ///
+    /// # Errors
+    /// Returns an error for ambiguous provider names, unsupported account
+    /// semantics, invalid percentages, or unbounded switch rates.
+    pub fn validate(&self) -> Result<()> {
+        use crate::error::CautError;
+
+        for (name, policy) in &self.providers {
+            let provider = Provider::from_cli_name(name)?;
+            if name != provider.cli_name()
+                || !provider.supports_token_accounts()
+                || matches!(provider, Provider::VertexAI | Provider::Kiro)
+            {
+                return Err(CautError::Config(format!(
+                    "auto_switch.providers.{name} requires a canonical provider with account-scoped saved-token quotas"
+                )));
+            }
+            if !policy.threshold_percent.is_finite()
+                || !(1.0..=100.0).contains(&policy.threshold_percent)
+                || !policy.minimum_remaining_percent.is_finite()
+                || !(0.0..=100.0).contains(&policy.minimum_remaining_percent)
+                || policy.minimum_remaining_percent <= 100.0 - policy.threshold_percent
+            {
+                return Err(CautError::Config(format!(
+                    "auto_switch.providers.{name} requires 1 <= threshold_percent <= 100 and 100 - threshold_percent < minimum_remaining_percent <= 100"
+                )));
+            }
+            if !(1..=86_400).contains(&policy.cooldown_seconds)
+                || !(1..=60).contains(&policy.max_switches_per_hour)
+            {
+                return Err(CautError::Config(format!(
+                    "auto_switch.providers.{name} requires 1 <= cooldown_seconds <= 86400 and 1 <= max_switches_per_hour <= 60"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn policy(&self, provider: Provider) -> Option<&AutoSwitchPolicy> {
+        self.providers
+            .get(provider.cli_name())
+            .filter(|policy| policy.enabled)
+    }
 }
 
 /// Historical data lifetime. Unlimited retention is the safe default.
@@ -829,6 +910,7 @@ impl Config {
 
         self.storage.retention_policy()?;
         self.notifications.validate()?;
+        self.auto_switch.validate()?;
         self.api.rate_limit.validate()?;
 
         Ok(())
@@ -1045,6 +1127,55 @@ pretty = true
     fn validate_default_config_is_valid() {
         let config = Config::default();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn automatic_switching_requires_individual_provider_opt_in() {
+        assert!(Config::default().auto_switch.providers.is_empty());
+        let configured: Config = toml::from_str(
+            "[auto_switch.providers.zai]\nenabled = true\nthreshold_percent = 95\n\
+             minimum_remaining_percent = 30\ncooldown_seconds = 1200\nmax_switches_per_hour = 2\n\
+             [auto_switch.providers.claude]\nthreshold_percent = 90",
+        )
+        .unwrap();
+        assert!(configured.validate().is_ok());
+        let saved: Config = toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
+        assert_eq!(saved.auto_switch, configured.auto_switch);
+        let policy = saved.auto_switch.policy(Provider::Zai).unwrap();
+        assert_eq!(policy.threshold_percent, 95.0);
+        assert_eq!(policy.minimum_remaining_percent, 30.0);
+        assert_eq!(policy.cooldown_seconds, 1200);
+        assert_eq!(policy.max_switches_per_hour, 2);
+        assert!(saved.auto_switch.policy(Provider::Claude).is_none());
+    }
+
+    #[test]
+    fn automatic_switching_rejects_unbounded_or_ambiguous_policy() {
+        for invalid in [
+            "threshold_percent = 0",
+            "threshold_percent = 101",
+            "threshold_percent = nan",
+            "minimum_remaining_percent = 10",
+            "minimum_remaining_percent = 101",
+            "minimum_remaining_percent = inf",
+            "cooldown_seconds = 0",
+            "cooldown_seconds = 86401",
+            "max_switches_per_hour = 0",
+            "max_switches_per_hour = 61",
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[auto_switch.providers.zai]\n{invalid}")).unwrap();
+            assert!(config.validate().is_err(), "{invalid}");
+        }
+        for provider in ["glm", "ZAI", "vertexai", "kiro", "antigravity", "unknown"] {
+            let config: Config = toml::from_str(&format!(
+                "[auto_switch.providers.{provider}]\nenabled = true"
+            ))
+            .unwrap();
+            assert!(config.validate().is_err(), "{provider}");
+        }
+        assert!(toml::from_str::<Config>("[auto_switch.providers.zai]\nenabeld = true").is_err());
+        assert!(toml::from_str::<Config>("[auto_switch]\nenabled = true").is_err());
     }
 
     #[test]

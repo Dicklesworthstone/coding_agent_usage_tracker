@@ -11,11 +11,12 @@ use tokio::time::{Duration, MissedTickBehavior, interval, sleep};
 use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::polling::UsagePoller;
 use crate::cli::usage::{UsageResults, render_usage_results};
+use crate::core::budget_alerts::BudgetAlertMonitor;
 use crate::core::budget_status::{
     BudgetHealth, BudgetReport, CostBudgetStatus, build_budget_report,
 };
 use crate::core::models::UsageCacheInfo;
-use crate::core::quota_alerts::{AlertOrigin, QuotaAlerts};
+use crate::core::quota_alerts::{AlertOrigin, BudgetAlertDelivery, QuotaAlertConfig, QuotaAlerts};
 use crate::error::{CautError, Result};
 use crate::storage::AppPaths;
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
@@ -325,20 +326,122 @@ async fn check_budget(path: PathBuf) -> Result<BudgetReport> {
         .map_err(|_| CautError::Config("Budget evaluation ended without a result".to_string()))?
 }
 
+/// External delivery follows a committed detection. Terminal status remains
+/// available if persistence is unavailable, while later scans retry storage.
+struct BudgetNotifications {
+    enabled: bool,
+    history_path: PathBuf,
+    budget_path: PathBuf,
+    origin: AlertOrigin,
+    monitor: Option<BudgetAlertMonitor>,
+    delivery: BudgetAlertDelivery,
+    failure: Option<String>,
+}
+
+impl BudgetNotifications {
+    fn new(
+        config: &QuotaAlertConfig,
+        budget_path: PathBuf,
+        origin: AlertOrigin,
+        delivery: BudgetAlertDelivery,
+    ) -> Self {
+        Self {
+            enabled: config.enabled,
+            history_path: AppPaths::new().history_db_file(),
+            budget_path,
+            origin,
+            monitor: None,
+            delivery,
+            failure: None,
+        }
+    }
+
+    async fn observe(&mut self, report: &BudgetReport) {
+        if !self.enabled || !report.configuration_present {
+            return;
+        }
+        // SQLite writer contention must not block HTTP acceptance or Ctrl+C.
+        // Keep one persistence worker at a time, without a runtime-owned thread
+        // that would hold shutdown open after its receiver is dropped.
+        let monitor = self.monitor.take();
+        let history_path = self.history_path.clone();
+        let budget_path = self.budget_path.clone();
+        let origin = self.origin;
+        let observation = report.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let worker = std::thread::Builder::new()
+            .name("caut-budget-alerts".into())
+            .spawn(move || {
+                let result = (|| {
+                    let monitor = match monitor {
+                        Some(monitor) => monitor,
+                        None => BudgetAlertMonitor::open(&history_path, &budget_path, origin)?,
+                    };
+                    let alerts = monitor.observe(&observation)?;
+                    Ok((monitor, alerts))
+                })();
+                let _ = sender.send(result);
+            });
+        let result = match worker {
+            Ok(_) => receiver.await.unwrap_or_else(|_| {
+                Err(CautError::Config(
+                    "Budget alert persistence ended without a result".into(),
+                ))
+            }),
+            Err(error) => Err(CautError::Config(format!(
+                "Cannot start budget alert persistence: {error}"
+            ))),
+        };
+        match result {
+            Ok((monitor, alerts)) => {
+                self.monitor = Some(monitor);
+                if self.failure.take().is_some() {
+                    tracing::info!("Budget alert persistence restored");
+                }
+                self.delivery.submit(&alerts, report.generated_at);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if self.failure.as_deref() != Some(&message) {
+                    tracing::warn!(
+                        "Budget alert history unavailable; external alerts withheld until storage recovers: {message}"
+                    );
+                    self.failure = Some(message);
+                }
+                self.monitor = None;
+            }
+        }
+    }
+}
+
 /// Both long-running monitors use the same transition alerts and wait a full
 /// interval after each scan. Dropping the future prevents any further scans.
 pub(super) async fn monitor_budgets(
     path: Option<PathBuf>,
+    origin: AlertOrigin,
+    delivery: BudgetAlertDelivery,
     mut publish: impl AsyncFnMut(Result<BudgetReport>),
 ) {
     let Some(path) = path else {
         return std::future::pending().await;
     };
     let mut alerts = BudgetAlerts::default();
+    let notification_config = crate::storage::config::Config::load_for_invocation().map_or_else(
+        |error| {
+            tracing::warn!("Cannot load budget notification settings: {error}");
+            QuotaAlertConfig::default()
+        },
+        |config| config.notifications,
+    );
+    let mut notifications =
+        BudgetNotifications::new(&notification_config, path.clone(), origin, delivery);
     loop {
         let result = check_budget(path.clone()).await;
         let messages = match &result {
-            Ok(report) => alerts.record_report(report),
+            Ok(report) => {
+                notifications.observe(report).await;
+                alerts.record_report(report)
+            }
             Err(error) => alerts.record_failure(&error.to_string()),
         };
         for message in messages {
@@ -361,16 +464,19 @@ pub async fn run_watch(
     no_color: bool,
     interval_duration: Duration,
 ) -> Result<()> {
+    let config = super::rotation::automatic::monitor_config(args)?;
     let mut state = WatchState::new();
     let mut ticker = interval(interval_duration);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let budget_monitor = monitor_budgets(budget_config_path(), async |_| {});
-    tokio::pin!(budget_monitor);
-    let mut quota_alerts = QuotaAlerts::persistent(
-        crate::storage::config::Config::load_for_invocation()?.notifications,
+    let mut quota_alerts = QuotaAlerts::persistent(config.notifications, AlertOrigin::Watch);
+    let budget_monitor = monitor_budgets(
+        budget_config_path(),
         AlertOrigin::Watch,
+        quota_alerts.budget_delivery(),
+        async |_| {},
     );
+    tokio::pin!(budget_monitor);
 
     let poller = UsagePoller::default();
     let usage_fetch = poller.poll(args);
@@ -514,6 +620,58 @@ mod tests {
             aggregate: None,
             note: BUDGET_NOTE,
         }
+    }
+
+    #[tokio::test]
+    async fn budget_storage_contention_keeps_the_async_owner_responsive() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("budgets.toml");
+        let history_path = temp.path().join("history.sqlite");
+        std::fs::write(&config_path, "[claude]\ndaily_cost_usd = 100\n").unwrap();
+        let config = QuotaAlertConfig {
+            enabled: true,
+            ..QuotaAlertConfig::default()
+        };
+        let delivery = QuotaAlerts::new(config.clone()).budget_delivery();
+        let mut notifications =
+            BudgetNotifications::new(&config, config_path.clone(), AlertOrigin::Watch, delivery);
+        notifications.history_path.clone_from(&history_path);
+        notifications.monitor = Some(
+            BudgetAlertMonitor::open(&history_path, &config_path, AlertOrigin::Watch).unwrap(),
+        );
+        let connection = rusqlite::Connection::open(&history_path).unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut observation = report(vec![budget(
+            "2026-12-04T00:00:00Z",
+            BudgetHealth::Warning,
+            Some(75),
+            true,
+            80.0,
+        )]);
+        observation.generated_at = "2026-12-04T12:00:00Z".parse().unwrap();
+        observation.config_path = config_path.display().to_string();
+        let started = std::time::Instant::now();
+        {
+            let pending = notifications.observe(&observation);
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                () = &mut pending => panic!("storage should still be waiting for the writer"),
+                () = sleep(Duration::from_millis(30)) => {}
+            }
+            assert!(started.elapsed() < Duration::from_secs(1));
+            connection.execute_batch("ROLLBACK").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), pending)
+                .await
+                .unwrap();
+        }
+        assert!(notifications.failure.is_none());
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM budget_alert_events", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! through caut loses nothing. See `EXISTING_CODEXBAR_STRUCTURE.md` section 8.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -383,6 +383,25 @@ impl TokenAccountStore {
         with_writer_lock(path, |target| operation(&mut Self::load(target)?, target))
     }
 
+    /// Automatic monitoring must stay responsive when another process owns
+    /// the token writer lock. `None` asks it to retry on its next normal poll.
+    pub(crate) fn try_with_locked_file<T>(
+        path: &Path,
+        operation: impl FnOnce(&mut Self, &Path) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let (target, lock) = open_writer_lock(path)?;
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => operation(&mut Self::load(&target)?, &target).map(Some),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Save while the caller already owns this store's writer lock.
     pub(crate) fn save_locked(&self, path: &Path) -> Result<()> {
         let content = serde_json::to_vec_pretty(&self.data)?;
@@ -425,13 +444,17 @@ pub(crate) fn with_writer_lock<T>(
     path: &Path,
     write: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<T> {
+    let (target, lock) = open_writer_lock(path)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    write(&target)
+}
+
+fn open_writer_lock(path: &Path) -> Result<(PathBuf, std::fs::File)> {
     // Keep an existing symlink pointing at its target across atomic replacements.
-    let resolved;
     let target = if path.is_symlink() {
-        resolved = path.canonicalize()?;
-        &resolved
+        path.canonicalize()?
     } else {
-        path
+        path.to_path_buf()
     };
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
@@ -445,8 +468,7 @@ pub(crate) fn with_writer_lock<T>(
         .create(true)
         .truncate(false)
         .open(lock_path)?;
-    fs2::FileExt::lock_exclusive(&lock)?;
-    write(target)
+    Ok((target, lock))
 }
 
 /// A UUID-formatted id derived from the account contents and the clock.
@@ -828,6 +850,34 @@ mod tests {
         std::fs::write(&path, "{ not json").unwrap();
         let err = TokenAccountStore::load(&path).err().unwrap();
         assert!(matches!(err, CautError::ConfigParse { .. }));
+    }
+
+    #[test]
+    fn automatic_writer_lock_returns_immediately_on_contention_and_retries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("token-accounts.json");
+        TokenAccountStore::update(&path, |store| {
+            store.add(Provider::Zai, TokenAccount::new("saved", "private-token"))
+        })
+        .unwrap();
+        let (_, lock) = open_writer_lock(&path).unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        assert_eq!(
+            TokenAccountStore::try_with_locked_file::<()>(&path, |_, _| {
+                panic!("a competing writer must defer automatic selection")
+            })
+            .unwrap(),
+            None
+        );
+        fs2::FileExt::unlock(&lock).unwrap();
+        assert_eq!(
+            TokenAccountStore::try_with_locked_file(&path, |store, _| {
+                Ok(store.get_active(Provider::Zai).unwrap().label.clone())
+            })
+            .unwrap()
+            .as_deref(),
+            Some("saved")
+        );
     }
 
     #[test]

@@ -29,7 +29,7 @@ fn assert_empty_alerts(output: &Output) {
 #[test]
 fn reading_empty_alert_history_creates_no_database_or_directories() {
     let temp = tempfile::tempdir().unwrap();
-    for action in ["list", "export"] {
+    for action in ["list", "export", "budgets"] {
         let output = alerts_command(temp.path()).arg(action).output().unwrap();
         assert_empty_alerts(&output);
     }
@@ -67,7 +67,7 @@ fn reading_legacy_alert_history_does_not_migrate_or_modify_usage_database() {
     drop(connection);
     let before = std::fs::read(&database).unwrap();
 
-    for action in ["list", "export"] {
+    for action in ["list", "export", "budgets"] {
         assert_empty_alerts(&alerts_command(temp.path()).arg(action).output().unwrap());
     }
     assert_eq!(std::fs::read(database).unwrap(), before);

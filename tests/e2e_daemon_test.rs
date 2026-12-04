@@ -952,6 +952,145 @@ async fn daemon_queries_share_the_completed_budget_scan() {
     daemon.wait().await.unwrap();
 }
 
+fn write_budget_notification_fixture(home: &Path, endpoint: &str, limit: f64, unknown: bool) {
+    let logs = home.join("claude/projects/work");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        home.join("budgets.toml"),
+        format!("[settings]\ntimezone='utc'\n[claude]\nmonthly_cost_usd={limit}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("notifications.toml"),
+        format!(
+            "[notifications]\nenabled=true\n[[notifications.channels.webhooks]]\nurl={endpoint:?}\nevents=['budget.threshold','budget.unknown']\n"
+        ),
+    )
+    .unwrap();
+    let response = |id: &str, model: &str| {
+        serde_json::json!({
+            "type": "assistant", "timestamp": chrono::Utc::now(),
+            "message": { "id": id, "model": model,
+                         "usage": { "input_tokens": 100, "output_tokens": 100 } }
+        })
+        .to_string()
+    };
+    let mut records = response("priced-budget-response", "claude-sonnet-4-5");
+    if unknown {
+        records.push('\n');
+        records.push_str(&response(
+            "unpriced-budget-response",
+            "unknown-private-model",
+        ));
+    }
+    std::fs::write(logs.join("session.jsonl"), records).unwrap();
+}
+
+async fn completed_budget_report(home: &Path, discovery: &Path) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let mut command = isolated_command(home);
+            command
+                .args(["query", "budget", "--pid-file"])
+                .arg(discovery);
+            let output = tokio::process::Command::from(command)
+                .output()
+                .await
+                .unwrap();
+            if output.status.success() {
+                let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                if value["status"] == "ready" {
+                    break value;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("background budget evaluation must finish")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budget_notifications_persist_across_restarts_and_preserve_unknown_spending() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let receiver = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/budget-alerts"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(2)
+        .mount(&receiver)
+        .await;
+    let endpoint = format!("{}/budget-alerts", receiver.uri());
+    let discovery = home.join("monitor.json");
+    for (limit, unknown, health, event, expected_count) in [
+        (0.0, false, "exceeded", "budget.threshold", 1),
+        (0.0, false, "exceeded", "budget.threshold", 1),
+        (1.0, true, "unknown", "budget.unknown", 2),
+    ] {
+        write_budget_notification_fixture(home, &endpoint, limit, unknown);
+        let mut command = isolated_command(home);
+        command
+            .env("CAUT_CONFIG", home.join("notifications.toml"))
+            .env("CAUT_BUDGETS", home.join("budgets.toml"))
+            .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+            .args([
+                "serve",
+                "--provider",
+                "antigravity",
+                "--port",
+                "0",
+                "--pid-file",
+            ])
+            .arg(&discovery);
+        let mut daemon = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let report = completed_budget_report(home, &discovery).await;
+        assert_eq!(report["report"]["health"], health);
+        let mut query = isolated_command(home);
+        query.args(["alerts", "budgets", "--json", "--provider", "claude"]);
+        let output = tokio::process::Command::from(query).output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(saved["count"], expected_count);
+        assert_eq!(saved["alerts"][0]["health"], health);
+        assert_eq!(saved["alerts"][0]["origin"], "daemon");
+        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let requests = receiver.received_requests().await.unwrap();
+                if requests.len() >= expected_count {
+                    break requests;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("budget notification must reach its explicitly configured receiver");
+        assert_eq!(delivered.len(), expected_count);
+        let last = delivered.last().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&last.body).unwrap();
+        assert_eq!(body["event"], event);
+        assert_eq!(body["eventId"], saved["alerts"][0]["eventId"]);
+        assert_eq!(body["data"]["health"], health);
+        assert!(!String::from_utf8_lossy(&last.body).contains("unknown-private-model"));
+        assert_eq!(
+            last.headers.get("idempotency-key").unwrap(),
+            body["eventId"].as_str().unwrap()
+        );
+        daemon.kill().await.unwrap();
+        daemon.wait().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn query_events_delivers_frames_before_disconnect_and_outlives_handshake_timeout() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

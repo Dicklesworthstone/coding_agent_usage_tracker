@@ -13,6 +13,7 @@ use futures::stream::FuturesUnordered;
 use tokio::sync::Mutex;
 
 use super::args::UsageArgs;
+use super::rotation::automatic::{self, AutomaticOutcome};
 use super::usage::{
     PollingScopes, UsageFetchReport, UsageResults, fetch_polled_usage, polling_selection_scopes,
 };
@@ -37,6 +38,17 @@ impl UsagePoller {
         for circuit in state.circuits.values_mut() {
             circuit.cancel_probe();
         }
+        let config = match automatic::monitor_config(args) {
+            Ok(config) => config,
+            Err(error) => {
+                invalidate_prompt(&state.selected);
+                state.selection_failed(&error);
+                return state.snapshot(Instant::now(), Utc::now());
+            }
+        };
+        state
+            .automatic_outcomes
+            .retain(|provider, _| config.auto_switch.policy(*provider).is_some());
         let scopes = match polling_selection_scopes(args) {
             Ok(scopes) => scopes,
             Err(error) => {
@@ -88,7 +100,11 @@ impl UsagePoller {
                 }
             }
             match pending {
-                Ok(report) if current => state.apply(provider, report.commit(), now, wall_now),
+                Ok(report) if current => {
+                    let committed = report.commit();
+                    state.observe_automatic(args, &config, provider, &committed);
+                    state.apply(provider, committed, now, wall_now);
+                }
                 Ok(_) => state.failed(
                     provider,
                     "credentials, account selection, or provider policy changed during refresh; retrying the current selection",
@@ -118,10 +134,30 @@ struct PollingState {
     circuits: HashMap<Provider, CircuitBreaker>,
     payloads: Vec<ProviderPayload>,
     errors: HashMap<Provider, Vec<String>>,
+    automatic_outcomes: HashMap<Provider, AutomaticOutcome>,
     selection_error: Option<String>,
 }
 
 impl PollingState {
+    fn observe_automatic(
+        &mut self,
+        args: &UsageArgs,
+        config: &crate::storage::config::Config,
+        provider: Provider,
+        report: &UsageFetchReport,
+    ) {
+        if let Some(outcome) = automatic::observe(args, config, provider, report, "watch") {
+            if self.automatic_outcomes.get(&provider) != Some(&outcome)
+                && outcome.status != "healthy"
+            {
+                outcome.log();
+            }
+            self.automatic_outcomes.insert(provider, outcome);
+        } else {
+            self.automatic_outcomes.remove(&provider);
+        }
+    }
+
     fn select(
         &mut self,
         scopes: PollingScopes,
@@ -161,12 +197,15 @@ impl PollingState {
         });
         self.errors
             .retain(|provider, _| self.selected.contains(provider));
+        self.automatic_outcomes
+            .retain(|provider, _| self.selected.contains(provider) && !changed.contains(provider));
         changed
     }
 
     fn selection_failed(&mut self, error: &CautError) {
         self.payloads.clear();
         self.errors.clear();
+        self.automatic_outcomes.clear();
         self.selected.clear();
         self.selection_error = Some(error.to_string());
         for circuit in self.circuits.values_mut() {
@@ -267,6 +306,14 @@ impl PollingState {
         let mut errors: Vec<_> = self.selection_error.iter().cloned().collect();
         for provider in &self.selected {
             errors.extend(self.errors.get(provider).into_iter().flatten().cloned());
+            if let Some(outcome) = self.automatic_outcomes.get(provider)
+                && outcome.status == "blocked"
+            {
+                errors.push(format!(
+                    "{}: automatic selection blocked: {}",
+                    outcome.provider, outcome.message
+                ));
+            }
             if let Some(circuit) = self.circuits.get(provider)
                 && let Some(seconds) = circuit
                     .health(provider.cli_name(), now, wall_now)

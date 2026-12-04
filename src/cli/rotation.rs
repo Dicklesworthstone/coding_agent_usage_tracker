@@ -1,5 +1,7 @@
 //! Live quota-based selection for caut's named provider credentials.
 
+pub(super) mod automatic;
+
 use std::collections::HashSet;
 use std::path::Path;
 

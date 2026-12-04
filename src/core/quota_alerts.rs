@@ -10,6 +10,7 @@ mod webhook;
 pub use webhook::WebhookConfig;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -270,8 +271,32 @@ pub struct QuotaAlerts {
     config: QuotaAlertConfig,
     states: BTreeMap<(String, String), QuotaState>,
     persistence: Option<AlertPersistence>,
-    desktop: Option<desktop::DesktopDelivery>,
-    webhooks: Option<webhook::WebhookDelivery>,
+    desktop: Option<Arc<desktop::DesktopDelivery>>,
+    webhooks: Option<Arc<webhook::WebhookDelivery>>,
+}
+
+/// Budget detections use the same bounded native and webhook transports as
+/// provider quota alerts. Detection persistence remains owned by the budget
+/// monitor; a successful submission is not a remote delivery receipt.
+#[derive(Clone)]
+pub struct BudgetAlertDelivery {
+    desktop: Option<Arc<desktop::DesktopDelivery>>,
+    webhooks: Option<Arc<webhook::WebhookDelivery>>,
+}
+
+impl BudgetAlertDelivery {
+    pub(crate) fn submit(
+        &self,
+        alerts: &[crate::core::budget_alerts::BudgetAlert],
+        now: DateTime<Utc>,
+    ) {
+        if let Some(desktop) = &self.desktop {
+            desktop.submit_budgets(alerts);
+        }
+        if let Some(webhooks) = &self.webhooks {
+            webhooks.submit_budgets(alerts, now);
+        }
+    }
 }
 
 impl QuotaAlerts {
@@ -292,8 +317,8 @@ impl QuotaAlerts {
         if !config.enabled {
             return Self::new(config);
         }
-        let desktop = desktop::DesktopDelivery::start(&config);
-        let webhooks = webhook::WebhookDelivery::start(&config);
+        let desktop = desktop::DesktopDelivery::start(&config).map(Arc::new);
+        let webhooks = webhook::WebhookDelivery::start(&config).map(Arc::new);
         let mut monitor = match HistoryStore::open(&AppPaths::new().history_db_file())
             .and_then(|history| Self::with_history(config.clone(), origin, history))
         {
@@ -308,6 +333,15 @@ impl QuotaAlerts {
         monitor.desktop = desktop;
         monitor.webhooks = webhooks;
         monitor
+    }
+
+    /// Share the monitor's existing delivery workers. Both event families use
+    /// the same endpoint queues, Retry-After deadlines and desktop coalescing.
+    pub(crate) fn budget_delivery(&self) -> BudgetAlertDelivery {
+        BudgetAlertDelivery {
+            desktop: self.desktop.clone(),
+            webhooks: self.webhooks.clone(),
+        }
     }
 
     fn with_history(

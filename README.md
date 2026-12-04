@@ -604,8 +604,8 @@ Merge these settings into your existing notification configuration, then restart
 the monitor. Add another `[[notifications.channels.webhooks]]` table for each
 destination, up to 16. Replace the URL with your receiver and choose `generic`,
 `slack`, or `discord`. Omitting `format` selects generic JSON; omitting `events`
-includes both event types. Desktop delivery can remain enabled alongside
-webhooks.
+includes `usage.threshold`, `usage.forecast`, `budget.threshold`, and
+`budget.unknown`. Desktop delivery can remain enabled alongside webhooks.
 
 Generic payloads contain `schemaVersion`, `eventId`, `event`, `timestamp`,
 `severity`, `provider`, `account`, `message`, and the public alert document in
@@ -661,6 +661,53 @@ the warning was detected; they are not current quota readings or delivery
 receipts. Queries are read-only: an absent or older database produces an empty
 alert list without creating directories or applying migrations. Normal history
 collection applies the additive migration and preserves existing usage data.
+
+#### Durable budget alerts
+
+Watch mode, foreground `serve`, and the background daemon also record budget
+transitions when `[notifications] enabled = true`. Configure limits with
+`caut budget`, then use the same desktop or webhook destinations as quota alerts.
+For a destination that should receive only budget alerts:
+
+```toml
+[notifications]
+enabled = true
+
+[[notifications.channels.webhooks]]
+url = "https://alerts.example.com/caut"
+events = ["budget.threshold", "budget.unknown"]
+```
+
+`budget.threshold` identifies a warning threshold or an exceeded limit.
+`budget.unknown` identifies a transition to incomplete or unavailable evidence.
+Cost budgets include the calendar period, reset time, known API-rate cost and
+coverage counts. An incomplete scan can establish overspend when its known
+subtotal already exceeds the limit; it cannot establish that total spending is
+within budget. Provider quota budgets retain their own percentage units and
+observation validity. Aggregate cost budgets identify their included providers.
+
+Detection state and events are committed together before sending notifications.
+Repeated readings and monitor restarts do not repeat the same condition;
+escalations, observed recovery, changed limits and new budget periods can rearm
+it. Concurrent monitors using the same budget file share this state. If history
+storage fails, external budget delivery is withheld and the monitor reports the
+failure while continuing terminal budget output and retrying storage. Desktop
+and webhook delivery remains best effort; the saved event records detection,
+not remote receipt.
+
+```bash
+caut alerts budgets --json
+caut alerts budgets --provider claude --since 2026-12-01 --limit 200
+caut alerts budgets --account work --format md
+```
+
+Budget history is separate from quota-alert exports. Reads support provider,
+exact recorded account label, UTC date/RFC 3339 bounds and a limit of 1–1000
+(default 100). A provider filter also includes aggregate budgets containing that
+provider. Queries do not create or migrate history. Generic webhook payloads
+carry a durable `eventId` and the matching `Idempotency-Key`; typed `data.details`
+distinguishes cost from quota evidence without exporting scanner paths, raw
+scanner errors, credential fingerprints or unknown model names.
 
 ### `caut cost`
 
@@ -1466,6 +1513,53 @@ a nonzero exit status. Applying a switch rechecks the saved credentials under
 the account-file lock to avoid overwriting a concurrent change. A preview or MCP
 recommendation preserves the shell prompt. A completed switch updates that
 provider's prompt with the new account's measured quota.
+
+#### Automatic saved-account rotation
+
+Continuous monitors can change caut's saved default when the active account
+crosses a configured threshold. Enable each provider explicitly and monitor its
+saved accounts with `--all-accounts`:
+
+```toml
+[auto_switch.providers.codex]
+enabled = true
+threshold_percent = 90
+minimum_remaining_percent = 20
+cooldown_seconds = 600
+max_switches_per_hour = 5
+```
+
+```bash
+caut usage --provider codex --all-accounts --watch
+caut daemon start --provider codex --all-accounts
+caut switch log --provider codex --since 24h --json
+```
+
+Watch mode, direct dashboards and the daemon reuse their admitted provider
+measurements. A healthy active account stays selected. After a threshold is
+reached, a replacement needs at least the configured headroom across its measured
+limits, must allow ordinary requests, and must have fresh, uncached, reset-valid
+evidence tied to its exact saved credential. Failed sibling requests or provider
+rate limits prevent an automatic switch. Offline, CLI/local-source and native
+login monitoring cannot authorize a saved-account change. Native CLI login files
+remain independent of caut's saved default.
+
+Before changing the selection, caut rechecks policy, credentials, the active
+account and quota validity under the token-file writer lock. Successful manual
+and automatic rotations count toward the persisted cooldown and hourly cap.
+Pending, future-dated or inconsistent switch outcomes block automation until
+they are resolved; `caut switch log` shows the evidence. Configuration and quota
+evidence must remain valid through the commit. Contended token storage causes a
+blocked attempt and a later retry, keeping monitor requests responsive.
+
+Thresholds must be 1–100%, and `minimum_remaining_percent` must be greater than
+`100 - threshold_percent` and at most 100%. Cooldowns accept 1–86400 seconds and
+hourly caps accept 1–60 switches. Automatic selection is disabled by default.
+Kiro and Vertex AI are excluded because their quota scopes cannot establish
+safe saved-account rotation with the current observation identity contract.
+Monitor logs describe changes and blocking conditions; daemon `/health` includes
+an `autoSwitch` outcome per configured provider. This policy reacts to measured
+thresholds; it does not switch based on a predicted exhaustion time.
 
 Claude's OAuth quota endpoint does not identify the account. Usage fetched with
 a selected token account, environment token or standalone caut keyring token

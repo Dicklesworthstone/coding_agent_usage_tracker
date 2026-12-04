@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::{AlertCondition, QuotaAlert, QuotaAlertConfig};
+use crate::core::budget_alerts::BudgetAlert;
 use crate::error::{CautError, Result};
 
 const QUEUE_CAPACITY: usize = 64;
@@ -38,7 +39,12 @@ impl Default for WebhookConfig {
         Self {
             url: String::new(),
             format: WebhookFormat::Generic,
-            events: vec![WebhookEvent::Threshold, WebhookEvent::Forecast],
+            events: vec![
+                WebhookEvent::Threshold,
+                WebhookEvent::Forecast,
+                WebhookEvent::BudgetThreshold,
+                WebhookEvent::BudgetUnknown,
+            ],
         }
     }
 }
@@ -69,6 +75,10 @@ pub enum WebhookEvent {
     Threshold,
     #[serde(rename = "usage.forecast")]
     Forecast,
+    #[serde(rename = "budget.threshold")]
+    BudgetThreshold,
+    #[serde(rename = "budget.unknown")]
+    BudgetUnknown,
 }
 
 impl WebhookEvent {
@@ -83,6 +93,8 @@ impl WebhookEvent {
         match self {
             Self::Threshold => "usage.threshold",
             Self::Forecast => "usage.forecast",
+            Self::BudgetThreshold => "budget.threshold",
+            Self::BudgetUnknown => "budget.unknown",
         }
     }
 }
@@ -156,8 +168,12 @@ fn severity(alert: &QuotaAlert, config: &QuotaAlertConfig) -> &'static str {
 }
 
 fn message(alert: &QuotaAlert) -> String {
+    bounded_message(&alert.message())
+}
+
+fn bounded_message(message: &str) -> String {
     let mut output = String::new();
-    for character in alert.message().chars() {
+    for character in message.chars() {
         if output.len() + character.len_utf8() > 1800 {
             output.push('…');
             break;
@@ -208,6 +224,44 @@ fn prepare(
     (body.len() <= MAX_PAYLOAD_BYTES).then_some(Delivery {
         body,
         event_id,
+        queued_at: Instant::now(),
+    })
+}
+
+fn prepare_budget(
+    alert: &BudgetAlert,
+    format: WebhookFormat,
+    now: DateTime<Utc>,
+) -> Option<Delivery> {
+    let message = bounded_message(&alert.message());
+    let value = match format {
+        WebhookFormat::Generic => serde_json::json!({
+            "schemaVersion": "caut.v1",
+            "eventId": &alert.event_id,
+            "event": alert.event_name(),
+            "timestamp": now,
+            "severity": if alert.is_critical() { "critical" } else { "warning" },
+            "provider": alert.provider,
+            "account": alert.account,
+            "message": message,
+            "data": alert,
+        }),
+        WebhookFormat::Slack => serde_json::json!({
+            "blocks": [{"type": "section", "text": {
+                "type": "plain_text", "text": message, "emoji": false
+            }}],
+            "unfurl_links": false,
+            "unfurl_media": false,
+        }),
+        WebhookFormat::Discord => serde_json::json!({
+            "content": message,
+            "allowed_mentions": {"parse": []},
+        }),
+    };
+    let body = serde_json::to_vec(&value).ok()?;
+    (body.len() <= MAX_PAYLOAD_BYTES).then_some(Delivery {
+        body,
+        event_id: alert.event_id.clone(),
         queued_at: Instant::now(),
     })
 }
@@ -431,6 +485,35 @@ impl WebhookDelivery {
             }
         }
     }
+
+    pub(super) fn submit_budgets(&self, alerts: &[BudgetAlert], now: DateTime<Utc>) {
+        for endpoint in &self.endpoints {
+            for alert in alerts {
+                if !endpoint
+                    .events
+                    .iter()
+                    .any(|event| event.name() == alert.event_name())
+                {
+                    continue;
+                }
+                let Some(item) = prepare_budget(alert, endpoint.format, now) else {
+                    tracing::warn!(
+                        endpoint = endpoint.number,
+                        "Budget webhook alert exceeds the payload limit or cannot be encoded"
+                    );
+                    continue;
+                };
+                if endpoint.sender.try_send(item).is_ok() {
+                    endpoint.saturated.store(false, Ordering::Relaxed);
+                } else if !endpoint.saturated.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        endpoint = endpoint.number,
+                        "Budget webhook queue unavailable; remote alert dropped"
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl Drop for WebhookDelivery {
@@ -450,6 +533,10 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     use super::*;
+    use crate::core::budget_alerts::{
+        BudgetAlertDetails, BudgetAlertHealth, BudgetAlertPeriod, BudgetQuotaEvidence,
+        QuotaBudgetAlert,
+    };
     use crate::core::models::{ProviderPayload, RateWindow, UsageSnapshot};
     use crate::core::quota_alerts::{NotificationChannels, QuotaAlerts};
 
@@ -474,6 +561,29 @@ mod tests {
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap()
+    }
+
+    fn budget_alert() -> BudgetAlert {
+        let now = Utc::now();
+        BudgetAlert {
+            event_id: "a".repeat(64),
+            provider: Some("claude".into()),
+            providers: Vec::new(),
+            account: Some("work".into()),
+            health: BudgetAlertHealth::Exceeded,
+            details: BudgetAlertDetails::Quota(QuotaBudgetAlert {
+                period: BudgetAlertPeriod::Daily,
+                limit_percent: 80.0,
+                observed_used_percent: Some(90.0),
+                observed_at: Some(now),
+                resets_at: Some(now + chrono::Duration::days(1)),
+                window_minutes: 1440,
+                window: Some("primary".into()),
+                scope: None,
+                evidence: BudgetQuotaEvidence::Current,
+                reached_threshold_percent: Some(100),
+            }),
+        }
     }
 
     fn config(url: String) -> QuotaAlertConfig {
@@ -572,6 +682,73 @@ mod tests {
             pairs
                 .iter()
                 .any(|(key, value)| key == "wait" && value == "true")
+        );
+    }
+
+    #[test]
+    fn budget_formats_preserve_durable_identity_and_keep_untrusted_labels_plain() {
+        let mut alert = budget_alert();
+        alert.account = Some(format!("<!everyone> @everyone {}", "模型".repeat(1000)));
+        let now = Utc::now();
+        let generic = prepare_budget(&alert, WebhookFormat::Generic, now).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&generic.body).unwrap();
+        assert_eq!(generic.event_id, alert.event_id);
+        assert_eq!(json["eventId"], alert.event_id);
+        assert_eq!(json["data"]["eventId"], alert.event_id);
+        assert_eq!(json["event"], "budget.threshold");
+        assert_eq!(json["severity"], "critical");
+        assert_eq!(json["data"]["details"]["kind"], "quota");
+        assert!(json["message"].as_str().unwrap().len() <= 1803);
+        let slack = prepare_budget(&alert, WebhookFormat::Slack, now).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&slack.body).unwrap();
+        assert_eq!(json["blocks"][0]["text"]["type"], "plain_text");
+        assert!(json.get("text").is_none());
+        let discord = prepare_budget(&alert, WebhookFormat::Discord, now).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&discord.body).unwrap();
+        assert_eq!(json["allowed_mentions"]["parse"], serde_json::json!([]));
+        assert!(json["content"].as_str().unwrap().len() < 2000);
+        alert.account = Some("x".repeat(MAX_PAYLOAD_BYTES));
+        assert!(prepare_budget(&alert, WebhookFormat::Generic, now).is_none());
+    }
+
+    #[tokio::test]
+    async fn budget_event_filters_exclude_usage_and_unselected_budget_conditions() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/budget"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = config(format!("{}/budget", server.uri()));
+        config.channels.webhooks[0].events = vec![WebhookEvent::BudgetUnknown];
+        let delivery = WebhookDelivery::with_client(&config, &client());
+        delivery.submit(&[alert()], &config, Utc::now());
+        let exceeded = budget_alert();
+        let mut unknown = exceeded.clone();
+        unknown.event_id = "b".repeat(64);
+        unknown.health = BudgetAlertHealth::Unknown;
+        if let BudgetAlertDetails::Quota(quota) = &mut unknown.details {
+            quota.evidence = BudgetQuotaEvidence::Stale;
+        }
+        delivery.submit_budgets(&[exceeded, unknown.clone()], Utc::now());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(delivery);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let json: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(json["event"], "budget.unknown");
+        assert_eq!(json["severity"], "warning");
+        assert_eq!(json["data"]["health"], "unknown");
+        assert_eq!(
+            requests[0].headers["Idempotency-Key"].to_str().unwrap(),
+            unknown.event_id
         );
     }
 
@@ -715,7 +892,7 @@ mod tests {
         let mut config = config(format!("{}/alerts", server.uri()));
         config.channels.webhooks[0].events = vec![WebhookEvent::Threshold];
         let mut monitor = QuotaAlerts::new(config.clone());
-        monitor.webhooks = Some(WebhookDelivery::with_client(&config, &client()));
+        monitor.webhooks = Some(Arc::new(WebhookDelivery::with_client(&config, &client())));
         let now = Utc::now();
         let payload = ProviderPayload {
             provider: "claude".into(),
@@ -772,6 +949,66 @@ mod tests {
         assert_eq!(json["event"], "usage.threshold");
         assert_eq!(json["account"], "work");
         assert!(!String::from_utf8_lossy(&requests[0].body).contains("private-credential-scope"));
+    }
+
+    #[tokio::test]
+    async fn quota_and_budget_alerts_share_endpoint_cooldowns_and_worker_lifetime() {
+        for budget_first in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let config = config(server.uri());
+            let mut monitor = QuotaAlerts::new(config.clone());
+            monitor.webhooks = Some(Arc::new(WebhookDelivery::with_client(&config, &client())));
+            let budgets = monitor.budget_delivery();
+            let worker = monitor.webhooks.as_ref().unwrap().tasks[0].abort_handle();
+            let quota = alert();
+            let budget = budget_alert();
+            let now = Utc::now();
+            if budget_first {
+                budgets.submit(std::slice::from_ref(&budget), now);
+            } else {
+                monitor.webhooks.as_ref().unwrap().submit(
+                    std::slice::from_ref(&quota),
+                    &config,
+                    now,
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while server.received_requests().await.unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            if budget_first {
+                monitor
+                    .webhooks
+                    .as_ref()
+                    .unwrap()
+                    .submit(&[quota], &config, now);
+            } else {
+                budgets.submit(&[budget], now);
+            }
+            // Both paths queue behind the receiver's existing Retry-After,
+            // including when only the budget monitor still owns the transport.
+            drop(monitor);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            assert!(!worker.is_finished());
+
+            drop(budgets);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !worker.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]

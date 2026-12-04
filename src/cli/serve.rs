@@ -34,6 +34,7 @@ use tokio::time::{Duration, interval};
 
 use crate::cli::args::ServeArgs;
 use crate::cli::daemon::Registration;
+use crate::cli::rotation::automatic::{self, AutomaticOutcome};
 use crate::cli::usage::{
     MonitoredScopes, MonitoredSelection, PendingUsageReport, UsageFetchReport,
     fetch_monitored_usage, monitored_account_revisions, monitored_selection,
@@ -44,7 +45,7 @@ use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
 use crate::core::credential_watcher::{CredentialWatcher, WatchEvent};
 use crate::core::models::{ProviderPayload, UsageCacheInfo};
 use crate::core::provider::Provider;
-use crate::core::quota_alerts::{AlertOrigin, QuotaAlertConfig, QuotaAlerts};
+use crate::core::quota_alerts::{AlertOrigin, QuotaAlerts};
 use crate::error::{CautError, Result};
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 use crate::storage::history::AccountUsageSummary;
@@ -227,6 +228,7 @@ struct ServerState {
     circuits: Vec<CircuitHealth>,
     provider_errors: HashMap<Provider, String>,
     account_errors: HashMap<Provider, Vec<String>>,
+    automatic_outcomes: HashMap<Provider, AutomaticOutcome>,
     account_revisions: HashMap<Provider, [u8; 32]>,
     selection_scopes: MonitoredScopes,
     refresh_error: Option<String>,
@@ -243,6 +245,7 @@ struct HealthResponse {
     cached_providers: usize,
     cached_errors: usize,
     credential_watches: usize,
+    auto_switch: Vec<AutomaticOutcome>,
     last_credential_change: Option<chrono::DateTime<chrono::Utc>>,
     circuits: Vec<CircuitHealth>,
 }
@@ -413,6 +416,10 @@ fn health_response(state: &ServerState, started_at: std::time::Instant) -> Healt
         cached_providers: state.payloads.len(),
         cached_errors: state.errors.len(),
         credential_watches: state.credential_watches,
+        auto_switch: Provider::ALL
+            .iter()
+            .filter_map(|provider| state.automatic_outcomes.get(provider).cloned())
+            .collect(),
         last_credential_change: state.last_credential_change,
         circuits: state
             .circuits
@@ -777,6 +784,9 @@ fn retain_selected_provider_data(state: &mut ServerState, providers: &[Provider]
         .retain(|provider, _| providers.contains(provider));
     state
         .account_errors
+        .retain(|provider, _| providers.contains(provider));
+    state
+        .automatic_outcomes
         .retain(|provider, _| providers.contains(provider));
 }
 
@@ -1163,6 +1173,7 @@ fn finish_refresh(
     let report = report.map(PendingUsageReport::commit);
     if let Ok(committed) = &report {
         refreshes.acknowledge_saved_observations(committed);
+        observe_automatic_switch(state, usage_args, provider, committed);
     }
     apply_fetch_report(
         state,
@@ -1172,6 +1183,26 @@ fn finish_refresh(
         Instant::now(),
         chrono::Utc::now(),
     )
+}
+
+fn observe_automatic_switch(
+    state: &mut ServerState,
+    usage_args: &crate::cli::args::UsageArgs,
+    provider: Provider,
+    report: &UsageFetchReport,
+) {
+    let outcome = automatic::monitor_config(usage_args)
+        .ok()
+        .and_then(|config| automatic::observe(usage_args, &config, provider, report, "daemon"));
+    if let Some(outcome) = outcome {
+        if state.automatic_outcomes.get(&provider) != Some(&outcome) && outcome.status != "healthy"
+        {
+            outcome.log();
+        }
+        state.automatic_outcomes.insert(provider, outcome);
+    } else {
+        state.automatic_outcomes.remove(&provider);
+    }
 }
 
 /// Poll credentials while provider futures remain in flight. Each result is
@@ -1236,7 +1267,7 @@ fn spawn_refresh_task(
     refresh_interval: Duration,
     usage_args: crate::cli::args::UsageArgs,
     mut watcher: Option<CredentialWatcher>,
-    notifications: QuotaAlertConfig,
+    mut quota_alerts: QuotaAlerts,
     mut requests: tokio::sync::mpsc::Receiver<refresh::RefreshRequest>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1246,7 +1277,6 @@ fn spawn_refresh_task(
         credential_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut circuits = HashMap::new();
         let mut refreshes = ProviderRefreshes::new();
-        let mut quota_alerts = QuotaAlerts::persistent(notifications, AlertOrigin::Daemon);
         loop {
             tokio::select! {
                 // Consume already completed responses first so a received 429
@@ -1400,8 +1430,10 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     }
     let providers = resolve_usage_providers(&usage_args)?;
     let config = crate::storage::config::Config::load_for_invocation()?;
+    automatic::validate_monitor(&usage_args, &config)?;
     let limits = Arc::new(Mutex::new(ApiRateLimiter::new(&config.api.rate_limit)?));
-    let notifications = config.notifications;
+    let quota_alerts = QuotaAlerts::persistent(config.notifications, AlertOrigin::Daemon);
+    let budget_delivery = quota_alerts.budget_delivery();
     let paths = AppPaths::new();
     paths.ensure_dirs()?;
     let addr = SocketAddr::new(ip, args.port);
@@ -1454,12 +1486,12 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
         Duration::from_secs(args.interval),
         usage_args,
         watcher,
-        notifications,
+        quota_alerts,
         requests,
     );
     tokio::select! {
         () = accept_loop(listener, Arc::clone(&state), started_at, &registration, auth, limits) => {}
-        () = super::watch::monitor_budgets(budget_path, async |result| {
+        () = super::watch::monitor_budgets(budget_path, AlertOrigin::Daemon, budget_delivery, async |result| {
             state.write().await.budget = Arc::new(MonitoredBudget::from_check(result));
         }) => unreachable!("budget monitoring continues until shutdown"),
     }
