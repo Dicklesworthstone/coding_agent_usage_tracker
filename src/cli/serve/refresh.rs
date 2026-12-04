@@ -137,10 +137,18 @@ async fn admit(
     state: &Arc<RwLock<ServerState>>,
     deadline: Instant,
 ) -> Admission {
+    if Instant::now() >= deadline {
+        return Admission::Unavailable;
+    }
     let sender = {
         let Ok(state) = timeout_at(deadline, state.read()).await else {
             return Admission::Unavailable;
         };
+        // A ready lock is polled before the timeout's timer. Recheck the clock
+        // so a lock released after expiration cannot admit an expired request.
+        if Instant::now() >= deadline {
+            return Admission::Unavailable;
+        }
         if !state.providers.contains(&provider) {
             return Admission::NotMonitored;
         }
@@ -150,17 +158,23 @@ async fn admit(
         return Admission::Unavailable;
     };
     let (reply, receiver) = oneshot::channel();
-    if sender
-        .try_send(RefreshRequest {
-            provider,
-            deadline,
-            reply,
-        })
-        .is_err()
+    if Instant::now() >= deadline
+        || sender
+            .try_send(RefreshRequest {
+                provider,
+                deadline,
+                reply,
+            })
+            .is_err()
     {
         return Admission::Unavailable;
     }
-    match timeout_at(deadline, receiver).await {
+    let result = timeout_at(deadline, receiver).await;
+    // A reply that is already ready can also win over an expired timer.
+    if Instant::now() >= deadline {
+        return Admission::Unavailable;
+    }
+    match result {
         Ok(Ok(admission)) => admission,
         Ok(Err(_)) | Err(_) => Admission::Unavailable,
     }
@@ -294,7 +308,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn admission_deadline_includes_initial_state_lock() {
         let (sender, mut receiver) = channel();
         let state = Arc::new(RwLock::new(ServerState {
@@ -302,14 +316,56 @@ mod tests {
             refresh_requests: Some(sender),
             ..ServerState::default()
         }));
-        let deadline = Instant::now() + Duration::from_millis(20);
+        let deadline = Instant::now() + ADMISSION_TIMEOUT;
         let held = state.write().await;
-        let release = async {
-            tokio::time::sleep_until(deadline + Duration::from_millis(5)).await;
-            drop(held);
-        };
-        let (admission, ()) = tokio::join!(admit(Provider::Codex, &state, deadline), release);
-        assert_eq!(admission, Admission::Unavailable);
+        let mut admission = tokio_test::task::spawn(admit(Provider::Codex, &state, deadline));
+        assert!(admission.poll().is_pending());
+        tokio::time::advance(ADMISSION_TIMEOUT).await;
+        drop(held);
+        // Poll only after both the lock and timeout are ready. This exercises
+        // the race regardless of OS timer granularity or task poll ordering.
+        assert_eq!(
+            admission.poll(),
+            std::task::Poll::Ready(Admission::Unavailable)
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_admission_cannot_publish_even_when_state_is_ready() {
+        let (sender, mut receiver) = channel();
+        let state = Arc::new(RwLock::new(ServerState {
+            providers: vec![Provider::Codex],
+            refresh_requests: Some(sender),
+            ..ServerState::default()
+        }));
+        assert_eq!(
+            admit(Provider::Codex, &state, Instant::now()).await,
+            Admission::Unavailable
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_does_not_accept_a_reply_after_deadline() {
+        let (sender, mut receiver) = channel();
+        let state = Arc::new(RwLock::new(ServerState {
+            providers: vec![Provider::Codex],
+            refresh_requests: Some(sender),
+            ..ServerState::default()
+        }));
+        let deadline = Instant::now() + ADMISSION_TIMEOUT;
+        let mut admission = tokio_test::task::spawn(admit(Provider::Codex, &state, deadline));
+        assert!(admission.poll().is_pending());
+        let request = receiver.try_recv().unwrap();
+        assert!(request.is_pending());
+        tokio::time::advance(ADMISSION_TIMEOUT).await;
+        assert!(!request.is_pending());
+        request.reply.send(Admission::Scheduled).unwrap();
+        assert_eq!(
+            admission.poll(),
+            std::task::Poll::Ready(Admission::Unavailable)
+        );
         assert!(receiver.try_recv().is_err());
     }
 

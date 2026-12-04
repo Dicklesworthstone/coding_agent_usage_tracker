@@ -1325,7 +1325,7 @@ fn test_empty_query_result() {
         .get_snapshots(&Provider::Claude, now - Duration::hours(1), now)
         .expect("query");
 
-    assert!(results.is_empty());
+    assert_eq!(results.len(), 0);
 }
 
 #[test]
@@ -1347,7 +1347,7 @@ fn test_query_wrong_provider() {
         )
         .expect("query");
 
-    assert!(results.is_empty());
+    assert_eq!(results.len(), 0);
 }
 
 #[test]

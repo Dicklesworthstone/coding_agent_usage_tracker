@@ -174,7 +174,7 @@ mod anomaly_command {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let empty = json(root, &["--json"]);
-        assert!(empty["accounts"].as_array().unwrap().is_empty());
+        assert_eq!(empty["accounts"], serde_json::json!([]));
         assert!(!history(root).exists());
         for args in [
             vec!["--min-samples", "8", "--baseline-intervals", "3"],

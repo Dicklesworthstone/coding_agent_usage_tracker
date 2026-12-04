@@ -212,7 +212,7 @@ fn viewer_filters_providers_and_limits_and_supports_markdown_without_writes() {
 fn empty_log_and_invalid_dates_do_not_create_a_history_database_or_panic() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    assert!(log(root, &[])["events"].as_array().unwrap().is_empty());
+    assert_eq!(log(root, &[])["events"], serde_json::json!([]));
     assert!(!history(root).exists());
     for args in [
         vec!["switch", "log", "--since", "é"],

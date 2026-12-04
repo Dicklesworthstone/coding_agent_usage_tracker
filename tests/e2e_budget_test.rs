@@ -591,7 +591,23 @@ fn gemini_replays_repair_pending_usage_but_cannot_authorize_budgets_after_corrup
         let mcp = home.mcp_budget(Some("gemini"), true);
         assert_eq!(mcp["checkPasses"], false);
         assert_eq!(mcp["health"], "unknown");
-        assert_eq!(mcp["providers"], report["providers"]);
+        // CLI and MCP scans have separate exclusive request cutoffs. Validate
+        // each against its report clock, then keep every accounting and
+        // authorization field in the exact provider comparison.
+        let mut cli_providers = report["providers"].clone();
+        let mut mcp_providers = mcp["providers"].clone();
+        for (providers, source) in [(&mut cli_providers, &report), (&mut mcp_providers, &mcp)] {
+            let generated_at = source["generatedAt"].as_str().unwrap();
+            for provider in providers.as_array_mut().unwrap() {
+                let cutoff = provider
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("observedThroughExclusive")
+                    .unwrap();
+                assert_eq!(cutoff, generated_at);
+            }
+        }
+        assert_eq!(mcp_providers, cli_providers);
         assert!(!mcp.to_string().contains("private"));
     }
 
