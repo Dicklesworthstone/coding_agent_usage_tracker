@@ -1294,6 +1294,32 @@ the requested number of days. Frequent polling contributes more samples. For
 example, a 75% hourly average means the selected quota was three-quarters used
 on average when sampled during that UTC hour.
 
+### `caut history anomalies`
+
+Find unusually fast quota consumption in retained account history:
+
+```bash
+caut history anomalies --provider claude --account work --days 30 --json
+caut history anomalies --provider codex --window secondary --min-increase 10
+caut history anomalies --provider gemini --scope gemini-3.1-pro --format md
+```
+
+Each account, source and quota keeps its own rolling baseline. By default, a
+spike must exceed the preceding 20 intervals' mean by both three standard
+deviations and five percentage points per hour, with at least eight prior
+intervals available. Use `--baseline-intervals`, `--min-samples`, `--sigma` and
+`--min-increase` to tune those requirements. `--max-gap-minutes` defaults to 60.
+
+Reset crossings, falling counters, duplicate timestamps, missing quotas and long
+gaps do not establish consumption intervals. Gemini, Copilot and MiniMax summary
+slots can change quota identity, so select an exact saved `--scope` label for
+those providers. Vertex allocation gauges are excluded. The report identifies
+insufficient evidence and truncated history explicitly; zero detected spikes
+does not establish that missing or compacted history was normal. Analysis reads
+at most 20,000 recent observations per account and displays the newest 100
+anomalies by default (`--limit` changes the display limit). It makes no provider
+requests and does not change stored history.
+
 ### `caut history export`
 
 Export detailed observations for analysis. The default interval is the last 365 days.

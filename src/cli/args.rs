@@ -253,6 +253,8 @@ pub enum HistoryCommand {
     Show(HistoryShowArgs),
     /// Analyze account quota observations by UTC hour, weekday, week of month, or month
     Patterns(crate::cli::history::patterns::PatternArgs),
+    /// Find unusual quota-consumption spikes in retained account observations
+    Anomalies(crate::cli::history::anomalies::AnomalyArgs),
     /// Prune old history data according to retention policy
     Prune(HistoryPruneArgs),
     /// Show history database statistics

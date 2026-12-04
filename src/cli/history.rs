@@ -4,6 +4,7 @@
 //! displaying usage trends with ASCII/Unicode visualizations, and exporting
 //! historical data to JSON or CSV formats.
 
+pub mod anomalies;
 mod files;
 pub mod patterns;
 
@@ -38,6 +39,7 @@ pub fn execute(
     match cmd {
         HistoryCommand::Show(args) => execute_show(args, format, pretty, no_color),
         HistoryCommand::Patterns(args) => patterns::execute(args, format, pretty),
+        HistoryCommand::Anomalies(args) => anomalies::execute(args, format, pretty),
         HistoryCommand::Prune(args) => execute_prune(args, format, pretty),
         HistoryCommand::Stats => execute_stats(format, pretty),
         HistoryCommand::Export(args) => execute_export(args),

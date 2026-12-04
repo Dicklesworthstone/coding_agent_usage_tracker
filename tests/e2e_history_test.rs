@@ -4,6 +4,195 @@
 //! - history stats
 //! - history prune
 
+mod anomaly_command {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    use caut::core::models::{RateWindow, ScopedWindow};
+    use caut::storage::{HistoryStore, SnapshotTrigger};
+    use caut::test_utils::make_test_provider_payload_minimal;
+    use chrono::{Duration, Utc};
+    use serde_json::Value;
+
+    fn history(root: &Path) -> PathBuf {
+        root.join("data/usage-history.sqlite")
+    }
+
+    fn run(root: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_caut"))
+            .args(["history", "anomalies"])
+            .args(args)
+            .env("CAUT_DATA_DIR", root.join("data"))
+            .env("CAUT_CONFIG_DIR", root.join("config"))
+            .env("CAUT_CACHE_DIR", root.join("cache"))
+            .env_remove("CAUT_CONFIG")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    }
+
+    fn json(root: &Path, args: &[&str]) -> Value {
+        let output = run(root, args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn seed(root: &Path, provider: &str, label: &str, key: &str, scope: bool) {
+        let store = HistoryStore::open(&history(root)).unwrap();
+        let base = Utc::now() - Duration::hours(4);
+        for index in 0..10 {
+            let mut payload = make_test_provider_payload_minimal(provider, "oauth");
+            payload.account = Some(label.into());
+            payload.usage.updated_at = base + Duration::minutes(i64::from(index) * 15);
+            let window = RateWindow {
+                used_percent: if index == 9 {
+                    10.0
+                } else {
+                    f64::from(index) / 4.0
+                },
+                window_minutes: Some(300),
+                resets_at: Some(base + Duration::hours(5)),
+                reset_description: None,
+            };
+            payload.usage.primary = Some(window.clone());
+            if scope {
+                payload.usage.scoped.push(ScopedWindow {
+                    label: "gemini-pro".into(),
+                    kind: Some("requests".into()),
+                    severity: None,
+                    is_active: false,
+                    window,
+                });
+            }
+            store
+                .record_fetch(&payload, SnapshotTrigger::Periodic, Some(key), None)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn anomalies_report_evidence_in_every_format_without_modifying_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        seed(
+            root,
+            "claude",
+            "work",
+            "private-credential-registry-id",
+            false,
+        );
+        let before = std::fs::read(history(root)).unwrap();
+        let report = json(
+            root,
+            &[
+                "--provider",
+                "claude",
+                "--account",
+                "work",
+                "--json",
+                "--pretty",
+            ],
+        );
+        assert_eq!(report["schemaVersion"], "caut.v1");
+        assert_eq!(report["command"], "history anomalies");
+        assert_eq!(report["totalAnomalies"], 1);
+        assert_eq!(report["anomalies"][0]["baselineSamples"], 8);
+        assert_eq!(report["anomalies"][0]["velocityPercentPerHour"], 32.0);
+        assert_eq!(report["anomalies"][0]["baselineMeanPercentPerHour"], 1.0);
+        assert_eq!(report["anomalies"][0]["thresholdPercentPerHour"], 6.0);
+        assert_eq!(
+            report["accounts"][0]["series"][0]["assessment"],
+            "spikesDetected"
+        );
+        assert!(
+            !report
+                .to_string()
+                .contains("private-credential-registry-id")
+        );
+        for format in ["human", "md"] {
+            let output = run(root, &["--format", format]);
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains("Usage anomalies"));
+            assert!(text.contains("1 spike(s) detected"));
+            assert!(text.contains("32.00 points/hour"));
+            assert!(!text.contains('\u{1b}'));
+        }
+        assert_eq!(std::fs::read(history(root)).unwrap(), before);
+    }
+
+    #[test]
+    fn model_summary_slots_require_a_named_scope_and_preserve_its_kind() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        seed(root, "gemini", "work", "gemini-token", true);
+        let summary = json(root, &["--provider", "gemini", "--json"]);
+        assert_eq!(summary["totalAnomalies"], 0);
+        assert!(
+            summary["accounts"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("--scope")
+        );
+        let named = json(
+            root,
+            &["--provider", "gemini", "--scope", "gemini-pro", "--json"],
+        );
+        assert_eq!(named["totalAnomalies"], 1);
+        assert_eq!(named["scope"], "gemini-pro");
+        assert_eq!(named["window"], Value::Null);
+        assert_eq!(named["anomalies"][0]["kind"], "requests");
+    }
+
+    #[test]
+    fn bounded_output_keeps_each_accounts_assessment_and_reports_omitted_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        seed(root, "claude", "first", "first-token", false);
+        seed(root, "claude", "second", "second-token", false);
+        let report = json(root, &["--limit", "1", "--json"]);
+        assert_eq!(report["totalAnomalies"], 2);
+        assert_eq!(report["omittedAnomalies"], 1);
+        assert_eq!(report["anomalies"].as_array().unwrap().len(), 1);
+        assert_eq!(report["anomalies"][0]["accountLabel"], "second");
+        assert_eq!(report["accounts"].as_array().unwrap().len(), 2);
+        assert!(
+            report["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|account| account["series"][0]["spikes"] == 1)
+        );
+    }
+
+    #[test]
+    fn missing_history_and_invalid_arguments_remain_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let empty = json(root, &["--json"]);
+        assert!(empty["accounts"].as_array().unwrap().is_empty());
+        assert!(!history(root).exists());
+        for args in [
+            vec!["--min-samples", "8", "--baseline-intervals", "3"],
+            vec!["--sigma", "NaN"],
+            vec!["--min-increase", "inf"],
+            vec!["--days", "0"],
+            vec!["--limit", "0"],
+            vec!["--scope", "model", "--window", "primary"],
+            vec!["--provider", "not-a-provider"],
+            vec!["--account", "missing"],
+        ] {
+            let output = run(root, &args);
+            assert!(!output.status.success(), "accepted {args:?}");
+        }
+        assert!(!history(root).exists());
+    }
+}
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::path::PathBuf;
