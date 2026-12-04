@@ -228,6 +228,12 @@ impl HistoryStore {
         crate::storage::alerts::AlertHistory::new(&self.conn)
     }
 
+    /// Read budget detections or update their durable transition checkpoint.
+    #[must_use]
+    pub const fn budget_history(&self) -> crate::storage::budget_alerts::BudgetHistory<'_> {
+        crate::storage::budget_alerts::BudgetHistory::new(&self.conn)
+    }
+
     /// Access the account selection audit without exposing credential storage.
     pub(crate) const fn switch_history(&self) -> crate::storage::switches::SwitchHistory<'_> {
         crate::storage::switches::SwitchHistory::new(&self.conn)

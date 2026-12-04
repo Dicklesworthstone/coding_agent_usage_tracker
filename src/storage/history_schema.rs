@@ -38,6 +38,10 @@ const HISTORY_MIGRATIONS: &[Migration] = &[
         version: 7,
         sql: include_str!("../../migrations/007_token_account_switch_log.sql"),
     },
+    Migration {
+        version: 8,
+        sql: include_str!("../../migrations/008_budget_alert_history.sql"),
+    },
 ];
 
 /// Default retention window for usage history.
@@ -267,7 +271,7 @@ mod tests {
         let mut conn = open_in_memory();
         let version = run_migrations(&mut conn).expect("run migrations");
 
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         let table_exists: i32 = conn
             .query_row(
@@ -294,15 +298,15 @@ mod tests {
         let version_first = run_migrations(&mut conn).expect("first run");
         let version_second = run_migrations(&mut conn).expect("second run");
 
-        assert_eq!(version_first, 7);
-        assert_eq!(version_second, 7);
+        assert_eq!(version_first, 8);
+        assert_eq!(version_second, 8);
 
         let count: i32 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .expect("count migrations");
-        assert_eq!(count, 7);
+        assert_eq!(count, 8);
     }
 
     #[test]
@@ -323,8 +327,8 @@ mod tests {
             )
             .unwrap();
         let id = connection.last_insert_rowid();
-        assert_eq!(run_migrations(&mut connection).unwrap(), 7);
-        assert_eq!(run_migrations(&mut connection).unwrap(), 7);
+        assert_eq!(run_migrations(&mut connection).unwrap(), 8);
+        assert_eq!(run_migrations(&mut connection).unwrap(), 8);
         let preserved: String = connection
             .query_row(
                 "SELECT usage_json FROM usage_snapshots WHERE id = ?1",
@@ -333,7 +337,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(preserved, "existing complete observation");
-        for table in ["quota_alert_events", "quota_alert_checkpoints"] {
+        for table in [
+            "quota_alert_events",
+            "quota_alert_checkpoints",
+            "budget_alert_events",
+            "budget_alert_checkpoints",
+        ] {
             let exists: bool = connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -433,12 +442,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 0);
-        assert_eq!(run_migrations(&mut conn).unwrap(), 7);
+        assert_eq!(run_migrations(&mut conn).unwrap(), 8);
     }
 
     #[test]
     fn future_and_gapped_migration_ledgers_are_refused_without_writes() {
-        for invalid_version in [-1_i64, 0, 8, i64::MAX] {
+        for invalid_version in [-1_i64, 0, 9, i64::MAX] {
             let mut conn = open_in_memory();
             run_migrations(&mut conn).unwrap();
             conn.execute(
@@ -455,7 +464,7 @@ mod tests {
                     row.get(0)
                 })
                 .unwrap();
-            assert_eq!(count, 8);
+            assert_eq!(count, 9);
         }
         for missing_version in [1, 3, 5] {
             let mut conn = open_in_memory();
@@ -506,7 +515,7 @@ mod tests {
             .collect();
         barrier.wait();
         for worker in workers {
-            assert_eq!(worker.join().unwrap().unwrap(), 7);
+            assert_eq!(worker.join().unwrap().unwrap(), 8);
         }
         let conn = Connection::open(path).unwrap();
         let preserved: String = conn
@@ -520,7 +529,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(versions, 7);
+        assert_eq!(versions, 8);
     }
 
     #[test]
