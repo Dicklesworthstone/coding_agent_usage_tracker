@@ -35,6 +35,16 @@ pub fn render_human(report: &DoctorReport, no_color: bool) -> Result<String> {
     output.push_str(&render_installation(report, no_color));
     output.push('\n');
 
+    if !report.system_checks.is_empty() {
+        output.push_str(&render_section_header("Local monitoring", no_color));
+        output.push('\n');
+        for check in &report.system_checks {
+            output.push_str(&render_check_line(check, "  ", no_color));
+            output.push('\n');
+        }
+        output.push('\n');
+    }
+
     // Providers section
     if !report.providers.is_empty() {
         output.push_str(&render_section_header("Providers", no_color));
@@ -368,6 +378,19 @@ pub fn render_md(report: &DoctorReport) -> Result<String> {
     );
     output.push('\n');
 
+    if !report.system_checks.is_empty() {
+        output.push_str("## Local monitoring\n\n");
+        for check in &report.system_checks {
+            let _ = writeln!(
+                output,
+                "- {}: {}",
+                crate::render::safe_text(&check.name, true),
+                format_check_status_md(check)
+            );
+        }
+        output.push('\n');
+    }
+
     // Providers section
     if !report.providers.is_empty() {
         output.push_str("## Providers\n\n");
@@ -496,6 +519,7 @@ mod tests {
             caut_version: "0.1.0".to_string(),
             caut_git_sha: "a999778deadbeef".to_string(),
             config_status: ok_check,
+            system_checks: Vec::new(),
             providers: vec![provider_ok, provider_fail],
             total_duration: Duration::from_millis(1234),
         }

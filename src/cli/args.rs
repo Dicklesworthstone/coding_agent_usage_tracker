@@ -582,10 +582,22 @@ pub struct CostArgs {
 #[derive(Parser, Debug)]
 pub struct DoctorArgs {
     /// Only check specific provider(s)
-    #[arg(short, long, value_name = "PROVIDER")]
+    #[arg(short, long, value_name = "PROVIDER", conflicts_with = "local")]
     pub provider: Option<Vec<String>>,
 
-    /// Timeout for each provider check in seconds
+    /// Check local storage and the monitor without contacting provider APIs
+    #[arg(long)]
+    pub local: bool,
+
+    /// Inspect the monitor registered in this discovery file
+    #[arg(long, value_name = "PATH")]
+    pub pid_file: Option<std::path::PathBuf>,
+
+    /// Read the monitor's HTTP bearer token from this file (otherwise `CAUT_API_TOKEN`)
+    #[arg(long, value_name = "PATH")]
+    pub api_token_file: Option<std::path::PathBuf>,
+
+    /// Timeout for each provider, storage, and monitor check in seconds
     #[arg(long, default_value = "5")]
     pub timeout: u64,
 }

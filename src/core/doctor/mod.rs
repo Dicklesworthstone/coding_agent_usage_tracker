@@ -3,6 +3,7 @@
 //! Defines the core data structures for health checks and reporting.
 
 pub mod checks;
+pub(crate) mod storage;
 
 use crate::core::provider::Provider;
 use serde::{Deserialize, Serialize};
@@ -164,6 +165,9 @@ pub struct DoctorReport {
     pub caut_version: String,
     pub caut_git_sha: String,
     pub config_status: DiagnosticCheck,
+    /// Read-only checks of history storage and the background monitor.
+    #[serde(default)]
+    pub system_checks: Vec<DiagnosticCheck>,
     pub providers: Vec<ProviderHealth>,
     pub total_duration: Duration,
 }
@@ -172,7 +176,7 @@ impl DoctorReport {
     /// Returns (`ready_count`, `needs_attention_count`).
     ///
     /// Counts providers as ready only when all checks are pass/skip.
-    /// Adds one needs-attention entry if `config_status` is not ready.
+    /// Includes configuration and local-system checks requiring attention.
     #[must_use]
     pub fn summary(&self) -> (usize, usize) {
         let mut ready = 0;
@@ -181,6 +185,11 @@ impl DoctorReport {
         if self.config_status.status.needs_attention() {
             needs_attention += 1;
         }
+        needs_attention += self
+            .system_checks
+            .iter()
+            .filter(|check| check.status.needs_attention())
+            .count();
 
         for provider in &self.providers {
             if provider.is_ready() {
@@ -252,6 +261,7 @@ mod tests {
             caut_version: "0.1.0".to_string(),
             caut_git_sha: "deadbeef".to_string(),
             config_status: ok,
+            system_checks: Vec::new(),
             providers: vec![provider_ok, provider_bad],
             total_duration: Duration::from_secs(1),
         };
@@ -275,6 +285,7 @@ mod tests {
             caut_version: "0.1.0".to_string(),
             caut_git_sha: "deadbeef".to_string(),
             config_status: ok,
+            system_checks: Vec::new(),
             providers: vec![provider],
             total_duration: Duration::from_secs(1),
         };

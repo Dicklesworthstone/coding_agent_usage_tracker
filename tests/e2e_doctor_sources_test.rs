@@ -28,6 +28,97 @@ fn provider(output: &Output) -> Value {
 }
 
 #[test]
+fn local_doctor_is_useful_without_provider_logins_or_existing_storage() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = command(temp.path())
+        .args(["doctor", "--local", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["providers"], json!([]));
+    let checks = report["systemChecks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2);
+    assert!(
+        checks
+            .iter()
+            .all(|check| check["status"]["status"] == "skipped")
+    );
+    assert!(!temp.path().join("data/usage-history.sqlite").exists());
+    assert!(!temp.path().join("data/caut-server.json").exists());
+}
+
+#[test]
+fn local_doctor_checks_history_and_sets_a_failing_exit_for_corruption() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("data/usage-history.sqlite");
+    drop(caut::storage::HistoryStore::open(&database).unwrap());
+    let before = std::fs::read(&database).unwrap();
+    let output = command(temp.path())
+        .args(["doctor", "--local", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["systemChecks"].as_array().unwrap().iter().any(|check| check["name"] == "History accounts" && check["status"]["status"] == "pass"));
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+
+    std::fs::write(&database, "broken history database").unwrap();
+    let output = command(temp.path())
+        .args(["doctor", "--local", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["systemChecks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |check| check["name"] == "History integrity" && check["status"]["status"] == "fail"
+            )
+    );
+    assert_eq!(
+        std::fs::read_to_string(&database).unwrap(),
+        "broken history database"
+    );
+}
+
+#[test]
+fn local_doctor_rendering_and_explicit_missing_monitor_are_actionable() {
+    let temp = tempfile::tempdir().unwrap();
+    let discovery = temp.path().join("not-running.json");
+    for format in ["human", "md"] {
+        let output = command(temp.path())
+            .args(["doctor", "--local", "--format", format, "--pid-file"])
+            .arg(&discovery)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let output = String::from_utf8(output.stdout).unwrap();
+        assert!(output.contains("Local monitoring"));
+        assert!(output.contains("Background monitor"));
+        assert!(output.contains("No monitor is registered"));
+        assert!(!output.contains('\u{1b}'));
+    }
+    assert!(!discovery.exists());
+    let conflict = command(temp.path())
+        .args(["doctor", "--local", "--provider", "codex"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+}
+
+#[test]
 fn api_provider_needs_no_cli_and_never_reports_remote_authentication() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("config");

@@ -51,6 +51,81 @@ pub fn run_migrations(conn: &mut Connection) -> Result<i32> {
     run_migration_plan(conn, HISTORY_MIGRATIONS)
 }
 
+/// Structural differences from the migrations this database claims to contain.
+pub(crate) struct SchemaInspection {
+    pub version: i32,
+    pub latest_version: i32,
+    pub missing_tables: Vec<String>,
+    pub missing_columns: Vec<String>,
+    pub missing_indexes: Vec<String>,
+}
+
+/// Inspect without applying migrations or taking a write reservation on history.
+/// An in-memory reference uses the same migration prefix as the inspected file,
+/// distinguishing a valid older database from an incomplete upgrade.
+pub(crate) fn inspect_schema(conn: &Connection) -> Result<SchemaInspection> {
+    let version = get_schema_version(conn, HISTORY_MIGRATIONS)?;
+    let mut reference = Connection::open_in_memory()
+        .map_err(|error| CautError::Other(anyhow::anyhow!("open schema reference: {error}")))?;
+    let prefix = HISTORY_MIGRATIONS
+        .iter()
+        .take_while(|migration| migration.version <= version)
+        .count();
+    run_migration_plan(&mut reference, &HISTORY_MIGRATIONS[..prefix])?;
+    let mut inspection = SchemaInspection {
+        version,
+        latest_version: HISTORY_MIGRATIONS
+            .last()
+            .map_or(0, |migration| migration.version),
+        missing_tables: Vec::new(),
+        missing_columns: Vec::new(),
+        missing_indexes: Vec::new(),
+    };
+    let mut compare = || -> rusqlite::Result<()> {
+        let mut statement = reference.prepare(
+            "SELECT type, name FROM sqlite_schema
+             WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'
+             ORDER BY type, name",
+        )?;
+        let objects = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for object in objects {
+            let (kind, name) = object?;
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = ?1 AND name = ?2)",
+                [&kind, &name],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                if kind == "table" {
+                    inspection.missing_tables.push(name);
+                } else {
+                    inspection.missing_indexes.push(name);
+                }
+            } else if kind == "table" {
+                let mut columns = reference.prepare("SELECT name FROM pragma_table_info(?1)")?;
+                for column in columns.query_map([&name], |row| row.get::<_, String>(0))? {
+                    let column = column?;
+                    let exists: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                        [&name, &column],
+                        |row| row.get(0),
+                    )?;
+                    if !exists {
+                        inspection.missing_columns.push(format!("{name}.{column}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    compare().map_err(|error| {
+        CautError::Other(anyhow::anyhow!("inspect history schema structure: {error}"))
+    })?;
+    Ok(inspection)
+}
+
 fn run_migration_plan(conn: &mut Connection, migrations: &[Migration]) -> Result<i32> {
     // Acquire the write reservation before inspecting the version. Another
     // opener must observe the committed upgrade rather than the same old head.

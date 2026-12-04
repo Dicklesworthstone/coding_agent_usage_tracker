@@ -1750,6 +1750,25 @@ provider, run `caut usage --provider kimi --source api --json`. JSON retains the
 existing `authenticated` field for the quota-source check and names its evidence
 in the check details.
 
+Doctor also checks local monitoring and history storage. Use `--local` to run
+these checks without inspecting provider setups:
+
+```bash
+caut doctor --local --json
+caut doctor --local --pid-file /path/to/monitor.json --api-token-file /path/to/api-token
+```
+
+History checks open SQLite read-only, verify its structure and migration ledger,
+check expected tables, columns and indexes, and detect orphaned or cross-provider
+account links. Older valid schemas are reported as awaiting migration; doctor
+does not migrate, prune or repair them. Missing history and an optional monitor
+that has never been started are skipped. A stale discovery file, inaccessible
+health endpoint, failed monitor authentication, collection errors or stalled
+refreshes require attention. `--timeout` bounds SQLite scans and monitor HTTP
+requests as well as provider checks. Human, Markdown and JSON output include the
+local checks (`systemChecks` in JSON), and local problems produce a nonzero exit
+status suitable for scripts.
+
 ## Supported Providers
 
 | Provider | CLI Name | Source Types | Features |

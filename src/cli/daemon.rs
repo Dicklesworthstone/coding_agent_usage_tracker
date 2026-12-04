@@ -36,7 +36,7 @@ impl ServerInfo {
     }
 }
 
-fn discovery_path(path: Option<&Path>) -> PathBuf {
+pub(super) fn discovery_path(path: Option<&Path>) -> PathBuf {
     path.map_or_else(
         || AppPaths::new().data.join("caut-server.json"),
         PathBuf::from,
