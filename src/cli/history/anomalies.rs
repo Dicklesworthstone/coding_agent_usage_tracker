@@ -17,7 +17,7 @@ use crate::error::{CautError, Result};
 use crate::storage::multi_account::decode_usage_document;
 use crate::storage::{Account, AppPaths, MultiAccountDb};
 
-const MAX_ACCOUNT_OBSERVATIONS: usize = 20_000;
+const MAX_ACCOUNT_OBSERVATIONS: u32 = 20_000;
 const NOTE: &str = "Usage spikes compare observed percentage-point increases per hour with preceding \
     intervals for the same account, source and quota. This is historical evidence, not a live health \
     check or a cost estimate. Missing observations and compacted history cannot establish normal \
@@ -158,7 +158,7 @@ struct AnomalyReport {
     sigma: f64,
     min_increase_percent_per_hour: f64,
     max_gap_minutes: u32,
-    max_observations_per_account: usize,
+    max_observations_per_account: u32,
     accounts: Vec<AccountAnalysis>,
     anomalies: Vec<Anomaly>,
     total_anomalies: u64,
@@ -295,19 +295,21 @@ impl Series {
         self.observations += 1;
         self.first_observed_at.get_or_insert(at);
         self.last_observed_at = Some(at);
-        let (before_at, before) = self.previous.replace((at, window.clone()))?;
+        let used_percent = window.used_percent;
+        let resets_at = window.resets_at;
+        let (before_at, before) = self.previous.replace((at, window))?;
         let elapsed = (at - before_at).num_milliseconds();
         if elapsed < 1000
             || elapsed > i64::from(args.max_gap_minutes) * 60_000
-            || before.resets_at != window.resets_at
-            || before.used_percent > window.used_percent
+            || before.resets_at != resets_at
+            || before.used_percent > used_percent
         {
             self.skipped_intervals += 1;
             return None;
         }
         // elapsed is bounded by one day, so conversion is exact.
         #[allow(clippy::cast_precision_loss)]
-        let velocity = (window.used_percent - before.used_percent) / (elapsed as f64 / 3_600_000.0);
+        let velocity = (used_percent - before.used_percent) / (elapsed as f64 / 3_600_000.0);
         if !velocity.is_finite() {
             self.skipped_intervals += 1;
             return None;
@@ -323,7 +325,7 @@ impl Series {
                     previous_observed_at: before_at,
                     observed_at: at,
                     used_before_percent: before.used_percent,
-                    used_after_percent: window.used_percent,
+                    used_after_percent: used_percent,
                     velocity_percent_per_hour: velocity,
                     baseline_mean_percent_per_hour: mean,
                     baseline_std_dev: deviation,
@@ -432,20 +434,18 @@ impl Reading {
                 windows.push((scope.kind, scope.window));
             }
             Ok(windows)
+        } else if let Some(used) = self.used {
+            Ok(vec![(
+                None,
+                RateWindow {
+                    used_percent: used,
+                    window_minutes: self.minutes,
+                    resets_at: self.reset.as_deref().map(parse_time).transpose()?,
+                    reset_description: None,
+                },
+            )])
         } else {
-            self.used
-                .map(|used| {
-                    Ok(vec![(
-                        None,
-                        RateWindow {
-                            used_percent: used,
-                            window_minutes: self.minutes,
-                            resets_at: self.reset.as_deref().map(parse_time).transpose()?,
-                            reset_description: None,
-                        },
-                    )])
-                })
-                .unwrap_or_else(|| Ok(Vec::new()))
+            Ok(Vec::new())
         }
     }
 }

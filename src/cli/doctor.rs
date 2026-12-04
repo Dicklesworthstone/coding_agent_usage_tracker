@@ -214,11 +214,9 @@ async fn check_monitor(
     timeout: Duration,
 ) -> DiagnosticCheck {
     let start = Instant::now();
-    let status =
-        match tokio::time::timeout(timeout, monitor_status(discovery, token_file, timeout)).await {
-            Ok(status) => status,
-            Err(_) => CheckStatus::Timeout { after: timeout },
-        };
+    let status = tokio::time::timeout(timeout, monitor_status(discovery, token_file, timeout))
+        .await
+        .unwrap_or(CheckStatus::Timeout { after: timeout });
     DiagnosticCheck::new("Background monitor", status).with_duration(start.elapsed())
 }
 
@@ -268,30 +266,24 @@ async fn fetch_monitor_health(
     token_file: Option<&Path>,
     timeout: Duration,
 ) -> CheckStatus {
-    let token = match super::serve::load_api_token(token_file) {
-        Ok(token) => token,
-        Err(_) => {
-            return monitor_failure(
-                "Cannot load monitor authentication",
-                "Check --api-token-file or CAUT_API_TOKEN",
-            );
-        }
+    let Ok(token) = super::serve::load_api_token(token_file) else {
+        return monitor_failure(
+            "Cannot load monitor authentication",
+            "Check --api-token-file or CAUT_API_TOKEN",
+        );
     };
-    let client = match reqwest::Client::builder()
+    let Ok(client) = reqwest::Client::builder()
         .user_agent(concat!("caut/", env!("CARGO_PKG_VERSION")))
         .no_proxy()
         .connect_timeout(timeout)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-    {
-        Ok(client) => client,
-        Err(_) => {
-            return monitor_failure(
-                "Cannot initialize monitor health request",
-                "Check the local HTTP client configuration",
-            );
-        }
+    else {
+        return monitor_failure(
+            "Cannot initialize monitor health request",
+            "Check the local HTTP client configuration",
+        );
     };
     let mut request = client.get(format!("http://{address}/health"));
     if let Some(token) = token {

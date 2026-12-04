@@ -177,12 +177,10 @@ fn render_text(output: &SwitchOutput, markdown: bool) -> String {
         let to = display_account(event.to_account.as_ref(), fallback, markdown);
         let _ = writeln!(
             text,
-            "- {}  {} [{}]  {} → {}  {} ({}/{})",
+            "- {}  {} [{}]  {from} → {to}  {} ({}/{})",
             event.timestamp.format("%Y-%m-%d %H:%M:%S UTC"),
             safe_text(&event.provider, markdown),
             event.scope,
-            from,
-            to,
             safe_text(&event.status, markdown),
             safe_text(&event.origin, markdown),
             safe_text(&event.trigger, markdown)
