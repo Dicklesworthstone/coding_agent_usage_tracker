@@ -160,6 +160,8 @@ pub enum Commands {
 /// Manage the historical account registry, independently of provider logins.
 #[derive(Subcommand, Debug)]
 pub enum AccountsCommand {
+    /// Analyze observed fleet utilization, rotation outcomes and candidates to verify
+    Analytics(crate::cli::accounts::analytics::AnalyticsArgs),
     /// List observed accounts and their latest saved usage
     List {
         /// Filter by provider

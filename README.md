@@ -1267,6 +1267,40 @@ while retaining its history; a new successful observation makes it active again.
 Viewing, labeling and reactivating accounts never make old usage appear freshly
 observed. Use `token-accounts` to configure authentication credentials.
 
+#### Fleet utilization and rotation analytics
+
+Compare observed account usage and inspect which accounts received successful,
+failed or still-pending switches:
+
+```bash
+caut accounts analytics --provider claude --days 30 --json
+caut accounts analytics --account ACCOUNT_ID --since 2026-12-01 --until 2026-12-03 --format md
+caut accounts analytics --provider gemini --scope gemini-3.1-pro --max-gap-minutes 30
+```
+
+The report keeps each account, source, quota kind and window duration separate.
+It shows sampled mean and maximum utilization, observed percentage-point
+consumption, comparable interval coverage, and incoming/outgoing switch outcomes.
+Native-login switches and changes to caut's saved-token default have separate
+totals. Reset crossings, falling counters, missing measurements and long gaps do
+not establish consumption. These measurements do not estimate tokens, dollars or
+hours active.
+
+Accounts with little or old evidence are identified explicitly. Recommendations
+require a fresh, complete saved observation and enough headroom in every measured
+constraint (`--min-remaining`, default 20%). They are grouped by comparable quota
+identity and require live validation before switching. Latest-observation
+freshness and recommendations use the current clock even when the requested
+historical interval ends earlier. The command makes no provider requests or
+credential changes.
+
+`--dormant-days` defaults to 7 and describes time since the last observation;
+missing observations do not prove inactivity. UTC dates are supported, and
+`--until YYYY-MM-DD` includes that whole date, bounded by the current time. Reads
+are limited to 200 accounts, 10,000 observations per account, 100,000 observations
+in total and 9,999 switch events per namespace; truncation is reported explicitly.
+Missing history produces an empty report without creating a database.
+
 ### `caut history patterns`
 
 Inspect when an account tends to have the highest observed quota utilization.

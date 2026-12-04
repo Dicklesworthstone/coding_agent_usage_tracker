@@ -3,6 +3,8 @@
 //! These commands never fetch providers or select login credentials. Read-only
 //! commands use one SQLite snapshot and do not create a history database.
 
+pub mod analytics;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -74,6 +76,9 @@ struct Observation {
 /// Returns an error for an invalid or ambiguous selector, a malformed saved
 /// observation, a database failure, or a serialization failure.
 pub fn execute(command: &AccountsCommand, format: OutputFormat, pretty: bool) -> Result<()> {
+    if let AccountsCommand::Analytics(args) = command {
+        return analytics::execute(args, format, pretty);
+    }
     let output = build_output(command, &AppPaths::new().history_db_file(), Utc::now())?;
     match format {
         OutputFormat::Json => {
@@ -93,6 +98,7 @@ pub fn execute(command: &AccountsCommand, format: OutputFormat, pretty: bool) ->
 
 const fn command_name(command: &AccountsCommand) -> &'static str {
     match command {
+        AccountsCommand::Analytics(_) => "accounts analytics",
         AccountsCommand::List { .. } => "accounts list",
         AccountsCommand::Show { .. } => "accounts show",
         AccountsCommand::Label { .. } => "accounts label",
@@ -103,6 +109,7 @@ const fn command_name(command: &AccountsCommand) -> &'static str {
 
 fn selection(command: &AccountsCommand) -> (Option<&str>, Option<&str>) {
     match command {
+        AccountsCommand::Analytics(args) => (args.provider.as_deref(), args.account.as_deref()),
         AccountsCommand::List { provider, .. } => (provider.as_deref(), None),
         AccountsCommand::Show {
             provider, account, ..
@@ -252,7 +259,9 @@ fn apply_mutation(command: &AccountsCommand, db: &MultiAccountDb<'_>, id: &str) 
         }
         AccountsCommand::Deactivate { .. } => db.deactivate_account(id),
         AccountsCommand::Reactivate { .. } => db.reactivate_account(id),
-        AccountsCommand::List { .. } | AccountsCommand::Show { .. } => Ok(()),
+        AccountsCommand::Analytics(_)
+        | AccountsCommand::List { .. }
+        | AccountsCommand::Show { .. } => Ok(()),
     }
 }
 
