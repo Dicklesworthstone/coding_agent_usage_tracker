@@ -12,7 +12,9 @@ use crate::core::models::UsageSnapshot;
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::render::safe_text;
+use crate::storage::switches::{SwitchContext, SwitchQuota};
 use crate::storage::token_accounts::{ProviderTokenAccountData, TokenAccountStore};
+use crate::storage::{AppPaths, SwitchTrigger};
 
 pub(super) const DEFAULT_MIN_REMAINING: f64 = 20.0;
 
@@ -217,9 +219,11 @@ impl<'a> Rotation<'a> {
 
 fn activate(
     path: &Path,
+    history_path: &Path,
     provider: Provider,
     before: &ProviderTokenAccountData,
     target: &str,
+    quota: Option<SwitchQuota>,
     after_switch: impl FnOnce(),
 ) -> Result<bool> {
     let verify = |store: &TokenAccountStore| {
@@ -241,8 +245,19 @@ fn activate(
         verify(&TokenAccountStore::load(path)?)?;
         return Ok(false);
     }
-    TokenAccountStore::update_then(
-        path,
+    super::switch::AuditedSelection {
+        token_path: path,
+        history_path,
+        provider,
+        requested_label: Some(target),
+        context: SwitchContext {
+            origin: "cli",
+            operation: "rotate",
+            trigger: SwitchTrigger::Threshold,
+            quota,
+        },
+    }
+    .apply(
         |store| {
             verify(store)?;
             store.set_active(provider, target)
@@ -288,9 +303,30 @@ pub(super) async fn execute(
             selected,
             Some((&credential.id, &credential.token)),
         );
-        rotation.applied = activate(path, provider, &before, target, || {
-            refresh_prompt_cache(std::slice::from_ref(&prompt));
-        })?;
+        let quota = SwitchQuota {
+            minimum_remaining_percent: minimum,
+            from_used_percent: rotation
+                .candidates
+                .iter()
+                .find(|candidate| candidate.account == active)
+                .map(|candidate| candidate.used_percent),
+            to_remaining_percent: rotation
+                .candidates
+                .iter()
+                .find(|candidate| candidate.account == target)
+                .map(|candidate| candidate.remaining_percent),
+        };
+        rotation.applied = activate(
+            path,
+            &AppPaths::new().history_db_file(),
+            provider,
+            &before,
+            target,
+            Some(quota),
+            || {
+                refresh_prompt_cache(std::slice::from_ref(&prompt));
+            },
+        )?;
     }
     rotation.print(format, pretty)?;
     if rotation.selected_account.is_none() {
@@ -403,6 +439,62 @@ mod tests {
     }
 
     #[test]
+    fn switch_rotation_persists_only_selected_quota_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let history_path = dir.path().join("history.db");
+        let provider = Provider::Codex;
+        let before = TokenAccountStore::update(&path, |store| {
+            store.add(
+                provider,
+                TokenAccount::new("personal", "private-personal-key"),
+            )?;
+            store.add(provider, TokenAccount::new("team", "private-team-key"))?;
+            Ok(store.get_provider(provider).unwrap().clone())
+        })
+        .unwrap();
+        let quota = SwitchQuota {
+            minimum_remaining_percent: 20.0,
+            from_used_percent: Some(95.0),
+            to_remaining_percent: Some(70.0),
+        };
+        assert!(
+            activate(
+                &path,
+                &history_path,
+                provider,
+                &before,
+                "team",
+                Some(quota),
+                || {}
+            )
+            .unwrap()
+        );
+        let history = crate::storage::HistoryStore::open_read_only(&history_path)
+            .unwrap()
+            .unwrap();
+        let now = chrono::Utc::now();
+        let events = history
+            .switch_history()
+            .list(&crate::storage::switches::SwitchFilter {
+                provider: Some(provider),
+                since: now - chrono::Duration::hours(1),
+                until: now,
+                limit: 100,
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].trigger, "threshold");
+        assert_eq!(events[0].operation, "rotate");
+        assert_eq!(events[0].status, "succeeded");
+        let document = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(document["quota"]["minimumRemainingPercent"], 20.0);
+        assert_eq!(document["quota"]["fromUsedPercent"], 95.0);
+        assert_eq!(document["quota"]["toRemainingPercent"], 70.0);
+        assert!(!document.to_string().contains("private-"));
+    }
+
+    #[test]
     fn switch_checks_the_measured_credentials_under_the_writer_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("accounts.json");
@@ -419,15 +511,27 @@ mod tests {
         })
         .unwrap();
         assert!(
-            activate(&path, provider, &previous, "team", || panic!(
-                "changed credential"
-            ))
+            activate(
+                &path,
+                &dir.path().join("history.db"),
+                provider,
+                &previous,
+                "team",
+                None,
+                || panic!("changed credential")
+            )
             .is_err()
         );
         assert!(
-            activate(&path, provider, &previous, "first", || panic!(
-                "invalid no-op"
-            ))
+            activate(
+                &path,
+                &dir.path().join("history.db"),
+                provider,
+                &previous,
+                "first",
+                None,
+                || panic!("invalid no-op")
+            )
             .is_err()
         );
         let stored = TokenAccountStore::load(&path).unwrap();

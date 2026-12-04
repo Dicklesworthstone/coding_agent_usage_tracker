@@ -7,7 +7,10 @@ use crate::cli::args::{OutputFormat, TokenAccountsCommand};
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::storage::paths::AppPaths;
+use crate::storage::switches::SwitchContext;
 use crate::storage::token_accounts::{TokenAccount, TokenAccountStore, convert};
+
+use super::switch::AuditedSelection;
 
 /// Execute a `token-accounts` subcommand.
 ///
@@ -15,7 +18,9 @@ use crate::storage::token_accounts::{TokenAccount, TokenAccountStore, convert};
 /// Returns an error for an unknown provider, an unreadable or invalid
 /// accounts file, or a failed add/remove/activate.
 pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bool) -> Result<()> {
-    let path = AppPaths::new().token_accounts_file();
+    let paths = AppPaths::new();
+    let path = paths.token_accounts_file();
+    let history_path = paths.history_db_file();
     match cmd {
         TokenAccountsCommand::List { provider } => {
             let store = TokenAccountStore::load(&path)?;
@@ -37,13 +42,23 @@ pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bo
                 Some(token) => token,
                 None => read_token_from_stdin()?,
             };
-            TokenAccountStore::update(&path, |store| {
-                store.add(provider, TokenAccount::new(label.trim(), token.trim()))?;
-                if activate {
-                    store.set_active(provider, &label)?;
-                }
-                Ok(())
-            })?;
+            AuditedSelection {
+                token_path: &path,
+                history_path: &history_path,
+                provider,
+                requested_label: Some(&label),
+                context: SwitchContext::manual("cli", "add"),
+            }
+            .apply(
+                |store| {
+                    store.add(provider, TokenAccount::new(label.trim(), token.trim()))?;
+                    if activate {
+                        store.set_active(provider, &label)?;
+                    }
+                    Ok(())
+                },
+                || {},
+            )?;
             println!(
                 "Added {} token account '{}'{}",
                 provider.display_name(),
@@ -54,7 +69,14 @@ pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bo
         }
         TokenAccountsCommand::Remove { provider, label } => {
             let provider = Provider::from_cli_name(&provider)?;
-            let removed = TokenAccountStore::update(&path, |store| store.remove(provider, &label))?;
+            let removed = AuditedSelection {
+                token_path: &path,
+                history_path: &history_path,
+                provider,
+                requested_label: Some(&label),
+                context: SwitchContext::manual("cli", "remove"),
+            }
+            .apply(|store| store.remove(provider, &label), || {})?;
             println!(
                 "Removed {} token account '{}'",
                 provider.display_name(),
@@ -64,7 +86,14 @@ pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bo
         }
         TokenAccountsCommand::Use { provider, label } => {
             let provider = Provider::from_cli_name(&provider)?;
-            TokenAccountStore::update(&path, |store| store.set_active(provider, &label))?;
+            AuditedSelection {
+                token_path: &path,
+                history_path: &history_path,
+                provider,
+                requested_label: Some(&label),
+                context: SwitchContext::manual("cli", "use"),
+            }
+            .apply(|store| store.set_active(provider, &label), || {})?;
             println!(
                 "Active {} token account is now '{}'",
                 provider.display_name(),

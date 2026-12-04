@@ -7,6 +7,7 @@ pub mod history;
 pub mod history_schema;
 pub mod multi_account;
 pub mod paths;
+pub(crate) mod switches;
 pub mod token_accounts;
 
 pub use cache::{CacheSource, CacheStaleness, OfflineCache, OfflineCacheConfig, OfflineCacheEntry};

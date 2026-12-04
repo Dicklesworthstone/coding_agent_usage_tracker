@@ -228,6 +228,11 @@ impl HistoryStore {
         crate::storage::alerts::AlertHistory::new(&self.conn)
     }
 
+    /// Access the account selection audit without exposing credential storage.
+    pub(crate) const fn switch_history(&self) -> crate::storage::switches::SwitchHistory<'_> {
+        crate::storage::switches::SwitchHistory::new(&self.conn)
+    }
+
     /// Create or open a history database at the given path.
     ///
     /// # Errors
@@ -414,7 +419,14 @@ impl HistoryStore {
         let mut snapshot = NewUsageSnapshot::from_payload(payload, trigger);
         snapshot.provider = provider.cli_name().to_string();
         if let Some(account) = observed_account(provider, payload, token_account_id) {
-            snapshot.account_id = Some(db.upsert_account(&account)?);
+            let id = db.upsert_account(&account)?;
+            if trigger == SnapshotTrigger::Switch
+                && token_account_id.is_none()
+                && account.email.starts_with("identity:")
+            {
+                db.log_observed_switch(provider.cli_name(), &id, payload.usage.updated_at)?;
+            }
+            snapshot.account_id = Some(id);
         }
         snapshot.fetch_duration_ms = duration_ms;
         let id = db.insert_snapshot_with_usage(&snapshot, &payload.usage)?;
@@ -1498,6 +1510,125 @@ mod tests {
                 login_method: Some("test".to_string()),
             }),
         }
+    }
+
+    #[test]
+    fn native_switch_audit_requires_two_confirmed_native_identities() {
+        use crate::storage::switches::SwitchFilter;
+        use crate::test_utils::make_test_provider_payload_minimal;
+
+        let store = open_temp_store();
+        let now = Utc::now();
+        let filter = SwitchFilter {
+            provider: Some(Provider::Codex),
+            since: now - Duration::hours(1),
+            until: now + Duration::hours(1),
+            limit: 100,
+        };
+        let mut first = make_test_provider_payload_minimal("codex", "oauth");
+        first.account = Some("personal".into());
+        first.usage = make_snapshot(now - Duration::minutes(5), 20.0);
+        store
+            .record_fetch(&first, SnapshotTrigger::Switch, None, None)
+            .unwrap();
+        assert!(store.switch_history().list(&filter).unwrap().is_empty());
+
+        let mut second = first.clone();
+        second.account = Some("team".into());
+        second.usage.updated_at = now - Duration::minutes(4);
+        second.usage.identity.as_mut().unwrap().account_email = Some("team@example.com".into());
+        store
+            .record_fetch(&second, SnapshotTrigger::Switch, None, None)
+            .unwrap();
+        let events = store.switch_history().list(&filter).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].scope, "native_login");
+        assert_eq!(events[0].trigger, "observed");
+        assert_eq!(events[0].status, "succeeded");
+        assert_eq!(
+            events[0].from_account.as_ref().unwrap().label.as_deref(),
+            Some("personal")
+        );
+        assert_eq!(
+            events[0].to_account.as_ref().unwrap().label.as_deref(),
+            Some("team")
+        );
+        assert_ne!(
+            events[0].from_account.as_ref().unwrap().id,
+            events[0].to_account.as_ref().unwrap().id
+        );
+
+        let mut saved = first.clone();
+        saved.usage.updated_at = now - Duration::minutes(3);
+        store
+            .record_fetch(
+                &saved,
+                SnapshotTrigger::Switch,
+                Some("saved-token-id"),
+                None,
+            )
+            .unwrap();
+        let mut anonymous = first;
+        anonymous.account = None;
+        anonymous.usage.identity = None;
+        anonymous.usage.updated_at = now - Duration::minutes(2);
+        store
+            .record_fetch(&anonymous, SnapshotTrigger::Switch, None, None)
+            .unwrap();
+        second.usage.updated_at = now - Duration::minutes(1);
+        store
+            .record_fetch(&second, SnapshotTrigger::Switch, None, None)
+            .unwrap();
+        assert_eq!(store.switch_history().list(&filter).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn native_switch_audit_rolls_back_with_its_failed_usage_observation() {
+        use crate::storage::switches::SwitchFilter;
+        use crate::test_utils::make_test_provider_payload_minimal;
+
+        let store = open_temp_store();
+        let now = Utc::now();
+        let filter = SwitchFilter {
+            provider: None,
+            since: now - Duration::hours(1),
+            until: now + Duration::hours(1),
+            limit: 100,
+        };
+        let mut payload = make_test_provider_payload_minimal("codex", "oauth");
+        payload.usage = make_snapshot(now - Duration::minutes(2), 20.0);
+        store
+            .record_fetch(&payload, SnapshotTrigger::Manual, None, None)
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_snapshot BEFORE INSERT ON usage_snapshots
+             BEGIN SELECT RAISE(ABORT, 'simulated snapshot failure'); END;",
+            )
+            .unwrap();
+        payload.usage.updated_at = now - Duration::minutes(1);
+        payload.usage.identity.as_mut().unwrap().account_email = Some("other@example.com".into());
+        assert!(
+            store
+                .record_fetch(&payload, SnapshotTrigger::Switch, None, None)
+                .is_err()
+        );
+        assert!(store.switch_history().list(&filter).unwrap().is_empty());
+        let account_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(account_count, 1);
+
+        store
+            .conn
+            .execute_batch("DROP TRIGGER reject_snapshot")
+            .unwrap();
+        store
+            .record_fetch(&payload, SnapshotTrigger::Switch, None, None)
+            .unwrap();
+        assert_eq!(store.switch_history().list(&filter).unwrap().len(), 1);
     }
 
     #[test]

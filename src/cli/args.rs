@@ -113,6 +113,10 @@ pub enum Commands {
     #[command(subcommand)]
     TokenAccounts(TokenAccountsCommand),
 
+    /// Inspect account selection changes and failed switch attempts
+    #[command(subcommand)]
+    Switch(crate::cli::switch::SwitchCommand),
+
     /// Maintain a provider's native CLI authentication
     #[command(subcommand)]
     Auth(crate::cli::auth::AuthCommand),

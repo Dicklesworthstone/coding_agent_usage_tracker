@@ -523,14 +523,24 @@ impl McpServer {
         let label = str_arg(args, "account")?.ok_or_else(|| {
             CautError::Config("`account` (a token account label) is required".into())
         })?;
-        let (previous, active) = TokenAccountStore::update(&self.token_accounts_path, |store| {
-            let previous = store.get_active(provider).map(|a| a.label.clone());
-            store.set_active(provider, &label)?;
-            Ok((
-                previous,
-                store.get_active(provider).map(|a| a.label.clone()),
-            ))
-        })?;
+        let (previous, active) = super::switch::AuditedSelection {
+            token_path: &self.token_accounts_path,
+            history_path: &self.history_path,
+            provider,
+            requested_label: Some(&label),
+            context: crate::storage::switches::SwitchContext::manual("mcp", "use"),
+        }
+        .apply(
+            |store| {
+                let previous = store.get_active(provider).map(|a| a.label.clone());
+                store.set_active(provider, &label)?;
+                Ok((
+                    previous,
+                    store.get_active(provider).map(|a| a.label.clone()),
+                ))
+            },
+            || {},
+        )?;
         Ok(json!({
             "provider": provider.cli_name(),
             "previousAccount": previous,
@@ -1988,6 +1998,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response["result"]["isError"], true);
+
+        let now = chrono::Utc::now();
+        let history = HistoryStore::open_read_only(&server.history_path)
+            .unwrap()
+            .unwrap();
+        let events = history
+            .switch_history()
+            .list(&crate::storage::switches::SwitchFilter {
+                provider: Some(Provider::Zai),
+                since: now - chrono::Duration::hours(1),
+                until: now,
+                limit: 100,
+            })
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.origin == "mcp" && event.scope == "caut_default")
+        );
+        assert!(events.iter().any(|event| event.status == "succeeded"));
+        assert!(events.iter().any(|event| event.status == "failed"
+            && event.requested_account.as_deref() == Some("nobody")));
     }
 
     #[tokio::test]

@@ -122,6 +122,8 @@ async fn run(cli: Cli) -> caut::Result<ExitCode> {
             caut::cli::token_accounts::execute(cmd, format, pretty).await
         }
 
+        Some(Commands::Switch(cmd)) => caut::cli::switch::execute(&cmd, format, pretty),
+
         Some(Commands::Auth(cmd)) => caut::cli::auth::execute(&cmd, format, pretty).await,
 
         Some(Commands::Accounts(cmd)) => caut::cli::accounts::execute(&cmd, format, pretty),

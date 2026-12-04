@@ -522,7 +522,7 @@ fn test_migration_idempotence() {
         let count = store
             .count_rows("schema_migrations")
             .expect("count migrations");
-        assert_eq!(count, 6, "Should have exactly 6 migrations after run {i}");
+        assert_eq!(count, 7, "Should have exactly 7 migrations after run {i}");
     }
 }
 

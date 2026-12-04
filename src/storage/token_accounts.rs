@@ -366,14 +366,28 @@ impl TokenAccountStore {
         edit: impl FnOnce(&mut Self) -> Result<T>,
         after_save: impl FnOnce(),
     ) -> Result<T> {
-        with_writer_lock(path, |target| {
-            let mut store = Self::load(target)?;
-            let result = edit(&mut store)?;
-            let content = serde_json::to_vec_pretty(&store.data)?;
-            super::cache::write_atomic(target, &content)?;
+        Self::with_locked_file(path, |store, target| {
+            let result = edit(store)?;
+            store.save_locked(target)?;
             after_save();
             Ok(result)
         })
+    }
+
+    /// Keep selection, audit intent, atomic save and outcome under one writer
+    /// lock. The callback owns saving so a durable intent can precede the write.
+    pub(crate) fn with_locked_file<T>(
+        path: &Path,
+        operation: impl FnOnce(&mut Self, &Path) -> Result<T>,
+    ) -> Result<T> {
+        with_writer_lock(path, |target| operation(&mut Self::load(target)?, target))
+    }
+
+    /// Save while the caller already owns this store's writer lock.
+    pub(crate) fn save_locked(&self, path: &Path) -> Result<()> {
+        let content = serde_json::to_vec_pretty(&self.data)?;
+        super::cache::write_atomic(path, &content)?;
+        Ok(())
     }
 
     /// Save the entire in-memory file, readable only by the owner on Unix.

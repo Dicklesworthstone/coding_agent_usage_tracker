@@ -95,6 +95,8 @@ pub enum SwitchTrigger {
     RateLimit,
     /// Scheduled rotation.
     Schedule,
+    /// A native login change confirmed by a subsequent usage observation.
+    Observed,
 }
 
 impl SwitchTrigger {
@@ -107,6 +109,7 @@ impl SwitchTrigger {
             Self::Forecast => "forecast",
             Self::RateLimit => "rate_limit",
             Self::Schedule => "schedule",
+            Self::Observed => "observed",
         }
     }
 }
@@ -789,6 +792,44 @@ impl<'a> MultiAccountDb<'a> {
     }
 
     // ===== Switch Log =====
+
+    /// Record only a confirmed transition between identified native accounts.
+    /// The caller includes this operation in the snapshot transaction. Saved
+    /// tokens, anonymous observations, and first discovery are not transitions.
+    pub(crate) fn log_observed_switch(
+        &self,
+        provider: &str,
+        to_account_id: &str,
+        observed_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let previous: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT s.account_id FROM usage_snapshots s
+             JOIN accounts a ON a.id = s.account_id
+             WHERE s.provider = ?1 AND a.email LIKE 'identity:%'
+               AND julianday(s.fetched_at) <= julianday(?2)
+             ORDER BY julianday(s.fetched_at) DESC, s.id DESC LIMIT 1",
+                params![provider, observed_at.to_rfc3339()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| {
+                CautError::Other(anyhow::anyhow!("find previous native account: {error}"))
+            })?;
+        if let Some(previous) = previous.filter(|id| id != to_account_id) {
+            self.log_switch(
+                provider,
+                Some(&previous),
+                to_account_id,
+                SwitchTrigger::Observed,
+                None,
+                true,
+                None,
+            )?;
+        }
+        Ok(())
+    }
 
     /// Log an account switch.
     ///

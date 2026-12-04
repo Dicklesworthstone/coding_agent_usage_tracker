@@ -1438,6 +1438,32 @@ a selected token account, environment token or standalone caut keyring token
 therefore leaves email and organization unknown instead of borrowing another
 local login's identity. The selected account label is still preserved.
 
+### `caut switch log`
+
+Inspect account selections and confirmed native login transitions:
+
+```bash
+caut switch log --provider codex --since 7d --json
+caut switch log --since 24h --limit 20 --format md
+```
+
+Saved-account activation through `token-accounts add/use/remove`, applied quota
+rotation and MCP switching records an audit event when the selection changes.
+Failed selection attempts are recorded too. `caut_default` events identify
+changes to caut's saved selection; `native_login` events identify login changes
+confirmed by a subsequent usage observation. The two account-ID namespaces stay
+separate, and creating an audit event does not invent an observed account.
+
+Saved-account changes record their intent before writing the token file and
+then finalize as `succeeded` or `failed`. An interrupted operation remains
+`pending`, meaning its outcome is unconfirmed. If the intent cannot be recorded,
+the selection is left unchanged. Re-selecting the active account does not add a
+switch. Events include the origin, account IDs and labels, fixed failure codes,
+and measured headroom for quota-based rotation; credential contents and raw
+provider errors are excluded. Viewing the log is read-only and also works with
+older databases that only contain native switch history. `--since` accepts
+durations, RFC3339 timestamps, or UTC dates.
+
 ### `caut serve` and `caut query`
 
 Run a local HTTP server that refreshes usage on a timer and when watched credential
