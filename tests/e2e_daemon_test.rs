@@ -940,8 +940,9 @@ async fn daemon_queries_share_the_completed_budget_scan() {
     assert_eq!(report["report"]["health"], "exceeded");
     assert!(report["checkedAt"].is_string());
 
-    // GET must return the completed evaluation even if the inputs have changed.
-    std::fs::write(&config, "invalid TOML").unwrap();
+    // GET must return the completed evaluation without rescanning transcripts.
+    // Configuration edits separately trigger the monitor's live reload.
+    std::fs::write(logs.join("session.jsonl"), "invalid JSON").unwrap();
     let cached = query().output().await.unwrap();
     assert!(cached.status.success());
     assert_eq!(

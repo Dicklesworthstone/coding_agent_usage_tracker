@@ -669,9 +669,9 @@ impl AutomaticSelection<'_> {
             provider,
             payloads,
             policy,
-            origin,
             token_path,
             history_path,
+            ..
         } = *self;
         let store = TokenAccountStore::load(token_path)?;
         let before_file = store.data().clone();
@@ -710,21 +710,7 @@ impl AutomaticSelection<'_> {
             history_path,
             provider,
             requested_label: Some(&target.credential.label),
-            context: SwitchContext {
-                origin,
-                operation: "automatic_rotate",
-                trigger: if forecast.is_some() {
-                    SwitchTrigger::Forecast
-                } else {
-                    SwitchTrigger::Threshold
-                },
-                quota: Some(SwitchQuota {
-                    minimum_remaining: policy.minimum_remaining_percent,
-                    from_used: Some(current.used),
-                    to_remaining: Some((100.0 - target.used).max(0.0)),
-                    forecast: forecast.clone(),
-                }),
-            },
+            context: self.switch_context(&current, &target, forecast.as_ref()),
         };
         let blocked = Cell::new(None);
         let applied = selection.try_apply_guarded(
@@ -766,6 +752,29 @@ impl AutomaticSelection<'_> {
             &target.credential.label,
             forecast.as_ref(),
         ))
+    }
+
+    fn switch_context(
+        &self,
+        current: &MeasuredAccount<'_>,
+        target: &MeasuredAccount<'_>,
+        forecast: Option<&SwitchForecast>,
+    ) -> SwitchContext {
+        SwitchContext {
+            origin: self.origin,
+            operation: "automatic_rotate",
+            trigger: if forecast.is_some() {
+                SwitchTrigger::Forecast
+            } else {
+                SwitchTrigger::Threshold
+            },
+            quota: Some(SwitchQuota {
+                minimum_remaining: self.policy.minimum_remaining_percent,
+                from_used: Some(current.used),
+                to_remaining: Some((100.0 - target.used).max(0.0)),
+                forecast: forecast.cloned(),
+            }),
+        }
     }
 
     fn prepared_payloads<'a>(

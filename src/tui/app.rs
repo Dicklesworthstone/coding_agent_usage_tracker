@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use crate::cli::args::UsageArgs;
 use crate::cli::polling::UsagePoller;
 use crate::cli::usage::{UsageResults, resolve_usage_providers};
+use crate::cli::watch::BudgetMonitor;
 use crate::core::local_collection::CollectionMonitor;
 use crate::core::models::ProviderPayload;
 use crate::core::quota_alerts::{AlertOrigin, QuotaAlert, QuotaAlertConfig, QuotaAlerts};
@@ -49,6 +50,8 @@ pub struct App {
     errors: Vec<String>,
     /// Direct live views retain receipts independently of quota requests.
     collection: Option<CollectionMonitor>,
+    /// Direct live views discover and reload budget files independently of quotas.
+    budgets: Option<BudgetMonitor>,
     /// Currently selected panel index.
     selected: usize,
     /// Columns in the last rendered layout, also used by keyboard navigation.
@@ -89,6 +92,7 @@ impl App {
             payloads: Vec::new(),
             errors: Vec::new(),
             collection: None,
+            budgets: None,
             selected: 0,
             columns: 1,
             view: PanelView::Grid,
@@ -110,6 +114,7 @@ impl App {
         self.daemon = Some(FleetState::new(source));
         self.poller = None;
         self.collection = None;
+        self.budgets = None;
         self.quota_alerts = None;
         self.recent_alerts.clear();
         self
@@ -131,6 +136,7 @@ impl App {
     /// Returns an error if rendering or event handling fails.
     pub async fn run(mut self, terminal: &mut Tui) -> Result<()> {
         self.start_collection();
+        self.start_budgets();
         let event_handler = EventHandler::new(100); // 100ms tick rate
         let (tx, mut rx) = mpsc::channel::<RefreshMessage>(1);
 
@@ -140,6 +146,7 @@ impl App {
         while !self.should_quit {
             // Render the current state
             let errors = self.display_errors();
+            let budget = self.budgets.as_ref().map(BudgetMonitor::status);
             terminal
                 .draw(|frame| {
                     self.columns = if self.view == PanelView::Grid {
@@ -159,6 +166,9 @@ impl App {
                     )
                     .with_details(self.view != PanelView::Grid)
                     .with_alerts(&self.recent_alerts);
+                    if let Some(budget) = &budget {
+                        dashboard = dashboard.with_budget(budget);
+                    }
                     if let Some(fleet) = &fleet {
                         dashboard = dashboard.with_fleet(fleet);
                     }
@@ -234,6 +244,21 @@ impl App {
             self.collection = Some(CollectionMonitor::start(self.refresh_interval, move || {
                 resolve_usage_providers(&args)
             }));
+        }
+    }
+
+    fn start_budgets(&mut self) {
+        if self.daemon.is_none() && !self.args.offline && self.budgets.is_none() {
+            let delivery = self.quota_alerts.as_ref().map_or_else(
+                || QuotaAlerts::new(QuotaAlertConfig::default()).budget_delivery(),
+                QuotaAlerts::budget_delivery,
+            );
+            self.budgets = Some(BudgetMonitor::start(
+                AlertOrigin::Watch,
+                delivery,
+                self.quota_alerts.is_some(),
+                false,
+            ));
         }
     }
 
@@ -525,13 +550,17 @@ mod tests {
     fn daemon_and_offline_views_never_start_local_receipt_collection() {
         let mut daemon = daemon_app();
         daemon.start_collection();
+        daemon.start_budgets();
         assert!(daemon.collection.is_none());
+        assert!(daemon.budgets.is_none());
 
         let mut offline_args = test_args();
         offline_args.offline = true;
         let mut offline = App::new(offline_args, 30).with_notifications(notification_config());
         offline.start_collection();
+        offline.start_budgets();
         assert!(offline.collection.is_none());
+        assert!(offline.budgets.is_none());
         assert!(offline.quota_alerts.is_none());
     }
 

@@ -43,6 +43,7 @@ use crate::cli::usage::{
     fetch_monitored_usage, monitored_account_revisions, monitored_selection,
     resolve_usage_providers,
 };
+use crate::cli::watch::{BudgetMonitor, MonitoredBudget};
 use crate::core::api_rate_limit::{ApiRateLimiter, RateLimitExceeded};
 use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
 use crate::core::credential_watcher::{CredentialWatcher, WatchEvent};
@@ -175,44 +176,6 @@ fn has_local_host(headers: &HeaderMap) -> bool {
 }
 
 /// Latest budget evaluation, published independently of provider polling.
-#[derive(Debug, Default, Serialize)]
-#[serde(
-    tag = "status",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-enum MonitoredBudget {
-    #[default]
-    Disabled,
-    Starting,
-    Ready {
-        checked_at: chrono::DateTime<chrono::Utc>,
-        check_passes: bool,
-        report: Box<crate::core::budget_status::BudgetReport>,
-    },
-    Failed {
-        checked_at: chrono::DateTime<chrono::Utc>,
-        error: String,
-    },
-}
-
-impl MonitoredBudget {
-    fn from_check(result: Result<crate::core::budget_status::BudgetReport>) -> Self {
-        let checked_at = chrono::Utc::now();
-        match result {
-            Ok(report) => Self::Ready {
-                checked_at,
-                check_passes: report.check_passes(),
-                report: Box::new(report),
-            },
-            Err(error) => Self::Failed {
-                checked_at,
-                error: error.to_string(),
-            },
-        }
-    }
-}
-
 /// Cached observations shared between refreshes and HTTP handlers.
 #[derive(Debug, Clone, Default)]
 struct ServerState {
@@ -1405,8 +1368,8 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     let config = crate::storage::config::Config::load_for_invocation()?;
     automatic::validate_monitor(&usage_args, &config)?;
     let limits = Arc::new(Mutex::new(ApiRateLimiter::new(&config.api.rate_limit)?));
+    let notifications_enabled = config.notifications.enabled;
     let quota_alerts = QuotaAlerts::persistent(config.notifications, AlertOrigin::Daemon);
-    let budget_delivery = quota_alerts.budget_delivery();
     let paths = AppPaths::new();
     paths.ensure_dirs()?;
     let addr = SocketAddr::new(ip, args.port);
@@ -1415,24 +1378,13 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
         .map_err(|error| CautError::Config(format!("Failed to bind to {addr}: {error}")))?;
     let addr = listener.local_addr()?;
 
-    let watcher = match CredentialWatcher::new() {
-        Ok(mut watcher) => {
-            for &provider in &providers {
-                if let Err(error) = watcher.watch_provider(provider) {
-                    tracing::warn!(
-                        provider = provider.cli_name(),
-                        "Cannot watch credentials: {error}"
-                    );
-                }
-            }
-            Some(watcher)
-        }
-        Err(error) => {
-            tracing::warn!("Credential watching unavailable; using periodic refreshes: {error}");
-            None
-        }
-    };
-    let budget_path = super::watch::budget_config_path();
+    let watcher = watch_credentials(&providers);
+    let budget_monitor = BudgetMonitor::start(
+        AlertOrigin::Daemon,
+        quota_alerts.budget_delivery(),
+        notifications_enabled,
+        true,
+    );
     let (refresh_requests, requests) = refresh::channel();
     let local_collection = Arc::new(collection::LocalCollection::default());
     local_collection.select(&providers);
@@ -1443,11 +1395,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
             args.interval,
         ))),
         refresh_requests: Some(refresh_requests),
-        budget: Arc::new(if budget_path.is_some() {
-            MonitoredBudget::Starting
-        } else {
-            MonitoredBudget::Disabled
-        }),
+        budget: budget_monitor.status(),
         credential_watches: watcher.as_ref().map_or(0, CredentialWatcher::watch_count),
         accounts: HistoryStore::open(&paths.history_db_file())
             .and_then(|store| store.get_account_summaries())
@@ -1470,14 +1418,45 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     );
     tokio::select! {
         () = accept_loop(listener, Arc::clone(&state), started_at, &registration, auth, limits) => {}
-        () = super::watch::monitor_budgets(budget_path, AlertOrigin::Daemon, budget_delivery, async |result| {
-            state.write().await.budget = Arc::new(MonitoredBudget::from_check(result));
-        }) => unreachable!("budget monitoring continues until shutdown"),
+        () = monitor_budget_status(&state, budget_monitor.subscribe()) => unreachable!("budget monitoring continues until shutdown"),
         () = local_collection.monitor(Duration::from_secs(args.interval)) => unreachable!("receipt collection continues until shutdown"),
     }
     refresh_task.abort();
     let _ = refresh_task.await;
     Ok(())
+}
+
+fn watch_credentials(providers: &[Provider]) -> Option<CredentialWatcher> {
+    match CredentialWatcher::new() {
+        Ok(mut watcher) => {
+            for &provider in providers {
+                if let Err(error) = watcher.watch_provider(provider) {
+                    tracing::warn!(
+                        provider = provider.cli_name(),
+                        "Cannot watch credentials: {error}"
+                    );
+                }
+            }
+            Some(watcher)
+        }
+        Err(error) => {
+            tracing::warn!("Credential watching unavailable; using periodic refreshes: {error}");
+            None
+        }
+    }
+}
+
+async fn monitor_budget_status(
+    state: &RwLock<ServerState>,
+    mut updates: tokio::sync::watch::Receiver<Arc<MonitoredBudget>>,
+) {
+    loop {
+        let budget = Arc::clone(&updates.borrow_and_update());
+        state.write().await.budget = budget;
+        if updates.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]

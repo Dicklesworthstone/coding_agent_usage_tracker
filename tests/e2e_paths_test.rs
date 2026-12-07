@@ -188,7 +188,7 @@ fn errors_use_the_same_output_defaults_as_successful_reports() {
         .failure()
         .get_output()
         .clone();
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert!(error["message"].as_str().unwrap().contains("cost scanning"));
 
@@ -235,7 +235,7 @@ fn tui_rejects_invalid_provider_selection_before_terminal_setup() {
                 invocation.env("CAUT_PROVIDERS", "invalid-provider");
             }
             let output = invocation.assert().failure().get_output().clone();
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, [] as [u8; 0]);
             let error: Value = serde_json::from_slice(&output.stderr).unwrap();
             assert!(
                 error["message"]

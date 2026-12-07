@@ -150,7 +150,7 @@ async fn serve_transport<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 if let Some(deadline) = eof_deadline {
                     tokio::time::sleep_until(deadline).await;
                 } else {
-                    std::future::pending().await
+                    std::future::pending::<()>().await;
                 }
             }, if eof => {
                 for response in calls.expire() {
@@ -388,10 +388,10 @@ impl PendingCalls {
                 )),
             }
         };
-        self.finish(request, response)
+        self.finish(&request, response)
     }
 
-    fn finish(&mut self, request: PendingRequest, response: Option<Value>) -> Option<Value> {
+    fn finish(&mut self, request: &PendingRequest, response: Option<Value>) -> Option<Value> {
         let Some(batch_id) = request.batch else {
             return response;
         };
@@ -433,7 +433,7 @@ impl PendingCalls {
                     )
                 }
             });
-            responses.extend(self.finish(request, response));
+            responses.extend(self.finish(&request, response));
         }
         responses
     }
@@ -622,7 +622,7 @@ impl McpServer {
         let path = self.history_path.clone();
         let mut output = self
             .local_work
-            .run(move || crate::cli::serve::history::query_saved_history(path, parameters))
+            .run(move || crate::cli::serve::history::query_saved_history(&path, parameters))
             .await
             .map_err(WorkError::into_tool_error)??;
         output["meta"]["runtime"] = json!("mcp");
@@ -1021,13 +1021,10 @@ async fn preferred_usage_status(args: &UsageArgs) -> Result<Value> {
             providers.push(selection.provider);
         }
     }
-    let monitor = match super::query::LocalMonitor::discover() {
-        Ok(monitor) => monitor,
-        Err(_) => {
-            tracing::debug!("Local monitor is unavailable; using normal usage collection");
-            None
-        }
-    };
+    let monitor = super::query::LocalMonitor::discover().unwrap_or_else(|_| {
+        tracing::debug!("Local monitor is unavailable; using normal usage collection");
+        None
+    });
     let Some(monitor) = monitor else {
         let read = PreferredRead::direct(args).await?;
         let mut output = usage_summary(&read.results, Utc::now());

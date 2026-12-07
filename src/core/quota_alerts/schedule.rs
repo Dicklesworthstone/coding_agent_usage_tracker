@@ -432,7 +432,7 @@ impl BudgetObservation<'_> {
     }
 }
 
-fn same_threshold(previous: Option<u8>, current: Option<u8>) -> bool {
+const fn same_threshold(previous: Option<u8>, current: Option<u8>) -> bool {
     match (previous, current) {
         (Some(previous), Some(current)) => current >= previous,
         (None, None) => true,

@@ -309,7 +309,7 @@ pub struct QuotaAlertCheckpoint {
 }
 
 /// An already delivered detection awaiting durable history, not another delivery.
-pub(crate) struct PendingQuotaAlert {
+pub struct PendingQuotaAlert {
     pub detected_at: DateTime<Utc>,
     pub alert: QuotaAlert,
 }
@@ -712,11 +712,11 @@ impl QuotaAlerts {
                 if let Some(sent) = signal.last_sent {
                     // Older checkpoints cannot identify the exact delivered
                     // observation; retain the strongest time bound they saved.
-                    signal.last_sent_observed_at.get_or_insert(
+                    signal.last_sent_observed_at.get_or_insert_with(|| {
                         signal
                             .observed_at
-                            .map_or(sent, |observed| observed.min(sent)),
-                    );
+                            .map_or(sent, |observed| observed.min(sent))
+                    });
                 }
             }
             if state

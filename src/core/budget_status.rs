@@ -529,6 +529,18 @@ pub fn build_budget_report(
         .map(BudgetConfiguration::parse)
         .transpose()?
         .unwrap_or_default();
+    evaluate_budget_configuration(config_path, &configuration, source.is_some(), selected, now)
+}
+
+/// Evaluate one validated configuration snapshot. Live monitors retain this
+/// snapshot while scanning so a concurrent file edit cannot change its limits.
+pub(crate) fn evaluate_budget_configuration(
+    config_path: &Path,
+    configuration: &BudgetConfiguration,
+    configuration_present: bool,
+    selected: Option<&[Provider]>,
+    now: DateTime<Utc>,
+) -> Result<BudgetReport> {
     let providers = selected.map_or_else(
         || {
             let mut providers = Provider::PRIMARY.to_vec();
@@ -599,8 +611,8 @@ pub fn build_budget_report(
         command: "budget",
         generated_at: now,
         config_path: config_path.display().to_string(),
-        configuration_present: source.is_some(),
-        settings: configuration.settings,
+        configuration_present,
+        settings: configuration.settings.clone(),
         health,
         providers: reports,
         aggregate,

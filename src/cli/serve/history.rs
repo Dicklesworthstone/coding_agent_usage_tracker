@@ -367,12 +367,12 @@ pub(super) async fn response(route: HistoryRoute<'_>, query: Option<&str>) -> Re
 /// Arguments are already decoded; exact labels and opaque cursors stay intact.
 /// The caller owns admission control and must execute this off async workers.
 pub(in crate::cli) fn query_saved_history(
-    path: PathBuf,
+    path: &Path,
     parameters: BTreeMap<String, String>,
 ) -> crate::error::Result<Value> {
     let query =
         HistoryQuery::from_parameters(None, parameters).map_err(ApiError::into_tool_error)?;
-    read(&path, &query, Utc::now()).map_err(ApiError::into_tool_error)
+    read(path, &query, Utc::now()).map_err(ApiError::into_tool_error)
 }
 
 async fn read_query(path: PathBuf, query: HistoryQuery) -> Result<Value, ApiError> {

@@ -283,6 +283,140 @@ fn json(output: &Output) -> Value {
     })
 }
 
+async fn wait_monitored_budget(
+    discovery: &std::path::Path,
+    accept: impl Fn(&Value) -> bool,
+) -> Value {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if let Ok(contents) = fs::read(discovery)
+                && let Ok(info) = serde_json::from_slice::<Value>(&contents)
+                && let Some(port) = info["port"].as_u64()
+                && let Ok(response) = client
+                    .get(format!("http://127.0.0.1:{port}/budget"))
+                    .send()
+                    .await
+                && response.status().is_success()
+                && let Ok(value) = response.json::<Value>().await
+                && accept(&value)
+            {
+                return value;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the running monitor must apply the current budget file without restarting")
+}
+
+fn monitored_claude_limit(value: &Value) -> Option<f64> {
+    value["report"]["providers"]
+        .as_array()?
+        .iter()
+        .find(|provider| provider["provider"] == "claude")?["budgets"][0]["limitUsd"]
+        .as_f64()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_monitor_discovers_reconfigures_and_retires_budgets_without_restart() {
+    use std::process::Stdio;
+    let home = BudgetHome::new();
+    home.write_responses(false);
+    fs::write(
+        home.root.path().join("config.toml"),
+        "[api.rate_limit]\nenabled = false\n",
+    )
+    .unwrap();
+    let discovery = home.root.path().join("monitor.json");
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_caut"))
+        .env_clear()
+        .env("HOME", home.root.path())
+        .env("CAUT_CONFIG_DIR", home.root.path())
+        .env("CAUT_DATA_DIR", home.root.path().join("data"))
+        .env("CAUT_CACHE_DIR", home.root.path().join("cache"))
+        .env("CLAUDE_CONFIG_DIR", home.root.path().join("claude"))
+        .env("CODEX_HOME", home.root.path().join("codex"))
+        .env("GEMINI_CLI_HOME", home.root.path())
+        .env("PATH", home.root.path().join("bin"))
+        .args([
+            "serve",
+            "--provider",
+            "claude",
+            "--source",
+            "local",
+            "--interval",
+            "3600",
+            "--port",
+            "0",
+            "--pid-file",
+        ])
+        .arg(&discovery)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let dormant = wait_monitored_budget(&discovery, |value| value["status"] == "disabled").await;
+    assert!(dormant["error"].is_null());
+    assert!(!home.config().exists());
+
+    home.write_config(10.0);
+    let active = wait_monitored_budget(&discovery, |value| {
+        value["status"] == "ready" && value["checkPasses"] == true
+    })
+    .await;
+    assert_eq!(monitored_claude_limit(&active), Some(10.0));
+    assert_eq!(active["report"]["configurationPresent"], true);
+
+    // A new limit takes effect before the normal sixty-second scan interval.
+    home.write_config(0.001);
+    let exceeded = wait_monitored_budget(&discovery, |value| {
+        value["status"] == "ready" && monitored_claude_limit(value) == Some(0.001)
+    })
+    .await;
+    assert_eq!(exceeded["checkPasses"], false);
+    assert_eq!(exceeded["report"]["health"], "exceeded");
+
+    fs::write(home.config(), "[claude]\ndaily_cost_usd = -1\n").unwrap();
+    let invalid = wait_monitored_budget(&discovery, |value| value["status"] == "failed").await;
+    assert!(
+        invalid["report"].is_null(),
+        "invalid limits must retire the previous report"
+    );
+    assert!(invalid["checkPasses"].is_null());
+    assert!(
+        invalid["error"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty())
+    );
+
+    fs::rename(home.config(), home.root.path().join("retired-budgets.toml")).unwrap();
+    let removed = wait_monitored_budget(&discovery, |value| value["status"] == "disabled").await;
+    assert!(removed["report"].is_null());
+    assert!(
+        removed["error"].is_null(),
+        "missing optional budgets are dormant"
+    );
+
+    home.write_config(1.0);
+    let recovered = wait_monitored_budget(&discovery, |value| {
+        value["status"] == "ready" && value["checkPasses"] == true
+    })
+    .await;
+    assert_eq!(monitored_claude_limit(&recovered), Some(1.0));
+    assert_ne!(active["checkedAt"], recovered["checkedAt"]);
+    daemon.start_kill().unwrap();
+    let output = daemon.wait_with_output().await.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("does not exist; create it with caut budget init"));
+}
+
 #[test]
 fn aggregate_spending_cannot_be_bypassed_by_provider_filters_and_matches_mcp() {
     let home = BudgetHome::new();

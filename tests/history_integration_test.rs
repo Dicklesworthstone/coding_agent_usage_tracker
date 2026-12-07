@@ -516,13 +516,28 @@ fn test_migration_idempotence() {
     let temp = TempDir::new().expect("create temp dir");
     let db_path = temp.path().join("test.db");
 
-    // Open multiple times to verify migrations don't run twice
+    // Versions 9 and 10 add retained session receipts and their revision tokens.
+    // Every reopen must preserve the full ordered ledger without rerunning it.
     for i in 0..3 {
-        let store = HistoryStore::open(&db_path).unwrap_or_else(|_| panic!("open {i}"));
-        let count = store
-            .count_rows("schema_migrations")
-            .expect("count migrations");
-        assert_eq!(count, 8, "Should have exactly 8 migrations after run {i}");
+        let _store = HistoryStore::open(&db_path).unwrap_or_else(|_| panic!("open {i}"));
+        let connection = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open migration ledger");
+        let mut statement = connection
+            .prepare("SELECT version FROM schema_migrations ORDER BY version")
+            .expect("read migration ledger");
+        let versions = statement
+            .query_map([], |row| row.get::<_, i64>(0))
+            .expect("query migration versions")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("decode migration versions");
+        assert_eq!(
+            versions,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            "The complete schema version 10 ledger must remain unchanged after run {i}"
+        );
     }
 }
 

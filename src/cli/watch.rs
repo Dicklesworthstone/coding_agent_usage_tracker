@@ -3,17 +3,24 @@
 //! Provides the core loop and state management for continuous updates.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::future::Future;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
-use tokio::time::{Duration, sleep};
+use serde::Serialize;
+use tokio::sync::watch;
+use tokio::time::{Duration, Instant, sleep};
 
 use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::polling::UsagePoller;
 use crate::cli::usage::{UsageResults, render_usage_results, resolve_usage_providers};
-use crate::core::budget_alerts::BudgetAlertMonitor;
+use crate::core::budget_alerts::{BudgetAlert, BudgetAlertMonitor};
 use crate::core::budget_status::{
-    BudgetHealth, BudgetReport, CostBudgetStatus, build_budget_report,
+    BudgetConfiguration, BudgetHealth, BudgetReport, CostBudgetStatus,
+    evaluate_budget_configuration,
 };
 use crate::core::local_collection::CollectionMonitor;
 use crate::core::models::UsageCacheInfo;
@@ -24,6 +31,8 @@ use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 
 /// Cost scans are independent of the provider refresh interval and never overlap.
 const BUDGET_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const BUDGET_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_BUDGET_CONFIG_BYTES: u64 = 1024 * 1024;
 type BudgetWindowKey = (String, &'static str, DateTime<Utc>);
 
 /// State tracking across watch iterations.
@@ -291,40 +300,272 @@ fn safe_line(value: &str) -> String {
     result
 }
 
-pub(super) fn budget_config_path() -> Option<PathBuf> {
+fn budget_config_path() -> PathBuf {
     // Match caut budget's path precedence. An empty override is ignored there.
     let explicit = std::env::var_os("CAUT_BUDGETS")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    configured_budget_path(explicit, AppPaths::new().config.join("budgets.toml"))
+    explicit.unwrap_or_else(|| AppPaths::new().config.join("budgets.toml"))
 }
 
-fn configured_budget_path(explicit: Option<PathBuf>, default: PathBuf) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return Some(path);
+/// Cached checks have the same representation in the daemon and direct TUI.
+#[derive(Debug, Default, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum MonitoredBudget {
+    #[default]
+    Disabled,
+    Starting,
+    Ready {
+        checked_at: DateTime<Utc>,
+        check_passes: bool,
+        report: Box<BudgetReport>,
+    },
+    Failed {
+        checked_at: DateTime<Utc>,
+        error: String,
+    },
+}
+
+impl MonitoredBudget {
+    fn from_check(result: Result<BudgetReport>) -> Self {
+        let checked_at = Utc::now();
+        match result {
+            Ok(report) => Self::Ready {
+                checked_at,
+                check_passes: report.check_passes(),
+                report: Box::new(report),
+            },
+            Err(error) => Self::Failed {
+                checked_at,
+                error: error.to_string(),
+            },
+        }
     }
-    match default.try_exists() {
-        Ok(false) => None,
-        // An unreadable configured path must produce a visible warning.
-        Ok(true) | Err(_) => Some(default),
+
+    pub(crate) fn summary(&self) -> Option<String> {
+        match self {
+            Self::Disabled => None,
+            Self::Starting => Some("Budgets: checking current configuration".into()),
+            Self::Ready {
+                report,
+                check_passes,
+                ..
+            } => Some(format!(
+                "Budgets: {} | check {} | API-rate estimates; caut budget for details",
+                report.health.name(),
+                if *check_passes {
+                    "passes"
+                } else {
+                    "does not pass"
+                },
+            )),
+            Self::Failed { error, .. } => Some(format!(
+                "Budgets: unavailable; spending is unknown | {}",
+                safe_line(error),
+            )),
+        }
     }
 }
 
-async fn check_budget(path: PathBuf) -> Result<BudgetReport> {
+#[derive(Debug, PartialEq, Eq)]
+enum BudgetRevision {
+    Missing,
+    Source(String),
+    Failed(String),
+}
+
+impl BudgetRevision {
+    fn read(path: &Path) -> Self {
+        let result = (|| -> std::io::Result<String> {
+            // Bound allocation and reject devices/directories before opening.
+            // Content comparison also catches replacements with identical mtimes.
+            let metadata = std::fs::metadata(path)?;
+            if !metadata.is_file() || metadata.len() > MAX_BUDGET_CONFIG_BYTES {
+                return Err(std::io::Error::other(
+                    "budget configuration must be a regular file of at most 1 MiB",
+                ));
+            }
+            let mut source = String::new();
+            std::fs::File::open(path)?
+                .take(MAX_BUDGET_CONFIG_BYTES + 1)
+                .read_to_string(&mut source)?;
+            if source.len() as u64 > MAX_BUDGET_CONFIG_BYTES {
+                return Err(std::io::Error::other("budget configuration exceeds 1 MiB"));
+            }
+            Ok(source)
+        })();
+        match result {
+            Ok(source) => Self::Source(source),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(error) => Self::Failed(format!(
+                "Cannot read budget configuration {}: {error}",
+                path.display(),
+            )),
+        }
+    }
+}
+
+/// One running scan/persistence job retains its slot across reconfiguration.
+/// Configuration polling continues while that job finishes; obsolete results
+/// never replace current status or enter the notification delivery queues.
+struct BudgetTracking {
+    path: PathBuf,
+    revision: Option<BudgetRevision>,
+    generation: Arc<AtomicU64>,
+    configuration: Option<BudgetConfiguration>,
+    next_check: Instant,
+    reload_interval: Duration,
+    updates: watch::Sender<Arc<MonitoredBudget>>,
+    alerts: BudgetAlerts,
+    terminal_messages: bool,
+}
+
+impl BudgetTracking {
+    fn new(
+        path: PathBuf,
+        updates: watch::Sender<Arc<MonitoredBudget>>,
+        terminal_messages: bool,
+    ) -> Self {
+        Self {
+            path,
+            revision: None,
+            generation: Arc::new(AtomicU64::new(0)),
+            configuration: None,
+            next_check: Instant::now(),
+            reload_interval: BUDGET_RELOAD_INTERVAL,
+            updates,
+            alerts: BudgetAlerts::default(),
+            terminal_messages,
+        }
+    }
+
+    fn refresh_configuration(&mut self) {
+        let revision = BudgetRevision::read(&self.path);
+        if self.revision.as_ref() == Some(&revision) {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.next_check = Instant::now();
+        self.configuration = None;
+        self.alerts = BudgetAlerts::default();
+        let state = match &revision {
+            BudgetRevision::Missing => MonitoredBudget::Disabled,
+            BudgetRevision::Failed(error) => MonitoredBudget::Failed {
+                checked_at: Utc::now(),
+                error: error.clone(),
+            },
+            BudgetRevision::Source(source) => match BudgetConfiguration::parse(source) {
+                Ok(configuration) => {
+                    self.configuration = Some(configuration);
+                    MonitoredBudget::Starting
+                }
+                Err(error) => MonitoredBudget::from_check(Err(error)),
+            },
+        };
+        self.revision = Some(revision);
+        self.publish(state);
+    }
+
+    fn publish(&mut self, state: MonitoredBudget) {
+        let messages = match &state {
+            MonitoredBudget::Ready { report, .. } => self.alerts.record_report(report),
+            MonitoredBudget::Failed { error, .. } => self.alerts.record_failure(error),
+            MonitoredBudget::Disabled | MonitoredBudget::Starting => Vec::new(),
+        };
+        if self.terminal_messages {
+            for message in messages {
+                eprintln!("{message}");
+            }
+        }
+        self.updates.send_replace(Arc::new(state));
+    }
+
+    async fn finish<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.refresh_configuration();
+        if generation != self.generation.load(Ordering::SeqCst) {
+            return None;
+        }
+        tokio::pin!(work);
+        let mut reload =
+            tokio::time::interval_at(Instant::now() + self.reload_interval, self.reload_interval);
+        reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = reload.tick() => self.refresh_configuration(),
+                result = &mut work => {
+                    // Cover a file change between the last tick and completion.
+                    self.refresh_configuration();
+                    return (generation == self.generation.load(Ordering::SeqCst)).then_some(result);
+                }
+            }
+        }
+    }
+}
+
+/// Owns the shared budget lifecycle; dropping a view stops future work without
+/// waiting for an already-running native scan or SQLite transaction.
+pub(crate) struct BudgetMonitor {
+    updates: watch::Receiver<Arc<MonitoredBudget>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl BudgetMonitor {
+    pub(crate) fn start(
+        origin: AlertOrigin,
+        delivery: BudgetAlertDelivery,
+        notifications_enabled: bool,
+        terminal_messages: bool,
+    ) -> Self {
+        let (updates, receiver) = watch::channel(Arc::new(MonitoredBudget::Disabled));
+        let path = budget_config_path();
+        let mut tracking = BudgetTracking::new(path.clone(), updates, terminal_messages);
+        tracking.refresh_configuration();
+        let notifications = BudgetNotifications::new(notifications_enabled, path, origin, delivery);
+        let task = tokio::spawn(monitor_budgets(tracking, notifications));
+        Self {
+            updates: receiver,
+            task,
+        }
+    }
+
+    pub(crate) fn status(&self) -> Arc<MonitoredBudget> {
+        Arc::clone(&self.updates.borrow())
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<MonitoredBudget>> {
+        self.updates.clone()
+    }
+}
+
+impl Drop for BudgetMonitor {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn run_budget_work<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     // A running spawn_blocking task cannot be cancelled and keeps Tokio's
     // shutdown waiting. A detached local scan lets Ctrl+C return promptly.
     // Retaining its receiver prevents any overlapping cost scan.
     let _worker = std::thread::Builder::new()
-        .name("caut-budget-watch".to_string())
+        .name(name.to_string())
         .spawn(move || {
-            let report = build_budget_report(&path, None, Utc::now());
-            let _ = sender.send(report);
+            let _ = sender.send(work());
         })
-        .map_err(|error| CautError::Config(format!("Cannot start budget evaluation: {error}")))?;
+        .map_err(|error| CautError::Config(format!("Cannot start {name}: {error}")))?;
     receiver
         .await
-        .map_err(|_| CautError::Config("Budget evaluation ended without a result".to_string()))?
+        .map_err(|_| CautError::Config(format!("{name} ended without a result")))?
 }
 
 /// External delivery follows a committed detection. Terminal status remains
@@ -341,13 +582,13 @@ struct BudgetNotifications {
 
 impl BudgetNotifications {
     fn new(
-        config: &QuotaAlertConfig,
+        enabled: bool,
         budget_path: PathBuf,
         origin: AlertOrigin,
         delivery: BudgetAlertDelivery,
     ) -> Self {
         Self {
-            enabled: config.enabled,
+            enabled,
             history_path: AppPaths::new().history_db_file(),
             budget_path,
             origin,
@@ -357,10 +598,11 @@ impl BudgetNotifications {
         }
     }
 
-    async fn observe(&mut self, report: &BudgetReport) {
-        if !self.enabled || !report.configuration_present {
-            return;
-        }
+    async fn observe(
+        &mut self,
+        report: &BudgetReport,
+        is_current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Vec<BudgetAlert>> {
         // SQLite writer contention must not block HTTP acceptance or Ctrl+C.
         // Keep one persistence worker at a time, without a runtime-owned thread
         // that would hold shutdown open after its receiver is dropped.
@@ -369,33 +611,22 @@ impl BudgetNotifications {
         let budget_path = self.budget_path.clone();
         let origin = self.origin;
         let observation = report.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let worker = std::thread::Builder::new()
-            .name("caut-budget-alerts".into())
-            .spawn(move || {
-                let result = (|| {
-                    let monitor = match monitor {
-                        Some(monitor) => monitor,
-                        None => BudgetAlertMonitor::open(&history_path, &budget_path, origin)?,
-                    };
-                    let alerts = monitor.observe(&observation)?;
-                    Ok((monitor, alerts))
-                })();
-                let _ = sender.send(result);
-            });
-        let result = match worker {
-            Ok(_) => receiver.await.unwrap_or_else(|_| {
-                Err(CautError::Config(
-                    "Budget alert persistence ended without a result".into(),
-                ))
-            }),
-            Err(error) => Err(CautError::Config(format!(
-                "Cannot start budget alert persistence: {error}"
-            ))),
-        };
+        let (monitor, alerts) = run_budget_work("caut-budget-alerts", move || {
+            let monitor = match monitor {
+                Some(monitor) => monitor,
+                None => BudgetAlertMonitor::open(&history_path, &budget_path, origin)?,
+            };
+            let alerts = monitor.observe_if_current(&observation, is_current)?;
+            Ok((monitor, alerts))
+        })
+        .await?;
+        self.monitor = Some(monitor);
+        Ok(alerts)
+    }
+
+    fn publish(&mut self, result: Result<Vec<BudgetAlert>>, report: &BudgetReport) {
         match result {
-            Ok((monitor, alerts)) => {
-                self.monitor = Some(monitor);
+            Ok(alerts) => {
                 if self.failure.take().is_some() {
                     tracing::info!("Budget alert persistence restored");
                 }
@@ -415,41 +646,44 @@ impl BudgetNotifications {
     }
 }
 
-/// Both long-running monitors use the same transition alerts and wait a full
-/// interval after each scan. Dropping the future prevents any further scans.
-pub(super) async fn monitor_budgets(
-    path: Option<PathBuf>,
-    origin: AlertOrigin,
-    delivery: BudgetAlertDelivery,
-    mut publish: impl AsyncFnMut(Result<BudgetReport>),
-) {
-    let Some(path) = path else {
-        return std::future::pending().await;
-    };
-    let mut alerts = BudgetAlerts::default();
-    let notification_config = crate::storage::config::Config::load_for_invocation().map_or_else(
-        |error| {
-            tracing::warn!("Cannot load budget notification settings: {error}");
-            QuotaAlertConfig::default()
-        },
-        |config| config.notifications,
-    );
-    let mut notifications =
-        BudgetNotifications::new(&notification_config, path.clone(), origin, delivery);
+/// File discovery is independent of the scan cadence, including when no budget
+/// existed at startup. A changed valid configuration is evaluated immediately
+/// after the previous native job actually finishes.
+async fn monitor_budgets(mut tracking: BudgetTracking, mut notifications: BudgetNotifications) {
     loop {
-        let result = check_budget(path.clone()).await;
-        let messages = match &result {
-            Ok(report) => {
-                notifications.observe(report).await;
-                alerts.record_report(report)
+        tracking.refresh_configuration();
+        if Instant::now() >= tracking.next_check
+            && let Some(configuration) = tracking.configuration.clone()
+        {
+            let path = tracking.path.clone();
+            let work = run_budget_work("caut-budget-watch", move || {
+                evaluate_budget_configuration(&path, &configuration, true, None, Utc::now())
+            });
+            let Some(result) = tracking.finish(work).await else {
+                continue;
+            };
+            let state = MonitoredBudget::from_check(result);
+            let report = match &state {
+                MonitoredBudget::Ready { report, .. } if notifications.enabled => {
+                    Some(report.clone())
+                }
+                _ => None,
+            };
+            if let Some(report) = report {
+                let generation = Arc::clone(&tracking.generation);
+                let expected = generation.load(Ordering::SeqCst);
+                let work = notifications.observe(&report, move || {
+                    generation.load(Ordering::SeqCst) == expected
+                });
+                let Some(result) = tracking.finish(work).await else {
+                    continue;
+                };
+                notifications.publish(result, &report);
             }
-            Err(error) => alerts.record_failure(&error.to_string()),
-        };
-        for message in messages {
-            eprintln!("{message}");
+            tracking.publish(state);
+            tracking.next_check = Instant::now() + BUDGET_CHECK_INTERVAL;
         }
-        publish(result).await;
-        sleep(BUDGET_CHECK_INTERVAL).await;
+        sleep(tracking.reload_interval).await;
     }
 }
 
@@ -496,22 +730,20 @@ pub async fn run_watch(
         }
     }
 
+    let notifications_enabled = config.notifications.enabled;
     let mut quota_alerts = if args.offline {
         QuotaAlerts::new(QuotaAlertConfig::default())
     } else {
         QuotaAlerts::persistent(config.notifications, AlertOrigin::Watch)
     };
-    let budget_monitor = monitor_budgets(
-        if args.offline {
-            None
-        } else {
-            budget_config_path()
-        },
-        AlertOrigin::Watch,
-        quota_alerts.budget_delivery(),
-        async |_| {},
-    );
-    tokio::pin!(budget_monitor);
+    let _budget_monitor = (!args.offline).then(|| {
+        BudgetMonitor::start(
+            AlertOrigin::Watch,
+            quota_alerts.budget_delivery(),
+            notifications_enabled,
+            true,
+        )
+    });
 
     let mut poller = UsagePoller::start(args.clone(), interval_duration);
 
@@ -541,7 +773,6 @@ pub async fn run_watch(
                     }
                 }
             }
-            () = &mut budget_monitor => unreachable!("budget monitoring continues until shutdown"),
             () = async {
                 if let Some(updates) = &mut collection_updates {
                     let _ = updates.changed().await;
@@ -695,8 +926,12 @@ mod tests {
             ..QuotaAlertConfig::default()
         };
         let delivery = QuotaAlerts::new(config.clone()).budget_delivery();
-        let mut notifications =
-            BudgetNotifications::new(&config, config_path.clone(), AlertOrigin::Watch, delivery);
+        let mut notifications = BudgetNotifications::new(
+            config.enabled,
+            config_path.clone(),
+            AlertOrigin::Watch,
+            delivery,
+        );
         notifications.history_path.clone_from(&history_path);
         notifications.monitor = Some(
             BudgetAlertMonitor::open(&history_path, &config_path, AlertOrigin::Watch).unwrap(),
@@ -714,17 +949,18 @@ mod tests {
         observation.config_path = config_path.display().to_string();
         let started = std::time::Instant::now();
         {
-            let pending = notifications.observe(&observation);
+            let pending = notifications.observe(&observation, || true);
             tokio::pin!(pending);
             tokio::select! {
                 biased;
-                () = &mut pending => panic!("storage should still be waiting for the writer"),
+                _ = &mut pending => panic!("storage should still be waiting for the writer"),
                 () = sleep(Duration::from_millis(30)) => {}
             }
             assert!(started.elapsed() < Duration::from_secs(1));
             connection.execute_batch("ROLLBACK").unwrap();
             tokio::time::timeout(Duration::from_secs(5), pending)
                 .await
+                .unwrap()
                 .unwrap();
         }
         assert!(notifications.failure.is_none());
@@ -1016,17 +1252,160 @@ mod tests {
     }
 
     #[test]
-    fn default_budget_file_is_opt_in_but_explicit_missing_paths_are_checked() {
+    fn budget_file_discovery_rejects_invalid_and_oversized_files_without_stale_health() {
         let temp = tempfile::tempdir().unwrap();
-        let default = temp.path().join("budgets.toml");
-        let explicit = temp.path().join("chosen.toml");
-        assert!(configured_budget_path(None, default.clone()).is_none());
-        assert_eq!(
-            configured_budget_path(Some(explicit.clone()), default.clone()),
-            Some(explicit)
+        let path = temp.path().join("budgets.toml");
+        let (updates, observed) = watch::channel(Arc::new(MonitoredBudget::Disabled));
+        let mut tracking = BudgetTracking::new(path.clone(), updates, false);
+        tracking.refresh_configuration();
+        assert!(matches!(
+            observed.borrow().as_ref(),
+            MonitoredBudget::Disabled
+        ));
+        assert!(tracking.configuration.is_none());
+        assert!(tracking.alerts.failure.is_none());
+
+        std::fs::write(&path, "[claude]\ndaily_cost_usd = 10\n").unwrap();
+        tracking.refresh_configuration();
+        assert!(matches!(
+            observed.borrow().as_ref(),
+            MonitoredBudget::Starting
+        ));
+        assert!(tracking.configuration.is_some());
+        tracking.publish(MonitoredBudget::from_check(Ok(report(Vec::new()))));
+
+        std::fs::write(&path, "[claude]\ndaily_cost_usd = -1\n").unwrap();
+        tracking.refresh_configuration();
+        assert!(matches!(
+            observed.borrow().as_ref(),
+            MonitoredBudget::Failed { .. }
+        ));
+        assert!(tracking.configuration.is_none());
+
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_BUDGET_CONFIG_BYTES + 1)
+            .unwrap();
+        tracking.refresh_configuration();
+        let oversized = observed.borrow();
+        assert!(
+            matches!(oversized.as_ref(), MonitoredBudget::Failed { error, .. } if error.contains("1 MiB"))
         );
-        std::fs::write(&default, "[global]\ndaily_cost_usd = 10\n").unwrap();
-        assert_eq!(configured_budget_path(None, default.clone()), Some(default));
+        drop(oversized);
+
+        std::fs::rename(&path, temp.path().join("removed.toml")).unwrap();
+        tracking.refresh_configuration();
+        assert!(matches!(
+            observed.borrow().as_ref(),
+            MonitoredBudget::Disabled
+        ));
+        assert!(tracking.alerts.failure.is_none());
+    }
+
+    async fn wait_budget_state(
+        updates: &mut watch::Receiver<Arc<MonitoredBudget>>,
+        accept: impl Fn(&MonitoredBudget) -> bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if accept(&updates.borrow_and_update()) {
+                    return;
+                }
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("budget configuration must remain observable while native work is blocked");
+    }
+
+    #[tokio::test]
+    async fn obsolete_budget_work_is_drained_through_removal_and_same_content_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("budgets.toml");
+        let original = "[claude]\ndaily_cost_usd = 10\n";
+        std::fs::write(&path, original).unwrap();
+        let (updates, mut observed) = watch::channel(Arc::new(MonitoredBudget::Disabled));
+        let mut tracking = BudgetTracking::new(path.clone(), updates, false);
+        tracking.reload_interval = Duration::from_millis(10);
+        tracking.refresh_configuration();
+        let (started, begun) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let running = tokio::spawn(async move {
+            let result = tracking
+                .finish(run_budget_work("blocked-budget-test", move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let _ = started.send(());
+                    released.recv().unwrap();
+                    Ok(42)
+                }))
+                .await;
+            (tracking, result)
+        });
+        begun.await.unwrap();
+        std::fs::write(&path, "not valid TOML").unwrap();
+        wait_budget_state(&mut observed, |state| {
+            matches!(state, MonitoredBudget::Failed { .. })
+        })
+        .await;
+        assert!(!running.is_finished());
+        std::fs::rename(&path, temp.path().join("removed.toml")).unwrap();
+        wait_budget_state(&mut observed, |state| {
+            matches!(state, MonitoredBudget::Disabled)
+        })
+        .await;
+        std::fs::write(&path, original).unwrap();
+        wait_budget_state(&mut observed, |state| {
+            matches!(state, MonitoredBudget::Starting)
+        })
+        .await;
+        assert!(
+            !running.is_finished(),
+            "configuration edits cannot release an occupied worker"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+        let (mut tracking, result) = tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.is_none(),
+            "restoring old file contents cannot revive its obsolete job"
+        );
+        assert!(matches!(
+            observed.borrow().as_ref(),
+            MonitoredBudget::Starting
+        ));
+        let count = Arc::clone(&calls);
+        let current = tracking
+            .finish(run_budget_work("current-budget-test", move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(99)
+            }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current, 99);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn retired_budget_configuration_does_not_start_queued_native_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("budgets.toml");
+        std::fs::write(&path, "[claude]\ndaily_cost_usd = 10\n").unwrap();
+        let (updates, _) = watch::channel(Arc::new(MonitoredBudget::Disabled));
+        let mut tracking = BudgetTracking::new(path.clone(), updates, false);
+        tracking.refresh_configuration();
+        std::fs::rename(&path, temp.path().join("removed.toml")).unwrap();
+        let result: Option<()> = tracking
+            .finish(async { panic!("retired work must never be polled") })
+            .await;
+        assert!(result.is_none());
+        assert!(tracking.configuration.is_none());
     }
 
     #[test]

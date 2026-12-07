@@ -1096,23 +1096,45 @@ without model-level detail cannot certify that all quotas are below budget.
 Deactivated accounts are excluded. A remaining credit balance alone
 cannot establish how many credits were spent today.
 
-`caut usage --watch` automatically monitors budgets when the default file exists
-at startup or `CAUT_BUDGETS` selects a file:
+`caut usage --watch` automatically discovers the default budget file or the path
+selected by `CAUT_BUDGETS`, including files created after monitoring starts:
 
 ```bash
 CAUT_BUDGETS=./budgets.toml caut usage --provider both --watch --json
 ```
 
-The same budget file enables monitoring in `caut serve` and `caut daemon start`.
+The same budget file enables monitoring in `caut serve`, `caut daemon start`,
+and a direct `caut usage --tui` dashboard. Direct dashboards show current budget
+health separately from provider errors; offline views and daemon viewers do not
+start their own local budget checks.
 Read the last completed check with `caut query budget`. The endpoint reports
-`disabled` when no budget file was selected at startup and `starting` before the
-first check completes. A `ready` response includes the full report, its completion
+`disabled` while the selected file is absent and `starting` while a new or changed
+valid configuration awaits its first check. A `ready` response includes the full report, its completion
 time (`checkedAt`) and the decision from `caut budget --check` (`checkPasses`).
 A failed evaluation replaces the preceding result with `failed` and an error.
 Reading the endpoint uses the cached result. Budget warnings appear in daemon logs.
 
+Monitors check for budget-file changes every second, reading at most 1 MiB.
+Creating or editing a valid file schedules a new check; an invalid file immediately
+replaces old health with `failed`, and removing the file returns to silent
+`disabled` status. Repairing or recreating it resumes monitoring without a restart.
+Only one scan or alert-persistence job runs at a time. If configuration changes
+during a job, its result cannot replace current status or enqueue notifications;
+the next check waits for that native job to finish. Already submitted external
+notifications can still complete. Notification channel settings in `config.toml`
+are loaded when the monitor starts.
+
+Alert persistence rechecks the budget generation after acquiring the SQLite
+writer lock, so an obsolete check waiting on storage cannot consume a threshold
+crossing. Delivery remains best effort after that check: if configuration changes
+during the commit-to-delivery boundary, a detection can appear in
+`caut alerts budgets` while its notification is withheld. Restoring the same
+policy can leave that crossing deduplicated instead of resending it. Durable
+history records detections; it does not provide a delivery replay queue.
+
 Budget scans run independently of provider refreshes, with at least one minute
-between completed scans and the next scan. Threshold crossings, incomplete
+between completed scans and the next scan unless the budget file changes.
+Threshold crossings, incomplete
 coverage and configuration failures produce transition alerts on **stderr**;
 repeated unchanged states stay quiet and provider frames retain their stdout
 format. Dollar budgets cover each provider's discovered local responses. Quota

@@ -7,6 +7,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
 };
 
+use crate::cli::watch::MonitoredBudget;
 use crate::core::models::ProviderPayload;
 use crate::core::quota_alerts::QuotaAlert;
 
@@ -46,6 +47,8 @@ pub struct Dashboard<'a> {
     history: Option<(&'a HistoryState, bool)>,
     /// Recent detections are historical warnings, not fetch failures.
     alerts: &'a [QuotaAlert],
+    /// Current local budget check; absent for daemon viewers and offline mode.
+    budget: Option<&'a MonitoredBudget>,
 }
 
 impl<'a> Dashboard<'a> {
@@ -68,6 +71,7 @@ impl<'a> Dashboard<'a> {
             fleet: None,
             history: None,
             alerts: &[],
+            budget: None,
         }
     }
 
@@ -90,6 +94,11 @@ impl<'a> Dashboard<'a> {
 
     pub(super) const fn with_alerts(mut self, alerts: &'a [QuotaAlert]) -> Self {
         self.alerts = alerts;
+        self
+    }
+
+    pub(super) const fn with_budget(mut self, budget: &'a MonitoredBudget) -> Self {
+        self.budget = Some(budget);
         self
     }
 
@@ -280,6 +289,31 @@ impl<'a> Dashboard<'a> {
             .render(area, buf);
     }
 
+    fn render_budget(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        let Some(budget) = self.budget else {
+            return;
+        };
+        let Some(summary) = budget.summary() else {
+            return;
+        };
+        let color = match budget {
+            MonitoredBudget::Ready {
+                check_passes: true, ..
+            } => Color::Green,
+            MonitoredBudget::Failed { .. } => Color::Red,
+            _ => Color::Yellow,
+        };
+        Paragraph::new(summary)
+            .style(Style::default().fg(color))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .title(" Budget monitoring ")
+                    .borders(Borders::ALL),
+            )
+            .render(area, buf);
+    }
+
     fn render_alerts(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
         if self.alerts.is_empty() {
             return;
@@ -420,6 +454,16 @@ impl Widget for Dashboard<'_> {
                 0
             }),
             Constraint::Min(0), // Provider panels
+            Constraint::Length(
+                if self
+                    .budget
+                    .is_some_and(|budget| !matches!(budget, MonitoredBudget::Disabled))
+                {
+                    3
+                } else {
+                    0
+                },
+            ),
             Constraint::Length(alert_height),
             Constraint::Length(error_height),
             Constraint::Length(1), // Footer
@@ -435,13 +479,14 @@ impl Widget for Dashboard<'_> {
         self.render_fleet(chunks[1], buf);
 
         self.render_content(chunks[2], buf);
-        self.render_alerts(chunks[3], buf);
+        self.render_budget(chunks[3], buf);
+        self.render_alerts(chunks[4], buf);
 
         // Render errors if present
         if has_errors {
-            self.render_errors(chunks[4], buf);
+            self.render_errors(chunks[5], buf);
         }
-        self.render_footer(chunks[5], buf);
+        self.render_footer(chunks[6], buf);
 
         // Render help overlay if active
         if self.show_help {
@@ -464,6 +509,45 @@ mod tests {
                 payload
             })
             .collect()
+    }
+
+    #[test]
+    fn direct_budget_configuration_status_is_visible_without_polluting_provider_errors() {
+        let payloads = accounts(1);
+        for (budget, expected) in [
+            (
+                MonitoredBudget::Starting,
+                Some("checking current configuration"),
+            ),
+            (
+                MonitoredBudget::Failed {
+                    checked_at: chrono::Utc::now(),
+                    error: "invalid budget limit".into(),
+                },
+                Some("spending is unknown | invalid budget limit"),
+            ),
+            (MonitoredBudget::Disabled, None),
+        ] {
+            let area = Rect::new(0, 0, 120, 25);
+            let mut buffer = Buffer::empty(area);
+            Dashboard::new(&payloads, &[], 0, None, false)
+                .with_budget(&budget)
+                .render(area, &mut buffer);
+            let text: String = buffer
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect();
+            if let Some(expected) = expected {
+                assert!(text.contains("Budget monitoring"), "{text}");
+                assert!(text.contains(expected), "{text}");
+            } else {
+                assert!(
+                    !text.contains("Budget monitoring"),
+                    "removed budgets must leave no stale status"
+                );
+            }
+        }
     }
 
     #[test]

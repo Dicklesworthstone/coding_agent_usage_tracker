@@ -271,6 +271,7 @@ impl LocalCollection {
             health.status = Status::Collecting;
             health.last_attempt_at = Some(Utc::now());
         }
+        drop(state);
         true
     }
 

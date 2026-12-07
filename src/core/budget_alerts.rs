@@ -566,14 +566,34 @@ impl BudgetAlertMonitor {
     /// Returns an error for a mismatched report, invalid evidence, corrupt saved
     /// state or failed transaction. No uncommitted notifications are returned.
     pub fn observe(&self, report: &BudgetReport) -> Result<Vec<BudgetAlert>> {
+        self.observe_if_current(report, || true)
+    }
+
+    /// Check a live monitor's generation after obtaining the SQLite writer
+    /// lock. An observation retired while waiting must not consume a crossing.
+    pub(crate) fn observe_if_current(
+        &self,
+        report: &BudgetReport,
+        is_current: impl Fn() -> bool,
+    ) -> Result<Vec<BudgetAlert>> {
         if configuration_key(Path::new(&report.config_path))? != self.namespace {
             return Err(invalid("configuration namespace"));
         }
         self.history
             .budget_history()
             .observe(&self.namespace, self.origin, |saved| {
+                if !is_current() {
+                    return Err(CautError::Config(
+                        "Budget configuration changed before alert persistence".into(),
+                    ));
+                }
                 let mut checkpoint = saved.unwrap_or_else(BudgetAlertCheckpoint::initial);
                 let alerts = checkpoint.evaluate(&self.namespace, report)?;
+                if !is_current() {
+                    return Err(CautError::Config(
+                        "Budget configuration changed during alert evaluation".into(),
+                    ));
+                }
                 Ok((checkpoint, alerts))
             })
     }
@@ -1548,6 +1568,69 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].alert.event_id, alerts[0].event_id);
         assert_eq!(records[0].origin, AlertOrigin::Watch);
+    }
+
+    #[test]
+    fn retired_observation_waiting_for_writer_does_not_consume_the_crossing() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let fixture = Fixture::new();
+        let monitor = fixture.monitor(AlertOrigin::Watch);
+        let connection = fixture.connection();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let report = cost_report(
+            &fixture.config,
+            clock(0),
+            75.0,
+            BudgetHealth::Warning,
+            Some(75),
+        );
+        let current = Arc::new(AtomicU64::new(1));
+        let generation = Arc::clone(&current);
+        let (started, begun) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let result =
+                monitor.observe_if_current(&report, || generation.load(Ordering::SeqCst) == 1);
+            (monitor, result)
+        });
+        begun
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        // The writer lock prevents this observation from committing while it
+        // is current, independently of native-thread scheduling. A same-policy
+        // rewrite retires it before that lock is released.
+        std::fs::write(
+            &fixture.config,
+            "# rewritten during persistence\n[claude]\ndaily_cost_usd = 100.0\n",
+        )
+        .unwrap();
+        current.store(2, Ordering::SeqCst);
+        connection.execute_batch("ROLLBACK").unwrap();
+        let (monitor, result) = worker.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(fixture.event_count(), 0);
+        let checkpoints: i64 = connection
+            .query_row("SELECT COUNT(*) FROM budget_alert_checkpoints", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            checkpoints, 0,
+            "a retired observation cannot suppress future delivery"
+        );
+
+        let current_report = cost_report(
+            &fixture.config,
+            clock(1),
+            76.0,
+            BudgetHealth::Warning,
+            Some(75),
+        );
+        assert_eq!(monitor.observe(&current_report).unwrap().len(), 1);
+        assert_eq!(fixture.event_count(), 1);
+        assert!(monitor.observe(&current_report).unwrap().is_empty());
     }
 
     #[test]
