@@ -201,6 +201,8 @@ async fn run(cli: Cli, output: ResolvedOutput) -> caut::Result<ExitCode> {
             caut::cli::session::execute(&args, format, pretty, no_color).await
         }
 
+        Some(Commands::Report(args)) => caut::cli::report::execute(&args, format, pretty, no_color),
+
         Some(Commands::Dashboard(args)) => {
             if args.daemon {
                 caut::tui::run_daemon_dashboard(&args).await

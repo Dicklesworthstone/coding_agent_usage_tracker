@@ -14,6 +14,7 @@ pub mod mcp;
 pub(crate) mod polling;
 pub mod prompt;
 pub mod query;
+pub mod report;
 mod rotation;
 pub mod serve;
 pub mod session;

@@ -17,7 +17,7 @@
     },
     "command": {
       "type": "string",
-      "enum": ["usage", "cost", "status", "config", "doctor", "auth", "history", "refresh"],
+      "enum": ["usage", "cost", "status", "config", "doctor", "auth", "history", "refresh", "report"],
       "description": "The command that generated this output"
     },
     "data": {
@@ -63,13 +63,178 @@
       "else": {
         "if": { "properties": { "command": { "const": "refresh" } } },
         "then": { "properties": { "data": { "items": { "$ref": "#/$defs/RefreshReceipt" } } } },
-        "else": { "properties": { "data": { "items": {
-          "oneOf": [{ "$ref": "#/$defs/ProviderPayload" }, { "$ref": "#/$defs/CostPayload" }]
-        } } } }
+        "else": {
+          "if": { "properties": { "command": { "const": "report" } } },
+          "then": { "properties": { "data": { "minItems": 1, "maxItems": 1, "items": { "$ref": "#/$defs/PeriodicReport" } } } },
+          "else": { "properties": { "data": { "items": {
+            "oneOf": [{ "$ref": "#/$defs/ProviderPayload" }, { "$ref": "#/$defs/CostPayload" }]
+          } } } }
+        }
       }
     }
   },
   "$defs": {
+    "ReportCount": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "ReportProvider": {
+      "enum": ["claude", "codex", "gemini"]
+    },
+    "ReportPeriod": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startInclusive", "endExclusive"],
+      "properties": {
+        "startInclusive": { "type": "string", "format": "date-time" },
+        "endExclusive": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ReportTotals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sessionCount", "responseCount", "inputTokens", "outputTokens", "cacheReadTokens", "cacheCreationTokens", "totalTokens", "knownCostUsd", "unpricedResponses", "unpricedTokens", "coverageComplete", "pricingComplete"],
+      "properties": {
+        "sessionCount": { "$ref": "#/$defs/ReportCount" },
+        "responseCount": { "$ref": "#/$defs/ReportCount" },
+        "inputTokens": { "$ref": "#/$defs/ReportCount" },
+        "outputTokens": { "$ref": "#/$defs/ReportCount" },
+        "cacheReadTokens": { "$ref": "#/$defs/ReportCount" },
+        "cacheCreationTokens": { "$ref": "#/$defs/ReportCount" },
+        "totalTokens": { "$ref": "#/$defs/ReportCount" },
+        "knownCostUsd": { "type": ["number", "null"], "minimum": 0 },
+        "unpricedResponses": { "$ref": "#/$defs/ReportCount" },
+        "unpricedTokens": { "$ref": "#/$defs/ReportCount" },
+        "coverageComplete": { "type": "boolean" },
+        "pricingComplete": { "type": "boolean" }
+      }
+    },
+    "ReportProviderTotals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "totals"],
+      "properties": {
+        "provider": { "$ref": "#/$defs/ReportProvider" },
+        "totals": { "$ref": "#/$defs/ReportTotals" }
+      }
+    },
+    "ReportSession": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "sessionId", "firstResponseAt", "lastResponseAt", "totals"],
+      "properties": {
+        "provider": { "$ref": "#/$defs/ReportProvider" },
+        "sessionId": { "type": "string" },
+        "firstResponseAt": { "type": "string", "format": "date-time" },
+        "lastResponseAt": { "type": "string", "format": "date-time" },
+        "totals": { "$ref": "#/$defs/ReportTotals" }
+      }
+    },
+    "ReportModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model", "totals"],
+      "properties": {
+        "provider": { "$ref": "#/$defs/ReportProvider" },
+        "model": { "type": "string" },
+        "totals": { "$ref": "#/$defs/ReportTotals" }
+      }
+    },
+    "PeriodReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["period", "totals", "providers", "sessions", "models", "omittedSessions", "omittedModels"],
+      "properties": {
+        "period": { "$ref": "#/$defs/ReportPeriod" },
+        "totals": { "$ref": "#/$defs/ReportTotals" },
+        "providers": { "type": "array", "items": { "$ref": "#/$defs/ReportProviderTotals" } },
+        "sessions": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportSession" } },
+        "models": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportModel" } },
+        "omittedSessions": { "type": "integer", "minimum": 0 },
+        "omittedModels": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ReportUndatedUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["responseCount", "totalTokens", "knownCostUsd", "unpricedResponses", "unpricedTokens"],
+      "properties": {
+        "responseCount": { "type": "integer", "minimum": 1 },
+        "totalTokens": { "type": "integer", "minimum": 0 },
+        "knownCostUsd": { "type": ["number", "null"], "minimum": 0 },
+        "unpricedResponses": { "type": "integer", "minimum": 0 },
+        "unpricedTokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ReportCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "receiptsAvailable", "complete", "undatedUsage", "futureResponses", "issues"],
+      "properties": {
+        "provider": { "$ref": "#/$defs/ReportProvider" },
+        "receiptsAvailable": { "type": "boolean" },
+        "complete": { "type": "boolean" },
+        "undatedUsage": { "oneOf": [{ "$ref": "#/$defs/ReportUndatedUsage" }, { "type": "null" }] },
+        "futureResponses": { "type": "integer", "minimum": 0 },
+        "issues": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ReportCountChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["delta", "percentChange", "reason"],
+      "properties": {
+        "delta": { "type": ["integer", "null"] },
+        "percentChange": { "type": ["number", "null"] },
+        "reason": { "enum": [null, "incompleteCoverage", "previousZero"] }
+      }
+    },
+    "ReportCostChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["delta", "percentChange", "reason"],
+      "properties": {
+        "delta": { "type": ["number", "null"] },
+        "percentChange": { "type": ["number", "null"] },
+        "reason": { "enum": [null, "incompleteCoverage", "unpricedUsage", "previousZero"] }
+      }
+    },
+    "ReportComparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["totalTokens", "responses", "sessions", "costUsd"],
+      "properties": {
+        "totalTokens": { "$ref": "#/$defs/ReportCountChange" },
+        "responses": { "$ref": "#/$defs/ReportCountChange" },
+        "sessions": { "$ref": "#/$defs/ReportCountChange" },
+        "costUsd": { "$ref": "#/$defs/ReportCostChange" }
+      }
+    },
+    "ReportProviderComparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "change"],
+      "properties": {
+        "provider": { "$ref": "#/$defs/ReportProvider" },
+        "change": { "$ref": "#/$defs/ReportComparison" }
+      }
+    },
+    "PeriodicReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asOf", "periodKind", "timezone", "current", "previous", "comparison", "providerComparisons", "coverage", "note"],
+      "properties": {
+        "asOf": { "type": "string", "format": "date-time" },
+        "periodKind": { "enum": ["week", "month", "custom"] },
+        "timezone": { "const": "UTC" },
+        "current": { "$ref": "#/$defs/PeriodReport" },
+        "previous": { "$ref": "#/$defs/PeriodReport" },
+        "comparison": { "$ref": "#/$defs/ReportComparison" },
+        "providerComparisons": { "type": "array", "items": { "$ref": "#/$defs/ReportProviderComparison" } },
+        "coverage": { "type": "array", "items": { "$ref": "#/$defs/ReportCoverage" } },
+        "note": { "type": "string" }
+      }
+    },
     "RefreshReceipt": {
       "type": "object",
       "additionalProperties": false,

@@ -1218,6 +1218,63 @@ does not require configured prices or budgets. A monitor runs one collection
 batch at a time, observes provider-selection changes independently of quota
 polling, and stops scheduling work when the monitor exits.
 
+### `caut report`
+
+Compare native token usage and API cost estimates across two adjacent periods,
+with totals by provider, session and recorded model ID:
+
+```bash
+# Last completed UTC week compared with the week before it
+caut report
+
+# Last completed UTC calendar month, including Gemini
+caut report --period month --provider all --format md
+
+# A custom range compared with the preceding interval of the same duration
+caut report --provider codex --since 2026-10-01 --until 2026-10-31 --json
+```
+
+`--period week` is the default and covers Monday 00:00 UTC through the following
+Monday. `--period month` compares the last completed calendar month with the
+preceding calendar month. Months can have different lengths; these comparisons
+use period totals, without normalizing them into daily rates. Provider selection
+matches `caut cost`: `both` means Claude and Codex, while `all` also includes
+Gemini. A single supported provider can be selected explicitly.
+
+Custom `--since` and `--until` accept UTC `YYYY-MM-DD` dates or RFC 3339 timestamps
+with explicit offsets. The start is inclusive and a timestamp end is exclusive.
+A date-only end includes that whole UTC day; today's date ends at the report's
+captured time. Omitting `--until` also ends at that time. Future and reversed
+ranges are rejected, `--until` requires `--since`, and custom dates cannot be
+combined with `--period`. Both current and previous bounds are included in JSON.
+
+The report scans each selected provider once through the same native receipt
+reader and retained history used by cost and session reports. Replays and copied
+responses are reconciled before dates are applied. Both periods use the same
+current pricing configuration. Unknown models or unsupported service tiers keep
+their token counts, with `unpricedResponses` and `unpricedTokens`; the report
+never substitutes a guessed dollar rate. `knownCostUsd` contains the priced
+subtotal and is null when no dollar amount can be established.
+
+Missing, empty or unreadable native sources cannot establish zero usage. Such
+periods have null metrics unless readable or retained receipts supply an observed
+subtotal. Damaged sources, retained-only receipts and undated records leave
+`coverageComplete: false`; undated usage is disclosed separately and excluded
+from both periods. Coverage describes the available selected native sources,
+not an invoice or a complete account history. Token and count changes require
+complete source coverage; dollar changes also require complete pricing. A zero
+previous total leaves the percentage change unavailable. A healthy provider's
+comparison remains available when a different provider has missing evidence.
+
+Human and Markdown output show the comparison and the reported period's leading
+models and sessions. JSON uses the `caut.v1` envelope with `command: "report"`
+and includes both periods' breakdowns, coverage and per-provider comparisons.
+`--limit` defaults to 20 rows per breakdown and accepts 1–1000; omitted row counts
+are explicit and totals always include every observed response. Project costs
+are omitted because session working-directory metadata does not establish each
+response's project. The report estimates API token costs, without claiming
+subscription savings, avoided downtime or productivity gains.
+
 ### API providers: z.ai and Copilot
 
 Both providers support saved token accounts and `--all-accounts`. Add credentials

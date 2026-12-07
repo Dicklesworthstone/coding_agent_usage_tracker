@@ -115,6 +115,9 @@ pub enum Commands {
     /// Show session cost attribution
     Session(SessionArgs),
 
+    /// Compare weekly, monthly or custom-period native usage and API cost estimates
+    Report(crate::cli::report::ReportArgs),
+
     /// Manage usage history and retention
     #[command(subcommand)]
     History(HistoryCommand),
