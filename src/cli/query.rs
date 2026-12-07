@@ -4,9 +4,140 @@
 //! instance and prints the response as JSON to stdout.
 
 use crate::cli::args::QueryArgs;
+use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::storage::AppPaths;
 use tokio::time::Duration;
+
+const MONITOR_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_MONITOR_BYTES: usize = 1024 * 1024;
+
+/// An optional local monitor connection. Discovery must prove that a process
+/// owns the registration, and its address must resolve directly to loopback.
+/// No credential or discovery value is included in diagnostics.
+pub(crate) struct LocalMonitor {
+    client: reqwest::Client,
+    address: std::net::SocketAddr,
+    authorization: Option<reqwest::header::HeaderValue>,
+}
+
+pub(crate) struct MonitorReply {
+    pub status: reqwest::StatusCode,
+    pub body: Vec<u8>,
+    pub retry_after_seconds: Option<u64>,
+}
+
+impl LocalMonitor {
+    pub(crate) fn discover() -> Result<Option<Self>> {
+        let Some(address) = crate::cli::daemon::discover_address(None)? else {
+            return Ok(None);
+        };
+        Self::connect(address, crate::cli::serve::load_api_token(None)?.as_deref())
+    }
+
+    fn connect(address: std::net::SocketAddr, token: Option<&str>) -> Result<Option<Self>> {
+        if !address.ip().is_loopback() {
+            return Ok(None);
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(MONITOR_TIMEOUT)
+            .timeout(MONITOR_TIMEOUT)
+            .user_agent(concat!(
+                "coding_agent_usage_tracker/",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build()
+            .map_err(|_| CautError::Config("Cannot initialize local monitor reads".into()))?;
+        let authorization = token
+            .map(|token| -> Result<_> {
+                let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| CautError::Config("Invalid API bearer token".into()))?;
+                header.set_sensitive(true);
+                Ok(header)
+            })
+            .transpose()?;
+        Ok(Some(Self {
+            client,
+            address,
+            authorization,
+        }))
+    }
+
+    pub(crate) async fn usage(&self, provider: Provider) -> Result<MonitorReply> {
+        self.get(&format!("/usage/{}", provider.cli_name())).await
+    }
+
+    pub(crate) async fn health(&self) -> Result<MonitorReply> {
+        self.get("/health").await
+    }
+
+    async fn get(&self, endpoint: &str) -> Result<MonitorReply> {
+        let mut request = self
+            .client
+            .get(format!("http://{}{endpoint}", self.address));
+        if let Some(authorization) = &self.authorization {
+            request = request.header(reqwest::header::AUTHORIZATION, authorization.clone());
+        }
+        let read =
+            async {
+                let mut response = request
+                    .send()
+                    .await
+                    .map_err(|_| CautError::Config("Local monitor request failed".into()))?;
+                let status = response.status();
+                let retry_after_seconds = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(retry_after_seconds);
+                let mut body = Vec::new();
+                // Failure bodies can reflect request credentials. Never read or
+                // forward them; status and a parsed retry delay are sufficient.
+                if status.is_success() {
+                    if response
+                        .content_length()
+                        .is_some_and(|size| size > MAX_MONITOR_BYTES as u64)
+                    {
+                        return Err(CautError::Config(
+                            "Local monitor response exceeds 1 MiB".into(),
+                        ));
+                    }
+                    while let Some(chunk) = response.chunk().await.map_err(|_| {
+                        CautError::Config("Cannot read local monitor response".into())
+                    })? {
+                        if chunk.len() > MAX_MONITOR_BYTES.saturating_sub(body.len()) {
+                            return Err(CautError::Config(
+                                "Local monitor response exceeds 1 MiB".into(),
+                            ));
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                }
+                Ok(MonitorReply {
+                    status,
+                    body,
+                    retry_after_seconds,
+                })
+            };
+        tokio::time::timeout(MONITOR_TIMEOUT, read)
+            .await
+            .map_err(|_| CautError::Config("Local monitor read timed out".into()))?
+    }
+}
+
+fn retry_after_seconds(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok().or_else(|| {
+        let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+        u64::try_from(
+            (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                .num_seconds()
+                .max(0),
+        )
+        .ok()
+    })
+}
 
 /// Execute the `query` command: fetch data from a running caut server.
 ///
@@ -179,6 +310,87 @@ pub fn read_server_info() -> Option<(String, u16)> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn optional_monitor_requires_loopback_and_parses_only_valid_retry_delays() {
+        for address in ["192.0.2.1:8080", "[2001:db8::1]:8080", "0.0.0.0:8080"] {
+            assert!(
+                LocalMonitor::connect(address.parse().unwrap(), Some("monitor-secret"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(retry_after_seconds("91"), Some(91));
+        assert_eq!(retry_after_seconds(" 0 "), Some(0));
+        assert_eq!(retry_after_seconds("-1"), None);
+        assert_eq!(retry_after_seconds("monitor-secret"), None);
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(120)).to_rfc2822();
+        assert!(retry_after_seconds(&future).is_some_and(|seconds| (118..=120).contains(&seconds)));
+    }
+
+    #[tokio::test]
+    async fn optional_monitor_bounds_reads_and_preserves_throttling_without_secret_bodies() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let monitor = LocalMonitor::connect(*server.address(), Some("monitor-secret"))
+            .unwrap()
+            .unwrap();
+        Mock::given(method("GET"))
+            .and(path("/usage/zai"))
+            .and(header("authorization", "Bearer monitor-secret"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/redirect-target", server.uri()))
+                    .set_body_string("monitor-secret"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/redirect-target"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let redirect = monitor.usage(Provider::Zai).await.unwrap();
+        assert_eq!(redirect.status, reqwest::StatusCode::FOUND);
+        assert!(redirect.body.is_empty());
+        server.verify().await;
+
+        server.reset().await;
+        Mock::given(path("/usage/zai"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "91")
+                    .set_body_string("monitor-secret"),
+            )
+            .mount(&server)
+            .await;
+        let limited = monitor.usage(Provider::Zai).await.unwrap();
+        assert_eq!(limited.status, reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.retry_after_seconds, Some(91));
+        assert!(limited.body.is_empty());
+
+        server.reset().await;
+        Mock::given(path("/usage/zai"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("x".repeat(MAX_MONITOR_BYTES + 1)),
+            )
+            .mount(&server)
+            .await;
+        let oversized = monitor.usage(Provider::Zai).await.err().unwrap().to_string();
+        assert!(oversized.contains("1 MiB"));
+        assert!(!oversized.contains("monitor-secret"));
+
+        server.reset().await;
+        Mock::given(path("/usage/zai"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&server)
+            .await;
+        let timeout = monitor.usage(Provider::Zai).await.err().unwrap().to_string();
+        assert!(!timeout.contains("monitor-secret"));
+    }
 
     #[test]
     fn query_discovers_live_wildcard_and_honors_direct_connection() {

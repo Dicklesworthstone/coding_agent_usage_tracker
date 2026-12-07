@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, stream};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,9 +30,9 @@ use tokio::time::Duration;
 
 use crate::cli::args::UsageArgs;
 use crate::cli::rotation::{self, DEFAULT_MIN_REMAINING, ranked_accounts};
-use crate::cli::usage::{UsageResults, fetch_usage};
+use crate::cli::usage::{UsageReadSelection, UsageResults, fetch_usage, usage_read_selections};
 use crate::core::cost_scanner::CostScanner;
-use crate::core::models::{ProviderPayload, RateWindow};
+use crate::core::models::{ProviderPayload, RateWindow, RobotOutput, UsageCacheInfo};
 use crate::core::prediction::{
     UsageForecasts, UsagePace, forecast_account_primary, forecast_account_secondary,
     forecast_account_tertiary, forecast_additional_quotas,
@@ -41,7 +42,7 @@ use crate::core::prediction::{
 use crate::core::prediction::{UsageHistorySample, forecast_payload as shared_forecast_payload};
 use crate::core::provider::{Provider, ProviderSelection};
 use crate::error::{CautError, Result};
-use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
+use crate::storage::cache::{DEFAULT_OFFLINE_TTL_SECS, OfflineCache};
 use crate::storage::history::AccountUsageSummary;
 use crate::storage::multi_account::{MultiAccountDb, UsageSnapshotRecord};
 use crate::storage::paths::AppPaths;
@@ -459,6 +460,9 @@ impl McpServer {
 
     async fn usage_status(&self, args: &Value) -> Result<Value> {
         let usage_args = usage_args_from_tool(args)?;
+        if bool_arg(args, "prefer_daemon")?.unwrap_or(false) {
+            return preferred_usage_status(&usage_args).await;
+        }
         let results = fetch_usage(&usage_args).await?;
         Ok(usage_summary(&results, Utc::now()))
     }
@@ -720,6 +724,334 @@ fn usage_args_from_tool(args: &Value) -> Result<UsageArgs> {
     };
     usage_args.validate()?;
     Ok(usage_args)
+}
+
+struct PreferredRead {
+    results: UsageResults,
+    origin: &'static str,
+    retry_after_seconds: Option<u64>,
+}
+
+impl PreferredRead {
+    async fn direct(args: &UsageArgs) -> Result<Self> {
+        Ok(Self {
+            results: fetch_usage(args).await?,
+            origin: if args.offline { "offline" } else { "direct" },
+            retry_after_seconds: None,
+        })
+    }
+
+    fn throttled(provider: Provider, seconds: Option<u64>) -> Self {
+        let delay = seconds.map_or_else(String::new, |seconds| {
+            format!("; retry after {seconds} seconds")
+        });
+        Self {
+            results: UsageResults {
+                payloads: Vec::new(),
+                errors: vec![format!(
+                    "{}: local monitor is throttling requests{delay}",
+                    provider.cli_name()
+                )],
+            },
+            origin: "daemon",
+            retry_after_seconds: seconds,
+        }
+    }
+}
+
+/// This opt-in read never turns monitor data into a new observation. In
+/// particular, an offline request does not even attempt daemon discovery.
+async fn preferred_usage_status(args: &UsageArgs) -> Result<Value> {
+    if args.offline {
+        let read = PreferredRead::direct(args).await?;
+        let mut output = usage_summary(&read.results, Utc::now());
+        output["retrieval"] = json!({ "origin": "offline", "providers": [] });
+        return Ok(output);
+    }
+    let selections = usage_read_selections(args)?;
+    let mut providers = Vec::new();
+    for selection in &selections {
+        if !providers.contains(&selection.provider) {
+            providers.push(selection.provider);
+        }
+    }
+    let monitor = match super::query::LocalMonitor::discover() {
+        Ok(monitor) => monitor,
+        Err(_) => {
+            tracing::debug!("Local monitor is unavailable; using normal usage collection");
+            None
+        }
+    };
+    let Some(monitor) = monitor else {
+        let read = PreferredRead::direct(args).await?;
+        let mut output = usage_summary(&read.results, Utc::now());
+        output["retrieval"] = json!({
+            "origin": "direct",
+            "providers": providers.iter().map(|provider| json!({
+                "provider": provider.cli_name(), "origin": "direct"
+            })).collect::<Vec<_>>(),
+        });
+        return Ok(output);
+    };
+    // Bound concurrent provider reads while preserving selection order in
+    // the tool response.
+    let mut reads = stream::iter(providers.iter().copied().map(|provider| {
+        let monitor = &monitor;
+        let selections = &selections;
+        async move {
+            let mut selected_args = args.clone();
+            selected_args.provider = Some(provider.cli_name().to_string());
+            let expected: Vec<_> = selections
+                .iter()
+                .filter(|selection| selection.provider == provider)
+                .cloned()
+                .collect();
+            let read = preferred_provider_read(monitor, &selected_args, provider, &expected).await;
+            (provider, read)
+        }
+    }))
+    .buffered(4);
+    let mut results = UsageResults {
+        payloads: Vec::new(),
+        errors: Vec::new(),
+    };
+    let mut provenance = Vec::new();
+    let mut origins = std::collections::BTreeSet::new();
+    while let Some((provider, read)) = reads.next().await {
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => PreferredRead {
+                results: UsageResults {
+                    payloads: Vec::new(),
+                    errors: vec![format!("{}: {error}", provider.cli_name())],
+                },
+                origin: "direct",
+                retry_after_seconds: None,
+            },
+        };
+        origins.insert(read.origin);
+        provenance.push(json!({
+            "provider": provider.cli_name(),
+            "origin": read.origin,
+            "retryAfterSeconds": read.retry_after_seconds,
+        }));
+        results.payloads.extend(read.results.payloads);
+        results.errors.extend(read.results.errors);
+    }
+    let mut output = usage_summary(&results, Utc::now());
+    output["retrieval"] = json!({
+        "origin": if origins.len() > 1 { "mixed" } else { origins.first().copied().unwrap_or("direct") },
+        "providers": provenance,
+    });
+    Ok(output)
+}
+
+async fn preferred_provider_read(
+    monitor: &super::query::LocalMonitor,
+    args: &UsageArgs,
+    provider: Provider,
+    expected: &[UsageReadSelection],
+) -> Result<PreferredRead> {
+    let Ok(reply) = monitor.usage(provider).await else {
+        return PreferredRead::direct(args).await;
+    };
+    if reply.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || (reply.status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && reply.retry_after_seconds.is_some())
+    {
+        return Ok(PreferredRead::throttled(
+            provider,
+            reply.retry_after_seconds,
+        ));
+    }
+    if !reply.status.is_success() {
+        return PreferredRead::direct(args).await;
+    }
+    let Ok(envelope) = serde_json::from_slice::<RobotOutput<Vec<ProviderPayload>>>(&reply.body)
+    else {
+        return PreferredRead::direct(args).await;
+    };
+    if envelope.schema_version != "caut.v1"
+        || envelope.command != "usage"
+        || envelope.meta.runtime != "daemon"
+        || envelope
+            .data
+            .iter()
+            .any(|payload| payload.provider != provider.cli_name())
+    {
+        return PreferredRead::direct(args).await;
+    }
+    // A concurrent account switch or source-policy edit invalidates the whole
+    // provider read, including apparently identical display labels.
+    if usage_read_selections(args)? != expected {
+        return PreferredRead::direct(args).await;
+    }
+    let (mut results, complete) = match_daemon_observations(
+        &envelope,
+        expected,
+        &OfflineCache::new(),
+        args.status,
+        Utc::now(),
+    );
+    if complete {
+        return Ok(PreferredRead {
+            results,
+            origin: "daemon",
+            retry_after_seconds: None,
+        });
+    }
+    // A cold or incomplete account may have no cache witness yet. If the
+    // monitor already knows the provider is cooling down, do not bypass that
+    // admission policy with another API request from the MCP process.
+    if !envelope.errors.is_empty()
+        && let Some(seconds) = monitor_cooldown(monitor, provider).await
+    {
+        results.errors.push(format!(
+            "{}: monitor has not verified every requested observation; retry after {seconds} seconds",
+            provider.cli_name()
+        ));
+        return Ok(PreferredRead {
+            results,
+            origin: "daemon",
+            retry_after_seconds: Some(seconds),
+        });
+    }
+    PreferredRead::direct(args).await
+}
+
+async fn monitor_cooldown(monitor: &super::query::LocalMonitor, provider: Provider) -> Option<u64> {
+    let reply = monitor.health().await.ok()?;
+    if reply.status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Some(reply.retry_after_seconds.unwrap_or(1));
+    }
+    if !reply.status.is_success() {
+        return None;
+    }
+    let health: Value = serde_json::from_slice(&reply.body).ok()?;
+    let circuit = health["circuits"].as_array()?.iter().find(|circuit| {
+        circuit["provider"] == provider.cli_name()
+            && matches!(circuit["state"].as_str(), Some("open" | "half_open"))
+    })?;
+    let seconds = circuit["retryAfterSeconds"].as_u64().unwrap_or(1);
+    (seconds > 0).then_some(seconds)
+}
+
+fn selection_error_prefix(selection: &UsageReadSelection) -> String {
+    selection.account_label.as_ref().map_or_else(
+        || format!("{}: ", selection.provider.cli_name()),
+        |label| format!("{} [{label}]: ", selection.provider.cli_name()),
+    )
+}
+
+/// Credentials are proved by the scoped cache, not a display label from HTTP.
+/// Known failures can account for a missing observation, but never supply one.
+fn match_daemon_observations(
+    envelope: &RobotOutput<Vec<ProviderPayload>>,
+    expected: &[UsageReadSelection],
+    cache: &OfflineCache,
+    with_status: bool,
+    now: DateTime<Utc>,
+) -> (UsageResults, bool) {
+    let prefixes: Vec<_> = expected.iter().map(selection_error_prefix).collect();
+    let results_errors: Vec<_> = envelope
+        .errors
+        .iter()
+        .filter(|error| {
+            prefixes.iter().any(|prefix| error.starts_with(prefix))
+                || expected.first().is_some_and(|selection| {
+                    !error.starts_with(&format!("{} [", selection.provider.cli_name()))
+                })
+        })
+        .cloned()
+        .collect();
+    let mut results = UsageResults {
+        payloads: Vec::new(),
+        errors: results_errors,
+    };
+    let mut complete = !expected.is_empty();
+    for (selection, prefix) in expected.iter().zip(&prefixes) {
+        let witness = selection.cache_scope.as_deref().and_then(|scope| {
+            cache.get_scoped(selection.provider.cli_name(), scope, "daemon", None)
+        });
+        let mut matched = envelope.data.iter().filter(|payload| {
+            witness
+                .as_ref()
+                .is_some_and(|witness| same_daemon_observation(witness, payload))
+        });
+        let candidate = matched.next();
+        if matched.next().is_some() {
+            complete = false;
+            continue;
+        }
+        if let Some(candidate) = candidate {
+            let age = (now - candidate.usage.updated_at).num_seconds();
+            if candidate.usage.updated_at > now
+                || u64::try_from(age).unwrap_or(u64::MAX) > DEFAULT_OFFLINE_TTL_SECS
+                || candidate.cache.as_ref().is_some_and(|cache| cache.stale)
+                || (with_status
+                    && selection.provider.status_page_url().is_some()
+                    && candidate.status.is_none())
+            {
+                complete = false;
+                continue;
+            }
+            let mut payload = candidate.clone();
+            payload.forecasts = None;
+            payload.cache = Some(UsageCacheInfo {
+                cached_at: candidate.usage.updated_at,
+                age_seconds: u64::try_from(age).unwrap_or_default(),
+                stale: false,
+                reason: "daemon".into(),
+                fetch_error: candidate
+                    .cache
+                    .as_ref()
+                    .and_then(|cache| cache.fetch_error.clone()),
+            });
+            results.payloads.push(payload);
+        } else {
+            // An error is matched against the complete prepared request name;
+            // no label is inferred or parsed out of a provider error message.
+            let known_failure = envelope.errors.iter().any(|error| {
+                error.starts_with(prefix)
+                    && prefixes
+                        .iter()
+                        .filter(|prefix| error.starts_with(*prefix))
+                        .count()
+                        == 1
+            });
+            let conflicting_observation = selection.account_label.as_ref().is_some_and(|label| {
+                envelope
+                    .data
+                    .iter()
+                    .any(|payload| payload.account.as_ref() == Some(label))
+            });
+            complete &= known_failure && !conflicting_observation;
+        }
+    }
+    (results, complete)
+}
+
+fn same_daemon_observation(left: &ProviderPayload, right: &ProviderPayload) -> bool {
+    if left.provider != right.provider
+        || left.account != right.account
+        || left.source != right.source
+    {
+        return false;
+    }
+    let observation = |payload: &ProviderPayload| {
+        serde_json::to_value((
+            &payload.usage,
+            &payload.credits,
+            &payload.status,
+            &payload.auth_warning,
+            &payload.openai_dashboard,
+            &payload.antigravity_plan_info,
+        ))
+        .ok()
+    };
+    observation(left)
+        .zip(observation(right))
+        .is_some_and(|(left, right)| left == right)
 }
 
 fn minimum_remaining(args: &Value) -> Result<f64> {
@@ -1072,7 +1404,11 @@ fn tool_definitions() -> Value {
                     "all_accounts": { "type": "boolean", "description": "Report every saved token account of each selected provider; providers without saved accounts use local credentials." },
                     "source": { "type": "string", "enum": ["auto", "web", "cli", "oauth", "api", "local"] },
                     "offline": { "type": "boolean", "description": "Use saved observations without contacting providers" },
-                    "status": { "type": "boolean", "description": "Also fetch the provider status page." }
+                    "status": { "type": "boolean", "description": "Also fetch the provider status page." },
+                    "prefer_daemon": {
+                        "type": "boolean", "default": false,
+                        "description": "Prefer fresh observations from the running local monitor when its account, credentials and source match. Fall back to direct collection when unavailable or uncovered; preserve monitor failures and cooldowns. Offline mode never contacts the monitor."
+                    }
                 }
             }
         },

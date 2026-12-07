@@ -377,6 +377,39 @@ pub(crate) fn polling_selection_scopes(args: &UsageArgs) -> Result<PollingScopes
     Ok(polling_request_scopes(&requests, mode, &scopes))
 }
 
+/// The exact requests a usage read would make, without contacting a provider
+/// or changing storage. Fingerprints stay private to local readers; labels
+/// alone cannot prove which credential produced a saved observation.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct UsageReadSelection {
+    pub(crate) provider: Provider,
+    pub(crate) account_label: Option<String>,
+    pub(crate) cache_scope: Option<String>,
+    generation: MonitoredScopes,
+}
+
+pub(crate) fn usage_read_selections(args: &UsageArgs) -> Result<Vec<UsageReadSelection>> {
+    let config = load_config()?;
+    let mode = args.effective_source();
+    let requests = prepare_usage_requests(args, &config, mode, true, load_token_accounts)?;
+    Ok(requests
+        .iter()
+        .map(|request| {
+            let cache_scope = cache_scope(request, mode);
+            UsageReadSelection {
+                provider: request.provider,
+                account_label: request.ctx.account_label.clone(),
+                generation: monitored_request_scopes(
+                    std::slice::from_ref(request),
+                    mode,
+                    std::slice::from_ref(&cache_scope),
+                ),
+                cache_scope,
+            }
+        })
+        .collect())
+}
+
 /// Reconstruct each saved credential's exact private observation fingerprint
 /// without fetching or persisting anything. Automatic selection uses this with
 /// the token store held under its writer lock before accepting quota evidence.

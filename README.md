@@ -1867,6 +1867,28 @@ It runs independently of the HTTP server. The client can discover these tools:
 | `caut_history` | `{"provider":"claude","account":"Work","days":30,"resolution":"daily"}` | Read saved account observations or daily summaries |
 | `caut_budget` | `{"provider":"claude"}` | Check calendar spending limits and each account’s daily or weekly quota thresholds |
 
+For repeated status reads, `caut_usage_status` can reuse the running local
+monitor's observations:
+
+```json
+{"provider":"zai","all_accounts":true,"prefer_daemon":true}
+```
+
+Reuse requires a fresh observation that matches the selected account,
+credentials, source policy and provider endpoint. Results retain their original
+`updatedAt`, include `cache.reason: "daemon"` and `cache.ageSeconds`, and report
+their origin through `retrieval.origin` (`daemon`, `direct`, `mixed`, or
+`offline`) and per-provider retrieval details. Repeated daemon reads do not call
+provider APIs or create new history samples. Cached observations omit forecasts.
+
+Unavailable, stale or uncovered observations fall back to normal collection for
+that provider. Known monitor failures remain visible; monitor throttling and
+provider cooldowns do not trigger an extra provider request. Local reads have a
+one-second deadline and accept only the registered monitor's loopback address.
+Omitting `prefer_daemon` keeps direct collection. With `offline: true`, no
+monitor or provider HTTP request occurs. Recommendation, switching and forecast
+tools retain their existing verification behavior.
+
 Call `caut_history` with `{}` for the last seven UTC calendar days of saved
 observations across providers. It uses the same read-only history reader as the
 HTTP API, including compacted daily summaries, bounded pages, complete saved

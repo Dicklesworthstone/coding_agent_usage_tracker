@@ -512,7 +512,7 @@
         "cachedAt": { "type": "string", "format": "date-time" },
         "ageSeconds": { "type": "integer", "minimum": 0 },
         "stale": { "type": "boolean" },
-        "reason": { "type": "string", "enum": ["offline", "fallback"] },
+        "reason": { "type": "string", "enum": ["offline", "fallback", "daemon"] },
         "fetchError": { "type": "string" }
       }
     },

@@ -481,9 +481,7 @@ enum Decision<'a> {
 
 fn saved_accounts_problem(data: &ProviderTokenAccountData) -> Option<&'static str> {
     if data.accounts.len() < 2 || data.active_index >= data.accounts.len() {
-        return Some(
-            "at least two saved accounts and an unambiguous active index are required",
-        );
+        return Some("at least two saved accounts and an unambiguous active index are required");
     }
     let mut ids = HashSet::new();
     let mut labels = HashSet::new();
@@ -493,9 +491,7 @@ fn saved_accounts_problem(data: &ProviderTokenAccountData) -> Option<&'static st
             || account.label.trim().is_empty()
             || !labels.insert(account.label.trim().to_lowercase())
     }) {
-        return Some(
-            "saved account identifiers and labels must be nonempty and unique",
-        );
+        return Some("saved account identifiers and labels must be nonempty and unique");
     }
     None
 }
@@ -579,14 +575,10 @@ fn decide<'a>(
     let Some(target) = measured.into_iter().find(|account| {
         account.used < policy.threshold_percent
             && 100.0 - account.used >= policy.minimum_remaining_percent
-            && forecasts
-                .get(account.credential.id.as_str())
-                .map_or_else(
-                    || forecast.is_none(),
-                    |assessment| {
-                        !assessment.at_risk && (forecast.is_none() || assessment.complete)
-                    },
-                )
+            && forecasts.get(account.credential.id.as_str()).map_or_else(
+                || forecast.is_none(),
+                |assessment| !assessment.at_risk && (forecast.is_none() || assessment.complete),
+            )
     }) else {
         return Decision::Blocked(if forecast.is_some() {
             "no replacement has enough verified headroom and complete measured forecasts beyond the horizon"
