@@ -308,11 +308,7 @@ async fn healthy_provider_keeps_publishing_and_alerting_while_another_request_is
     assert!(stopped.success());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn watch_preserves_accounts_and_healthy_progress_during_provider_cooldowns() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path();
-    let server = MockServer::start().await;
+async fn cooldown_accounts(home: &Path, server: &MockServer) -> Arc<AtomicUsize> {
     accounts(
         home,
         &[
@@ -325,16 +321,25 @@ async fn watch_preserves_accounts_and_healthy_progress_during_provider_cooldowns
     Mock::given(method("GET"))
         .and(path("/api/monitor/usage/quota/limit"))
         .respond_with(QuotaThenCooldown(Arc::clone(&calls)))
-        .mount(&server)
+        .mount(server)
         .await;
     for (key, balance) in [("wallet-a-key", "500"), ("wallet-b-key", "600")] {
         Mock::given(method("GET"))
             .and(path("/api/user/credits"))
             .and(header("Authorization", format!("Bearer {key}")))
             .respond_with(ResponseTemplate::new(200).insert_header("X-Credits-Remaining", balance))
-            .mount(&server)
+            .mount(server)
             .await;
     }
+    calls
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_preserves_accounts_and_healthy_progress_during_provider_cooldowns() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let server = MockServer::start().await;
+    let calls = cooldown_accounts(home, &server).await;
     let mut watch = Watch::start(home, &server, "zai,kimik2", true, false);
     let first = watch
         .until(|frame| frame["data"].as_array().is_some_and(|rows| rows.len() == 3))
@@ -415,6 +420,11 @@ async fn watch_preserves_accounts_and_healthy_progress_during_provider_cooldowns
         2,
         "token changes must preserve Retry-After"
     );
+    assert_wallet_accounts_keep_polling(&mut watch, &server).await;
+    watch.stop().await;
+}
+
+async fn assert_wallet_accounts_keep_polling(watch: &mut Watch, server: &MockServer) {
     let requests = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let requests = server.received_requests().await.unwrap();
@@ -446,7 +456,6 @@ async fn watch_preserves_accounts_and_healthy_progress_during_provider_cooldowns
             .count()
             >= 8
     );
-    watch.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

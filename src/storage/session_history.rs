@@ -1036,7 +1036,7 @@ mod tests {
             &policy,
         )
         .unwrap();
-        assert!(repaired.issues.is_empty());
+        assert_eq!(repaired.issues, [] as [String; 0]);
         assert_eq!(
             revision(&path, Provider::Claude, &roots).unwrap().sequence,
             2
@@ -1152,7 +1152,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count(&repaired), 2);
-        assert!(repaired.issues.is_empty());
+        assert_eq!(repaired.issues, [] as [String; 0]);
         assert_eq!(repaired.retained_responses, 0);
         assert_eq!(repaired.revision.sequence, 3);
     }

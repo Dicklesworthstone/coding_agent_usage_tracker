@@ -388,10 +388,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 updates.borrow_and_update();
-                if let Some(report) = cache.state.lock().unwrap().slots[kind.index()]
+                let report = cache.state.lock().unwrap().slots[kind.index()]
                     .report
-                    .clone()
-                {
+                    .clone();
+                if let Some(report) = report {
                     break report;
                 }
                 updates.changed().await.unwrap();

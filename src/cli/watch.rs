@@ -838,18 +838,27 @@ mod tests {
         let mut previous = Vec::new();
         let failed = vec!["claude receipt capture: history storage is unavailable".into()];
         assert_eq!(collection_messages(&mut previous, failed.clone()).len(), 1);
-        assert!(collection_messages(&mut previous, failed.clone()).is_empty());
+        assert_eq!(
+            collection_messages(&mut previous, failed.clone()),
+            Vec::<String>::new()
+        );
         let mut partial = failed.clone();
         partial.push("gemini receipt capture: some local usage could not be verified".into());
         let additional = collection_messages(&mut previous, partial);
         assert_eq!(additional.len(), 1);
         assert!(additional[0].contains("gemini"));
-        assert!(collection_messages(&mut previous, failed).is_empty());
+        assert_eq!(
+            collection_messages(&mut previous, failed),
+            Vec::<String>::new()
+        );
         assert_eq!(
             collection_messages(&mut previous, Vec::new()),
             ["[receipts] Local receipt capture warnings cleared"]
         );
-        assert!(collection_messages(&mut previous, Vec::new()).is_empty());
+        assert_eq!(
+            collection_messages(&mut previous, Vec::new()),
+            Vec::<String>::new()
+        );
     }
 
     fn budget(

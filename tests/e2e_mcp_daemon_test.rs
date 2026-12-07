@@ -503,6 +503,9 @@ async fn offline_mode_never_contacts_monitor_and_throttling_never_refetches_prov
         cooling["retrieval"]["providers"][0]["retryAfterSeconds"],
         90
     );
-    assert!(!cooling["errors"].as_array().unwrap().is_empty());
+    assert_ne!(
+        cooling["errors"].as_array().unwrap().as_slice(),
+        [] as [Value; 0]
+    );
     assert_eq!(fixture.provider_requests().await, 1);
 }

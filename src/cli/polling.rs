@@ -645,14 +645,14 @@ mod tests {
         }
     }
 
-    fn fixture_selection() -> Result<(Config, PollingScopes)> {
-        Ok((
+    fn fixture_selection() -> (Config, PollingScopes) {
+        (
             Config::default(),
             HashMap::from([
                 (Provider::Codex, selected_scope(&[Some("slow")])),
                 (Provider::Claude, selected_scope(&[Some("fast")])),
             ]),
-        ))
+        )
     }
 
     #[tokio::test]
@@ -668,7 +668,7 @@ mod tests {
         let mut monitor = UsagePoller::start_with(
             UsageArgs::default(),
             Duration::from_millis(30),
-            fixture_selection,
+            || Ok(fixture_selection()),
             move |_, provider| {
                 let slow = Arc::clone(&slow);
                 let fast = Arc::clone(&fast);
@@ -733,7 +733,7 @@ mod tests {
         let monitor = UsagePoller::start_with(
             UsageArgs::default(),
             Duration::from_millis(20),
-            fixture_selection,
+            || Ok(fixture_selection()),
             move |_, _| {
                 count.fetch_add(1, Ordering::SeqCst);
                 async { Err(CautError::Config("unexpected request".into())) }
@@ -747,20 +747,20 @@ mod tests {
     #[test]
     fn selection_generations_retire_pending_results_even_after_returning_to_old_credentials() {
         let mut state = Coordinator::default();
-        state.reselect(fixture_selection(), true);
+        state.reselect(Ok(fixture_selection()), true);
         let (started, _) = state.admit(true, Duration::from_secs(30));
         let generation = started
             .iter()
             .find(|(provider, _)| *provider == Provider::Codex)
             .unwrap()
             .1;
-        let captured = fixture_selection().unwrap().1;
+        let captured = fixture_selection().1;
         assert!(state.accepts(Provider::Codex, generation, &captured));
         let mut replacement = captured.clone();
         replacement.insert(Provider::Codex, selected_scope(&[Some("replacement")]));
         state.reselect(Ok((Config::default(), replacement)), true);
         assert!(!state.accepts(Provider::Codex, generation, &captured));
-        state.reselect(fixture_selection(), true);
+        state.reselect(Ok(fixture_selection()), true);
         assert!(!state.accepts(Provider::Codex, generation, &captured));
         state.request_refresh();
         assert!(
@@ -768,14 +768,14 @@ mod tests {
             "a retired request still owns its provider's admission slot"
         );
         state.reselect(Err(CautError::Config("broken selection".into())), true);
-        state.reselect(fixture_selection(), true);
+        state.reselect(Ok(fixture_selection()), true);
         assert!(!state.accepts(Provider::Codex, generation, &captured));
     }
 
     #[test]
     fn manual_refresh_preserves_active_probe_and_server_cooldown() {
         let mut state = Coordinator::default();
-        state.reselect(fixture_selection(), true);
+        state.reselect(Ok(fixture_selection()), true);
         let now = Instant::now();
         let wall = Utc::now();
         state
@@ -791,11 +791,11 @@ mod tests {
             .or_default()
             .record_failure(
                 &limited(Provider::Claude, 1),
-                now - Duration::from_secs(61),
+                now.checked_sub(Duration::from_secs(61)).unwrap(),
                 wall - chrono::Duration::seconds(61),
             );
         for _ in 0..3 {
-            state.reselect(fixture_selection(), true);
+            state.reselect(Ok(fixture_selection()), true);
             state.request_refresh();
             let (admitted, cooling) = state.admit(false, Duration::from_secs(30));
             assert!(cooling);

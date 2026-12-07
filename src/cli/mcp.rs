@@ -2414,7 +2414,8 @@ mod tests {
             1,
             Duration::from_secs(30),
             Arc::new(move || {
-                if let Some(started) = started.lock().unwrap().take() {
+                let started = started.lock().unwrap().take();
+                if let Some(started) = started {
                     let _ = started.send(());
                 }
                 let _ = blocked.lock().unwrap().recv();
@@ -2660,8 +2661,8 @@ mod tests {
         );
         server.unsubscribe_resource(&params).unwrap();
         server.subscribe_resource(&params).unwrap();
-        assert!(server.publish_resource_updates(updates).is_empty());
-        assert!(server.resource_updates(now).is_empty());
+        assert_eq!(server.publish_resource_updates(updates), [] as [Value; 0]);
+        assert_eq!(server.resource_updates(now), [] as [Value; 0]);
     }
 
     fn window(used: f64) -> RateWindow {

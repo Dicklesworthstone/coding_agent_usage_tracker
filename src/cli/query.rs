@@ -355,7 +355,7 @@ mod tests {
             .await;
         let redirect = monitor.usage(Provider::Zai).await.unwrap();
         assert_eq!(redirect.status, reqwest::StatusCode::FOUND);
-        assert!(redirect.body.is_empty());
+        assert_eq!(redirect.body, [] as [u8; 0]);
         server.verify().await;
 
         server.reset().await;
@@ -370,7 +370,7 @@ mod tests {
         let limited = monitor.usage(Provider::Zai).await.unwrap();
         assert_eq!(limited.status, reqwest::StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(limited.retry_after_seconds, Some(91));
-        assert!(limited.body.is_empty());
+        assert_eq!(limited.body, [] as [u8; 0]);
 
         server.reset().await;
         Mock::given(path("/usage/zai"))

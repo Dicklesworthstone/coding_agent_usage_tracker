@@ -592,7 +592,8 @@ mod tests {
                 },
                 Arc::new(move |provider| {
                     calls.lock().unwrap().push(provider);
-                    if let Some(started) = started.lock().unwrap().take() {
+                    let started = started.lock().unwrap().take();
+                    if let Some(started) = started {
                         let _ = started.send(());
                         released.lock().unwrap().recv().unwrap();
                     }
@@ -629,9 +630,9 @@ mod tests {
             wait_completed(&monitor.collection).await.status,
             Status::Ready
         );
-        assert!(monitor.health().warnings().is_empty());
+        assert_eq!(monitor.health().warnings(), Vec::<String>::new());
         drop(monitor);
-        let observed = observed.lock().unwrap();
+        let observed = observed.lock().unwrap().clone();
         assert!(observed.len() >= 2);
         assert_eq!(observed[0], Provider::Codex);
         assert!(observed[1..].iter().all(|p| *p == Provider::Gemini));
@@ -668,11 +669,13 @@ mod tests {
             Duration::from_millis(1),
             || Ok(vec![Provider::Claude, Provider::Codex]),
             Arc::new(move |_| {
-                if let Some(started) = started.lock().unwrap().take() {
+                let started = started.lock().unwrap().take();
+                if let Some(started) = started {
                     let _ = started.send(());
                 }
                 released.lock().unwrap().recv().unwrap();
-                if let Some(finished) = finished.lock().unwrap().take() {
+                let finished = finished.lock().unwrap().take();
+                if let Some(finished) = finished {
                     let _ = finished.send(());
                 }
                 complete_scan()
@@ -702,7 +705,8 @@ mod tests {
         let calls = Arc::clone(&observed);
         let scan = Arc::new(move |provider| {
             calls.lock().unwrap().push(provider);
-            if let Some(started) = started.lock().unwrap().take() {
+            let started = started.lock().unwrap().take();
+            if let Some(started) = started {
                 let _ = started.send(());
                 released.lock().unwrap().recv().unwrap();
             }
@@ -737,7 +741,6 @@ mod tests {
         let released = Mutex::new(released);
         let scan = Arc::new(
             move |provider| match attempts.fetch_add(1, Ordering::SeqCst) {
-                0 => complete_scan(),
                 1 => {
                     assert_eq!(provider, Provider::Claude);
                     Scan::failed(Problem::HistoryUnavailable)
@@ -813,7 +816,8 @@ mod tests {
                 collection.select(&[Provider::Claude, Provider::Codex]);
                 let scan = Arc::new(move |_| {
                     count.fetch_add(1, Ordering::SeqCst);
-                    if let Some(started) = started.lock().unwrap().take() {
+                    let started = started.lock().unwrap().take();
+                    if let Some(started) = started {
                         let _ = started.send(());
                     }
                     released.lock().unwrap().recv().unwrap();

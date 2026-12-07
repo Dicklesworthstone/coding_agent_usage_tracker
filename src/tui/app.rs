@@ -595,7 +595,7 @@ mod tests {
         let mut daemon = app.with_daemon(daemon_app().daemon.unwrap().source);
         daemon.start_collection();
         assert!(daemon.collection.is_none());
-        assert!(daemon.display_errors().is_empty());
+        assert_eq!(daemon.display_errors(), Vec::<String>::new());
     }
 
     #[tokio::test]

@@ -1503,19 +1503,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn local_report_routes_scan_only_selected_providers_and_preserve_empty_selections() {
-        let _environment = crate::test_utils::lock_env();
-        let directory = tempfile::tempdir().unwrap();
-        let _gemini = CostEnvVar::set("GEMINI_CLI_HOME", directory.path());
-        let _sandbox = CostEnvVar::set("SANDBOX", "");
-        let _pricing = CostEnvVar::set("CAUT_PRICING_PATH", "");
-        let _config = CostEnvVar::set("CAUT_CONFIG_DIR", directory.path().join("config"));
-        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path().join("cache"));
-        let _data = CostEnvVar::set("CAUT_DATA_DIR", directory.path().join("data"));
-        let _claude = CostEnvVar::set("CLAUDE_CONFIG_DIR", directory.path().join("claude"));
-        let _codex = CostEnvVar::set("CODEX_HOME", directory.path().join("codex"));
-        let chats = directory.path().join(".gemini/tmp/project/chats");
+    fn write_local_report_fixtures(directory: &std::path::Path) {
+        let chats = directory.join(".gemini/tmp/project/chats");
         std::fs::create_dir_all(&chats).unwrap();
         let header = serde_json::json!({"sessionId": "gemini-http-session"});
         let message = serde_json::json!({
@@ -1531,7 +1520,7 @@ mod tests {
             format!("{header}\n{message}\n"),
         )
         .unwrap();
-        let claude_logs = directory.path().join("claude/projects/other");
+        let claude_logs = directory.join("claude/projects/other");
         std::fs::create_dir_all(&claude_logs).unwrap();
         std::fs::write(
             claude_logs.join("other.jsonl"),
@@ -1544,6 +1533,21 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_report_routes_scan_only_selected_providers_and_preserve_empty_selections() {
+        let _environment = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let _gemini = CostEnvVar::set("GEMINI_CLI_HOME", directory.path());
+        let _sandbox = CostEnvVar::set("SANDBOX", "");
+        let _pricing = CostEnvVar::set("CAUT_PRICING_PATH", "");
+        let _config = CostEnvVar::set("CAUT_CONFIG_DIR", directory.path().join("config"));
+        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path().join("cache"));
+        let _data = CostEnvVar::set("CAUT_DATA_DIR", directory.path().join("data"));
+        let _claude = CostEnvVar::set("CLAUDE_CONFIG_DIR", directory.path().join("claude"));
+        let _codex = CostEnvVar::set("CODEX_HOME", directory.path().join("codex"));
+        write_local_report_fixtures(directory.path());
         let state = Arc::new(RwLock::new(ServerState {
             providers: vec![Provider::Gemini],
             ..ServerState::default()
@@ -2481,7 +2485,7 @@ mod tests {
             );
             assert_eq!(state.payloads[0].usage.updated_at, wall);
             assert!(state.payloads[0].cache.is_none());
-            assert!(state.errors.is_empty());
+            assert_eq!(state.errors, Vec::<String>::new());
         }
     }
 

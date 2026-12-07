@@ -231,7 +231,10 @@ fn retained_receipts_survive_log_rotation_without_claiming_complete_comparisons(
     assert_eq!(data["previous"]["totals"]["coverageComplete"], false);
     assert!(data["comparison"]["totalTokens"]["delta"].is_null());
     assert!(data["comparison"]["costUsd"]["delta"].is_null());
-    assert!(!later["errors"].as_array().unwrap().is_empty());
+    assert_ne!(
+        later["errors"].as_array().unwrap().as_slice(),
+        [] as [Value; 0]
+    );
 }
 
 #[test]
@@ -250,7 +253,10 @@ fn absent_empty_and_unreadable_roots_remain_unknown_while_clean_empty_periods_ar
             assert!(data[period]["totals"]["knownCostUsd"].is_null());
             assert_eq!(data[period]["totals"]["coverageComplete"], false);
         }
-        assert!(!value["errors"].as_array().unwrap().is_empty());
+        assert_ne!(
+            value["errors"].as_array().unwrap().as_slice(),
+            [] as [Value; 0]
+        );
     }
 
     let known = Fixture::new();

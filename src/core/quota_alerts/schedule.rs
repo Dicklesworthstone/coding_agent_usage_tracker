@@ -744,7 +744,7 @@ mod tests {
                         stale: false,
                         reason: "fallback".into(),
                         fetch_error: None,
-                    })
+                    });
                 }
                 "future" => current.usage.updated_at = at(31),
                 "missing" => current.usage.primary = None,

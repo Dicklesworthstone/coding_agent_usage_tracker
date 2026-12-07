@@ -395,7 +395,10 @@ async fn unused_local_sources_report_idle_without_claiming_saved_receipts() {
     assert!(idle["providers"][0]["lastSuccessAt"].is_null());
     assert_eq!(idle["providers"][0]["responses"], 0);
     assert_eq!(idle["providers"][0]["problems"], json!([]));
-    assert!(archive_providers(&fixture.path("data/usage-history.sqlite")).is_empty());
+    assert_eq!(
+        archive_providers(&fixture.path("data/usage-history.sqlite")),
+        [] as [String; 0]
+    );
     stop(child).await;
 }
 

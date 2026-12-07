@@ -2161,7 +2161,7 @@ mod tests {
             assert_eq!(state.threshold.last_sent, Some(delivered_at));
             assert_eq!(
                 state.reset,
-                corrected_reset.or(Some(now() + Duration::hours(5)))
+                corrected_reset.or_else(|| Some(now() + Duration::hours(5)))
             );
             drop(primary);
 
@@ -2257,19 +2257,39 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum ElapsedBoundaryEvidence {
+        MissingForecast,
+        Escalation,
+        Recovery,
+    }
+
+    fn assert_reconciled_elapsed_boundary(
+        state: &QuotaState,
+        evidence: ElapsedBoundaryEvidence,
+        at: DateTime<Utc>,
+    ) {
+        let escalated = matches!(evidence, ElapsedBoundaryEvidence::Escalation);
+        for signal in [&state.threshold, &state.forecast] {
+            assert_eq!(signal.last_sent, escalated.then_some(at));
+            assert_eq!(signal.last_sent_observed_at, escalated.then_some(at));
+            if matches!(evidence, ElapsedBoundaryEvidence::Recovery) {
+                assert!(signal.level.is_none());
+                assert_eq!(signal.observed_at, Some(at));
+            }
+        }
+        if matches!(evidence, ElapsedBoundaryEvidence::MissingForecast) {
+            assert!(state.forecast.observed_at.is_none());
+        }
+    }
+
     #[test]
     fn recovery_reconciles_deliveries_and_measured_evidence_across_an_elapsed_boundary() {
-        #[derive(Clone, Copy)]
-        enum Evidence {
-            MissingForecast,
-            Escalation,
-            Recovery,
-        }
         for (delayed, evidence) in [
-            (false, Evidence::MissingForecast),
-            (true, Evidence::MissingForecast),
-            (true, Evidence::Escalation),
-            (true, Evidence::Recovery),
+            (false, ElapsedBoundaryEvidence::MissingForecast),
+            (true, ElapsedBoundaryEvidence::MissingForecast),
+            (true, ElapsedBoundaryEvidence::Escalation),
+            (true, ElapsedBoundaryEvidence::Recovery),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("history.sqlite");
@@ -2307,13 +2327,13 @@ mod tests {
             // without knowing the previous boundary. Its quota timestamp alone
             // cannot identify which period produced the earlier deliveries.
             let current_at = boundary + Duration::seconds(2);
-            let escalated = matches!(evidence, Evidence::Escalation);
+            let escalated = matches!(evidence, ElapsedBoundaryEvidence::Escalation);
             let mut current = payload(if escalated { 99.0 } else { 90.0 }, current_at);
             current.usage.primary.as_mut().unwrap().resets_at = Some(boundary + Duration::hours(5));
-            if !matches!(evidence, Evidence::MissingForecast) {
+            if !matches!(evidence, ElapsedBoundaryEvidence::MissingForecast) {
                 let mut prediction =
                     forecast(5.0 * 60.0, ForecastMethod::RecentHistory, current_at);
-                if matches!(evidence, Evidence::Recovery) {
+                if matches!(evidence, ElapsedBoundaryEvidence::Recovery) {
                     current.usage.primary.as_mut().unwrap().used_percent = 10.0;
                     let primary = prediction.primary_forecast.as_mut().unwrap();
                     primary.status = ForecastStatus::Sustainable;
@@ -2333,21 +2353,11 @@ mod tests {
             retry_history_now(&mut live);
             let recovered_at = current_at + Duration::seconds(1);
             assert!(live.observe(&[], recovered_at).is_empty());
-            let state = live.states.values().next().unwrap();
-            for signal in [&state.threshold, &state.forecast] {
-                assert_eq!(signal.last_sent, escalated.then_some(current_at));
-                assert_eq!(
-                    signal.last_sent_observed_at,
-                    escalated.then_some(current_at)
-                );
-                if matches!(evidence, Evidence::Recovery) {
-                    assert!(signal.level.is_none());
-                    assert_eq!(signal.observed_at, Some(current_at));
-                }
-            }
-            if matches!(evidence, Evidence::MissingForecast) {
-                assert!(state.forecast.observed_at.is_none());
-            }
+            assert_reconciled_elapsed_boundary(
+                live.states.values().next().unwrap(),
+                evidence,
+                current_at,
+            );
             drop(live);
 
             // Both the reconciled checkpoint and the backfilled detections

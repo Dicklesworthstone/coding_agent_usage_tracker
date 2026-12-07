@@ -844,7 +844,7 @@ mod tests {
         ] {
             let output = report(vec![missing], 20);
             assert!(!output.coverage[0].complete);
-            assert!(!output.coverage[0].issues.is_empty());
+            assert_ne!(output.coverage[0].issues, [] as [String; 0]);
             for period in [&output.current, &output.previous] {
                 assert_eq!(period.totals.total_tokens, None);
                 assert_eq!(period.totals.known_cost_usd, None);

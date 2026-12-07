@@ -285,8 +285,11 @@ fn json(output: &Output) -> Value {
 
 async fn wait_monitored_budget(
     discovery: &std::path::Path,
+    daemon: &mut tokio::process::Child,
     accept: impl Fn(&Value) -> bool,
 ) -> Value {
+    use tokio::io::AsyncReadExt as _;
+
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(2))
@@ -294,6 +297,13 @@ async fn wait_monitored_budget(
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
+            if let Some(status) = daemon.try_wait().unwrap() {
+                let mut stderr = String::new();
+                if let Some(mut pipe) = daemon.stderr.take() {
+                    pipe.read_to_string(&mut stderr).await.unwrap();
+                }
+                panic!("the budget monitor exited before the expected state: {status}\n{stderr}");
+            }
             if let Ok(contents) = fs::read(discovery)
                 && let Ok(info) = serde_json::from_slice::<Value>(&contents)
                 && let Some(port) = info["port"].as_u64()
@@ -322,19 +332,14 @@ fn monitored_claude_limit(value: &Value) -> Option<f64> {
         .as_f64()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn running_monitor_discovers_reconfigures_and_retires_budgets_without_restart() {
+fn spawn_budget_monitor(home: &BudgetHome, discovery: &std::path::Path) -> tokio::process::Child {
     use std::process::Stdio;
-    let home = BudgetHome::new();
-    home.write_responses(false);
-    fs::write(
-        home.root.path().join("config.toml"),
-        "[api.rate_limit]\nenabled = false\n",
-    )
-    .unwrap();
-    let discovery = home.root.path().join("monitor.json");
-    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_caut"))
+
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_caut"))
         .env_clear()
+        // Windows expands socket DLL paths using SYSTEMROOT; preserve it after env_clear.
+        // See https://github.com/rust-lang/rust/issues/114737.
+        .envs(std::env::var_os("SYSTEMROOT").map(|value| ("SYSTEMROOT", value)))
         .env("HOME", home.root.path())
         .env("CAUT_CONFIG_DIR", home.root.path())
         .env("CAUT_DATA_DIR", home.root.path().join("data"))
@@ -355,19 +360,35 @@ async fn running_monitor_discovers_reconfigures_and_retires_budgets_without_rest
             "0",
             "--pid-file",
         ])
-        .arg(&discovery)
+        .arg(discovery)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .unwrap();
-    let dormant = wait_monitored_budget(&discovery, |value| value["status"] == "disabled").await;
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_monitor_discovers_reconfigures_and_retires_budgets_without_restart() {
+    let home = BudgetHome::new();
+    home.write_responses(false);
+    fs::write(
+        home.root.path().join("config.toml"),
+        "[api.rate_limit]\nenabled = false\n",
+    )
+    .unwrap();
+    let discovery = home.root.path().join("monitor.json");
+    let mut daemon = spawn_budget_monitor(&home, &discovery);
+    let dormant = wait_monitored_budget(&discovery, &mut daemon, |value| {
+        value["status"] == "disabled"
+    })
+    .await;
     assert!(dormant["error"].is_null());
     assert!(!home.config().exists());
 
     home.write_config(10.0);
-    let active = wait_monitored_budget(&discovery, |value| {
+    let active = wait_monitored_budget(&discovery, &mut daemon, |value| {
         value["status"] == "ready" && value["checkPasses"] == true
     })
     .await;
@@ -376,7 +397,7 @@ async fn running_monitor_discovers_reconfigures_and_retires_budgets_without_rest
 
     // A new limit takes effect before the normal sixty-second scan interval.
     home.write_config(0.001);
-    let exceeded = wait_monitored_budget(&discovery, |value| {
+    let exceeded = wait_monitored_budget(&discovery, &mut daemon, |value| {
         value["status"] == "ready" && monitored_claude_limit(value) == Some(0.001)
     })
     .await;
@@ -384,7 +405,8 @@ async fn running_monitor_discovers_reconfigures_and_retires_budgets_without_rest
     assert_eq!(exceeded["report"]["health"], "exceeded");
 
     fs::write(home.config(), "[claude]\ndaily_cost_usd = -1\n").unwrap();
-    let invalid = wait_monitored_budget(&discovery, |value| value["status"] == "failed").await;
+    let invalid =
+        wait_monitored_budget(&discovery, &mut daemon, |value| value["status"] == "failed").await;
     assert!(
         invalid["report"].is_null(),
         "invalid limits must retire the previous report"
@@ -397,7 +419,10 @@ async fn running_monitor_discovers_reconfigures_and_retires_budgets_without_rest
     );
 
     fs::rename(home.config(), home.root.path().join("retired-budgets.toml")).unwrap();
-    let removed = wait_monitored_budget(&discovery, |value| value["status"] == "disabled").await;
+    let removed = wait_monitored_budget(&discovery, &mut daemon, |value| {
+        value["status"] == "disabled"
+    })
+    .await;
     assert!(removed["report"].is_null());
     assert!(
         removed["error"].is_null(),
@@ -405,7 +430,7 @@ async fn running_monitor_discovers_reconfigures_and_retires_budgets_without_rest
     );
 
     home.write_config(1.0);
-    let recovered = wait_monitored_budget(&discovery, |value| {
+    let recovered = wait_monitored_budget(&discovery, &mut daemon, |value| {
         value["status"] == "ready" && value["checkPasses"] == true
     })
     .await;
