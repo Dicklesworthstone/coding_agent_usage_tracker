@@ -11,8 +11,10 @@ mod webhook;
 pub use schedule::QuietHoursConfig;
 pub use webhook::WebhookConfig;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,11 @@ use super::prediction::{ForecastMethod, ForecastStatus, UsageForecast, format_du
 use crate::error::{CautError, Result};
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 use crate::storage::{AppPaths, HistoryStore};
+
+const HISTORY_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(5);
+const HISTORY_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_PENDING_ALERTS: usize = 4096;
+const MAX_PENDING_ALERT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Settings in `[notifications]`. Notifications are opt-in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,13 +226,27 @@ fn safe_line(value: &str) -> String {
 struct Signal {
     level: Option<usize>,
     last_sent: Option<DateTime<Utc>>,
+    /// A delayed old observation must not count as a new-window delivery.
+    #[serde(default)]
+    last_sent_observed_at: Option<DateTime<Utc>>,
+    /// Only an actual threshold or measured forecast evaluation advances this.
+    #[serde(default)]
+    observed_at: Option<DateTime<Utc>>,
 }
 
 impl Signal {
-    fn notify(&mut self, level: Option<usize>, now: DateTime<Utc>, cooldown: Duration) -> bool {
+    fn notify(
+        &mut self,
+        level: Option<usize>,
+        observed_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        cooldown: Duration,
+    ) -> bool {
+        self.observed_at = Some(observed_at);
         let Some(level) = level else {
             self.level = None;
             self.last_sent = None;
+            self.last_sent_observed_at = None;
             return false;
         };
         let due = self.level.is_none_or(|previous| level > previous)
@@ -233,8 +254,37 @@ impl Signal {
         self.level = Some(level);
         if due {
             self.last_sent = Some(now);
+            self.last_sent_observed_at = Some(observed_at);
         }
         due
+    }
+
+    fn merge(&mut self, mut previous: Self) {
+        if previous.observed_at > self.observed_at {
+            std::mem::swap(self, &mut previous);
+        }
+        // A newer recovery must remain cleared. An active condition retains
+        // the latest delivery even when another monitor observed newer usage.
+        if self.level.is_some()
+            && (previous.last_sent, previous.last_sent_observed_at)
+                > (self.last_sent, self.last_sent_observed_at)
+        {
+            self.last_sent = previous.last_sent;
+            self.last_sent_observed_at = previous.last_sent_observed_at;
+        }
+    }
+
+    fn discard_before(&mut self, boundary: DateTime<Utc>) {
+        if self.observed_at.is_none_or(|observed| observed < boundary) {
+            *self = Self::default();
+        } else if self.last_sent.is_some_and(|sent| sent < boundary)
+            || self
+                .last_sent_observed_at
+                .is_some_and(|observed| observed < boundary)
+        {
+            self.last_sent = None;
+            self.last_sent_observed_at = None;
+        }
     }
 }
 
@@ -252,13 +302,102 @@ struct QuotaState {
 #[derive(Serialize, Deserialize)]
 pub struct QuotaAlertCheckpoint {
     version: u32,
+    /// Distinguish legacy missing timestamps from a never-evaluated forecast.
+    #[serde(default)]
+    signal_observations: bool,
     states: Vec<((String, String), QuotaState)>,
 }
 
+/// An already delivered detection awaiting durable history, not another delivery.
+pub(crate) struct PendingQuotaAlert {
+    pub detected_at: DateTime<Utc>,
+    pub alert: QuotaAlert,
+}
+
+impl PendingQuotaAlert {
+    fn retained_bytes(alert: &QuotaAlert) -> usize {
+        [
+            std::mem::size_of::<Self>(),
+            alert.provider.len(),
+            alert.source.len(),
+            alert.account.as_ref().map_or(0, String::len),
+            alert.quota.len(),
+            alert.scope_key.len(),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+}
+
 struct AlertPersistence {
-    history: HistoryStore,
+    history: Option<HistoryStore>,
+    path: Option<PathBuf>,
     config_key: String,
     origin: AlertOrigin,
+    retry_at: Option<Instant>,
+    retry_delay: std::time::Duration,
+    pending: VecDeque<PendingQuotaAlert>,
+    pending_bytes: usize,
+    dropped: usize,
+}
+
+impl AlertPersistence {
+    fn retain(&mut self, alerts: &[QuotaAlert], detected_at: DateTime<Utc>) {
+        let dropped_before = self.dropped;
+        for alert in alerts {
+            let bytes = PendingQuotaAlert::retained_bytes(alert);
+            if bytes > MAX_PENDING_ALERT_BYTES {
+                self.dropped = self.dropped.saturating_add(1);
+                continue;
+            }
+            while self.pending.len() >= MAX_PENDING_ALERTS
+                || self.pending_bytes.saturating_add(bytes) > MAX_PENDING_ALERT_BYTES
+            {
+                let Some(oldest) = self.pending.pop_front() else {
+                    break;
+                };
+                self.pending_bytes -= PendingQuotaAlert::retained_bytes(&oldest.alert);
+                self.dropped = self.dropped.saturating_add(1);
+            }
+            self.pending.push_back(PendingQuotaAlert {
+                detected_at,
+                alert: alert.clone(),
+            });
+            self.pending_bytes += bytes;
+        }
+        if dropped_before == 0 && self.dropped > 0 {
+            tracing::warn!(
+                "Quota alert history recovery buffer is full; some detections cannot be retained, while live alerts and cooldowns continue"
+            );
+        }
+    }
+
+    fn retry_later(&mut self) -> std::time::Duration {
+        let delay = self.retry_delay;
+        self.retry_at = Some(Instant::now() + delay);
+        self.retry_delay = delay.saturating_mul(2).min(HISTORY_RETRY_MAX);
+        // Reopen a configured path after recovery; an old connection may refer
+        // to a replaced database or an unavailable filesystem.
+        if self.path.is_some() {
+            self.history = None;
+        }
+        delay
+    }
+
+    fn recovered(&mut self) {
+        if self.retry_at.is_some() {
+            tracing::info!(
+                pending_detections = self.pending.len(),
+                dropped_detections = self.dropped,
+                "Quota alert history recovered; cooldowns and pending detections are saved"
+            );
+        }
+        self.retry_at = None;
+        self.retry_delay = HISTORY_RETRY_MIN;
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.dropped = 0;
+    }
 }
 
 struct Reading {
@@ -337,21 +476,23 @@ impl QuotaAlerts {
 
     /// Persist detections and cooldowns in the ordinary usage-history database.
     /// Disabled notifications do not open/create storage. If storage is
-    /// unavailable, monitoring continues in memory with a diagnostic warning.
+    /// unavailable, monitoring continues in memory and retries with bounded
+    /// backoff. Recovered detections are saved without delivering them again.
     pub(crate) fn persistent(config: QuotaAlertConfig, origin: AlertOrigin) -> Self {
         if !config.enabled {
             return Self::new(config);
         }
         let desktop = desktop::DesktopDelivery::start(&config).map(Arc::new);
         let webhooks = webhook::WebhookDelivery::start(&config).map(Arc::new);
-        let mut monitor = match HistoryStore::open(&AppPaths::new().history_db_file())
-            .and_then(|history| Self::with_history(config.clone(), origin, history))
-        {
+        let mut monitor = match Self::with_storage(
+            config.clone(),
+            origin,
+            Some(AppPaths::new().history_db_file()),
+            None,
+        ) {
             Ok(monitor) => monitor,
             Err(error) => {
-                tracing::warn!(
-                    "Quota alert history unavailable; monitoring in memory until restart: {error}"
-                );
+                tracing::warn!("Cannot configure quota alert history: {error}");
                 Self::new(config)
             }
         };
@@ -371,10 +512,20 @@ impl QuotaAlerts {
         }
     }
 
+    #[cfg(test)]
     fn with_history(
         config: QuotaAlertConfig,
         origin: AlertOrigin,
         history: HistoryStore,
+    ) -> Result<Self> {
+        Self::with_storage(config, origin, None, Some(history))
+    }
+
+    fn with_storage(
+        config: QuotaAlertConfig,
+        origin: AlertOrigin,
+        path: Option<PathBuf>,
+        history: Option<HistoryStore>,
     ) -> Result<Self> {
         config.validate()?;
         // Delivery settings must never reset a cooldown. Empty channels and
@@ -393,8 +544,14 @@ impl QuotaAlerts {
             deferred: schedule::DeferredQuotas::new(),
             persistence: Some(AlertPersistence {
                 history,
+                path,
                 config_key,
                 origin,
+                retry_at: None,
+                retry_delay: HISTORY_RETRY_MIN,
+                pending: VecDeque::new(),
+                pending_bytes: 0,
+                dropped: 0,
             }),
         })
     }
@@ -425,36 +582,60 @@ impl QuotaAlerts {
     }
 
     fn detect(&mut self, payloads: &[ProviderPayload], now: DateTime<Utc>) -> Vec<QuotaAlert> {
-        let Some(persistence) = self.persistence.take() else {
+        let Some(mut persistence) = self.persistence.take() else {
             return self.observe_in_memory(payloads, now);
         };
+        if persistence
+            .retry_at
+            .is_some_and(|retry| Instant::now() < retry)
+        {
+            let alerts = self.observe_in_memory(payloads, now);
+            persistence.retain(&alerts, now);
+            self.persistence = Some(persistence);
+            return alerts;
+        }
         let mut attempted = None;
-        let result = persistence.history.alert_history().observe(
-            &persistence.config_key,
-            persistence.origin,
-            now,
-            |checkpoint| {
-                if let Some(checkpoint) = checkpoint {
-                    self.restore(checkpoint)?;
-                }
-                let alerts = self.observe_in_memory(payloads, now);
-                attempted = Some(alerts.clone());
-                Ok((self.checkpoint(), alerts))
-            },
-        );
+        let result = (|| {
+            if persistence.history.is_none() {
+                let path = persistence.path.as_deref().ok_or_else(|| {
+                    CautError::Config("Quota alert history path is unavailable".into())
+                })?;
+                persistence.history = Some(HistoryStore::open(path)?);
+            }
+            let history = persistence.history.as_ref().ok_or_else(|| {
+                CautError::Config("Quota alert history connection is unavailable".into())
+            })?;
+            history.alert_history().observe(
+                &persistence.config_key,
+                persistence.origin,
+                now,
+                persistence.pending.make_contiguous(),
+                |checkpoint| {
+                    if let Some(checkpoint) = checkpoint {
+                        self.merge_checkpoint(checkpoint)?;
+                    }
+                    let alerts = self.observe_in_memory(payloads, now);
+                    attempted = Some(alerts.clone());
+                    Ok((self.checkpoint(), alerts))
+                },
+            )
+        })();
         match result {
             Ok(alerts) => {
+                persistence.recovered();
                 self.persistence = Some(persistence);
                 alerts
             }
             Err(error) => {
-                // Keep the advanced in-memory cooldown after a failed write.
-                // Retrying with an older database checkpoint on the next poll
-                // would erase that cooldown and repeat the warning indefinitely.
+                let alerts = attempted.unwrap_or_else(|| self.observe_in_memory(payloads, now));
+                persistence.retain(&alerts, now);
+                let delay = persistence.retry_later();
                 tracing::warn!(
-                    "Cannot save quota alerts; monitoring in memory until restart: {error}"
+                    retry_after_seconds = delay.as_secs(),
+                    "Cannot save quota alerts; continuing in memory and retrying history: {error}"
                 );
-                attempted.unwrap_or_else(|| self.observe_in_memory(payloads, now))
+                self.persistence = Some(persistence);
+                alerts
             }
         }
     }
@@ -462,6 +643,7 @@ impl QuotaAlerts {
     fn checkpoint(&self) -> QuotaAlertCheckpoint {
         QuotaAlertCheckpoint {
             version: 1,
+            signal_observations: true,
             states: self
                 .states
                 .iter()
@@ -470,14 +652,73 @@ impl QuotaAlerts {
         }
     }
 
+    #[cfg(test)]
     fn restore(&mut self, checkpoint: QuotaAlertCheckpoint) -> Result<()> {
+        self.states = self.validate_checkpoint(checkpoint)?;
+        Ok(())
+    }
+
+    fn merge_checkpoint(&mut self, checkpoint: QuotaAlertCheckpoint) -> Result<()> {
+        // A transient failure must not let an older stored checkpoint erase
+        // cooldowns already advanced by live delivery. Conversely, another
+        // monitor may have observed recovery or a reset while we were offline.
+        for (key, mut saved) in self.validate_checkpoint(checkpoint)? {
+            let Some(current) = self.states.get_mut(&key) else {
+                self.states.insert(key, saved);
+                continue;
+            };
+            if (saved.observed_at, saved.last_seen) > (current.observed_at, current.last_seen) {
+                std::mem::swap(current, &mut saved);
+            }
+            if let Some(boundary) = saved.reset.filter(|previous| {
+                current.reset.is_some_and(|next| *previous != next)
+                    && *previous <= current.observed_at
+            }) {
+                // Live polling may have learned the new reset while storage
+                // was unavailable, without knowing the previous boundary.
+                current.threshold.discard_before(boundary);
+                current.forecast.discard_before(boundary);
+                continue;
+            }
+            // A corrected future reset is the same window; missing metadata
+            // must not erase the boundary needed to recognize the next reset.
+            current.reset = current.reset.or(saved.reset);
+            current.last_seen = current.last_seen.max(saved.last_seen);
+            current.threshold.merge(saved.threshold);
+            current.forecast.merge(saved.forecast);
+        }
+        Ok(())
+    }
+
+    fn validate_checkpoint(
+        &self,
+        checkpoint: QuotaAlertCheckpoint,
+    ) -> Result<BTreeMap<(String, String), QuotaState>> {
         if checkpoint.version != 1 {
             return Err(CautError::Config(
                 "Unsupported quota alert checkpoint version".into(),
             ));
         }
         let mut restored = BTreeMap::new();
-        for (key, state) in checkpoint.states {
+        for (key, mut state) in checkpoint.states {
+            if !checkpoint.signal_observations {
+                // Older checkpoints only recorded the whole quota's time.
+                // Normalize once; new empty forecasts retain their explicit
+                // lack of evidence and cannot replace a measured recovery.
+                state.threshold.observed_at.get_or_insert(state.observed_at);
+                state.forecast.observed_at.get_or_insert(state.observed_at);
+            }
+            for signal in [&mut state.threshold, &mut state.forecast] {
+                if let Some(sent) = signal.last_sent {
+                    // Older checkpoints cannot identify the exact delivered
+                    // observation; retain the strongest time bound they saved.
+                    signal.last_sent_observed_at.get_or_insert(
+                        signal
+                            .observed_at
+                            .map_or(sent, |observed| observed.min(sent)),
+                    );
+                }
+            }
             if state
                 .threshold
                 .level
@@ -492,6 +733,17 @@ impl QuotaAlerts {
                     .forecast
                     .last_sent
                     .is_some_and(|sent| sent > state.last_seen)
+                || [&state.threshold, &state.forecast]
+                    .into_iter()
+                    .any(|signal| {
+                        signal.observed_at.map_or_else(
+                            || signal.level.is_some() || signal.last_sent.is_some(),
+                            |observed| observed > state.observed_at,
+                        ) || signal.last_sent_observed_at.is_some_and(|observed| {
+                            signal.last_sent.is_none_or(|sent| observed > sent)
+                                || signal.observed_at.is_none_or(|latest| observed > latest)
+                        })
+                    })
                 || restored.insert(key, state).is_some()
             {
                 return Err(CautError::Config(
@@ -499,8 +751,7 @@ impl QuotaAlerts {
                 ));
             }
         }
-        self.states = restored;
-        Ok(())
+        Ok(restored)
     }
 
     fn observe_in_memory(
@@ -562,7 +813,9 @@ impl QuotaAlerts {
                     .iter()
                     .rposition(|threshold| reading.percent >= f64::from(*threshold));
                 let mut conditions = Vec::new();
-                if state.threshold.notify(level, now, cooldown)
+                if state
+                    .threshold
+                    .notify(level, reading.observed_at, now, cooldown)
                     && let Some(level) = level
                 {
                     conditions.push(AlertCondition::Threshold {
@@ -573,6 +826,7 @@ impl QuotaAlerts {
                     &self.config.forecast,
                     &mut state.forecast,
                     reading.forecast,
+                    reading.observed_at,
                     now,
                     cooldown,
                 ) {
@@ -639,6 +893,7 @@ fn forecast_condition(
     config: &ForecastAlertConfig,
     signal: &mut Signal,
     prediction: Option<UsageForecast>,
+    observed_at: DateTime<Utc>,
     now: DateTime<Utc>,
     cooldown: Duration,
 ) -> Option<AlertCondition> {
@@ -668,7 +923,7 @@ fn forecast_condition(
             .iter()
             .rposition(|minutes| seconds <= f64::from(*minutes) * 60.0)
     });
-    if signal.notify(level, now, cooldown)
+    if signal.notify(level, observed_at, now, cooldown)
         && let (Some(level), Some(seconds)) = (level, seconds)
     {
         return Some(AlertCondition::Forecast {
@@ -1541,6 +1796,10 @@ mod tests {
         .unwrap()
     }
 
+    fn retry_history_now(monitor: &mut QuotaAlerts) {
+        monitor.persistence.as_mut().unwrap().retry_at = Some(Instant::now());
+    }
+
     #[test]
     fn changing_delivery_channels_preserves_existing_cooldowns() {
         let directory = tempfile::tempdir().unwrap();
@@ -1689,7 +1948,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_checkpoint_write_rolls_back_events_and_retains_memory_cooldown() {
+    fn failed_checkpoint_write_recovers_events_and_cooldowns_without_redelivery() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("history.sqlite");
         let mut monitor = durable_monitor(&path, AlertOrigin::Watch, 900);
@@ -1703,10 +1962,7 @@ mod tests {
         // Insertion of the alert precedes the failing checkpoint write. Both
         // must roll back, while terminal monitoring still gets its first alert.
         assert_eq!(monitor.observe(&[payload(90.0, now())], now()).len(), 1);
-        assert!(
-            monitor.persistence.is_none(),
-            "failed persistence stays disabled until restart"
-        );
+        assert_eq!(monitor.persistence.as_ref().unwrap().pending.len(), 1);
         for table in ["quota_alert_events", "quota_alert_checkpoints"] {
             let count: i64 = database
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -1721,5 +1977,593 @@ mod tests {
         assert!(monitor.observe(&[payload(20.0, at)], at).is_empty());
         let at = now() + Duration::seconds(3);
         assert_eq!(monitor.observe(&[payload(90.0, at)], at).len(), 1);
+        assert_eq!(monitor.persistence.as_ref().unwrap().pending.len(), 2);
+
+        database
+            .execute_batch("DROP TRIGGER reject_alert_checkpoint")
+            .unwrap();
+        retry_history_now(&mut monitor);
+        let recovered_at = now() + Duration::seconds(4);
+        assert!(
+            monitor
+                .observe(&[payload(90.0, recovered_at)], recovered_at)
+                .is_empty(),
+            "recovery must save old detections without delivering them again"
+        );
+        assert!(monitor.persistence.as_ref().unwrap().pending.is_empty());
+        let stored = HistoryStore::open(&path)
+            .unwrap()
+            .alert_history()
+            .list(&crate::storage::alerts::AlertFilter::default())
+            .unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].recorded_at, now() + Duration::seconds(3));
+        assert_eq!(stored[1].recorded_at, now());
+        drop(monitor);
+        let mut restarted = durable_monitor(&path, AlertOrigin::Daemon, 900);
+        let at = recovered_at + Duration::seconds(1);
+        assert!(restarted.observe(&[payload(90.0, at)], at).is_empty());
+        let at = at + Duration::seconds(1);
+        assert_eq!(restarted.observe(&[payload(99.0, at)], at).len(), 1);
+    }
+
+    #[test]
+    fn unavailable_history_at_start_recovers_with_original_detection_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        std::fs::create_dir(&path).unwrap();
+        let mut monitor = QuotaAlerts::with_storage(
+            QuotaAlertConfig {
+                enabled: true,
+                ..QuotaAlertConfig::default()
+            },
+            AlertOrigin::Watch,
+            Some(path.clone()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(monitor.observe(&[payload(90.0, now())], now()).len(), 1);
+        let first_retry = monitor.persistence.as_ref().unwrap().retry_at;
+        std::fs::rename(&path, directory.path().join("previously-blocked-path")).unwrap();
+        let at = now() + Duration::seconds(1);
+        assert!(monitor.observe(&[payload(90.0, at)], at).is_empty());
+        assert!(
+            !path.exists(),
+            "backoff must avoid probing storage on every poll"
+        );
+        assert_eq!(monitor.persistence.as_ref().unwrap().retry_at, first_retry);
+
+        retry_history_now(&mut monitor);
+        let at = now() + Duration::seconds(2);
+        assert!(monitor.observe(&[payload(90.0, at)], at).is_empty());
+        let history = HistoryStore::open(&path).unwrap();
+        let stored = history
+            .alert_history()
+            .list(&crate::storage::alerts::AlertFilter::default())
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].recorded_at, now());
+        assert_eq!(stored[0].alert.observed_at, now());
+        assert_eq!(stored[0].origin, AlertOrigin::Watch);
+        assert!(monitor.persistence.as_ref().unwrap().retry_at.is_none());
+        drop(monitor);
+        let mut restarted = durable_monitor(&path, AlertOrigin::Daemon, 900);
+        let at = now() + Duration::seconds(3);
+        assert!(restarted.observe(&[payload(90.0, at)], at).is_empty());
+    }
+
+    #[test]
+    fn recovery_merges_other_monitors_without_losing_local_cooldowns_or_rearming_old_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let mut primary = durable_monitor(&path, AlertOrigin::Watch, 900);
+        let mut peer = durable_monitor(&path, AlertOrigin::Daemon, 900);
+        assert_eq!(primary.observe(&[payload(70.0, now())], now()).len(), 1);
+        let database = rusqlite::Connection::open(&path).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_alert_checkpoint BEFORE INSERT ON quota_alert_checkpoints
+                 BEGIN SELECT RAISE(ABORT, 'temporary checkpoint failure'); END;",
+            )
+            .unwrap();
+        let failed_at = now() + Duration::seconds(1);
+        assert_eq!(
+            primary
+                .observe(&[payload(90.0, failed_at)], failed_at)
+                .len(),
+            1
+        );
+        database
+            .execute_batch("DROP TRIGGER reject_alert_checkpoint")
+            .unwrap();
+
+        // Another monitor claims a different account during the outage. Its
+        // checkpoint is older for our first account but newer for the second.
+        let peer_at = now() + Duration::seconds(2);
+        let mut other = payload(90.0, peer_at);
+        other.account = Some("another-account".into());
+        assert_eq!(peer.observe(std::slice::from_ref(&other), peer_at).len(), 1);
+        retry_history_now(&mut primary);
+        let recovered_at = now() + Duration::seconds(3);
+        other.usage.updated_at = recovered_at;
+        assert!(
+            primary
+                .observe(&[payload(90.0, recovered_at), other], recovered_at)
+                .is_empty()
+        );
+        assert_eq!(
+            HistoryStore::open(&path)
+                .unwrap()
+                .alert_history()
+                .list(&crate::storage::alerts::AlertFilter::default())
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // A later recovery observed by a peer must still rearm a real new
+        // crossing; merging cannot preserve an obsolete warning level.
+        let at = now() + Duration::seconds(4);
+        assert!(peer.observe(&[payload(10.0, at)], at).is_empty());
+        let at = now() + Duration::seconds(5);
+        assert_eq!(primary.observe(&[payload(90.0, at)], at).len(), 1);
+        drop(primary);
+        let mut restarted = durable_monitor(&path, AlertOrigin::Watch, 900);
+        let at = now() + Duration::seconds(6);
+        assert!(restarted.observe(&[payload(90.0, at)], at).is_empty());
+    }
+
+    #[test]
+    fn recovery_preserves_delivered_cooldowns_when_a_peer_corrects_a_future_reset() {
+        for corrected_reset in [
+            Some(now() + Duration::hours(5) + Duration::seconds(1)),
+            None,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("history.sqlite");
+            let mut primary = durable_monitor(&path, AlertOrigin::Watch, 900);
+            let mut peer = durable_monitor(&path, AlertOrigin::Daemon, 900);
+            assert_eq!(primary.observe(&[payload(90.0, now())], now()).len(), 1);
+            let database = rusqlite::Connection::open(&path).unwrap();
+            database
+                .execute_batch(
+                    "CREATE TRIGGER reject_alert_checkpoint BEFORE INSERT ON quota_alert_checkpoints
+                     BEGIN SELECT RAISE(ABORT, 'temporary checkpoint failure'); END;",
+                )
+                .unwrap();
+            let at = now() + Duration::seconds(600);
+            assert!(primary.observe(&[payload(10.0, at)], at).is_empty());
+            let delivered_at = now() + Duration::seconds(700);
+            assert_eq!(
+                primary
+                    .observe(&[payload(90.0, delivered_at)], delivered_at)
+                    .len(),
+                1
+            );
+            database
+                .execute_batch("DROP TRIGGER reject_alert_checkpoint")
+                .unwrap();
+
+            let at = now() + Duration::seconds(710);
+            let mut observed = payload(90.0, at);
+            observed.usage.primary.as_mut().unwrap().resets_at = corrected_reset;
+            assert!(peer.observe(std::slice::from_ref(&observed), at).is_empty());
+            retry_history_now(&mut primary);
+            let at = now() + Duration::seconds(901);
+            observed.usage.updated_at = at;
+            assert!(
+                primary
+                    .observe(std::slice::from_ref(&observed), at)
+                    .is_empty(),
+                "a changed future reset must not erase the warning delivered during the outage"
+            );
+            let state = primary.states.values().next().unwrap();
+            assert_eq!(state.threshold.last_sent, Some(delivered_at));
+            assert_eq!(
+                state.reset,
+                corrected_reset.or(Some(now() + Duration::hours(5)))
+            );
+            drop(primary);
+
+            let mut restarted = durable_monitor(&path, AlertOrigin::Watch, 900);
+            observed.usage.updated_at += Duration::seconds(1);
+            assert!(
+                restarted
+                    .observe(std::slice::from_ref(&observed), observed.usage.updated_at)
+                    .is_empty()
+            );
+            observed.usage.updated_at = delivered_at + Duration::seconds(900);
+            assert_eq!(
+                restarted
+                    .observe(std::slice::from_ref(&observed), observed.usage.updated_at)
+                    .len(),
+                1
+            );
+            assert_eq!(
+                HistoryStore::open(&path)
+                    .unwrap()
+                    .alert_history()
+                    .list(&crate::storage::alerts::AlertFilter::default())
+                    .unwrap()
+                    .len(),
+                3
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_restores_a_known_boundary_when_live_reset_metadata_was_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let preserved = directory.path().join("preserved.sqlite");
+        let mut first = durable_monitor(&path, AlertOrigin::Daemon, 86_400);
+        assert_eq!(first.observe(&[payload(90.0, now())], now()).len(), 1);
+        drop(first);
+        std::fs::rename(&path, &preserved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let mut live = QuotaAlerts::with_storage(
+            QuotaAlertConfig {
+                enabled: true,
+                cooldown_seconds: 86_400,
+                ..QuotaAlertConfig::default()
+            },
+            AlertOrigin::Watch,
+            Some(path.clone()),
+            None,
+        )
+        .unwrap();
+        let at = now() + Duration::seconds(600);
+        let mut unknown_reset = payload(90.0, at);
+        unknown_reset.usage.primary.as_mut().unwrap().resets_at = None;
+        assert_eq!(
+            live.observe(std::slice::from_ref(&unknown_reset), at).len(),
+            1
+        );
+        std::fs::rename(&path, directory.path().join("previously-blocked-path")).unwrap();
+        std::fs::rename(preserved, &path).unwrap();
+        retry_history_now(&mut live);
+        unknown_reset.usage.updated_at += Duration::seconds(1);
+        assert!(
+            live.observe(
+                std::slice::from_ref(&unknown_reset),
+                unknown_reset.usage.updated_at
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            live.states.values().next().unwrap().reset,
+            Some(now() + Duration::hours(5))
+        );
+        drop(live);
+
+        let mut restarted = durable_monitor(&path, AlertOrigin::Watch, 86_400);
+        let at = now() + Duration::hours(5) + Duration::seconds(1);
+        let mut next_period = payload(90.0, at);
+        next_period.usage.primary.as_mut().unwrap().resets_at = Some(at + Duration::hours(5));
+        assert_eq!(
+            restarted.observe(&[next_period], at).len(),
+            1,
+            "the restored boundary must rearm a real reset before the one-day cooldown expires"
+        );
+        assert_eq!(
+            HistoryStore::open(&path)
+                .unwrap()
+                .alert_history()
+                .list(&crate::storage::alerts::AlertFilter::default())
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn recovery_reconciles_deliveries_and_measured_evidence_across_an_elapsed_boundary() {
+        #[derive(Clone, Copy)]
+        enum Evidence {
+            MissingForecast,
+            Escalation,
+            Recovery,
+        }
+        for (delayed, evidence) in [
+            (false, Evidence::MissingForecast),
+            (true, Evidence::MissingForecast),
+            (true, Evidence::Escalation),
+            (true, Evidence::Recovery),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("history.sqlite");
+            let preserved = directory.path().join("preserved.sqlite");
+            let mut first = durable_monitor(&path, AlertOrigin::Daemon, 86_400);
+            assert_eq!(first.observe(&[payload(90.0, now())], now()).len(), 1);
+            drop(first);
+            std::fs::rename(&path, &preserved).unwrap();
+            std::fs::create_dir(&path).unwrap();
+
+            let mut live = QuotaAlerts::with_storage(
+                QuotaAlertConfig {
+                    enabled: true,
+                    cooldown_seconds: 86_400,
+                    ..QuotaAlertConfig::default()
+                },
+                AlertOrigin::Watch,
+                Some(path.clone()),
+                None,
+            )
+            .unwrap();
+            let boundary = now() + Duration::hours(5);
+            let old_at = boundary - Duration::seconds(1);
+            let delivered_at = if delayed {
+                boundary + Duration::seconds(1)
+            } else {
+                old_at
+            };
+            let mut old = payload(90.0, old_at);
+            old.usage.primary.as_mut().unwrap().resets_at = None;
+            old.forecasts = Some(forecast(45.0 * 60.0, ForecastMethod::RecentHistory, old_at));
+            assert_eq!(live.observe(&[old], delivered_at).len(), 2);
+
+            // Before storage recovers, the next reading learns the new reset
+            // without knowing the previous boundary. Its quota timestamp alone
+            // cannot identify which period produced the earlier deliveries.
+            let current_at = boundary + Duration::seconds(2);
+            let escalated = matches!(evidence, Evidence::Escalation);
+            let mut current = payload(if escalated { 99.0 } else { 90.0 }, current_at);
+            current.usage.primary.as_mut().unwrap().resets_at = Some(boundary + Duration::hours(5));
+            if !matches!(evidence, Evidence::MissingForecast) {
+                let mut prediction =
+                    forecast(5.0 * 60.0, ForecastMethod::RecentHistory, current_at);
+                if matches!(evidence, Evidence::Recovery) {
+                    current.usage.primary.as_mut().unwrap().used_percent = 10.0;
+                    let primary = prediction.primary_forecast.as_mut().unwrap();
+                    primary.status = ForecastStatus::Sustainable;
+                    primary.time_to_limit_seconds = None;
+                    primary.will_last_to_reset = Some(true);
+                }
+                current.forecasts = Some(prediction);
+            }
+            assert_eq!(
+                live.observe(std::slice::from_ref(&current), current_at)
+                    .len(),
+                if escalated { 2 } else { 0 }
+            );
+
+            std::fs::rename(&path, directory.path().join("previously-blocked-path")).unwrap();
+            std::fs::rename(preserved, &path).unwrap();
+            retry_history_now(&mut live);
+            let recovered_at = current_at + Duration::seconds(1);
+            assert!(live.observe(&[], recovered_at).is_empty());
+            let state = live.states.values().next().unwrap();
+            for signal in [&state.threshold, &state.forecast] {
+                assert_eq!(signal.last_sent, escalated.then_some(current_at));
+                assert_eq!(
+                    signal.last_sent_observed_at,
+                    escalated.then_some(current_at)
+                );
+                if matches!(evidence, Evidence::Recovery) {
+                    assert!(signal.level.is_none());
+                    assert_eq!(signal.observed_at, Some(current_at));
+                }
+            }
+            if matches!(evidence, Evidence::MissingForecast) {
+                assert!(state.forecast.observed_at.is_none());
+            }
+            drop(live);
+
+            // Both the reconciled checkpoint and the backfilled detections
+            // survive restart, without delivering old detections again.
+            let mut restarted = durable_monitor(&path, AlertOrigin::Watch, 86_400);
+            current.usage.updated_at = recovered_at;
+            current.usage.primary.as_mut().unwrap().used_percent =
+                if escalated { 99.0 } else { 90.0 };
+            current.forecasts = Some(forecast(
+                if escalated { 5.0 } else { 45.0 } * 60.0,
+                ForecastMethod::RecentHistory,
+                recovered_at,
+            ));
+            assert_eq!(
+                restarted.observe(&[current], recovered_at).len(),
+                if escalated { 0 } else { 2 }
+            );
+            assert_eq!(
+                HistoryStore::open(&path)
+                    .unwrap()
+                    .alert_history()
+                    .list(&crate::storage::alerts::AlertFilter::default())
+                    .unwrap()
+                    .len(),
+                5
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_merges_measured_forecast_evidence_independently_of_newer_quota_readings() {
+        let measured = |at, sustainable| {
+            let mut reading = payload(50.0, at);
+            let mut prediction = forecast(45.0 * 60.0, ForecastMethod::RecentHistory, at);
+            if sustainable {
+                let primary = prediction.primary_forecast.as_mut().unwrap();
+                primary.status = ForecastStatus::Sustainable;
+                primary.time_to_limit_seconds = None;
+                primary.will_last_to_reset = Some(true);
+            }
+            reading.forecasts = Some(prediction);
+            reading
+        };
+        let missing_history = |at| {
+            let mut reading = measured(at, false);
+            reading.forecasts.as_mut().unwrap().history_error = Some("history unavailable".into());
+            reading
+        };
+        for peer_recovers in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("history.sqlite");
+            let mut primary = durable_monitor(&path, AlertOrigin::Watch, 900);
+            let mut peer = durable_monitor(&path, AlertOrigin::Daemon, 900);
+            assert_eq!(primary.observe(&[measured(now(), false)], now()).len(), 1);
+            let database = rusqlite::Connection::open(&path).unwrap();
+            database.execute_batch(
+                "CREATE TRIGGER reject_alert_checkpoint BEFORE INSERT ON quota_alert_checkpoints
+                 BEGIN SELECT RAISE(ABORT, 'temporary checkpoint failure'); END;",
+            ).unwrap();
+            let at = now() + Duration::seconds(1);
+            let observation = if peer_recovers {
+                missing_history(at)
+            } else {
+                measured(at, true)
+            };
+            assert!(primary.observe(&[observation], at).is_empty());
+            database
+                .execute_batch("DROP TRIGGER reject_alert_checkpoint")
+                .unwrap();
+
+            let at = now() + Duration::seconds(2);
+            let observation = if peer_recovers {
+                measured(at, true)
+            } else {
+                missing_history(at)
+            };
+            assert!(peer.observe(&[observation], at).is_empty());
+            if peer_recovers {
+                // Local quota progress during backoff must not make an old
+                // forecast look newer than the peer's measured recovery.
+                let at = now() + Duration::seconds(3);
+                assert!(primary.observe(&[missing_history(at)], at).is_empty());
+            }
+            retry_history_now(&mut primary);
+            let at = now() + Duration::seconds(4);
+            let alerts = primary.observe(&[measured(at, false)], at);
+            assert_eq!(
+                alerts.len(),
+                1,
+                "measured recovery must rearm the next forecast crossing"
+            );
+            assert!(matches!(
+                alerts[0].condition,
+                AlertCondition::Forecast {
+                    within_minutes: 60,
+                    ..
+                }
+            ));
+            drop(primary);
+            let mut restarted = durable_monitor(&path, AlertOrigin::Watch, 900);
+            let at = now() + Duration::seconds(5);
+            assert!(restarted.observe(&[measured(at, false)], at).is_empty());
+            assert_eq!(
+                HistoryStore::open(&path)
+                    .unwrap()
+                    .alert_history()
+                    .list(&crate::storage::alerts::AlertFilter::default())
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_checkpoints_keep_cooldowns_without_treating_new_missing_forecasts_as_evidence() {
+        let mut first = monitor();
+        assert_eq!(first.observe(&[payload(90.0, now())], now()).len(), 1);
+        let mut legacy = serde_json::to_value(first.checkpoint()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("signal_observations");
+        for entry in legacy["states"].as_array_mut().unwrap() {
+            for name in ["threshold", "forecast"] {
+                let signal = entry[1][name].as_object_mut().unwrap();
+                signal.remove("observed_at");
+                signal.remove("last_sent_observed_at");
+            }
+        }
+        let mut restarted = monitor();
+        restarted
+            .merge_checkpoint(serde_json::from_value(legacy).unwrap())
+            .unwrap();
+        let at = now() + Duration::seconds(1);
+        assert!(restarted.observe(&[payload(90.0, at)], at).is_empty());
+        assert_eq!(
+            restarted
+                .states
+                .values()
+                .next()
+                .unwrap()
+                .threshold
+                .last_sent,
+            Some(now())
+        );
+        let checkpoint = restarted.checkpoint();
+        assert!(checkpoint.signal_observations);
+        assert_eq!(checkpoint.states[0].1.forecast.observed_at, Some(now()));
+
+        let fresh = first.checkpoint();
+        assert!(fresh.signal_observations);
+        assert!(fresh.states[0].1.forecast.observed_at.is_none());
+        let mut unknown = monitor();
+        unknown.merge_checkpoint(fresh).unwrap();
+        assert!(
+            unknown
+                .states
+                .values()
+                .next()
+                .unwrap()
+                .forecast
+                .observed_at
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn outage_backlog_is_bounded_and_recovery_keeps_the_newest_detected_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        std::fs::create_dir(&path).unwrap();
+        let mut monitor = QuotaAlerts::with_storage(
+            QuotaAlertConfig {
+                enabled: true,
+                ..QuotaAlertConfig::default()
+            },
+            AlertOrigin::Watch,
+            Some(path.clone()),
+            None,
+        )
+        .unwrap();
+        let observations: Vec<_> = (0..MAX_PENDING_ALERTS + 3)
+            .map(|index| {
+                let mut reading = payload(90.0, now());
+                reading.account = Some(format!("account-{index}"));
+                reading
+            })
+            .collect();
+        assert_eq!(
+            monitor.observe(&observations, now()).len(),
+            observations.len()
+        );
+        let persistence = monitor.persistence.as_ref().unwrap();
+        assert!(persistence.pending.len() <= MAX_PENDING_ALERTS);
+        assert!(persistence.pending_bytes <= MAX_PENDING_ALERT_BYTES);
+        assert!(persistence.dropped >= 3);
+        assert_eq!(
+            persistence.pending.back().unwrap().alert.account,
+            observations.last().unwrap().account
+        );
+        let retained = persistence.pending.len();
+        std::fs::rename(&path, directory.path().join("previously-blocked-path")).unwrap();
+        retry_history_now(&mut monitor);
+        assert!(monitor.observe(&observations, now()).is_empty());
+        let stored = HistoryStore::open(&path)
+            .unwrap()
+            .alert_history()
+            .list(&crate::storage::alerts::AlertFilter::default())
+            .unwrap();
+        assert_eq!(stored.len(), retained);
+        assert_eq!(
+            stored[0].alert.account,
+            observations.last().unwrap().account
+        );
+        assert!(monitor.persistence.as_ref().unwrap().pending.is_empty());
+        assert_eq!(monitor.persistence.as_ref().unwrap().pending_bytes, 0);
     }
 }

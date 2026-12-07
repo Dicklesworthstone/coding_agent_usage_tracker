@@ -595,9 +595,20 @@ daemon processes with matching notification settings share those decisions.
 Recovery below a threshold and a newly observed quota period rearm alerts; these
 transitions persist even when no warning is emitted.
 
-If the database cannot be opened or updated, the monitor logs a warning and
-continues with in-memory cooldowns until restart. Alerts during that fallback
-may be absent from history. Settings are read at startup. Percentages must be
+If the database cannot be opened or updated, the monitor logs a warning,
+continues with in-memory cooldowns and retries on later observations. Retry
+delays increase from 5 to 60 seconds, so a storage outage does not cause a write
+attempt on every refresh. When storage recovers, pending detections are saved
+with their original detection times without sending their notifications again.
+Recovery merges another monitor's saved state with locally delivered alerts;
+corrected reset metadata does not erase a cooldown, while actual quota recovery
+and new quota windows still rearm warnings.
+
+The recovery buffer holds at most 4,096 detections and an estimated 4 MiB of
+event data. When it fills, the oldest pending detections are dropped with a
+warning while live alerts continue. A process exit before recovery can also
+leave those unsaved detections absent from history. Settings are read at
+startup. Percentages must be
 strictly increasing from 1 through 100, cooldowns must be 1–86400 seconds, and
 forecast minutes must satisfy `0 < critical < urgent < warning <= 1440`.
 

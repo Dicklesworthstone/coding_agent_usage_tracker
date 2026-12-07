@@ -379,7 +379,12 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let oversized = monitor.usage(Provider::Zai).await.err().unwrap().to_string();
+        let oversized = monitor
+            .usage(Provider::Zai)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(oversized.contains("1 MiB"));
         assert!(!oversized.contains("monitor-secret"));
 
@@ -388,7 +393,12 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
             .mount(&server)
             .await;
-        let timeout = monitor.usage(Provider::Zai).await.err().unwrap().to_string();
+        let timeout = monitor
+            .usage(Provider::Zai)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         assert!(!timeout.contains("monitor-secret"));
     }
 

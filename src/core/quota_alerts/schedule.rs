@@ -705,11 +705,7 @@ mod tests {
         let first = payload(90.0, at(0));
         let detected = detector.observe(std::slice::from_ref(&first), at(0));
         assert_eq!(detected.len(), 1);
-        assert!(
-            queue
-                .select(&detected, &[first], &config, at(0))
-                .is_empty()
-        );
+        assert!(queue.select(&detected, &[first], &config, at(0)).is_empty());
         let current = payload(91.0, at(30));
         let repeated = detector.observe(std::slice::from_ref(&current), at(30));
         assert!(repeated.is_empty());
@@ -725,7 +721,9 @@ mod tests {
 
     #[test]
     fn recovery_reset_stale_cache_and_changed_identity_discard_deferred_quotas() {
-        for case in ["recovery", "reset", "stale", "identity", "cache", "future", "missing", "nan"] {
+        for case in [
+            "recovery", "reset", "stale", "identity", "cache", "future", "missing", "nan",
+        ] {
             let config = config();
             let mut detector = QuotaAlerts::new(config.clone());
             let mut queue = DeferredQuotas::default();
@@ -739,19 +737,24 @@ mod tests {
                 "reset" => current.usage.primary.as_mut().unwrap().resets_at = Some(at(20)),
                 "stale" => current.usage.updated_at = at(-1440),
                 "identity" => current.selected_account_id = Some("different-account".into()),
-                "cache" => current.cache = Some(UsageCacheInfo {
-                    cached_at: at(0),
-                    age_seconds: 1800,
-                    stale: false,
-                    reason: "fallback".into(),
-                    fetch_error: None,
-                }),
+                "cache" => {
+                    current.cache = Some(UsageCacheInfo {
+                        cached_at: at(0),
+                        age_seconds: 1800,
+                        stale: false,
+                        reason: "fallback".into(),
+                        fetch_error: None,
+                    })
+                }
                 "future" => current.usage.updated_at = at(31),
                 "missing" => current.usage.primary = None,
                 "nan" => current.usage.primary.as_mut().unwrap().used_percent = f64::NAN,
                 _ => unreachable!(),
             }
-            assert!(queue.select(&[], &[current], &config, at(30)).is_empty(), "{case}");
+            assert!(
+                queue.select(&[], &[current], &config, at(30)).is_empty(),
+                "{case}"
+            );
             assert!(queue.pending.is_empty(), "{case}");
         }
     }
@@ -818,7 +821,11 @@ mod tests {
         assert_eq!(delivered.len(), MAX_DEFERRED);
         assert!(queue.pending.is_empty());
         for item in delivered {
-            assert!(!serde_json::to_string(&item.alert).unwrap().contains("private-"));
+            assert!(
+                !serde_json::to_string(&item.alert)
+                    .unwrap()
+                    .contains("private-")
+            );
         }
     }
 
@@ -867,7 +874,14 @@ mod tests {
 
     #[test]
     fn budget_deferral_preserves_archived_event_and_requires_current_identity() {
-        for case in ["unchanged", "account", "source", "recovery", "limit", "stale"] {
+        for case in [
+            "unchanged",
+            "account",
+            "source",
+            "recovery",
+            "limit",
+            "stale",
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("budgets.toml");
             let history = directory.path().join("history.sqlite");
@@ -911,9 +925,11 @@ mod tests {
                 assert!(!String::from_utf8_lossy(&archived).contains("private-"));
             }
             let connection = rusqlite::Connection::open(&history).unwrap();
-            let count: i64 = connection.query_row(
-                "SELECT count(*) FROM budget_alert_events", [], |row| row.get(0),
-            ).unwrap();
+            let count: i64 = connection
+                .query_row("SELECT count(*) FROM budget_alert_events", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
             assert_eq!(count, 1);
         }
     }
@@ -923,8 +939,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("budgets.toml");
         let detector = BudgetAlertMonitor::open(
-            &directory.path().join("history.sqlite"), &path, AlertOrigin::Watch,
-        ).unwrap();
+            &directory.path().join("history.sqlite"),
+            &path,
+            AlertOrigin::Watch,
+        )
+        .unwrap();
         let mut report = budget_report(&path, at(0));
         let mut other = report.providers[0].quota_budgets[0].clone();
         other.account_id = Some("another-private-id".into());
@@ -988,8 +1007,11 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("budgets.toml");
             let detector = BudgetAlertMonitor::open(
-                &directory.path().join("history.sqlite"), &path, AlertOrigin::Watch,
-            ).unwrap();
+                &directory.path().join("history.sqlite"),
+                &path,
+                AlertOrigin::Watch,
+            )
+            .unwrap();
             let report = cost_report(&path, at(0));
             let detected = detector.observe(&report).unwrap();
             assert_eq!(detected.len(), 1);

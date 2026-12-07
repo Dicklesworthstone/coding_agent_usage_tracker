@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::core::provider::Provider;
-use crate::core::quota_alerts::{AlertCondition, AlertOrigin, QuotaAlert, QuotaAlertCheckpoint};
+use crate::core::quota_alerts::{
+    AlertCondition, AlertOrigin, PendingQuotaAlert, QuotaAlert, QuotaAlertCheckpoint,
+};
 use crate::error::{CautError, Result};
 
 const DOCUMENT_VERSION: i64 = 1;
@@ -177,6 +179,7 @@ impl<'a> AlertHistory<'a> {
         config_key: &str,
         origin: AlertOrigin,
         now: DateTime<Utc>,
+        recovered: &[PendingQuotaAlert],
         evaluate: impl FnOnce(
             Option<QuotaAlertCheckpoint>,
         ) -> Result<(QuotaAlertCheckpoint, Vec<QuotaAlert>)>,
@@ -205,6 +208,12 @@ impl<'a> AlertHistory<'a> {
             .map(|json| serde_json::from_str(&json).map_err(|_| invalid_saved("checkpoint")))
             .transpose()?;
         let (checkpoint, alerts) = evaluate(checkpoint)?;
+        // These detections already reached live delivery while storage was
+        // unavailable. Save their original detection times with the checkpoint,
+        // but never return them for another desktop/webhook/terminal delivery.
+        for pending in recovered {
+            insert_alert(&tx, &pending.alert, origin, pending.detected_at)?;
+        }
         let mut recorded = Vec::new();
         for alert in alerts {
             if insert_alert(&tx, &alert, origin, now)? {
@@ -400,7 +409,7 @@ mod tests {
         alerts: Vec<QuotaAlert>,
     ) -> Vec<QuotaAlert> {
         history
-            .observe("test-policy", AlertOrigin::Watch, at, |_| {
+            .observe("test-policy", AlertOrigin::Watch, at, &[], |_| {
                 Ok((checkpoint(), alerts))
             })
             .unwrap()
@@ -506,7 +515,7 @@ mod tests {
         invalid.used_percent = f64::NAN;
         assert!(
             history
-                .observe("test-policy", AlertOrigin::Watch, now(), |_| {
+                .observe("test-policy", AlertOrigin::Watch, now(), &[], |_| {
                     Ok((checkpoint(), vec![valid, invalid]))
                 })
                 .is_err()
