@@ -5,9 +5,11 @@
 //! provider; dropping the monitor prevents subsequent batches without waiting
 //! for filesystem reads. Health exposes counts and fixed problem codes only.
 
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -16,10 +18,12 @@ use tokio::task::JoinHandle;
 
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
-    claude_config_dirs, codex_config_dir, gemini_config_dir, scan_sessions_retained,
+    RetainedSessionScan, claude_config_dirs, codex_config_dir, collect_logs_for, gemini_config_dir,
+    scan_sessions_retained,
 };
 use crate::error::{CautError, Result};
-use crate::storage::AppPaths;
+use crate::storage::session_history::{ArchiveRevision, collection_revision};
+use crate::storage::{AppPaths, Config};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -339,7 +343,7 @@ impl LocalCollection {
     }
 
     pub async fn monitor(self: &Arc<Self>, refresh_interval: Duration) {
-        self.monitor_with(refresh_interval, Arc::new(collect_provider))
+        self.monitor_with(refresh_interval, Arc::new(collection_scanner()))
             .await;
     }
 
@@ -435,7 +439,7 @@ impl CollectionMonitor {
         Self::start_with(
             refresh_interval.max(Duration::from_secs(1)),
             selection,
-            Arc::new(collect_provider),
+            Arc::new(collection_scanner()),
         )
     }
 
@@ -478,7 +482,7 @@ impl Drop for StopOnDrop {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Scan {
     persisted: bool,
     source_files: usize,
@@ -514,11 +518,232 @@ fn roots(provider: Provider) -> Result<Vec<PathBuf>> {
     }
 }
 
-fn collect_provider(provider: Provider) -> Scan {
-    let Ok(roots) = roots(provider) else {
-        return Scan::failed(Problem::SourceConfiguration);
-    };
-    let observed = scan_sessions_retained(provider, &roots, &AppPaths::new().history_db_file());
+/// Keep only verified health counts in memory. A new process/parser always
+/// rereads receipts; no partial report or receipt payload is cached here.
+#[derive(Default)]
+struct ReceiptCollector {
+    checkpoints: Mutex<HashMap<Provider, CollectionCheckpoint>>,
+}
+
+struct CollectionCheckpoint {
+    stamp: CollectionStamp,
+    scan: Scan,
+}
+
+fn collection_scanner() -> impl Fn(Provider) -> Scan + Send + Sync {
+    let collector = ReceiptCollector::default();
+    move |provider| {
+        let Ok(roots) = roots(provider) else {
+            collector.clear(provider);
+            return Scan::failed(Problem::SourceConfiguration);
+        };
+        let history = AppPaths::new().history_db_file();
+        collector.collect_with(provider, &roots, &history, || {
+            scan_sessions_retained(provider, &roots, &history)
+        })
+    }
+}
+
+impl ReceiptCollector {
+    fn clear(&self, provider: Provider) {
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&provider);
+    }
+
+    fn collect_with(
+        &self,
+        provider: Provider,
+        roots: &[PathBuf],
+        history: &Path,
+        collect: impl FnOnce() -> RetainedSessionScan,
+    ) -> Scan {
+        let before = CollectionStamp::read(provider, roots, history)
+            .ok()
+            .flatten();
+        // Remove a checkpoint before fallible work. Failed/partial scans must
+        // never leave earlier success available for a later shortcut.
+        let checkpoint = self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&provider);
+        if let Some(checkpoint) = checkpoint
+            && before.as_ref() == Some(&checkpoint.stamp)
+        {
+            let scan = checkpoint.scan.clone();
+            self.save(provider, checkpoint);
+            return scan;
+        }
+
+        let observed = collect();
+        let scan = summarize_scan(&observed);
+        if scan.persisted
+            && scan.problems.is_empty()
+            && let Some(before) = before
+            && let Ok(Some(after)) = CollectionStamp::read(provider, roots, history)
+            // A later raw DB write may leave the scope revision unchanged.
+            // Never stamp that write onto an earlier healthy observation.
+            // Newly ingested archives need one further quiet verification.
+            && before == after
+            && observed.history_revision.as_ref() == Some(&after.revision)
+        {
+            self.save(
+                provider,
+                CollectionCheckpoint {
+                    stamp: after,
+                    scan: scan.clone(),
+                },
+            );
+        }
+        scan
+    }
+
+    fn save(&self, provider: Provider, checkpoint: CollectionCheckpoint) {
+        self.checkpoints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(provider, checkpoint);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CollectionStamp {
+    roots: Vec<PathBuf>,
+    history: PathBuf,
+    compaction_enabled: bool,
+    prune_interval_hours: i64,
+    sources: Vec<(PathBuf, Option<FileStamp>)>,
+    archive: [Option<FileStamp>; 2],
+    revision: ArchiveRevision,
+}
+
+impl CollectionStamp {
+    fn read(provider: Provider, roots: &[PathBuf], history: &Path) -> Result<Option<Self>> {
+        // File identity and change time are required to detect replacements
+        // and same-size rewrites with restored mtimes. Other platforms retain
+        // full collection until they have an equally reliable metadata probe.
+        if !cfg!(unix) {
+            return Ok(None);
+        }
+        let policy = Config::load_for_invocation()?.storage.retention_policy()?;
+        // The full path applies expiry at ingest and checks automatic pruning.
+        // Leave all bounded policies there, including a newly changed policy.
+        if policy.detailed_retention_days.is_some()
+            || policy.aggregate_retention_days.is_some()
+            || policy.max_size_bytes.is_some()
+        {
+            return Ok(None);
+        }
+        let roots: Vec<_> = roots
+            .iter()
+            .map(std::path::absolute)
+            .collect::<std::io::Result<_>>()?;
+        let history = std::path::absolute(history)?;
+        let sources = source_manifest(provider, &roots)?;
+        let archive = archive_manifest(&history)?;
+        // Reading just the revision could hide newly read-only storage. This
+        // probe obtains write admission and rolls back without touching receipts.
+        let revision = collection_revision(&history, provider, &roots)?;
+        if archive != archive_manifest(&history)? || sources != source_manifest(provider, &roots)? {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            roots,
+            history,
+            compaction_enabled: policy.compaction_enabled,
+            prune_interval_hours: policy.prune_interval_hours,
+            sources,
+            archive,
+            revision,
+        }))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(std::io::Error::other(
+                    "collection input is not a regular file",
+                ));
+            }
+            Ok(_) => {}
+        }
+        // Opening verifies read access as well as stat access, without reading
+        // transcript content or deserializing retained JSON.
+        let metadata = File::open(path)?.metadata()?;
+        Ok(Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                )
+            },
+        }))
+    }
+}
+
+fn source_manifest(
+    provider: Provider,
+    roots: &[PathBuf],
+) -> std::io::Result<Vec<(PathBuf, Option<FileStamp>)>> {
+    let mut paths = BTreeSet::new();
+    let mut issues = Vec::new();
+    for root in roots {
+        collect_logs_for(provider, root, &mut paths, &mut issues);
+    }
+    if !issues.is_empty() {
+        return Err(std::io::Error::other(
+            "native source discovery is incomplete",
+        ));
+    }
+    let mut manifest = Vec::new();
+    let mut markers = BTreeSet::new();
+    for path in paths {
+        let stamp = FileStamp::read(&path)?
+            .ok_or_else(|| std::io::Error::other("native source disappeared"))?;
+        if provider == Provider::Gemini
+            && let Some(project) = path
+                .ancestors()
+                .find(|path| path.file_name().is_some_and(|name| name == "chats"))
+                .and_then(Path::parent)
+        {
+            markers.insert(project.join(".project_root"));
+        }
+        manifest.push((path, Some(stamp)));
+    }
+    for marker in markers {
+        let stamp = FileStamp::read(&marker)?;
+        manifest.push((marker, stamp));
+    }
+    Ok(manifest)
+}
+
+fn archive_manifest(history: &Path) -> std::io::Result<[Option<FileStamp>; 2]> {
+    let mut wal = history.as_os_str().to_os_string();
+    wal.push("-wal");
+    Ok([FileStamp::read(history)?, FileStamp::read(Path::new(&wal))?])
+}
+
+fn summarize_scan(observed: &RetainedSessionScan) -> Scan {
     let mut problems = Vec::new();
     if observed.history_revision.is_none() {
         problems.push(Problem::HistoryUnavailable);
@@ -547,6 +772,395 @@ fn collect_provider(provider: Provider) -> Scan {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(unix)]
+    struct CollectionFixture {
+        directory: tempfile::TempDir,
+        previous_config: Option<std::ffi::OsString>,
+        _environment: crate::test_utils::EnvLockGuard,
+        collector: ReceiptCollector,
+        full_scans: std::cell::Cell<usize>,
+        provider: Provider,
+        roots: Vec<PathBuf>,
+        history: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl CollectionFixture {
+        #[allow(unsafe_code)]
+        fn new(provider: Provider) -> Self {
+            let environment = crate::test_utils::lock_env();
+            let directory = tempfile::tempdir().unwrap();
+            let config = directory.path().join("config.toml");
+            fs::write(&config, "[storage]\nretention = 'unlimited'\n").unwrap();
+            let previous_config = std::env::var_os("CAUT_CONFIG");
+            // SAFETY: The fixture owns the shared environment lock until Drop.
+            unsafe {
+                std::env::set_var("CAUT_CONFIG", &config);
+            }
+            let roots = vec![directory.path().join("native")];
+            let history = directory.path().join("history.sqlite");
+            fs::create_dir(&roots[0]).unwrap();
+            Self {
+                directory,
+                previous_config,
+                _environment: environment,
+                collector: ReceiptCollector::default(),
+                full_scans: std::cell::Cell::new(0),
+                provider,
+                roots,
+                history,
+            }
+        }
+
+        fn collect(&self) -> Scan {
+            self.collector
+                .collect_with(self.provider, &self.roots, &self.history, || {
+                    self.full_scans.set(self.full_scans.get() + 1);
+                    scan_sessions_retained(self.provider, &self.roots, &self.history)
+                })
+        }
+
+        fn warm(&self) {
+            // First ingest changes storage. One additional quiet full scan
+            // verifies the exact archive that subsequent attempts may reuse.
+            for _ in 0..3 {
+                let scan = self.collect();
+                assert!(scan.persisted);
+                assert!(scan.problems.is_empty());
+            }
+            assert_eq!(self.full_scans.get(), 2);
+        }
+
+        fn write(&self, relative: &str, contents: &str) -> PathBuf {
+            let path = self.roots[0].join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+            path
+        }
+
+        fn receipt(input: i64) -> String {
+            serde_json::json!({
+                "sessionId": "session", "type": "assistant", "cwd": "/work/project",
+                "timestamp": Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc(),
+                "message": {"id": "response", "model": "claude-sonnet-4-5",
+                    "usage": {"input_tokens": input, "output_tokens": 0}}
+            })
+            .to_string()
+        }
+
+        fn archived_input(&self) -> i64 {
+            let connection = rusqlite::Connection::open_with_flags(
+                &self.history,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let document: String = connection
+                .query_row("SELECT usage_json FROM session_usage_archive", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let document: serde_json::Value = serde_json::from_str(&document).unwrap();
+            document["responses"][0]["tokens"]["input"]
+                .as_i64()
+                .unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for CollectionFixture {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: The environment guard is still owned until fields drop.
+            unsafe {
+                if let Some(previous) = &self.previous_config {
+                    std::env::set_var("CAUT_CONFIG", previous);
+                } else {
+                    std::env::remove_var("CAUT_CONFIG");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_collection_skips_receipt_reads_and_rechecks_replacement_damage_and_removal() {
+        use std::io::Write;
+        let fixture = CollectionFixture::new(Provider::Claude);
+        let source = fixture.write("session.jsonl", &CollectionFixture::receipt(1_000));
+        for _ in 0..3 {
+            let scan = fixture.collect();
+            assert!(scan.persisted);
+            assert_eq!(scan.responses, 1);
+            assert!(scan.problems.is_empty());
+        }
+        assert_eq!(
+            fixture.full_scans.get(),
+            2,
+            "after ingest and quiet verification, unchanged collection must skip the full parser/reconciler"
+        );
+        assert_eq!(fixture.archived_input(), 1_000);
+        let original = source.metadata().unwrap();
+        let replacement = fixture.directory.path().join("replacement.jsonl");
+        fs::write(&replacement, CollectionFixture::receipt(2_000)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(original.modified().unwrap())
+            .unwrap();
+        assert_eq!(replacement.metadata().unwrap().len(), original.len());
+        fs::rename(&source, fixture.directory.path().join("original.jsonl")).unwrap();
+        fs::rename(replacement, &source).unwrap();
+        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.full_scans.get(), 3);
+        assert_eq!(fixture.archived_input(), 2_000);
+        writeln!(
+            fs::File::options().append(true).open(&source).unwrap(),
+            "\n{{broken"
+        )
+        .unwrap();
+        for expected in [4, 5] {
+            assert!(
+                fixture
+                    .collect()
+                    .problems
+                    .contains(&Problem::IncompleteCoverage)
+            );
+            assert_eq!(
+                fixture.full_scans.get(),
+                expected,
+                "partial scans must not be cached"
+            );
+        }
+        fs::rename(&source, fixture.directory.path().join("rotated.jsonl")).unwrap();
+        let retained = fixture.collect();
+        assert_eq!(fixture.full_scans.get(), 6);
+        assert_eq!(retained.source_files, 0);
+        assert_eq!(retained.responses, 1);
+        assert!(retained.problems.contains(&Problem::IncompleteCoverage));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_sources_never_hide_archive_corruption_or_reuse_success_after_repair() {
+        let fixture = CollectionFixture::new(Provider::Claude);
+        fixture.write("session.jsonl", &CollectionFixture::receipt(1_000));
+        fixture.warm();
+        let backup = fixture.directory.path().join("healthy.sqlite");
+        fs::copy(&fixture.history, &backup).unwrap();
+        let connection = rusqlite::Connection::open(&fixture.history).unwrap();
+        connection
+            .execute("UPDATE session_usage_archive SET usage_json='{}'", [])
+            .unwrap();
+        drop(connection);
+        let failed = fixture.collect();
+        assert_eq!(fixture.full_scans.get(), 3);
+        assert!(!failed.persisted);
+        assert!(failed.problems.contains(&Problem::HistoryUnavailable));
+        fs::rename(
+            &fixture.history,
+            fixture.directory.path().join("corrupt.sqlite"),
+        )
+        .unwrap();
+        fs::copy(backup, &fixture.history).unwrap();
+        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(
+            fixture.full_scans.get(),
+            4,
+            "restored storage must be reverified through collection"
+        );
+        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.full_scans.get(), 4);
+        assert_eq!(fixture.archived_input(), 1_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collection_invalidates_a_same_sequence_divergent_archive_restore() {
+        let fixture = CollectionFixture::new(Provider::Claude);
+        fixture.write("session.jsonl", &CollectionFixture::receipt(1_000));
+        fixture.warm();
+        let original =
+            collection_revision(&fixture.history, fixture.provider, &fixture.roots).unwrap();
+        let other = fixture.directory.path().join("other.sqlite");
+        let receipt = fixture.directory.path().join("other.jsonl");
+        fs::write(&receipt, CollectionFixture::receipt(3_000)).unwrap();
+        let parsed =
+            crate::core::session_logs::parse_session_logs(&receipt, fixture.provider).unwrap();
+        let restored = crate::storage::session_history::reconcile(
+            &other,
+            fixture.provider,
+            &fixture.roots,
+            parsed.sessions,
+            &[],
+            &[],
+            &crate::storage::RetentionPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(restored.revision.sequence, original.sequence);
+        assert_ne!(restored.revision.token, original.token);
+        fs::copy(other, &fixture.history).unwrap();
+        let scan = fixture.collect();
+        assert!(scan.persisted);
+        assert!(scan.problems.is_empty());
+        assert_eq!(fixture.full_scans.get(), 3);
+        assert_eq!(fixture.archived_input(), 3_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gemini_project_marker_changes_invalidate_unchanged_conversation_receipts() {
+        let fixture = CollectionFixture::new(Provider::Gemini);
+        fixture.write("project/chats/session.json", &serde_json::json!({
+            "sessionId": "session", "messages": [{"id": "response", "type": "gemini",
+                "timestamp": "2026-12-01T12:00:00Z", "model": "gemini-2.5-pro",
+                "tokens": {"input": 100, "output": 10, "cached": 0, "thoughts": 0, "tool": 0, "total": 110}}]
+        }).to_string());
+        fixture.warm();
+        fixture.write("project/.project_root", "/work/alpha");
+        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.full_scans.get(), 3);
+        fixture.write("project/.project_root", "/work/beta");
+        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.full_scans.get(), 4);
+        let connection = rusqlite::Connection::open(&fixture.history).unwrap();
+        let document: String = connection
+            .query_row("SELECT usage_json FROM session_usage_archive", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let document: serde_json::Value = serde_json::from_str(&document).unwrap();
+        assert_eq!(document["responses"][0]["project"]["status"], "ambiguous");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_retention_and_explicit_pruning_cannot_use_an_unlimited_checkpoint() {
+        let fixture = CollectionFixture::new(Provider::Claude);
+        fixture.write("session.jsonl", &CollectionFixture::receipt(1_000));
+        fixture.warm();
+        let config = fixture.directory.path().join("config.toml");
+        fs::write(&config, "[storage]\nretention = 30\n").unwrap();
+        fixture.collect();
+        fixture.collect();
+        assert_eq!(
+            fixture.full_scans.get(),
+            4,
+            "finite policies must keep ingest expiry and pruning active"
+        );
+        fs::write(&config, "[storage]\nretention = 'unlimited'\n").unwrap();
+        fixture.collect();
+        assert_eq!(fixture.full_scans.get(), 5);
+        let connection = rusqlite::Connection::open(&fixture.history).unwrap();
+        assert_eq!(
+            crate::storage::session_history::prune_before(
+                &connection,
+                Utc::now() + chrono::Duration::days(1)
+            )
+            .unwrap(),
+            1
+        );
+        drop(connection);
+        let scan = fixture.collect();
+        assert_eq!(fixture.full_scans.get(), 6);
+        assert!(scan.problems.contains(&Problem::IncompleteCoverage));
+        assert_eq!(scan.responses, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_configuration_and_unavailable_history_never_reuse_a_successful_checkpoint() {
+        let fixture = CollectionFixture::new(Provider::Claude);
+        fixture.write("session.jsonl", &CollectionFixture::receipt(1_000));
+        fixture.warm();
+        let config = fixture.directory.path().join("config.toml");
+        fs::write(&config, "[storage]\nretention = 0\n").unwrap();
+        let invalid = fixture.collect();
+        assert!(!invalid.persisted);
+        assert!(invalid.problems.contains(&Problem::HistoryUnavailable));
+        assert_eq!(fixture.full_scans.get(), 3);
+        fs::write(&config, "[storage]\nretention = 'unlimited'\n").unwrap();
+        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.full_scans.get(), 4);
+        let backup = fixture.directory.path().join("saved-history.sqlite");
+        fs::rename(&fixture.history, &backup).unwrap();
+        fs::create_dir(&fixture.history).unwrap();
+        let unavailable = fixture.collect();
+        assert!(!unavailable.persisted);
+        assert!(unavailable.problems.contains(&Problem::HistoryUnavailable));
+        assert_eq!(fixture.full_scans.get(), 5);
+        fs::rename(
+            &fixture.history,
+            fixture.directory.path().join("blocking-directory"),
+        )
+        .unwrap();
+        fs::rename(backup, &fixture.history).unwrap();
+        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.full_scans.get(), 6);
+        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.full_scans.get(), 6);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_change_during_collection_cannot_be_stamped_onto_an_older_observation() {
+        let fixture = CollectionFixture::new(Provider::Claude);
+        fixture.write("session.jsonl", &CollectionFixture::receipt(1_000));
+        fixture
+            .collector
+            .collect_with(fixture.provider, &fixture.roots, &fixture.history, || {
+                fixture.full_scans.set(fixture.full_scans.get() + 1);
+                let observed =
+                    scan_sessions_retained(fixture.provider, &fixture.roots, &fixture.history);
+                fixture.write("session.jsonl", &CollectionFixture::receipt(2_000));
+                observed
+            });
+        assert_eq!(fixture.archived_input(), 1_000);
+        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.full_scans.get(), 2);
+        assert_eq!(fixture.archived_input(), 2_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_corruption_after_collection_cannot_be_cached_as_an_earlier_success() {
+        let fixture = CollectionFixture::new(Provider::Claude);
+        fixture.write("session.jsonl", &CollectionFixture::receipt(1_000));
+        fixture.warm();
+        // Change the native manifest to require a new full scan, while leaving
+        // the resulting receipt itself identical to its retained observation.
+        fixture.write(
+            "session.jsonl",
+            &format!("{}\n", CollectionFixture::receipt(1_000)),
+        );
+        let observed = fixture.collector.collect_with(
+            fixture.provider,
+            &fixture.roots,
+            &fixture.history,
+            || {
+                fixture.full_scans.set(fixture.full_scans.get() + 1);
+                let observed =
+                    scan_sessions_retained(fixture.provider, &fixture.roots, &fixture.history);
+                // This write bypasses the normal archive revision update. It
+                // occurs after verification but before the cache stamp is read.
+                let connection = rusqlite::Connection::open(&fixture.history).unwrap();
+                connection
+                    .execute("UPDATE session_usage_archive SET usage_json='{}'", [])
+                    .unwrap();
+                observed
+            },
+        );
+        assert!(observed.persisted);
+        assert!(observed.problems.is_empty());
+        assert_eq!(fixture.full_scans.get(), 3);
+        for expected in [4, 5] {
+            let failed = fixture.collect();
+            assert_eq!(fixture.full_scans.get(), expected);
+            assert!(!failed.persisted);
+            assert!(failed.problems.contains(&Problem::HistoryUnavailable));
+        }
+    }
 
     fn complete_scan() -> Scan {
         Scan {

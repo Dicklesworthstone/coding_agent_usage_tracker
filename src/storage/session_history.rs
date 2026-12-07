@@ -577,6 +577,35 @@ fn read_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveRevision> {
     })
 }
 
+/// Verify an existing archive is still writable before an unchanged-input
+/// collector reuses its last successful observation. No receipt documents are
+/// read and the write reservation is rolled back without altering the archive.
+pub fn collection_revision(
+    path: &Path,
+    provider: Provider,
+    roots: &[PathBuf],
+) -> Result<ArchiveRevision> {
+    if !path.try_exists()? {
+        return Ok(ArchiveRevision::default());
+    }
+    let scope = SourceScope::new(provider, roots)?;
+    let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(storage_error)?;
+    connection
+        .busy_timeout(Duration::from_secs(1))
+        .map_err(storage_error)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let revision = transaction.query_row(
+        "SELECT revision, revision_token FROM session_usage_scopes WHERE scope_key=?1 AND provider=?2 AND roots_json=?3",
+        params![scope.key, provider.cli_name(), scope.roots_json],
+        read_revision,
+    ).optional().map_err(storage_error)?.unwrap_or_default();
+    transaction.rollback().map_err(storage_error)?;
+    Ok(revision)
+}
+
 /// Count receipts that an age policy would expire. Unknown timestamps cannot
 /// establish age and are retained unless the database size policy removes them.
 pub fn count_before(connection: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
@@ -750,6 +779,54 @@ mod tests {
             .iter()
             .map(|session| session.responses.len())
             .sum()
+    }
+
+    #[test]
+    fn collection_probe_requires_write_admission_without_mutating_receipts_or_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let roots = [directory.path().join("native")];
+        assert_eq!(
+            collection_revision(&path, Provider::Claude, &roots).unwrap(),
+            ArchiveRevision::default()
+        );
+        assert!(!path.exists());
+        let retained = reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![session(
+                "session",
+                vec![response(Some("claude:receipt"), 100, 0)],
+            )],
+            &[],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                collection_revision(&path, Provider::Claude, &roots).unwrap(),
+                retained.revision
+            );
+        }
+        let writer = Connection::open(&path).unwrap();
+        let before: String = writer
+            .query_row("SELECT usage_json FROM session_usage_archive", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(collection_revision(&path, Provider::Claude, &roots).is_err());
+        writer.execute_batch("ROLLBACK").unwrap();
+        let after: String = writer
+            .query_row("SELECT usage_json FROM session_usage_archive", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(
+            collection_revision(&path, Provider::Claude, &roots).unwrap(),
+            retained.revision
+        );
     }
 
     #[test]

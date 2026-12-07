@@ -1317,6 +1317,16 @@ does not require configured prices or budgets. A monitor runs one collection
 batch at a time, observes provider-selection changes independently of quota
 polling, and stops scheduling work when the monitor exits.
 
+On Unix systems with unlimited retention, a monitor can reuse verified collection
+counts while both the native files and retained archive remain unchanged. It
+rechecks source discovery, file identity and readability, configuration, archive
+revision and write access before reusing a result. Appended, replaced or removed
+logs, changed Gemini project markers, archive changes or restores, and storage
+failures require another full collection. Partial results never establish this
+checkpoint. The checkpoint exists only for that monitor process; finite age or
+size limits and other platforms continue using full collection so retention
+maintenance stays active.
+
 ### `caut report`
 
 Compare native token usage and API cost estimates across two adjacent periods,

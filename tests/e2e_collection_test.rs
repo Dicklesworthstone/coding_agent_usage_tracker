@@ -167,6 +167,72 @@ exit 1
         .unwrap_or_else(|_| panic!("collection did not reach the expected state: {last}"))
     }
 
+    async fn ready_batches(&self, minimum: u64, input: i64) -> Value {
+        self.wait_collection(|health| {
+            health["status"] == "ready"
+                && health["completedBatches"]
+                    .as_u64()
+                    .is_some_and(|count| count >= minimum)
+                && archive_input_tokens(&self.path("data/usage-history.sqlite"), "claude")
+                    == Some(input)
+        })
+        .await
+    }
+
+    fn replace_native_preserving_size_and_mtime(&self, path: &Path, contents: &str) {
+        let before = path.metadata().unwrap();
+        let replacement = self.path("replacement.jsonl");
+        std::fs::write(&replacement, contents).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        assert_eq!(replacement.metadata().unwrap().len(), before.len());
+        assert_eq!(
+            replacement.metadata().unwrap().modified().unwrap(),
+            before.modified().unwrap()
+        );
+        std::fs::rename(path, self.path("original-transcript.jsonl")).unwrap();
+        std::fs::rename(replacement, path).unwrap();
+    }
+
+    fn replace_archive_document_without_revision_change(&self, document: &str) -> String {
+        let connection =
+            rusqlite::Connection::open(self.path("data/usage-history.sqlite")).unwrap();
+        let before: (i64, String) = connection
+            .query_row(
+                "SELECT revision, revision_token FROM session_usage_scopes WHERE provider='claude'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let original: String = connection
+            .query_row("SELECT usage_json FROM session_usage_archive", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            connection
+                .execute("UPDATE session_usage_archive SET usage_json=?1", [document])
+                .unwrap(),
+            1
+        );
+        let after: (i64, String) = connection
+            .query_row(
+                "SELECT revision, revision_token FROM session_usage_scopes WHERE provider='claude'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            before, after,
+            "this mutation must exercise archive metadata invalidation, not revision invalidation"
+        );
+        original
+    }
+
     fn assert_private_health(&self, health: &Value) {
         let text = health["localCollection"].to_string();
         assert!(!text.contains(&self.directory.path().display().to_string()));
@@ -269,6 +335,23 @@ fn archive_responses(path: &Path, provider: &str) -> i64 {
         .unwrap_or_default()
 }
 
+fn archive_input_tokens(path: &Path, provider: &str) -> Option<i64> {
+    let connection =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    connection
+        .query_row(
+            "SELECT SUM(json_extract(response.value, '$.tokens.input'))
+         FROM session_usage_archive AS archive
+         JOIN session_usage_scopes AS scope USING(scope_key)
+         JOIN json_each(archive.usage_json, '$.responses') AS response
+         WHERE scope.provider=?1",
+            [provider],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
 async fn next_collection_message(lines: &mut Lines<BufReader<ChildStderr>>) -> String {
     loop {
         let line = lines
@@ -359,6 +442,84 @@ async fn daemon_retains_receipts_without_budgets_or_report_reads_despite_invalid
     let cost = fixture.report("cost", "claude").await;
     assert_eq!(cost["data"][0]["last30DaysTokens"], 3300);
     assert!(cost["data"][0]["last30DaysCostUsd"].as_f64().unwrap() > 0.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warmed_collector_rechecks_native_replacement_archive_corruption_and_source_loss() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture.path("config/config.toml"),
+        "[api.rate_limit]\nenabled = false\n[storage]\nretention = 'unlimited'\n",
+    )
+    .unwrap();
+    let path = fixture.claude_log();
+    let first = claude_response("checkpoint-receipt", 1000, 100);
+    std::fs::write(&path, format!("{first}\n")).unwrap();
+    let child = fixture.start("claude", false);
+    // Ingest, quiet archive verification, then an unchanged production tick.
+    let warmed = fixture.ready_batches(3, 1000).await;
+    assert_eq!(warmed["providers"][0]["responses"], 1);
+
+    let mut replacement: Value = serde_json::from_str(&first).unwrap();
+    replacement["message"]["usage"]["input_tokens"] = json!(2000);
+    fixture.replace_native_preserving_size_and_mtime(&path, &format!("{replacement}\n"));
+    let updated = fixture
+        .ready_batches(warmed["completedBatches"].as_u64().unwrap() + 1, 2000)
+        .await;
+    assert_eq!(updated["providers"][0]["responses"], 1);
+    // The changed archive also needs a quiet verification before cache reuse.
+    let warmed = fixture
+        .ready_batches(updated["completedBatches"].as_u64().unwrap() + 2, 2000)
+        .await;
+    // Valid JSON passes the table constraint, but lacks the required receipt
+    // document fields and must fail archive decoding on the next collection.
+    let healthy_document = fixture.replace_archive_document_without_revision_change("{}");
+    let failed = fixture
+        .wait_collection(|health| {
+            health["status"] == "failed"
+                && health["completedBatches"]
+                    .as_u64()
+                    .is_some_and(|count| count > warmed["completedBatches"].as_u64().unwrap())
+        })
+        .await;
+    assert!(
+        failed["providers"][0]["problems"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("historyUnavailable"))
+    );
+    assert_eq!(failed["providers"][0]["sourceFiles"], 1);
+
+    fixture.replace_archive_document_without_revision_change(&healthy_document);
+    let repaired = fixture
+        .ready_batches(failed["completedBatches"].as_u64().unwrap() + 1, 2000)
+        .await;
+    fixture
+        .ready_batches(repaired["completedBatches"].as_u64().unwrap() + 1, 2000)
+        .await;
+    std::fs::rename(&path, fixture.path("rotated-transcript.jsonl")).unwrap();
+    let retained = fixture
+        .wait_collection(|health| {
+            health["status"] == "partial"
+                && health["providers"][0]["sourceFiles"] == 0
+                && health["providers"][0]["responses"] == 1
+        })
+        .await;
+    assert!(
+        retained["providers"][0]["problems"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("incompleteCoverage"))
+    );
+    assert_eq!(
+        archive_input_tokens(&fixture.path("data/usage-history.sqlite"), "claude"),
+        Some(2000)
+    );
+    stop(child).await;
+    let sessions = fixture.report("session", "claude").await;
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(sessions["sessions"][0]["input_tokens"], 2000);
+    assert_eq!(sessions["sessions"][0]["output_tokens"], 100);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
