@@ -252,19 +252,43 @@ pub fn build_session_output(args: &SessionArgs) -> Result<SessionOutput> {
     build_session_output_with(args, &finder, Utc::now())
 }
 
+/// Build the daemon's recent-session report for its exact provider selection.
+/// An empty selection is intentionally empty; it never falls back to all logs.
+pub(crate) fn build_session_output_for_providers(providers: &[Provider]) -> Result<SessionOutput> {
+    if providers
+        .iter()
+        .any(|provider| !provider.supports_cost_scan())
+    {
+        return Err(CautError::Config(
+            "Session reports require local cost providers".into(),
+        ));
+    }
+    let finder = SessionLogFinder::new()?;
+    build_session_output_selected(&SessionArgs::default(), &finder, Utc::now(), providers)
+}
+
 fn build_session_output_with(
     args: &SessionArgs,
     finder: &SessionLogFinder,
     now: DateTime<Utc>,
 ) -> Result<SessionOutput> {
-    let period = SessionPeriod::from_args(args, now)?;
     let providers = validate_session_selection(args)?;
+    build_session_output_selected(args, finder, now, &providers)
+}
+
+fn build_session_output_selected(
+    args: &SessionArgs,
+    finder: &SessionLogFinder,
+    now: DateTime<Utc>,
+    providers: &[Provider],
+) -> Result<SessionOutput> {
+    let period = SessionPeriod::from_args(args, now)?;
 
     let mut usages = Vec::new();
     let mut errors = Vec::new();
     let calculator = SessionCostCalculator::with_pricing(PricingTable::configured()?);
 
-    for provider in providers {
+    for &provider in providers {
         usages.extend(collect_provider_sessions(provider, finder, &mut errors));
     }
 

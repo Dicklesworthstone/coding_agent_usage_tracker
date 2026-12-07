@@ -1,0 +1,617 @@
+//! Bounded local reports for the HTTP server.
+//!
+//! Cost and session requests share one refresh per report kind. Transcript
+//! discovery, parsing and serialization run outside Tokio's async workers.
+//! Expired reports may be served briefly while a refresh is running, with
+//! explicit age headers; changing the monitored providers retires both reports.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use http_body_util::{BodyExt, Full};
+use hyper::header::{AGE, CACHE_CONTROL, RETRY_AFTER};
+use hyper::{Response, StatusCode};
+use tokio::sync::{RwLock, Semaphore, watch};
+
+use super::{ApiBody, ServerState, json_response};
+use crate::core::models::RobotOutput;
+use crate::core::provider::Provider;
+use crate::error::{CautError, Result};
+
+const DEFAULT_TTL: Duration = Duration::from_secs(30);
+const MAX_TTL: Duration = Duration::from_secs(60);
+const ERROR_TTL: Duration = Duration::from_secs(2);
+const MAX_STALE_AGE: Duration = Duration::from_secs(300);
+const COLD_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Kind {
+    Cost,
+    Session,
+}
+
+impl Kind {
+    const fn index(self) -> usize {
+        match self {
+            Self::Cost => 0,
+            Self::Session => 1,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Report {
+    completed_at: Instant,
+    body: std::result::Result<hyper::body::Bytes, String>,
+}
+
+#[derive(Debug, Default)]
+struct Slot {
+    report: Option<Arc<Report>>,
+    running_generation: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+struct CacheState {
+    providers: Vec<Provider>,
+    generation: u64,
+    slots: [Slot; 2],
+}
+
+impl CacheState {
+    fn select(&mut self, providers: Vec<Provider>) -> bool {
+        if self.providers == providers {
+            return false;
+        }
+        self.providers = providers;
+        self.generation = self.generation.wrapping_add(1);
+        for slot in &mut self.slots {
+            slot.report = None;
+            // An old scan still owns its worker permit. Do not create another
+            // for this kind until it finishes, even if clients cancel requests.
+        }
+        true
+    }
+}
+
+/// At most two reports and two workers exist, regardless of HTTP concurrency.
+#[derive(Debug)]
+pub(super) struct LocalReports {
+    state: Mutex<CacheState>,
+    updates: watch::Sender<()>,
+    workers: Arc<Semaphore>,
+    ttl: Duration,
+}
+
+impl Default for LocalReports {
+    fn default() -> Self {
+        Self::new(DEFAULT_TTL)
+    }
+}
+
+impl LocalReports {
+    pub(super) fn new(refresh_interval: Duration) -> Self {
+        Self {
+            state: Mutex::new(CacheState::default()),
+            updates: watch::channel(()).0,
+            workers: Arc::new(Semaphore::new(2)),
+            ttl: refresh_interval.clamp(Duration::from_secs(1), MAX_TTL),
+        }
+    }
+
+    pub(super) fn select(&self, providers: &[Provider]) {
+        let changed = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .select(local_providers(providers));
+        if changed {
+            self.updates.send_replace(());
+        }
+    }
+
+    fn lookup_or_start(
+        self: &Arc<Self>,
+        kind: Kind,
+        providers: &[Provider],
+        now: Instant,
+        build: impl FnOnce(Vec<Provider>) -> Result<String> + Send + 'static,
+    ) -> Option<ReportView> {
+        let (view, work, changed) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = state.select(local_providers(providers));
+            let generation = state.generation;
+            let selected = state.providers.clone();
+            let slot = &mut state.slots[kind.index()];
+            let fresh = slot.report.as_ref().is_some_and(|report| {
+                now.saturating_duration_since(report.completed_at)
+                    < if report.body.is_ok() {
+                        self.ttl
+                    } else {
+                        ERROR_TTL
+                    }
+            });
+            let work = if fresh || slot.running_generation.is_some() {
+                None
+            } else {
+                Arc::clone(&self.workers)
+                    .try_acquire_owned()
+                    .ok()
+                    .map(|permit| {
+                        slot.running_generation = Some(generation);
+                        (generation, selected, permit)
+                    })
+            };
+            let view = slot.report.as_ref().and_then(|report| {
+                let age = now.saturating_duration_since(report.completed_at);
+                (fresh || (report.body.is_ok() && age <= MAX_STALE_AGE)).then(|| ReportView {
+                    report: Arc::clone(report),
+                    age,
+                    stale: !fresh,
+                    refreshing: slot.running_generation.is_some(),
+                    ttl: if report.body.is_ok() {
+                        self.ttl
+                    } else {
+                        ERROR_TTL
+                    },
+                })
+            });
+            (view, work, changed)
+        };
+        if changed {
+            self.updates.send_replace(());
+        }
+        if let Some((generation, providers, permit)) = work {
+            let cache = Arc::clone(self);
+            let worker = tokio::task::spawn_blocking(move || {
+                // Cancellation of an HTTP reader cannot release this slot and
+                // start an unbounded queue of scans behind an unfinished one.
+                let _permit = permit;
+                build(providers).map(hyper::body::Bytes::from)
+            });
+            tokio::spawn(async move {
+                let result = worker.await.map_or_else(
+                    |_| Err("Local report worker ended without a result".into()),
+                    |result| result.map_err(|error| error.to_string()),
+                );
+                cache.complete(kind, generation, result);
+            });
+        }
+        view
+    }
+
+    fn complete(
+        &self,
+        kind: Kind,
+        generation: u64,
+        body: std::result::Result<hyper::body::Bytes, String>,
+    ) {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = state.generation == generation;
+            let slot = &mut state.slots[kind.index()];
+            if slot.running_generation == Some(generation) {
+                slot.running_generation = None;
+                if current {
+                    slot.report = Some(Arc::new(Report {
+                        completed_at: Instant::now(),
+                        body,
+                    }));
+                }
+            }
+        }
+        self.updates.send_replace(());
+    }
+}
+
+fn local_providers(providers: &[Provider]) -> Vec<Provider> {
+    Provider::ALL
+        .iter()
+        .copied()
+        .filter(|provider| provider.supports_cost_scan() && providers.contains(provider))
+        .collect()
+}
+
+struct ReportView {
+    report: Arc<Report>,
+    age: Duration,
+    ttl: Duration,
+    stale: bool,
+    refreshing: bool,
+}
+
+impl ReportView {
+    fn response(&self) -> Response<ApiBody> {
+        let mut response = match &self.report.body {
+            Ok(body) => Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "application/json")
+                .header(CACHE_CONTROL, "no-store")
+                .body(Full::new(body.clone()).boxed_unsync())
+                .expect("valid local report headers"),
+            Err(error) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &serde_json::json!({ "error": error }),
+            ),
+        };
+        let headers = response.headers_mut();
+        headers.insert(AGE, self.age.as_secs().into());
+        headers.insert(
+            "x-caut-report-cache",
+            hyper::header::HeaderValue::from_static(if self.stale { "stale" } else { "fresh" }),
+        );
+        headers.insert("x-caut-report-ttl-seconds", self.ttl.as_secs().into());
+        if self.refreshing {
+            headers.insert(
+                "x-caut-report-refresh",
+                hyper::header::HeaderValue::from_static("running"),
+            );
+        }
+        response
+    }
+}
+
+pub(super) async fn response(kind: Kind, state: Arc<RwLock<ServerState>>) -> Response<ApiBody> {
+    let cache = Arc::clone(&state.read().await.local_reports);
+    let mut updates = cache.updates.subscribe();
+    let deadline = tokio::time::Instant::now() + COLD_WAIT;
+    loop {
+        updates.borrow_and_update();
+        let view = {
+            let state = state.read().await;
+            let runtime = tokio::runtime::Handle::current();
+            // Read selection and inspect the cache while holding the same
+            // state lock used by configuration updates. A waiting request
+            // always rechecks selection before it can publish a report.
+            cache.lookup_or_start(kind, &state.providers, Instant::now(), move |providers| {
+                runtime.block_on(build_report(kind, &providers))
+            })
+        };
+        if let Some(view) = view {
+            return view.response();
+        }
+        tokio::select! {
+            result = updates.changed() => {
+                if result.is_err() {
+                    break;
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => break,
+        }
+    }
+    let mut response = json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &serde_json::json!({
+            "error": "Local report is still being prepared; retry shortly",
+            "retryAfterSeconds": 1,
+        }),
+    );
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, hyper::header::HeaderValue::from_static("1"));
+    response
+}
+
+async fn build_report(kind: Kind, providers: &[Provider]) -> Result<String> {
+    match kind {
+        Kind::Cost => {
+            let mut payloads = Vec::new();
+            let mut errors = Vec::new();
+            if !providers.is_empty() {
+                let scanner = crate::core::cost_scanner::CostScanner::configured()?;
+                for &provider in providers {
+                    match scanner.scan(provider, false).await {
+                        Ok(payload) => payloads.push(payload),
+                        Err(error) => errors.push(format!("{}: {error}", provider.cli_name())),
+                    }
+                }
+            }
+            serde_json::to_string(&RobotOutput::cost(payloads, errors))
+        }
+        Kind::Session => serde_json::to_string(
+            &crate::cli::session::build_session_output_for_providers(providers)?,
+        ),
+    }
+    .map_err(CautError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn completion(cache: &LocalReports, kind: Kind) -> Arc<Report> {
+        let mut updates = cache.updates.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                updates.borrow_and_update();
+                if let Some(report) = cache.state.lock().unwrap().slots[kind.index()]
+                    .report
+                    .clone()
+                {
+                    break report;
+                }
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("report worker should complete")
+    }
+
+    #[tokio::test]
+    async fn concurrent_readers_share_a_worker_without_blocking_health_or_cancellation() {
+        let cache = Arc::new(LocalReports::default());
+        let state = Arc::new(RwLock::new(ServerState {
+            providers: vec![Provider::Claude],
+            local_reports: Arc::clone(&cache),
+            ..Default::default()
+        }));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls = Arc::clone(&calls);
+        let async_thread = std::thread::current().id();
+        assert!(
+            cache
+                .lookup_or_start(Kind::Cost, &[Provider::Claude], Instant::now(), move |_| {
+                    assert_ne!(std::thread::current().id(), async_thread);
+                    worker_calls.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(r#"{"measured":true}"#.into())
+                })
+                .is_none()
+        );
+        tokio::time::timeout(Duration::from_secs(1), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A single-thread Tokio runtime must still answer other routes while
+        // a real blocking scan is held, even under a burst of report readers.
+        let readers: Vec<_> = (0..32)
+            .map(|_| tokio::spawn(response(Kind::Cost, Arc::clone(&state))))
+            .collect();
+        let health = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::super::handle_request(
+                hyper::Request::builder()
+                    .uri("/health")
+                    .header(hyper::header::HOST, "localhost")
+                    .body(())
+                    .unwrap(),
+                Arc::clone(&state),
+                Instant::now(),
+                super::super::ApiAuth::default(),
+                Arc::new(tokio::sync::Mutex::new(
+                    crate::core::api_rate_limit::ApiRateLimiter::new(
+                        &crate::core::api_rate_limit::ApiRateLimitConfig::default(),
+                    )
+                    .unwrap(),
+                )),
+                std::net::IpAddr::from([127, 0, 0, 1]),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        tokio::task::yield_now().await;
+        for reader in readers {
+            reader.abort();
+            assert!(matches!(reader.await, Err(error) if error.is_cancelled()));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.workers.available_permits(), 1);
+        assert!(
+            cache
+                .lookup_or_start(Kind::Cost, &[Provider::Claude], Instant::now(), |_| {
+                    panic!("cancelled readers must not launch another scan")
+                })
+                .is_none()
+        );
+        release_tx.send(()).unwrap();
+        let report = completion(&cache, Kind::Cost).await;
+        assert_eq!(
+            report.body.as_ref().unwrap().as_ref(),
+            br#"{"measured":true}"#
+        );
+        assert_eq!(cache.workers.available_permits(), 2);
+        let result = response(Kind::Cost, state).await;
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(result.headers()["x-caut-report-cache"], "fresh");
+        assert_eq!(result.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(result.headers()[AGE], "0");
+    }
+
+    #[tokio::test]
+    async fn selection_changes_discard_completed_and_inflight_reports() {
+        let cache = Arc::new(LocalReports::default());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        assert!(
+            cache
+                .lookup_or_start(
+                    Kind::Session,
+                    &[Provider::Claude],
+                    Instant::now(),
+                    move |_| {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                        Ok(r#"{"account":"previous-selection"}"#.into())
+                    }
+                )
+                .is_none()
+        );
+        started_rx.await.unwrap();
+        cache.select(&[Provider::Gemini]);
+        assert!(
+            cache
+                .lookup_or_start(Kind::Session, &[Provider::Gemini], Instant::now(), |_| {
+                    panic!("replacement must wait for the occupied worker slot")
+                })
+                .is_none()
+        );
+        let mut updates = cache.updates.subscribe();
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                updates.borrow_and_update();
+                if cache.state.lock().unwrap().slots[Kind::Session.index()]
+                    .running_generation
+                    .is_none()
+                {
+                    break;
+                }
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            cache.state.lock().unwrap().slots[Kind::Session.index()]
+                .report
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup_or_start(
+                    Kind::Session,
+                    &[Provider::Gemini, Provider::Zai, Provider::Gemini],
+                    Instant::now(),
+                    |providers| {
+                        assert_eq!(providers, [Provider::Gemini]);
+                        Ok(r#"{"provider":"gemini"}"#.into())
+                    },
+                )
+                .is_none()
+        );
+        completion(&cache, Kind::Session).await;
+        let cached = cache
+            .lookup_or_start(Kind::Session, &[Provider::Gemini], Instant::now(), |_| {
+                panic!("equivalent selections reuse the same report")
+            })
+            .unwrap();
+        assert_eq!(
+            cached.report.body.as_ref().unwrap().as_ref(),
+            br#"{"provider":"gemini"}"#
+        );
+
+        // Returning to an older selection also cannot reuse its prior receipt.
+        cache.select(&[Provider::Claude]);
+        assert!(
+            cache
+                .state
+                .lock()
+                .unwrap()
+                .slots
+                .iter()
+                .all(|slot| slot.report.is_none())
+        );
+        assert!(
+            cache
+                .lookup_or_start(Kind::Session, &[Provider::Claude], Instant::now(), |_| {
+                    Ok(r#"{"provider":"claude","new":true}"#.into())
+                })
+                .is_none()
+        );
+        let fresh = completion(&cache, Kind::Session).await;
+        assert_eq!(
+            fresh.body.as_ref().unwrap().as_ref(),
+            br#"{"provider":"claude","new":true}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn expiration_refreshes_once_marks_stale_data_and_never_serves_it_forever() {
+        let cache = Arc::new(LocalReports::new(Duration::from_secs(5)));
+        assert!(
+            cache
+                .lookup_or_start(Kind::Cost, &[Provider::Codex], Instant::now(), |_| {
+                    Ok(r#"{"value":1}"#.into())
+                })
+                .is_none()
+        );
+        let first = completion(&cache, Kind::Cost).await;
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let expired = first.completed_at + Duration::from_secs(6);
+        let stale = cache
+            .lookup_or_start(Kind::Cost, &[Provider::Codex], expired, move |_| {
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(r#"{"value":2}"#.into())
+            })
+            .unwrap()
+            .response();
+        assert_eq!(stale.status(), StatusCode::OK);
+        assert_eq!(stale.headers()[AGE], "6");
+        assert_eq!(stale.headers()["x-caut-report-cache"], "stale");
+        assert_eq!(stale.headers()["x-caut-report-refresh"], "running");
+        assert_eq!(stale.headers()["x-caut-report-ttl-seconds"], "5");
+        assert!(
+            cache
+                .lookup_or_start(
+                    Kind::Cost,
+                    &[Provider::Codex],
+                    first.completed_at + MAX_STALE_AGE + Duration::from_secs(1),
+                    |_| panic!("slow refresh must not start a second worker"),
+                )
+                .is_none()
+        );
+        let mut updates = cache.updates.subscribe();
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), updates.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let refreshed = completion(&cache, Kind::Cost).await;
+        assert_eq!(refreshed.body.as_ref().unwrap().as_ref(), br#"{"value":2}"#);
+    }
+
+    #[tokio::test]
+    async fn failures_release_workers_and_retry_without_reusing_successful_data() {
+        let cache = Arc::new(LocalReports::default());
+        assert!(
+            cache
+                .lookup_or_start(Kind::Cost, &[Provider::Codex], Instant::now(), |_| {
+                    Err(CautError::Config("invalid local prices".into()))
+                })
+                .is_none()
+        );
+        let failed = completion(&cache, Kind::Cost).await;
+        let error = cache
+            .lookup_or_start(Kind::Cost, &[Provider::Codex], failed.completed_at, |_| {
+                panic!("the error retry cooldown is shared by all readers")
+            })
+            .unwrap()
+            .response();
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.headers()["x-caut-report-ttl-seconds"], "2");
+        assert_eq!(cache.workers.available_permits(), 2);
+        let mut updates = cache.updates.subscribe();
+        assert!(
+            cache
+                .lookup_or_start(
+                    Kind::Cost,
+                    &[Provider::Codex],
+                    failed.completed_at + ERROR_TTL,
+                    |_| Ok(r#"{"recovered":true}"#.into()),
+                )
+                .is_none()
+        );
+        tokio::time::timeout(Duration::from_secs(3), updates.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let recovered = completion(&cache, Kind::Cost).await;
+        assert_eq!(
+            recovered.body.as_ref().unwrap().as_ref(),
+            br#"{"recovered":true}"#
+        );
+    }
+}

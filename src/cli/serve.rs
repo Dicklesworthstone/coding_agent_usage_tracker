@@ -7,6 +7,7 @@ mod events;
 pub(super) mod history;
 mod reads;
 mod refresh;
+mod reports;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -215,6 +216,7 @@ impl MonitoredBudget {
 #[derive(Debug, Clone, Default)]
 struct ServerState {
     providers: Vec<Provider>,
+    local_reports: Arc<reports::LocalReports>,
     refresh_requests: Option<tokio::sync::mpsc::Sender<refresh::RefreshRequest>>,
     events: events::UsageEvents,
     budget: Arc<MonitoredBudget>,
@@ -332,23 +334,8 @@ async fn handle_request<B: Send>(
             let budget = Arc::clone(&state.read().await.budget);
             json_response(StatusCode::OK, budget.as_ref())
         }
-        (Method::GET, "/cost") => {
-            let providers = state.read().await.providers.clone();
-            match fetch_cost_data(&providers).await {
-                Ok(json) => ok_raw_json(json),
-                Err(error) => json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &serde_json::json!({ "error": error.to_string() }),
-                ),
-            }
-        }
-        (Method::GET, "/session") => match fetch_session_data().await {
-            Ok(json) => ok_raw_json(json),
-            Err(error) => json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &serde_json::json!({ "error": error.to_string() }),
-            ),
-        },
+        (Method::GET, "/cost") => reports::response(reports::Kind::Cost, state).await,
+        (Method::GET, "/session") => reports::response(reports::Kind::Session, state).await,
         (Method::GET, "/health") => {
             let state = state.read().await;
             json_response(StatusCode::OK, &health_response(&state, started_at))
@@ -451,15 +438,6 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<ApiBody
         .expect("response builder should not fail")
 }
 
-fn ok_raw_json(json: String) -> Response<ApiBody> {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
-        .header(CACHE_CONTROL, "no-store")
-        .body(Full::new(Bytes::from(json)).boxed_unsync())
-        .expect("response builder should not fail")
-}
-
 fn rate_limited_response(limited: RateLimitExceeded) -> Response<ApiBody> {
     let mut response = json_response(
         StatusCode::TOO_MANY_REQUESTS,
@@ -473,35 +451,6 @@ fn rate_limited_response(limited: RateLimitExceeded) -> Response<ApiBody> {
         hyper::header::HeaderValue::from(limited.retry_after_seconds),
     );
     response
-}
-
-async fn fetch_cost_data(selected_providers: &[Provider]) -> Result<String> {
-    use crate::core::cost_scanner::CostScanner;
-    use crate::core::models::RobotOutput;
-
-    let providers: Vec<_> = selected_providers
-        .iter()
-        .copied()
-        .filter(|provider| provider.supports_cost_scan())
-        .collect();
-    let scanner = CostScanner::configured()?;
-    let mut results = Vec::new();
-    let mut errors = Vec::new();
-    for provider in &providers {
-        match scanner.scan(*provider, false).await {
-            Ok(payload) => results.push(payload),
-            Err(error) => errors.push(format!("{}: {error}", provider.cli_name())),
-        }
-    }
-    serde_json::to_string(&RobotOutput::cost(results, errors))
-        .map_err(|error| CautError::Config(format!("Failed to serialize cost data: {error}")))
-}
-
-async fn fetch_session_data() -> Result<String> {
-    use crate::cli::args::SessionArgs;
-    let output = crate::cli::session::build_session_output(&SessionArgs::default())?;
-    serde_json::to_string(&output)
-        .map_err(|error| CautError::Config(format!("Failed to serialize session data: {error}")))
 }
 
 struct RefreshCompletion<T> {
@@ -647,6 +596,7 @@ fn reconcile_selection<T: Send + 'static>(
         tracing::warn!("Cannot invalidate previous selection prompt data: {error}");
     }
     retain_selected_provider_data(state, &providers);
+    state.local_reports.select(&providers);
     state.providers = providers;
     state.selection_scopes = scopes;
     changed
@@ -1463,6 +1413,9 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     let (refresh_requests, requests) = refresh::channel();
     let state = Arc::new(RwLock::new(ServerState {
         providers,
+        local_reports: Arc::new(reports::LocalReports::new(Duration::from_secs(
+            args.interval,
+        ))),
         refresh_requests: Some(refresh_requests),
         budget: Arc::new(if budget_path.is_some() {
             MonitoredBudget::Starting
@@ -1545,7 +1498,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cost_routes_scan_only_the_selected_gemini_provider() {
+    async fn local_report_routes_scan_only_selected_providers_and_preserve_empty_selections() {
         let _environment = crate::test_utils::lock_env();
         let directory = tempfile::tempdir().unwrap();
         let _gemini = CostEnvVar::set("GEMINI_CLI_HOME", directory.path());
@@ -1571,6 +1524,19 @@ mod tests {
             format!("{header}\n{message}\n"),
         )
         .unwrap();
+        let claude_logs = directory.path().join("claude/projects/other");
+        std::fs::create_dir_all(&claude_logs).unwrap();
+        std::fs::write(
+            claude_logs.join("other.jsonl"),
+            serde_json::json!({
+                "type": "assistant", "sessionId": "claude-http-session",
+                "timestamp": chrono::Utc::now(),
+                "message": {"id": "claude-http-response", "model": "claude-sonnet-4-5",
+                            "usage": {"input_tokens": 400, "output_tokens": 20}}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let state = Arc::new(RwLock::new(ServerState {
             providers: vec![Provider::Gemini],
             ..ServerState::default()
@@ -1593,6 +1559,7 @@ mod tests {
             .unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{route}");
             assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            assert_eq!(response.headers()["x-caut-report-cache"], "fresh");
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let output: crate::core::models::RobotOutput<Vec<crate::core::models::CostPayload>> =
                 serde_json::from_slice(&bytes).unwrap();
@@ -1605,6 +1572,60 @@ mod tests {
             crate::assert_float_eq!(cost.last_30_days_cost_usd.unwrap(), 0.000_621, 1e-12);
             assert_eq!(cost.source_issues, Vec::<String>::new());
         }
+
+        for selected in [
+            vec![Provider::Gemini],
+            vec![Provider::Claude, Provider::Gemini],
+            vec![Provider::Claude],
+            vec![Provider::Zai],
+        ] {
+            state.write().await.providers.clone_from(&selected);
+            for route in ["/session", "/api/v1/session"] {
+                let response = handle_request(
+                    Request::builder()
+                        .uri(route)
+                        .header(HOST, "localhost")
+                        .body(())
+                        .unwrap(),
+                    Arc::clone(&state),
+                    Instant::now(),
+                    ApiAuth::default(),
+                    default_limits(),
+                    IpAddr::from([127, 0, 0, 1]),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{route}: {selected:?}");
+                assert_eq!(response.headers()["x-caut-report-cache"], "fresh");
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let output: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(output["command"], "session");
+                assert_eq!(output["coverageComplete"], true, "{output}");
+                assert!(output["errors"].is_null(), "{output}");
+                let sessions = output["sessions"].as_array().unwrap();
+                let expected: Vec<_> = selected
+                    .iter()
+                    .filter(|provider| provider.supports_cost_scan())
+                    .collect();
+                assert_eq!(sessions.len(), expected.len(), "{output}");
+                for provider in expected {
+                    assert_eq!(
+                        sessions
+                            .iter()
+                            .filter(|session| session["provider"] == provider.cli_name())
+                            .count(),
+                        1,
+                        "{output}"
+                    );
+                }
+            }
+        }
+        let empty_cost = reports::response(reports::Kind::Cost, state).await;
+        assert_eq!(empty_cost.status(), StatusCode::OK);
+        let bytes = empty_cost.into_body().collect().await.unwrap().to_bytes();
+        let output: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(output["data"], serde_json::json!([]));
+        assert_eq!(output["errors"], serde_json::json!([]));
     }
 
     #[tokio::test]
