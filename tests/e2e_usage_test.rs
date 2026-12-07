@@ -77,7 +77,7 @@ impl Drop for EnvGuard {
 const fn make_test_cli() -> Cli {
     Cli {
         command: None,
-        format: OutputFormat::Human,
+        format: None,
         json: false,
         pretty: false,
         no_color: false,

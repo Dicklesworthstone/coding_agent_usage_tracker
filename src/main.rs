@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 use caut::cli::{Cli, Commands};
 use caut::core::logging;
+use caut::storage::config::ResolvedOutput;
 
 /// Build information embedded at compile time.
 mod build_info {
@@ -49,9 +50,14 @@ async fn main() -> ExitCode {
     let log_file = logging::parse_log_file_from_env();
     logging::init(log_level, log_format, log_file, cli.verbose);
 
-    let format = cli.effective_format();
-    let no_color = cli.no_color;
-    let pretty = cli.pretty;
+    let output_result = resolve_output(&cli);
+    let output = output_result
+        .as_ref()
+        .copied()
+        .unwrap_or_else(|_| ResolvedOutput::fallback(&cli));
+    let format = output.format;
+    let no_color = output.no_color;
+    let pretty = output.pretty;
     let _rich_enabled = caut::rich::should_use_rich_output(format, no_color);
 
     if cli.debug_rich {
@@ -61,7 +67,10 @@ async fn main() -> ExitCode {
     }
 
     // Execute command
-    let result = run(cli).await;
+    let result = match output_result {
+        Ok(output) => run(cli, output).await,
+        Err(error) => Err(error),
+    };
 
     match result {
         Ok(code) => code,
@@ -75,10 +84,60 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> caut::Result<ExitCode> {
-    let format = cli.effective_format();
-    let pretty = cli.pretty;
-    let no_color = cli.no_color || !caut::util::env::should_use_color(cli.no_color);
+/// Report defaults apply to every report, while protocol output and recovery
+/// commands remain available when unrelated output configuration is broken.
+fn resolve_output(cli: &Cli) -> caut::Result<ResolvedOutput> {
+    use caut::cli::alerts::AlertsCommand;
+    use caut::cli::args::{BudgetAction, DaemonCommand, HistoryCommand};
+
+    if matches!(
+        &cli.command,
+        None | Some(
+            Commands::Mcp
+                | Commands::AntigravityStatusline
+                | Commands::ClaudeStatusline
+                | Commands::Prompt(_)
+                | Commands::Query(_)
+                | Commands::Serve(_)
+                | Commands::Dashboard(_)
+                | Commands::History(HistoryCommand::Export(_))
+                | Commands::Alerts(AlertsCommand::Export(_))
+        )
+    ) || matches!(&cli.command, Some(Commands::Usage { args, .. }) if args.tui)
+        || matches!(&cli.command, Some(Commands::Status(args)) if args.quiet)
+    {
+        return Ok(ResolvedOutput::fallback(cli));
+    }
+
+    let resolved = ResolvedOutput::resolve(cli);
+    let recovery_command = cli.debug_rich
+        || matches!(
+            &cli.command,
+            Some(Commands::Config(_) | Commands::Doctor(_))
+        )
+        || matches!(
+            &cli.command,
+            Some(Commands::Daemon(
+                DaemonCommand::Status { .. }
+                    | DaemonCommand::Stop { .. }
+                    | DaemonCommand::Logs { .. }
+            ))
+        )
+        || matches!(
+            &cli.command,
+            Some(Commands::Budget(args)) if matches!(args.action, Some(BudgetAction::Init))
+        );
+    if recovery_command {
+        Ok(resolved.unwrap_or_else(|_| ResolvedOutput::fallback(cli)))
+    } else {
+        resolved
+    }
+}
+
+async fn run(cli: Cli, output: ResolvedOutput) -> caut::Result<ExitCode> {
+    let format = output.format;
+    let pretty = output.pretty;
+    let no_color = output.no_color || !caut::util::env::should_use_color(output.no_color);
 
     match cli.command {
         // Default to usage command
@@ -93,14 +152,14 @@ async fn run(cli: Cli) -> caut::Result<ExitCode> {
                 .map(ExitCode::from);
         }
 
-        Some(Commands::Usage { ref args, codexbar }) => {
-            // Output settings follow CLI > env > config file > defaults.
-            let resolved = caut::storage::ResolvedConfig::resolve(&cli, Some(args))?;
-            let no_color = resolved.no_color || no_color;
+        Some(Commands::Usage { args, codexbar }) => {
+            // Preserve validation before entering a continuous monitor. Output
+            // defaults were resolved separately so these failures use them too.
+            caut::storage::config::Config::load_for_invocation()?;
             if codexbar {
-                caut::cli::usage::execute_codexbar(args, resolved.pretty).await
+                caut::cli::usage::execute_codexbar(&args, pretty).await
             } else {
-                caut::cli::usage::execute(args, resolved.format, resolved.pretty, no_color).await
+                caut::cli::usage::execute(&args, format, pretty, no_color).await
             }
         }
 

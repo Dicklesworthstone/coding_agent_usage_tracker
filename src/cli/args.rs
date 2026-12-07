@@ -16,9 +16,9 @@ pub struct Cli {
     pub command: Option<Commands>,
 
     // === Global flags ===
-    /// Output format
-    #[arg(long, value_enum, default_value = "human", global = true)]
-    pub format: OutputFormat,
+    /// Output format (defaults to configuration, then human)
+    #[arg(long, value_enum, global = true)]
+    pub format: Option<OutputFormat>,
 
     /// Shorthand for --format json
     #[arg(long, global = true)]
@@ -50,9 +50,10 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Resolve the effective output format.
+    /// Explicit output selection, including flags that require JSON.
+    /// An omitted format remains distinct from an explicit `--format human`.
     #[must_use]
-    pub const fn effective_format(&self) -> OutputFormat {
+    pub const fn explicit_format(&self) -> Option<OutputFormat> {
         if self.json
             || matches!(
                 self.command,
@@ -61,9 +62,18 @@ impl Cli {
                 )
             )
         {
-            OutputFormat::Json
+            Some(OutputFormat::Json)
         } else {
             self.format
+        }
+    }
+
+    /// Resolve output from CLI flags alone, before environment or config defaults.
+    #[must_use]
+    pub const fn effective_format(&self) -> OutputFormat {
+        match self.explicit_format() {
+            Some(format) => format,
+            None => OutputFormat::Human,
         }
     }
 }
@@ -320,7 +330,6 @@ pub struct HistoryPruneArgs {
         .long("output-format")
         .hide(true)
         .value_parser(clap::value_parser!(OutputFormat))
-        .default_value("human")
 ))]
 pub struct HistoryExportArgs {
     /// Export format (json or csv)
@@ -1015,7 +1024,7 @@ mod tests {
                     "caut", "--format", global, "history", "export", "--format", export,
                 ])
                 .unwrap();
-                assert_eq!(cli.format, expected_global);
+                assert_eq!(cli.format, Some(expected_global));
                 let Some(Commands::History(HistoryCommand::Export(args))) = cli.command else {
                     panic!("expected history export");
                 };
@@ -1023,7 +1032,7 @@ mod tests {
             }
         }
         let cli = Cli::try_parse_from(["caut", "history", "export", "-f", "csv"]).unwrap();
-        assert_eq!(cli.format, OutputFormat::Human);
+        assert_eq!(cli.format, None);
         let Some(Commands::History(HistoryCommand::Export(args))) = cli.command else {
             panic!("expected history export");
         };
@@ -1034,8 +1043,27 @@ mod tests {
             Cli::try_parse_from(["caut", "history", "show", "--format", "md"])
                 .unwrap()
                 .format,
-            OutputFormat::Md,
+            Some(OutputFormat::Md),
         );
+    }
+
+    #[test]
+    fn explicit_human_format_is_distinct_from_no_format_flag() {
+        assert_eq!(
+            Cli::try_parse_from(["caut", "usage"])
+                .unwrap()
+                .explicit_format(),
+            None,
+        );
+        for args in [
+            ["caut", "--format", "human", "usage"],
+            ["caut", "usage", "--format", "human"],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(args).unwrap().explicit_format(),
+                Some(OutputFormat::Human),
+            );
+        }
     }
 
     #[test]

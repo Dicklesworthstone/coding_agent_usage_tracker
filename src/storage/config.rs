@@ -84,6 +84,51 @@ pub struct ResolvedConfig {
     pub sources: ConfigSources,
 }
 
+/// Global report formatting, resolved independently of provider selection.
+/// Read-only reports and diagnostic commands do not need a valid provider
+/// list merely to choose their output format.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedOutput {
+    pub format: OutputFormat,
+    pub no_color: bool,
+    pub pretty: bool,
+}
+
+impl ResolvedOutput {
+    /// Resolve report output from CLI flags, environment, then the selected file.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or parsed, or the selected
+    /// output format is invalid. Commands validate their own operational settings.
+    pub fn resolve(cli: &Cli) -> Result<Self> {
+        Self::from_config(cli, &Config::load_invocation_file()?)
+    }
+
+    fn from_config(cli: &Cli, config: &Config) -> Result<Self> {
+        let mut source = ConfigSource::default();
+        Ok(Self {
+            format: ResolvedConfig::resolve_format(cli, config, &mut source)?,
+            no_color: ResolvedConfig::resolve_no_color(cli, config, &mut source),
+            pretty: ResolvedConfig::resolve_pretty(cli, config, &mut source),
+        })
+    }
+
+    /// Recover CLI/environment formatting when the file cannot be read, or a
+    /// command has its own fixed output protocol. An invalid format default
+    /// must not prevent configuration repair or diagnostics.
+    #[must_use]
+    pub fn fallback(cli: &Cli) -> Self {
+        let config = Config::default();
+        let mut source = ConfigSource::default();
+        Self {
+            format: ResolvedConfig::resolve_format(cli, &config, &mut source)
+                .unwrap_or_else(|_| cli.effective_format()),
+            no_color: ResolvedConfig::resolve_no_color(cli, &config, &mut source),
+            pretty: ResolvedConfig::resolve_pretty(cli, &config, &mut source),
+        }
+    }
+}
+
 /// Tracks the source of each configuration value.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigSources {
@@ -222,29 +267,16 @@ impl ResolvedConfig {
         config: &Config,
         source: &mut ConfigSource,
     ) -> Result<OutputFormat> {
-        // 1. CLI --json flag (shorthand)
-        if cli.json {
+        // 1. Explicit CLI format, including JSON-only compatibility modes.
+        if let Some(format) = cli.explicit_format() {
             *source = ConfigSource::Cli;
-            return Ok(OutputFormat::Json);
+            return Ok(format);
         }
-
-        // 1. CLI --format flag (if not default)
-        // Note: clap sets default_value, so we check env first
-        // We can't distinguish "user passed --format human" from default
-        // So env has lower priority than CLI default
 
         // 2. Environment variable
         if let Ok(format_env) = std::env::var(ENV_FORMAT) {
             *source = ConfigSource::Env;
             return Self::parse_format(&format_env);
-        }
-
-        // Check if CLI format was explicitly set (not default)
-        // Since clap uses default_value, we rely on the presence of
-        // other CLI args or env vars to determine source
-        if cli.format != OutputFormat::Human {
-            *source = ConfigSource::Cli;
-            return Ok(cli.format);
         }
 
         // 3. Config file
@@ -253,7 +285,7 @@ impl ResolvedConfig {
             return Self::parse_format(format_str);
         }
 
-        // 4. Default (from clap)
+        // 4. Built-in default
         *source = ConfigSource::Default;
         Ok(OutputFormat::Human)
     }
@@ -309,10 +341,15 @@ impl ResolvedConfig {
             return true;
         }
 
-        // 2. Environment variable (CAUT_NO_COLOR or standard NO_COLOR)
-        if Self::is_env_truthy(ENV_NO_COLOR) || std::env::var(ENV_NO_COLOR_STD).is_ok() {
+        // 2. Standard NO_COLOR always disables color. Otherwise an explicit
+        // CAUT_NO_COLOR=false can override a file's output.color=false.
+        if std::env::var_os(ENV_NO_COLOR_STD).is_some() {
             *source = ConfigSource::Env;
             return true;
+        }
+        if let Some(no_color) = Self::env_bool(ENV_NO_COLOR) {
+            *source = ConfigSource::Env;
+            return no_color;
         }
 
         // 3. Config file (inverted: config.output.color = false means no_color = true)
@@ -354,9 +391,9 @@ impl ResolvedConfig {
         }
 
         // 2. Environment variable
-        if Self::is_env_truthy(ENV_PRETTY) {
+        if let Some(pretty) = Self::env_bool(ENV_PRETTY) {
             *source = ConfigSource::Env;
-            return true;
+            return pretty;
         }
 
         // 3. Config file
@@ -397,8 +434,16 @@ impl ResolvedConfig {
 
     /// Check if an environment variable is set to a truthy value.
     fn is_env_truthy(var: &str) -> bool {
-        std::env::var(var)
-            .is_ok_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        Self::env_bool(var) == Some(true)
+    }
+
+    /// Preserve explicit false values so they can override file defaults.
+    fn env_bool(var: &str) -> Option<bool> {
+        match std::env::var(var).ok()?.trim().to_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        }
     }
 }
 
@@ -778,10 +823,16 @@ impl Config {
     /// # Errors
     /// Returns an error if the file cannot be read or any setting is invalid.
     pub fn load_for_invocation() -> Result<Self> {
-        let config = std::env::var(ENV_CONFIG)
-            .map_or_else(|_| Self::load(), |path| Self::load_from(Path::new(&path)))?;
+        let config = Self::load_invocation_file()?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Parse the invocation's file before command-specific validation. Output
+    /// settings remain available for reporting failures in other settings.
+    fn load_invocation_file() -> Result<Self> {
+        std::env::var(ENV_CONFIG)
+            .map_or_else(|_| Self::load(), |path| Self::load_from(Path::new(&path)))
     }
 
     /// Load configuration from the default config file path.
@@ -1356,7 +1407,7 @@ pretty = true
     fn make_test_cli() -> Cli {
         Cli {
             command: None,
-            format: OutputFormat::Human,
+            format: None,
             json: false,
             pretty: false,
             no_color: false,
@@ -1439,12 +1490,65 @@ pretty = true
         remove_env(ENV_FORMAT);
 
         let mut cli = make_test_cli();
-        cli.format = OutputFormat::Md;
+        cli.format = Some(OutputFormat::Md);
 
         let resolved = ResolvedConfig::resolve(&cli, None).unwrap();
 
         assert_eq!(resolved.format, OutputFormat::Md);
         assert_eq!(resolved.sources.format, ConfigSource::Cli);
+    }
+
+    #[test]
+    fn explicit_report_format_overrides_an_invalid_environment_default() {
+        let _env = lock_env();
+        set_env(ENV_FORMAT, "not-a-format");
+        let mut config = Config::default();
+        config.output.format = Some("json".into());
+        let mut cli = make_test_cli();
+        assert!(ResolvedOutput::from_config(&cli, &config).is_err());
+        assert_eq!(ResolvedOutput::fallback(&cli).format, OutputFormat::Human);
+
+        for format in [OutputFormat::Human, OutputFormat::Json, OutputFormat::Md] {
+            cli.format = Some(format);
+            assert_eq!(
+                ResolvedOutput::from_config(&cli, &config).unwrap().format,
+                format,
+            );
+        }
+        cli.format = Some(OutputFormat::Human);
+        cli.json = true;
+        assert_eq!(
+            ResolvedOutput::from_config(&cli, &config).unwrap().format,
+            OutputFormat::Json,
+        );
+        remove_env(ENV_FORMAT);
+    }
+
+    #[test]
+    fn false_environment_flags_override_file_defaults_without_disabling_no_color() {
+        let _env = lock_env();
+        remove_env(ENV_FORMAT);
+        remove_env(ENV_NO_COLOR_STD);
+        set_env(ENV_NO_COLOR, "false");
+        set_env(ENV_PRETTY, "0");
+        let mut config = Config::default();
+        config.output.color = false;
+        config.output.pretty = true;
+        let mut cli = make_test_cli();
+        let output = ResolvedOutput::from_config(&cli, &config).unwrap();
+        assert!(!output.no_color);
+        assert!(!output.pretty);
+
+        set_env(ENV_NO_COLOR_STD, "");
+        assert!(ResolvedOutput::from_config(&cli, &config).unwrap().no_color);
+        remove_env(ENV_NO_COLOR_STD);
+        cli.no_color = true;
+        cli.pretty = true;
+        let output = ResolvedOutput::from_config(&cli, &config).unwrap();
+        assert!(output.no_color);
+        assert!(output.pretty);
+        remove_env(ENV_NO_COLOR);
+        remove_env(ENV_PRETTY);
     }
 
     #[test]

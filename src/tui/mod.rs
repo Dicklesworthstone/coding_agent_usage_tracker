@@ -64,6 +64,8 @@ pub fn restore_terminal(terminal: &mut Tui) -> io::Result<()> {
 /// Returns an error if the dashboard fails to run.
 pub async fn run_dashboard(args: &UsageArgs, refresh_interval_secs: u64) -> Result<()> {
     args.validate()?;
+    // Reject invalid CLI/environment selections before entering terminal mode.
+    crate::cli::usage::resolve_usage_providers(args)?;
     let notifications = crate::storage::config::Config::load_for_invocation()?.notifications;
     run_app(App::new(args.clone(), refresh_interval_secs).with_notifications(notifications)).await
 }
