@@ -881,7 +881,7 @@ fn evaluate_window<'a>(
         if timestamp < start || timestamp >= now {
             continue;
         }
-        match pricing.response_cost(&response.model, &response.tokens) {
+        match pricing.response_cost_at(&response.model, &response.tokens, Some(timestamp)) {
             Some(cost) if cost.is_finite() && cost >= 0.0 => {
                 known += cost;
                 priced += 1;
@@ -998,6 +998,7 @@ mod tests {
                 output,
                 ..ResponseTokens::default()
             },
+            project: Default::default(),
             dedup_key: None,
             dedup_aliases: Vec::new(),
         }

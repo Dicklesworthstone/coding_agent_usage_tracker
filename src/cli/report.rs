@@ -39,7 +39,7 @@ pub struct ReportArgs {
     #[arg(long, short, value_name = "PROVIDER")]
     pub provider: Option<String>,
 
-    /// Maximum session and model rows per period; totals always include all rows
+    /// Maximum session, model and project rows per period; totals include all rows
     #[arg(long, default_value = "20", value_parser = clap::value_parser!(u32).range(1..=1000))]
     pub limit: u32,
 }
@@ -169,6 +169,7 @@ fn render(report: &PeriodicReport, markdown: bool, no_color: bool) -> String {
     render_summary(&mut output, report, markdown);
     render_providers(&mut output, report, markdown);
     render_breakdowns(&mut output, report, markdown);
+    render_projects(&mut output, report, markdown);
     let incomplete: Vec<_> = report
         .coverage
         .iter()
@@ -351,11 +352,56 @@ fn render_breakdowns(output: &mut String, report: &PeriodicReport, markdown: boo
     if report.current.sessions.is_empty() && report.current.models.is_empty() {
         writeln!(output, "No dated responses were observed in this period.").ok();
     }
-    if report.current.omitted_models > 0 || report.current.omitted_sessions > 0 {
+    if report.current.omitted_models > 0
+        || report.current.omitted_sessions > 0
+        || report.current.omitted_projects > 0
+    {
         writeln!(
             output,
-            "\n{} model rows and {} session rows omitted by --limit; totals include them.",
-            report.current.omitted_models, report.current.omitted_sessions
+            "\n{} model rows, {} session rows and {} project rows omitted by --limit; totals include them.",
+            report.current.omitted_models, report.current.omitted_sessions,
+            report.current.omitted_projects
+        )
+        .ok();
+    }
+}
+
+fn render_projects(output: &mut String, report: &PeriodicReport, markdown: bool) {
+    heading(output, "Projects in reported period", markdown);
+    if !report.current.project_attribution_complete {
+        writeln!(output, "Some responses have no known project or contain conflicting project evidence. Named project costs are observed subtotals; provider and period totals still include those responses.\n").ok();
+    }
+    if markdown {
+        writeln!(output, "| Project | Providers | Sessions | Responses | Tokens | Known API cost |\n|---|---|---:|---:|---:|---:|").ok();
+    }
+    for project in &report.current.projects {
+        let unknown = if project.attribution == "ambiguous" {
+            "Unknown project (conflicting evidence)"
+        } else {
+            "Unknown project"
+        };
+        let name = safe_text(project.project_path.as_deref().unwrap_or(unknown), markdown);
+        let providers = project.providers.join(", ");
+        let sessions = count(project.totals.session_count);
+        let responses = count(project.totals.response_count);
+        let tokens = count(project.totals.total_tokens);
+        let cost = dollars(&project.totals);
+        if markdown {
+            writeln!(
+                output,
+                "| {name} | {providers} | {sessions} | {responses} | {tokens} | {cost} |"
+            )
+            .ok();
+        } else {
+            writeln!(output, "{name} ({providers}): {sessions} sessions, {responses} responses, {tokens} tokens, {cost}").ok();
+        }
+    }
+    if report.current.projects.is_empty() {
+        writeln!(output, "No project usage was observed in this period.").ok();
+    } else {
+        writeln!(
+            output,
+            "\nA session spanning projects counts once in each project row."
         )
         .ok();
     }

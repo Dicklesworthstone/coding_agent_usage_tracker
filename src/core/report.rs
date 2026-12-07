@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::models::RobotOutput;
 use super::pricing::PricingTable;
 use super::provider::{Provider, ProviderSelection};
-use super::session_logs::{SessionLogFinder, SessionResponse, SessionUsage};
+use super::session_logs::{ResponseProject, SessionLogFinder, SessionResponse, SessionUsage};
 use crate::error::{CautError, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -310,14 +310,26 @@ pub struct ModelReport {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProjectReport {
+    pub project_path: Option<String>,
+    pub attribution: &'static str,
+    pub providers: Vec<String>,
+    pub totals: ReportTotals,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PeriodReport {
     pub period: PeriodBounds,
     pub totals: ReportTotals,
     pub providers: Vec<ProviderReport>,
     pub sessions: Vec<SessionReport>,
     pub models: Vec<ModelReport>,
+    pub projects: Vec<ProjectReport>,
+    pub project_attribution_complete: bool,
     pub omitted_sessions: usize,
     pub omitted_models: usize,
+    pub omitted_projects: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -402,6 +414,12 @@ struct Totals {
     unpriced_tokens: i64,
 }
 
+#[derive(Default)]
+struct ProjectTotals {
+    providers: BTreeSet<String>,
+    totals: Totals,
+}
+
 fn add(left: &mut i64, right: i64) -> Result<()> {
     *left = left
         .checked_add(right)
@@ -450,7 +468,7 @@ impl Totals {
         add(&mut self.cache_write, token.cache_write_1h)?;
         add(&mut self.tokens, total)?;
         if let Some(cost) = pricing
-            .response_cost(&response.model, &token)
+            .response_cost_at(&response.model, &token, response.timestamp)
             .filter(|cost| cost.is_finite() && *cost >= 0.0)
         {
             add_cost(&mut self.cost, cost)?;
@@ -658,7 +676,7 @@ fn assemble(
         previous,
         provider_comparisons,
         coverage: sources.into_iter().map(|source| source.coverage).collect(),
-        note: "API token-price estimates from observed native receipts, not invoices, subscription charges or productivity savings. Missing sources and undated receipts make both periods incomplete. Period totals are not normalized for different calendar-month lengths. Session and recorded-model rows are ranked by known cost, then tokens; totals include omitted rows. A session can appear under several models. Project costs are not inferred from session metadata.",
+        note: "API token-price estimates from observed native receipts, not invoices, subscription charges or productivity savings. Missing sources and undated receipts make both periods incomplete. Period totals are not normalized for different calendar-month lengths. Breakdown rows are ranked by known cost, then tokens; totals include omitted rows. A session can appear under several models or projects. Project costs use each response's working-directory evidence; missing and conflicting evidence remain in separate unknown buckets.",
     })
 }
 
@@ -676,13 +694,29 @@ fn summarize(
         providers: Vec::new(),
         sessions: Vec::new(),
         models: Vec::new(),
+        projects: Vec::new(),
+        project_attribution_complete: true,
         omitted_sessions: 0,
         omitted_models: 0,
+        omitted_projects: 0,
     };
+    let mut projects = BTreeMap::<ResponseProject, ProjectTotals>::new();
     for source in sources {
-        summarize_provider(source, pricing, &mut output, &mut total)?;
+        summarize_provider(source, pricing, &mut output, &mut total, &mut projects)?;
     }
     output.totals = total.finish(complete);
+    // Unassigned responses may belong to any named project. Their existence
+    // leaves named project totals partial without invalidating provider totals.
+    let project_coverage_complete = complete && output.project_attribution_complete;
+    output.projects = projects
+        .into_iter()
+        .map(|(project, usage)| ProjectReport {
+            project_path: project.path().map(|path| path.display().to_string()),
+            attribution: project.status(),
+            providers: usage.providers.into_iter().collect(),
+            totals: usage.totals.finish(project_coverage_complete),
+        })
+        .collect();
     output.sessions.sort_by(|left, right| {
         rank(&left.totals, &right.totals)
             .then_with(|| left.provider.cmp(&right.provider))
@@ -693,12 +727,19 @@ fn summarize(
             .then_with(|| left.provider.cmp(&right.provider))
             .then_with(|| left.model.cmp(&right.model))
     });
+    output.projects.sort_by(|left, right| {
+        rank(&left.totals, &right.totals)
+            .then_with(|| left.project_path.cmp(&right.project_path))
+            .then_with(|| left.attribution.cmp(right.attribution))
+    });
     let limit = usize::try_from(limit)
         .map_err(|_| CautError::Config("Report row limit is out of range".into()))?;
     output.omitted_sessions = output.sessions.len().saturating_sub(limit);
     output.omitted_models = output.models.len().saturating_sub(limit);
+    output.omitted_projects = output.projects.len().saturating_sub(limit);
     output.sessions.truncate(limit);
     output.models.truncate(limit);
+    output.projects.truncate(limit);
     Ok(output)
 }
 
@@ -707,12 +748,14 @@ fn summarize_provider(
     pricing: &PricingTable,
     output: &mut PeriodReport,
     total: &mut Totals,
+    projects: &mut BTreeMap<ResponseProject, ProjectTotals>,
 ) -> Result<()> {
     let mut provider_total = Totals::default();
     let mut models = BTreeMap::<String, Totals>::new();
     for session in &source.sessions {
         let mut session_total = Totals::default();
         let mut session_models = BTreeSet::new();
+        let mut session_projects = BTreeSet::new();
         let mut first = None;
         let mut last = None;
         for response in &session.responses {
@@ -727,6 +770,13 @@ fn summarize_provider(
                 .or_default()
                 .observe(response, pricing)?;
             session_models.insert(&response.model);
+            let project = projects.entry(response.project.clone()).or_default();
+            project.providers.insert(source.provider.cli_name().into());
+            project.totals.observe(response, pricing)?;
+            session_projects.insert(&response.project);
+            if !matches!(response.project, ResponseProject::Known(_)) {
+                output.project_attribution_complete = false;
+            }
         }
         if let Some((first_response_at, last_response_at)) = first.zip(last) {
             session_total.sessions = 1;
@@ -734,6 +784,11 @@ fn summarize_provider(
             for model in session_models {
                 if let Some(totals) = models.get_mut(model) {
                     add(&mut totals.sessions, 1)?;
+                }
+            }
+            for project in session_projects {
+                if let Some(usage) = projects.get_mut(project) {
+                    add(&mut usage.totals.sessions, 1)?;
                 }
             }
             output.sessions.push(SessionReport {
@@ -848,6 +903,7 @@ mod tests {
                 input,
                 ..ResponseTokens::default()
             },
+            project: ResponseProject::Unknown,
             dedup_key: None,
             dedup_aliases: Vec::new(),
         }
@@ -1155,5 +1211,99 @@ mod tests {
         assert_eq!(output.current.totals.unpriced_responses, Some(1));
         assert_eq!(output.current.totals.known_cost_usd, None);
         assert!(!output.current.totals.pricing_complete);
+    }
+
+    #[test]
+    fn project_breakdowns_partition_receipts_across_providers_and_periods() {
+        let receipt = |timestamp, model, input, project| {
+            let mut receipt = response(Some(timestamp), model, input);
+            receipt.project = project;
+            receipt
+        };
+        let alpha = ResponseProject::Known("/work/alpha".into());
+        let beta = ResponseProject::Known("/work/beta".into());
+        let sources = vec![
+            source(
+                Provider::Claude,
+                vec![
+                    receipt(
+                        "2026-12-01T12:00:00Z",
+                        "claude-sonnet-4-5",
+                        100_000,
+                        beta.clone(),
+                    ),
+                    receipt(
+                        "2026-12-02T00:00:00Z",
+                        "claude-sonnet-4-5",
+                        200_000,
+                        alpha.clone(),
+                    ),
+                    receipt("2026-12-02T12:00:00Z", "claude-sonnet-4-5", 300_000, beta),
+                    receipt(
+                        "2026-12-02T13:00:00Z",
+                        "claude-sonnet-4-5",
+                        10_000,
+                        ResponseProject::Unknown,
+                    ),
+                    receipt(
+                        "2026-12-02T14:00:00Z",
+                        "claude-sonnet-4-5",
+                        20_000,
+                        ResponseProject::Ambiguous,
+                    ),
+                    receipt(
+                        "2026-12-03T00:00:00Z",
+                        "claude-sonnet-4-5",
+                        9_000_000,
+                        alpha.clone(),
+                    ),
+                ],
+                Vec::new(),
+            ),
+            source(
+                Provider::Codex,
+                vec![receipt("2026-12-02T12:00:00Z", "gpt-4.1", 400_000, alpha)],
+                Vec::new(),
+            ),
+        ];
+        let output = report(sources, 20);
+        assert_eq!(output.current.projects.len(), 4);
+        assert!(output.current.totals.coverage_complete);
+        assert!(!output.current.project_attribution_complete);
+        assert!(
+            output
+                .current
+                .projects
+                .iter()
+                .all(|row| !row.totals.coverage_complete)
+        );
+        let alpha = &output.current.projects[0];
+        assert_eq!(alpha.project_path.as_deref(), Some("/work/alpha"));
+        assert_eq!(alpha.providers, ["claude", "codex"]);
+        assert_eq!(alpha.totals.session_count, Some(2));
+        assert_eq!(alpha.totals.response_count, Some(2));
+        assert_eq!(alpha.totals.total_tokens, Some(600_000));
+        assert!((alpha.totals.known_cost_usd.unwrap() - 1.4).abs() < 1e-10);
+        assert_eq!(output.current.totals.session_count, Some(2));
+        assert_eq!(
+            output
+                .current
+                .projects
+                .iter()
+                .filter_map(|row| row.totals.total_tokens)
+                .sum::<i64>(),
+            output.current.totals.total_tokens.unwrap()
+        );
+        assert_eq!(output.previous.projects.len(), 1);
+        assert_eq!(
+            output.previous.projects[0].project_path.as_deref(),
+            Some("/work/beta")
+        );
+        assert!(output.previous.project_attribution_complete);
+        assert!(output.previous.projects[0].totals.coverage_complete);
+        assert_eq!(
+            output.previous.projects[0].totals.total_tokens,
+            Some(100_000)
+        );
     }
 }

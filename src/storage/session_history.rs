@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
-    DISCOVERY_NOTICE, SessionResponse, SessionUsage, merge_session_usages,
+    DISCOVERY_NOTICE, ResponseProject, SessionResponse, SessionUsage, merge_session_usages,
 };
 use crate::error::{CautError, Result};
 use crate::storage::RetentionPolicy;
@@ -74,15 +74,19 @@ impl SessionDocument {
     }
 
     fn into_usage(self) -> SessionUsage {
-        SessionUsage {
+        let mut usage = SessionUsage {
             session_id: self.session_id,
-            project_path: self.project_path,
+            // Old documents stored the session's last cwd. Only individual
+            // response evidence can establish a project for retained usage.
+            project_path: None,
             started_at: self.started_at,
             ended_at: self.ended_at,
             message_count: self.message_count,
             responses: self.responses,
             ..SessionUsage::default()
-        }
+        };
+        usage.refresh_totals();
+        usage
     }
 }
 
@@ -354,6 +358,7 @@ fn refresh_span(session: &mut SessionUsage) {
         .iter()
         .filter_map(|response| response.timestamp)
         .max();
+    session.refresh_totals();
 }
 
 struct SavedScope {
@@ -442,6 +447,7 @@ fn decode_document(document: &str) -> Result<SessionUsage> {
     for response in &document.responses {
         let tokens = response.tokens;
         if response.dedup_key.as_ref().is_none_or(String::is_empty)
+            || matches!(&response.project, ResponseProject::Known(path) if path.as_os_str().is_empty())
             || [
                 tokens.input,
                 tokens.output,
@@ -714,6 +720,7 @@ mod tests {
                 output: 10,
                 ..ResponseTokens::default()
             },
+            project: ResponseProject::Known(PathBuf::from("/work/project")),
             dedup_key: id.map(str::to_string),
             dedup_aliases: Vec::new(),
         }
@@ -743,6 +750,91 @@ mod tests {
             .iter()
             .map(|session| session.responses.len())
             .sum()
+    }
+
+    #[test]
+    fn legacy_archive_paths_cannot_attribute_responses_but_new_evidence_survives_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("claude/projects")];
+        let observed = response(Some("claude:project-receipt"), 100, 0);
+        reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![session("resumed", vec![observed.clone()])],
+            &[],
+        )
+        .unwrap();
+        // Simulate a version-one receipt produced before response-level cwd
+        // was recorded. Its old session-level last cwd is not receipt evidence.
+        let connection = Connection::open(&path).unwrap();
+        let document: String = connection
+            .query_row("SELECT usage_json FROM session_usage_archive", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let mut document: serde_json::Value = serde_json::from_str(&document).unwrap();
+        document["responses"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("project");
+        document["project_path"] = serde_json::json!("/work/last-session-directory");
+        connection
+            .execute(
+                "UPDATE session_usage_archive SET usage_json=?1",
+                [document.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let unknown = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&unknown), 1);
+        assert_eq!(
+            unknown.sessions[0].responses[0].project,
+            ResponseProject::Unknown
+        );
+        assert!(unknown.sessions[0].project_path.is_none());
+        let repaired = reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![session("resumed", vec![observed.clone()])],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(repaired.sessions[0].responses[0].project, observed.project);
+        assert_eq!(
+            repaired.sessions[0].project_path.as_deref(),
+            Some(Path::new("/work/project"))
+        );
+
+        let mut conflicting = observed.clone();
+        conflicting.project = ResponseProject::Known("/work/another-project".into());
+        conflicting.tokens.input = 150;
+        let conflict = reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![session("resumed", vec![conflicting])],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(count(&conflict), 1);
+        assert_eq!(conflict.sessions[0].input_tokens, 150);
+        assert_eq!(
+            conflict.sessions[0].responses[0].project,
+            ResponseProject::Ambiguous
+        );
+        for live in [Vec::new(), vec![session("resumed", vec![observed])]] {
+            let retained = reconcile(&path, Provider::Claude, &roots, live, &[]).unwrap();
+            assert_eq!(count(&retained), 1);
+            assert_eq!(
+                retained.sessions[0].responses[0].project,
+                ResponseProject::Ambiguous
+            );
+            assert!(retained.sessions[0].project_path.is_none());
+        }
     }
 
     #[test]

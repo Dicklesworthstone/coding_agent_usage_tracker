@@ -130,26 +130,10 @@ impl SessionLogFinder {
             return (observed.sessions, observed.issues);
         }
         let mut sessions = Vec::new();
-        let mut projects = BTreeMap::new();
-        let coverage = scan_directory_sessions(provider, &directories, |path, parsed| {
-            if provider == Provider::Claude
-                && let Some(project) = extract_claude_project_path(path)
-            {
-                for usage in &parsed {
-                    projects
-                        .entry(usage.session_id.clone())
-                        .or_insert_with(|| project.clone());
-                }
-            }
+        let coverage = scan_directory_sessions(provider, &directories, |_, parsed| {
             sessions.extend(parsed);
         });
-        let mut sessions = merge_session_usages(sessions);
-        for usage in &mut sessions {
-            if usage.project_path.is_none() {
-                usage.project_path = projects.remove(&usage.session_id);
-            }
-        }
-        (sessions, coverage.issues)
+        (merge_session_usages(sessions), coverage.issues)
     }
 
     fn find_claude_sessions(
@@ -234,11 +218,60 @@ pub struct SessionResponse {
     pub timestamp: Option<DateTime<Utc>>,
     pub model: String,
     pub tokens: ResponseTokens,
+    /// Working-directory evidence belonging to this response. Older receipts
+    /// have no such evidence; their session's last cwd must not be substituted.
+    #[serde(default, skip_serializing_if = "ResponseProject::is_unknown")]
+    pub project: ResponseProject,
     /// Provider response identity, also used to deduplicate replayed files.
     pub dedup_key: Option<String>,
     /// Other observations proven to describe this same response. Codex writes
     /// both response-id records and legacy summaries for a completed request.
     pub dedup_aliases: Vec<String>,
+}
+
+/// Project attribution is independent of token completeness. Conflicting
+/// replay copies remain ambiguous, even if a later copy has larger counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "status", content = "path", rename_all = "camelCase")]
+pub enum ResponseProject {
+    #[default]
+    Unknown,
+    Known(PathBuf),
+    Ambiguous,
+}
+
+impl ResponseProject {
+    fn from_path(path: Option<PathBuf>) -> Self {
+        path.filter(|path| !path.as_os_str().is_empty())
+            .map_or(Self::Unknown, Self::Known)
+    }
+
+    const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Known(path) => Some(path),
+            Self::Unknown | Self::Ambiguous => None,
+        }
+    }
+
+    pub(crate) const fn status(&self) -> &'static str {
+        match self {
+            Self::Known(_) => "known",
+            Self::Unknown => "unknown",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+
+    fn merge(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Ambiguous, _) | (_, Self::Ambiguous) => Self::Ambiguous,
+            (Self::Known(left), Self::Known(right)) if left != right => Self::Ambiguous,
+            (Self::Unknown, known) | (known, _) => known.clone(),
+        }
+    }
 }
 
 impl SessionResponse {
@@ -280,6 +313,7 @@ impl SessionResponse {
 
     fn merge_observation(&mut self, other: Self) {
         let timestamp = first_observed(self.timestamp, other.timestamp);
+        let project = self.project.merge(&other.project);
         // Tier evidence is independent of counter completeness. An older
         // archive or native token record with larger counters must not erase
         // a direct response's observed nonstandard tier.
@@ -296,6 +330,7 @@ impl SessionResponse {
             *self = other;
         }
         self.timestamp = timestamp;
+        self.project = project;
         self.tokens.service_tier = service_tier;
         self.dedup_aliases = keys
             .into_iter()
@@ -374,6 +409,45 @@ impl SessionResponses {
 }
 
 impl SessionUsage {
+    /// Split only recorded response evidence. One logical session may appear
+    /// in several projects; no response or token is duplicated between them.
+    pub(crate) fn project_usages(&self) -> BTreeMap<ResponseProject, Self> {
+        let mut projects = BTreeMap::<ResponseProject, Self>::new();
+        for response in &self.responses {
+            let usage = projects
+                .entry(response.project.clone())
+                .or_insert_with(|| Self {
+                    session_id: self.session_id.clone(),
+                    ..Self::default()
+                });
+            if let Some(timestamp) = response.timestamp {
+                usage.record_timestamp(timestamp);
+            }
+            usage.responses.push(response.clone());
+        }
+        for usage in projects.values_mut() {
+            usage.refresh_totals();
+        }
+        projects
+    }
+
+    pub(crate) fn project_attribution(&self) -> &'static str {
+        let projects: BTreeSet<_> = self.responses.iter().map(|row| &row.project).collect();
+        if projects.contains(&ResponseProject::Ambiguous) {
+            "ambiguous"
+        } else if projects.is_empty()
+            || projects.len() == 1 && projects.contains(&ResponseProject::Unknown)
+        {
+            "unknown"
+        } else if projects.contains(&ResponseProject::Unknown) {
+            "partial"
+        } else if projects.len() > 1 {
+            "mixed"
+        } else {
+            "known"
+        }
+    }
+
     /// Keep billable responses in a half-open event-time interval. File mtimes
     /// cannot identify when usage was incurred: copies and resumed transcripts
     /// commonly contain older responses. Call this after merging replays.
@@ -405,7 +479,7 @@ impl SessionUsage {
         self.ended_at = Some(self.ended_at.map_or(ts, |cur| cur.max(ts)));
     }
 
-    fn refresh_totals(&mut self) {
+    pub(crate) fn refresh_totals(&mut self) {
         self.input_tokens = 0;
         self.output_tokens = 0;
         self.cache_read_tokens = 0;
@@ -422,6 +496,14 @@ impl SessionUsage {
                 .saturating_add(tokens.cache_write_1h);
             self.models_used.insert(response.model.clone());
         }
+        self.project_path = self.responses.first().and_then(|first| {
+            first.project.path().and_then(|path| {
+                self.responses
+                    .iter()
+                    .all(|row| row.project == first.project)
+                    .then(|| path.to_path_buf())
+            })
+        });
     }
 
     fn merge(&mut self, other: Self) {
@@ -430,9 +512,6 @@ impl SessionUsage {
         }
         if let Some(end) = other.ended_at {
             self.record_timestamp(end);
-        }
-        if self.project_path.is_none() {
-            self.project_path = other.project_path;
         }
         self.message_count = self.message_count.max(other.message_count);
         let mut responses = SessionResponses::default();
@@ -505,13 +584,7 @@ impl ClaudeSessionParser {
     /// # Errors
     /// Returns an error if the file cannot be opened or read.
     pub fn parse_sessions(&self, path: &Path) -> Result<Vec<SessionUsage>> {
-        let mut sessions = parse_session_logs(path, Provider::Claude)?.into_sessions()?;
-        for usage in &mut sessions {
-            if usage.project_path.is_none() {
-                usage.project_path = extract_claude_project_path(path);
-            }
-        }
-        Ok(sessions)
+        parse_session_logs(path, Provider::Claude)?.into_sessions()
     }
 }
 
@@ -725,6 +798,7 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
     let mut session_id = session_id_from_path(path);
     let mut codex = CodexUsageParser::new(session_id.clone());
     let mut sessions = BTreeMap::<String, (SessionUsage, SessionResponses)>::new();
+    let mut projects = HashMap::<String, ResponseProject>::new();
 
     loop {
         bytes.clear();
@@ -734,6 +808,8 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
         let Ok(line) = std::str::from_utf8(&bytes) else {
             parsed.invalid_utf8 = true;
             parsed.malformed_lines += 1;
+            projects.clear();
+            codex.projects.clear();
             continue;
         };
         if line.trim().is_empty() {
@@ -741,6 +817,8 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
         }
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             parsed.malformed_lines += 1;
+            projects.clear();
+            codex.projects.clear();
             continue;
         };
         let metadata_id = if provider == Provider::Codex {
@@ -767,6 +845,11 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
         if let Some(id) = metadata_id {
             session_id = id.to_string();
         }
+        if provider == Provider::Claude
+            && let Some(project) = recorded_project(&value)
+        {
+            projects.insert(session_id.clone(), project);
+        }
         let (usage, responses) = sessions.entry(session_id.clone()).or_insert_with(|| {
             (
                 SessionUsage {
@@ -780,17 +863,13 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
         if let Some(ts) = extract_timestamp(&value) {
             usage.record_timestamp(ts);
         }
-        if let Some(cwd) = value
-            .get("cwd")
-            .and_then(Value::as_str)
-            .or_else(|| value.get("payload")?.get("cwd")?.as_str())
-        {
-            usage.project_path = Some(PathBuf::from(cwd));
-        }
         let response = if provider == Provider::Codex {
             codex.parse(&value)
         } else {
-            parsed.claude_response(&value)
+            parsed.claude_response(&value).map(|mut response| {
+                response.project = projects.get(&session_id).cloned().unwrap_or_default();
+                response
+            })
         };
         if let Some(timestamp) = response.as_ref().and_then(|r| r.timestamp) {
             usage.record_timestamp(timestamp);
@@ -807,6 +886,23 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
         })
         .collect();
     Ok(parsed)
+}
+
+/// An explicit cwd belongs to this point in the native journal. Missing or
+/// conflicting metadata must not borrow a later session summary's project.
+fn recorded_project(value: &Value) -> Option<ResponseProject> {
+    let mut project: Option<ResponseProject> = None;
+    for record in codex_direct_records(value) {
+        if let Some(cwd) = record.get("cwd") {
+            let observed = ResponseProject::from_path(
+                cwd.as_str()
+                    .filter(|path| !path.trim().is_empty())
+                    .map(PathBuf::from),
+            );
+            project = Some(project.map_or_else(|| observed.clone(), |old| old.merge(&observed)));
+        }
+    }
+    project
 }
 
 /// Validate every supplied alias. A malformed counter cannot turn into zero
@@ -945,6 +1041,7 @@ fn claude_response(value: &Value) -> std::result::Result<Option<SessionResponse>
         timestamp: extract_timestamp(value),
         model: model.to_string(),
         tokens,
+        project: recorded_project(value).unwrap_or_default(),
         dedup_key: claude_response_key(value),
         dedup_aliases: Vec::new(),
     }))
@@ -1016,6 +1113,7 @@ impl CodexTokenTotals {
 struct CodexUsageParser {
     session: String,
     models: HashMap<String, String>,
+    projects: HashMap<String, ResponseProject>,
     cumulative: HashMap<String, CodexTokenTotals>,
     seen: HashSet<String>,
     pending_responses: HashMap<String, SessionResponses>,
@@ -1028,6 +1126,7 @@ impl CodexUsageParser {
         Self {
             session,
             models: HashMap::new(),
+            projects: HashMap::new(),
             cumulative: HashMap::new(),
             seen: HashSet::new(),
             pending_responses: HashMap::new(),
@@ -1078,10 +1177,14 @@ impl CodexUsageParser {
         {
             self.session = id.to_string();
         }
-        if value.get("type").and_then(Value::as_str) == Some("session_meta") {
-            if let Some(id) = payload.get("id").and_then(Value::as_str) {
-                self.session = id.to_string();
-            }
+        let is_metadata = value.get("type").and_then(Value::as_str) == Some("session_meta");
+        if is_metadata && let Some(id) = payload.get("id").and_then(Value::as_str) {
+            self.session = id.to_string();
+        }
+        if let Some(project) = recorded_project(value) {
+            self.projects.insert(self.session.clone(), project);
+        }
+        if is_metadata {
             if let Some(model) = extract_model(value) {
                 self.models.insert(self.session.clone(), model.to_string());
             }
@@ -1109,6 +1212,11 @@ impl CodexUsageParser {
                 timestamp: extract_timestamp(value),
                 model,
                 tokens,
+                project: self
+                    .projects
+                    .get(&self.session)
+                    .cloned()
+                    .unwrap_or_default(),
                 dedup_key: Some(response_key.clone()),
                 dedup_aliases: Vec::new(),
             };
@@ -1127,7 +1235,13 @@ impl CodexUsageParser {
         if payload.get("type").and_then(Value::as_str) == Some("token_count") {
             return self.token_count_response(value, model);
         }
-        Self::direct_response(value, &model)
+        Self::direct_response(
+            value,
+            &model,
+            self.projects
+                .get(&self.session)
+                .unwrap_or(&ResponseProject::Unknown),
+        )
     }
 
     fn token_count_response(
@@ -1194,6 +1308,11 @@ impl CodexUsageParser {
             timestamp: extract_timestamp(value),
             model,
             tokens,
+            project: self
+                .projects
+                .get(&self.session)
+                .cloned()
+                .unwrap_or_default(),
             dedup_key: Some(key),
             dedup_aliases: Vec::new(),
         }))
@@ -1252,6 +1371,7 @@ impl CodexUsageParser {
     fn direct_response(
         event: &Value,
         context_model: &str,
+        project: &ResponseProject,
     ) -> std::result::Result<Option<SessionResponse>, &'static str> {
         let Some((record, usage)) = codex_direct_records(event).find_map(|record| {
             ["usage", "token_usage", "usage_stats", "tokens"]
@@ -1327,6 +1447,7 @@ impl CodexUsageParser {
                 .unwrap_or(context_model)
                 .to_string(),
             tokens,
+            project: project.clone(),
             dedup_key: codex_direct_response_key(record),
             dedup_aliases: Vec::new(),
         }))
@@ -1576,14 +1697,7 @@ pub(crate) fn scan_sessions_retained(
     history_path: &Path,
 ) -> RetainedSessionScan {
     let mut sessions = Vec::new();
-    let coverage = scan_directory_sessions(provider, directories, |path, mut parsed| {
-        if provider == Provider::Claude {
-            for usage in &mut parsed {
-                if usage.project_path.is_none() {
-                    usage.project_path = extract_claude_project_path(path);
-                }
-            }
-        }
+    let coverage = scan_directory_sessions(provider, directories, |_, parsed| {
         sessions.extend(parsed);
     });
     let mut observed = RetainedSessionScan {
@@ -1899,6 +2013,164 @@ malformed-line
         assert_eq!(usage.message_count, 2);
         assert!(usage.started_at.is_some());
         assert!(usage.ended_at.is_some());
+    }
+
+    #[test]
+    fn claude_attributes_each_response_to_its_own_context_and_stops_at_invalid_records() {
+        let temp = TempDir::new().unwrap();
+        let log_path = temp.path().join("changing-project.jsonl");
+        let receipt = |session, id, minute| {
+            serde_json::json!({
+                "sessionId": session,
+                "timestamp": format!("2026-11-20T10:{minute:02}:00Z"),
+                "message": {"id": id, "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 100, "output_tokens": 10}}
+            })
+        };
+        let lines = [
+            serde_json::json!({"sessionId": "main", "cwd": "/work/alpha"}).to_string(),
+            receipt("main", "a", 0).to_string(),
+            serde_json::json!({"sessionId": "other", "cwd": "/work/other"}).to_string(),
+            receipt("main", "a2", 1).to_string(),
+            serde_json::json!({"sessionId": "main", "cwd": "/work/beta"}).to_string(),
+            receipt("main", "b", 2).to_string(),
+            "{truncated-context".into(),
+            receipt("main", "unknown", 3).to_string(),
+            serde_json::json!({"sessionId": "main", "cwd": "/work/gamma"}).to_string(),
+            receipt("main", "c", 4).to_string(),
+        ];
+        fs::write(&log_path, lines.join("\n")).unwrap();
+        let parsed = parse_session_logs(&log_path, Provider::Claude).unwrap();
+        assert_eq!(parsed.malformed_lines, 1);
+        let main = parsed
+            .sessions
+            .iter()
+            .find(|row| row.session_id == "main")
+            .unwrap();
+        assert_eq!(main.responses.len(), 5);
+        assert!(main.project_path.is_none());
+        assert_eq!(main.project_attribution(), "partial");
+        assert_eq!(
+            main.responses[0].project,
+            ResponseProject::Known("/work/alpha".into())
+        );
+        assert_eq!(main.responses[1].project, main.responses[0].project);
+        assert_eq!(
+            main.responses[2].project,
+            ResponseProject::Known("/work/beta".into())
+        );
+        assert_eq!(main.responses[3].project, ResponseProject::Unknown);
+        assert_eq!(
+            main.responses[4].project,
+            ResponseProject::Known("/work/gamma".into())
+        );
+        let projects = main.project_usages();
+        assert_eq!(projects.len(), 4);
+        assert_eq!(
+            projects.values().map(|row| row.input_tokens).sum::<i64>(),
+            main.input_tokens
+        );
+        let alpha = &projects[&ResponseProject::Known("/work/alpha".into())];
+        assert_eq!(alpha.responses.len(), 2);
+        assert_eq!(
+            (alpha.ended_at.unwrap() - alpha.started_at.unwrap()).num_minutes(),
+            1
+        );
+        assert_eq!(
+            alpha.project_path.as_deref(),
+            Some(Path::new("/work/alpha"))
+        );
+    }
+
+    #[test]
+    fn codex_pending_usage_keeps_its_original_project_when_legacy_counters_arrive_later() {
+        let mut parser = CodexUsageParser::new("session".into());
+        parser.parse(&serde_json::json!({"type": "session_meta",
+            "payload": {"id": "session", "cwd": "/work/alpha"}}));
+        let mut responses = SessionResponses::default();
+        responses.extend(parser.parse(&serde_json::json!({
+            "timestamp": "2026-11-20T10:00:00Z", "type": "token_usage_record",
+            "payload": {"thread_id": "session", "response_id": "native", "model": "gpt-4o",
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+                "thread_token_usage": {"input_tokens": 100, "output_tokens": 10}}
+        })));
+        parser
+            .parse(&serde_json::json!({"type": "turn_context", "payload": {"cwd": "/work/beta"}}));
+        let summary = |second, input, output| {
+            serde_json::json!({
+                "timestamp": format!("2026-11-20T10:00:{second:02}Z"), "type": "event_msg",
+                "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": input, "output_tokens": output},
+                    "last_token_usage": {"input_tokens": 100, "output_tokens": 10}}}
+            })
+        };
+        responses.extend(parser.parse(&summary(1, 100, 10)));
+        responses.extend(parser.parse(&summary(2, 200, 20)));
+        let responses = responses.into_records();
+        assert_eq!(responses.len(), 2);
+        assert_eq!(
+            responses[0].project,
+            ResponseProject::Known("/work/alpha".into())
+        );
+        assert_eq!(responses[0].dedup_aliases.len(), 1);
+        assert_eq!(
+            responses[1].project,
+            ResponseProject::Known("/work/beta".into())
+        );
+
+        parser.parse(&serde_json::json!({"type": "session_meta", "payload": {"id": "other"}}));
+        let other = parser
+            .parse(&serde_json::json!({
+                "type": "token_usage_record", "payload": {"thread_id": "other",
+                    "response_id": "other", "model": "gpt-4o",
+                    "usage": {"input_tokens": 10, "output_tokens": 1}}
+            }))
+            .unwrap();
+        assert_eq!(other.project, ResponseProject::Unknown);
+    }
+
+    #[test]
+    fn replay_project_evidence_is_order_independent_and_conflicts_cannot_be_erased() {
+        let receipt = |input, project| SessionResponse {
+            timestamp: DateTime::from_timestamp(1_800_000_000, 0),
+            model: "known".into(),
+            tokens: ResponseTokens {
+                input,
+                ..ResponseTokens::default()
+            },
+            project,
+            dedup_key: Some("same-response".into()),
+            dedup_aliases: Vec::new(),
+        };
+        let records = [
+            receipt(10, ResponseProject::Known("/work/alpha".into())),
+            receipt(500, ResponseProject::Unknown),
+            receipt(150, ResponseProject::Known("/work/beta".into())),
+        ];
+        let mut known = SessionResponses::default();
+        known.extend([records[1].clone(), records[0].clone()]);
+        let known = known.into_records();
+        assert_eq!(known[0].tokens.input, 500);
+        assert_eq!(known[0].project, records[0].project);
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut stream = SessionResponses::default();
+            stream.extend(order.map(|index| records[index].clone()));
+            stream.extend([receipt(900, ResponseProject::Known("/work/alpha".into()))]);
+            let responses = stream.into_records();
+            assert_eq!(responses.len(), 1);
+            assert_eq!(responses[0].tokens.input, 900);
+            assert_eq!(responses[0].project, ResponseProject::Ambiguous);
+            let restored: SessionResponse =
+                serde_json::from_str(&serde_json::to_string(&responses[0]).unwrap()).unwrap();
+            assert_eq!(restored.project, ResponseProject::Ambiguous);
+        }
     }
 
     #[test]
@@ -2696,6 +2968,7 @@ malformed-line
                 input,
                 ..ResponseTokens::default()
             },
+            project: ResponseProject::Unknown,
             dedup_key: Some("same-response".into()),
             dedup_aliases: Vec::new(),
         };

@@ -127,6 +127,8 @@ pub struct PricingTable {
     overrides: Vec<(Regex, ModelPricing)>,
     /// Complete tariffs applicable only to a concrete returned API service tier.
     service_tiers: BTreeMap<ConfigurableServiceTier, BTreeMap<String, CustomTariff>>,
+    /// Authoritative dated tariffs for an exact model family and returned tier.
+    historical: HistoricalTariffs,
     /// Identifies the exact user rates used to calculate a cached report.
     pub(crate) override_digest: Option<String>,
     /// When this pricing data became effective.
@@ -143,12 +145,93 @@ struct PricingFile {
     models: BTreeMap<String, PricingOverride>,
     #[serde(default)]
     service_tiers: BTreeMap<ConfigurableServiceTier, ServiceTierOverrides>,
+    #[serde(default)]
+    historical: Vec<HistoricalTariff>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServiceTierOverrides {
     models: BTreeMap<String, PricingOverride>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoricalTariff {
+    model: String,
+    /// Inclusive UTC date or offset-qualified RFC 3339 timestamp.
+    effective_from: String,
+    /// Exclusive bound; an omitted bound ends at the next entry, if present.
+    effective_until: Option<String>,
+    /// Omit for Standard/unspecified returned tiers, as with ordinary models.
+    service_tier: Option<ConfigurableServiceTier>,
+    rates: PricingOverride,
+}
+
+#[derive(Debug, Clone)]
+struct DatedTariff {
+    start: DateTime<Utc>,
+    end: Option<DateTime<Utc>>,
+    rates: CustomTariff,
+}
+
+type HistoricalTariffs = BTreeMap<(String, Option<ConfigurableServiceTier>), Vec<DatedTariff>>;
+
+fn tariff_boundary(value: &str) -> Result<DateTime<Utc>> {
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
+        return Ok(timestamp.with_timezone(&Utc));
+    }
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|timestamp| timestamp.and_utc())
+        .ok_or_else(|| {
+            CautError::Config(format!(
+                "Invalid tariff boundary {value:?}; use a UTC YYYY-MM-DD date or an RFC 3339 timestamp with an offset"
+            ))
+        })
+}
+
+fn historical_tariffs(entries: Vec<HistoricalTariff>) -> Result<HistoricalTariffs> {
+    let mut timelines = HistoricalTariffs::new();
+    for entry in entries {
+        let model = pricing_model_name(&entry.model)?;
+        let start = tariff_boundary(&entry.effective_from)?;
+        let end = entry
+            .effective_until
+            .as_deref()
+            .map(tariff_boundary)
+            .transpose()?;
+        if end.is_some_and(|end| end <= start) {
+            return Err(CautError::Config(format!(
+                "Historical tariff for {model} must end after it starts"
+            )));
+        }
+        let rates = CustomTariff::from_override(&model, entry.rates)?;
+        timelines
+            .entry((model, entry.service_tier))
+            .or_default()
+            .push(DatedTariff { start, end, rates });
+    }
+    for ((model, tier), entries) in &mut timelines {
+        entries.sort_unstable_by_key(|entry| entry.start);
+        for index in 1..entries.len() {
+            let start = entries[index].start;
+            let previous = &mut entries[index - 1];
+            if previous.start == start || previous.end.is_some_and(|end| end > start) {
+                return Err(CautError::Config(format!(
+                    "Overlapping historical tariffs for {model} ({})",
+                    tier.map_or("standard", ConfigurableServiceTier::name)
+                )));
+            }
+            // An open-ended version is superseded by the next version. An
+            // explicit earlier end preserves an intentional unpriced gap.
+            if previous.end.is_none() {
+                previous.end = Some(start);
+            }
+        }
+    }
+    Ok(timelines)
 }
 
 /// Only concrete observed tiers may select an applicable custom tariff. Keep
@@ -284,16 +367,7 @@ fn normalize_overrides(
     let mut normalized = BTreeMap::new();
     let mut tariffs = BTreeMap::new();
     for (name, rates) in models {
-        let model = canonical_model_id(&name);
-        if model.is_empty()
-            || model
-                .chars()
-                .any(|character| character.is_whitespace() || character.is_control())
-        {
-            return Err(CautError::Config(format!(
-                "Invalid pricing model name {name:?}"
-            )));
-        }
+        let model = pricing_model_name(&name)?;
         if let Some(previous) = normalized.insert(model.clone(), name.clone()) {
             return Err(CautError::Config(format!(
                 "Duplicate pricing for model family {model}: {previous:?} and {name:?}"
@@ -303,6 +377,20 @@ fn normalize_overrides(
         tariffs.insert(model, tariff);
     }
     Ok(tariffs)
+}
+
+fn pricing_model_name(name: &str) -> Result<String> {
+    let model = canonical_model_id(name);
+    if model.is_empty()
+        || model
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(CautError::Config(format!(
+            "Invalid pricing model name {name:?}"
+        )));
+    }
+    Ok(model)
 }
 
 fn validate_prices(pricing: &ModelPricing) -> Result<()> {
@@ -495,6 +583,8 @@ impl PricingTable {
     /// `long_prompt` section, its ordinary rates apply to every prompt size.
     /// `service_tiers.<tier>.models` supplies separate exact tariffs for concrete
     /// returned API tiers without changing the model's Standard estimate.
+    /// `historical` entries select exact tariffs by the response timestamp;
+    /// a configured timeline makes uncovered or undated responses unpriced.
     ///
     /// # Errors
     /// Returns an error for unknown fields, incomplete tariffs, duplicate model
@@ -547,6 +637,7 @@ impl PricingTable {
             validate_prices(&pricing)?;
             table.overrides.push((matcher, pricing));
         }
+        table.historical = historical_tariffs(overrides.historical)?;
         if let Some(updated_at) = overrides.updated_at {
             Self::report_age("user-configured", updated_at);
         }
@@ -594,6 +685,36 @@ impl PricingTable {
                 hash.update([0]);
                 hash_prices(&mut hash, &tariff.ordinary);
                 if let Some((threshold, pricing)) = &tariff.long_prompt {
+                    hash.update([1]);
+                    hash.update(threshold.to_le_bytes());
+                    hash_prices(&mut hash, pricing);
+                } else {
+                    hash.update([0]);
+                }
+            }
+            hash.update([0]);
+        }
+        hash.update(b"\0historical_tariffs\0");
+        for ((model, tier), entries) in &self.historical {
+            hash.update(model.as_bytes());
+            hash.update([0]);
+            hash.update(
+                tier.map_or("standard", ConfigurableServiceTier::name)
+                    .as_bytes(),
+            );
+            hash.update([0]);
+            for entry in entries {
+                hash.update(entry.start.timestamp().to_le_bytes());
+                hash.update(entry.start.timestamp_subsec_nanos().to_le_bytes());
+                if let Some(end) = entry.end {
+                    hash.update([1]);
+                    hash.update(end.timestamp().to_le_bytes());
+                    hash.update(end.timestamp_subsec_nanos().to_le_bytes());
+                } else {
+                    hash.update([0]);
+                }
+                hash_prices(&mut hash, &entry.rates.ordinary);
+                if let Some((threshold, pricing)) = &entry.rates.long_prompt {
                     hash.update([1]);
                     hash.update(threshold.to_le_bytes());
                     hash_prices(&mut hash, pricing);
@@ -876,6 +997,7 @@ impl PricingTable {
             exact_overrides: BTreeSet::new(),
             overrides: Vec::new(),
             service_tiers: BTreeMap::new(),
+            historical: BTreeMap::new(),
             override_digest: None,
             effective_date: BUILTIN_EFFECTIVE_DATE,
         }
@@ -958,28 +1080,68 @@ impl PricingTable {
             .or_else(|| self.models.get(&id))
     }
 
-    /// API-rate cost in USD of one response, or None when its tariff is unknown.
+    /// API-rate cost in USD without an observation date. A dated tariff requires
+    /// [`Self::response_cost_at`]; absent date evidence cannot choose a version.
     #[must_use]
     pub fn response_cost(&self, model: &str, tokens: &ResponseTokens) -> Option<f64> {
-        self.response_breakdown(model, tokens)
+        self.response_cost_at(model, tokens, None)
+    }
+
+    /// API-rate cost of a response at its recorded event time, or None when the
+    /// applicable model, service tier or effective period has no known tariff.
+    #[must_use]
+    pub fn response_cost_at(
+        &self,
+        model: &str,
+        tokens: &ResponseTokens,
+        observed_at: Option<DateTime<Utc>>,
+    ) -> Option<f64> {
+        self.response_breakdown_at(model, tokens, observed_at)
             .map(|breakdown| breakdown.total_cost_usd)
     }
 
-    /// Per-token cost of a response, respecting its own model, prompt size and cache TTL.
+    /// Per-token cost without date evidence, respecting model, prompt size and cache TTL.
     #[must_use]
     pub fn response_breakdown(
         &self,
         model: &str,
         tokens: &ResponseTokens,
     ) -> Option<TokenCostBreakdown> {
+        self.response_breakdown_at(model, tokens, None)
+    }
+
+    /// Per-token cost at the response's event time. Historical entries take
+    /// precedence only within their exact model family and returned service tier.
+    /// Once that timeline is configured, gaps and missing dates stay unpriced.
+    #[must_use]
+    pub fn response_breakdown_at(
+        &self,
+        model: &str,
+        tokens: &ResponseTokens,
+        observed_at: Option<DateTime<Utc>>,
+    ) -> Option<TokenCostBreakdown> {
+        let tier = match tokens.service_tier {
+            None | Some(OpenAiServiceTier::Standard) => None,
+            Some(tier) => Some(ConfigurableServiceTier::from_observed(tier)?),
+        };
+        if !self.historical.is_empty()
+            && let Some(entries) = self.historical.get(&(canonical_model_id(model), tier))
+        {
+            let observed_at = observed_at?;
+            let index = entries.partition_point(|entry| entry.start <= observed_at);
+            let entry = entries.get(index.checked_sub(1)?)?;
+            if entry.end.is_some_and(|end| observed_at >= end) {
+                return None;
+            }
+            return Some(response_breakdown(
+                entry.rates.for_prompt(tokens.prompt_tokens()),
+                tokens,
+            ));
+        }
         // A generic model override cannot distinguish standard and priority
         // responses of the same model. Only an exact applicable tier tariff may
         // price other observed tiers; unresolved observations have no fallback.
-        if let Some(tier) = tokens
-            .service_tier
-            .filter(|tier| *tier != OpenAiServiceTier::Standard)
-        {
-            let tier = ConfigurableServiceTier::from_observed(tier)?;
+        if let Some(tier) = tier {
             let tariff = self
                 .service_tiers
                 .get(&tier)?
@@ -1015,6 +1177,7 @@ impl PricingTable {
     /// If the model is unknown, returns mid-tier pricing as a fallback.
     #[must_use]
     pub fn get_or_estimate(&self, model: &str) -> (ModelPricing, bool) {
+        let undated_tariff_known = !self.has_dated_standard_tariff(model);
         self.get(model).map_or_else(
             || {
                 // Conservative mid-tier estimate for unknown models
@@ -1026,8 +1189,13 @@ impl PricingTable {
                 );
                 (estimated, false)
             },
-            |pricing| (pricing.clone(), true),
+            |pricing| (pricing.clone(), undated_tariff_known),
         )
+    }
+
+    fn has_dated_standard_tariff(&self, model: &str) -> bool {
+        self.historical
+            .contains_key(&(canonical_model_id(model), None))
     }
 
     /// Get all known model names.
@@ -1189,6 +1357,13 @@ impl SessionCostCalculator {
 
         // Get pricing (known or estimated)
         let (pricing, model_known) = self.pricing.get_or_estimate(&primary_model);
+        // Aggregate-only records cannot locate any represented model's tokens
+        // within a dated tariff, even when a different model sets the estimate.
+        let model_known = model_known
+            && !usage
+                .models_used
+                .iter()
+                .any(|model| self.pricing.has_dated_standard_tariff(model));
 
         // Calculate token costs
         let breakdown = pricing.calculate_cost(
@@ -1224,9 +1399,11 @@ impl SessionCostCalculator {
         let mut model_known = true;
         let mut fallback_cost_usd = 0.0;
         for response in &usage.responses {
-            let priced = self
-                .pricing
-                .response_breakdown(&response.model, &response.tokens);
+            let priced = self.pricing.response_breakdown_at(
+                &response.model,
+                &response.tokens,
+                response.timestamp,
+            );
             let known = priced.is_some();
             let cost = priced.unwrap_or_else(|| {
                 model_known = false;
@@ -1340,6 +1517,237 @@ mod tests {
     use super::*;
     use crate::assert_float_eq;
     use std::collections::HashSet;
+
+    fn historical_rates(
+        model: &str,
+        from: &str,
+        until: Option<&str>,
+        tier: Option<&str>,
+        rate: f64,
+    ) -> String {
+        let until = until.map_or_else(String::new, |value| {
+            format!("effective_until = {value:?}\n")
+        });
+        let tier = tier.map_or_else(String::new, |value| format!("service_tier = {value:?}\n"));
+        format!(
+            "\n[[historical]]\nmodel = {model:?}\neffective_from = {from:?}\n{until}{tier}\
+             [historical.rates]\ninput_per_million = {rate}\noutput_per_million = {rate}\n\
+             cache_read_per_million = {rate}\ncache_creation_per_million = {rate}\n\
+             cache_creation_1h_per_million = {rate}\n"
+        )
+    }
+
+    fn historical_time(value: &str) -> Option<DateTime<Utc>> {
+        Some(value.parse().unwrap())
+    }
+
+    #[test]
+    fn historical_tariffs_use_event_time_and_canonical_model_boundaries() {
+        let old = historical_rates("GPT-5.6", "2026-11-01", None, None, 2.0);
+        let new = historical_rates("gpt-5.6-sol", "2026-12-01", None, None, 4.0);
+        // Configuration order does not choose the applicable version.
+        let table = PricingTable::with_overrides(&format!("{new}{old}")).unwrap();
+        let tokens = ResponseTokens {
+            input: 1_000_000,
+            ..ResponseTokens::default()
+        };
+        for (at, expected) in [
+            ("2026-11-01T00:00:00Z", 2.0),
+            ("2026-11-30T23:59:59.999999999Z", 2.0),
+            ("2026-12-01T00:00:00Z", 4.0),
+            ("2027-01-01T00:00:00Z", 4.0),
+        ] {
+            assert_float_eq!(
+                table
+                    .response_cost_at("gpt-5.6-sol-2026-12-01", &tokens, historical_time(at))
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(
+            table
+                .response_cost_at("gpt-5.6", &tokens, historical_time("2026-10-31T23:59:59Z"))
+                .is_none()
+        );
+        assert!(table.response_cost("gpt-5.6", &tokens).is_none());
+        assert!(table.response_cost("gpt-4o", &tokens).is_some());
+    }
+
+    #[test]
+    fn historical_gaps_never_fall_back_to_current_or_pattern_rates() {
+        let old = historical_rates("gpt-4o", "2026-11-01", Some("2026-11-10"), None, 2.0);
+        let new = historical_rates("gpt-4o", "2026-11-12", Some("2026-12-01"), None, 4.0);
+        let table = PricingTable::with_overrides(&format!(
+            "[[model]]\npattern = 'gpt-.*'\ninput_per_mtok = 99\noutput_per_mtok = 99\n{old}{new}"
+        ))
+        .unwrap();
+        let tokens = ResponseTokens {
+            input: 1_000_000,
+            ..ResponseTokens::default()
+        };
+        for at in [
+            "2026-10-31T23:59:59Z",
+            "2026-11-10T00:00:00Z",
+            "2026-11-11T12:00:00Z",
+            "2026-12-01T00:00:00Z",
+        ] {
+            assert!(
+                table
+                    .response_cost_at("gpt-4o", &tokens, historical_time(at))
+                    .is_none(),
+                "{at}"
+            );
+        }
+        assert!(table.response_cost("gpt-4o", &tokens).is_none());
+        let aggregate = make_usage(1_000_000, 0, &["gpt-4o"]);
+        let estimate = SessionCostCalculator::with_pricing(table).calculate(&aggregate);
+        assert!(!estimate.model_known);
+        assert_eq!(estimate.confidence, CostConfidence::Low);
+        assert_float_eq!(estimate.total_usd, estimate.fallback_cost_usd);
+    }
+
+    #[test]
+    fn aggregate_mixed_models_cannot_hide_a_non_primary_dated_tariff() {
+        let source = historical_rates("gpt-4o", "2026-11-01", None, None, 2.0);
+        let table = PricingTable::with_overrides(&source).unwrap();
+        let usage = make_usage(1_000_000, 100_000, &["gpt-4o", "claude-3-opus"]);
+        let estimate = SessionCostCalculator::with_pricing(table).calculate(&usage);
+        assert_eq!(estimate.model, "claude-3-opus");
+        assert!(!estimate.model_known);
+        assert_eq!(estimate.confidence, CostConfidence::Low);
+        assert!(estimate.total_usd > 0.0);
+        assert_float_eq!(estimate.total_usd, estimate.fallback_cost_usd);
+    }
+
+    #[test]
+    fn historical_service_tiers_have_independent_timelines_and_cache_tariffs() {
+        let standard = historical_rates("gpt-4o", "2026-11-01", None, None, 2.0);
+        let priority = historical_rates("gpt-4o", "2026-11-15", None, Some("priority"), 7.0);
+        let table = PricingTable::with_overrides(&format!("{standard}{priority}")).unwrap();
+        let mut tokens = ResponseTokens {
+            input: 200_000,
+            output: 300_000,
+            cache_read: 400_000,
+            cache_write_5m: 100_000,
+            ..ResponseTokens::default()
+        };
+        let at = historical_time("2026-11-20T12:00:00Z");
+        assert_float_eq!(table.response_cost_at("gpt-4o", &tokens, at).unwrap(), 2.0);
+        tokens.service_tier = Some(OpenAiServiceTier::Priority);
+        assert_float_eq!(table.response_cost_at("gpt-4o", &tokens, at).unwrap(), 7.0);
+        assert!(
+            table
+                .response_cost_at("gpt-4o", &tokens, historical_time("2026-11-10T12:00:00Z"))
+                .is_none()
+        );
+        for tier in [
+            OpenAiServiceTier::Flex,
+            OpenAiServiceTier::Auto,
+            OpenAiServiceTier::Other,
+        ] {
+            tokens.service_tier = Some(tier);
+            assert!(table.response_cost_at("gpt-4o", &tokens, at).is_none());
+        }
+    }
+
+    #[test]
+    fn historical_long_prompt_and_response_modifiers_apply_within_the_selected_version() {
+        let rates = historical_rates("claude-opus-5-5", "2026-11-01", None, None, 2.0);
+        let table = PricingTable::with_overrides(&format!(
+            "{rates}[historical.rates.long_prompt]\nthreshold_tokens = 1000000\n\
+             input_per_million = 4\noutput_per_million = 4\n\
+             cache_read_per_million = 4\ncache_creation_per_million = 4\n\
+             cache_creation_1h_per_million = 4\n"
+        ))
+        .unwrap();
+        let at = historical_time("2026-11-20T12:00:00Z");
+        let mut tokens = ResponseTokens {
+            input: 500_000,
+            cache_write_1h: 500_000,
+            ..ResponseTokens::default()
+        };
+        assert_float_eq!(
+            table
+                .response_cost_at("claude-opus-5-5", &tokens, at)
+                .unwrap(),
+            2.0
+        );
+        tokens.input += 1;
+        tokens.fast = true;
+        tokens.us_only_inference = true;
+        assert_float_eq!(
+            table
+                .response_cost_at("claude-opus-5-5", &tokens, at)
+                .unwrap(),
+            4.000_004 * 2.0 * 1.1,
+            1e-10
+        );
+    }
+
+    #[test]
+    fn historical_pricing_rejects_ambiguous_intervals_and_invalid_boundaries() {
+        let first = historical_rates("gpt-5.6", "2026-11-01", Some("2026-12-01"), None, 2.0);
+        for second in [
+            historical_rates("gpt-5.6-sol", "2026-11-01", None, None, 4.0),
+            historical_rates("gpt-5.6-sol", "2026-11-30", None, None, 4.0),
+        ] {
+            assert!(PricingTable::with_overrides(&format!("{first}{second}")).is_err());
+        }
+        for (from, until) in [
+            ("2026-11-01", Some("2026-11-01")),
+            ("2026-11-02", Some("2026-11-01")),
+            ("2026-02-30", None),
+            ("2026-11-01T12:00:00", None),
+            ("2026-11-01", Some("tomorrow")),
+        ] {
+            let source = historical_rates("gpt-4o", from, until, None, 1.0);
+            assert!(PricingTable::with_overrides(&source).is_err(), "{source}");
+        }
+        for tier in ["standard", "default", "auto", "other", "unexpected"] {
+            assert!(
+                PricingTable::with_overrides(&historical_rates(
+                    "gpt-4o",
+                    "2026-11-01",
+                    None,
+                    Some(tier),
+                    1.0
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn historical_fingerprint_tracks_effective_rates_and_normalized_intervals() {
+        let first = historical_rates("gpt-5.6", "2026-11-01", None, None, 2.0);
+        let second = historical_rates("gpt-5.6-sol", "2026-12-01", None, None, 4.0);
+        let table = PricingTable::with_overrides(&format!("{first}{second}")).unwrap();
+        let equivalent = historical_rates(
+            "GPT-5.6-SOL-2026-11-01",
+            "2026-10-31T20:00:00-04:00",
+            Some("2026-12-01T00:00:00Z"),
+            None,
+            2.0,
+        );
+        assert_eq!(
+            table.fingerprint(),
+            PricingTable::with_overrides(&format!("{second}{equivalent}"))
+                .unwrap()
+                .fingerprint()
+        );
+        for changed in [
+            second.replace("2026-12-01", "2026-12-02"),
+            second.replace("= 4", "= 5"),
+            historical_rates("gpt-5.6-sol", "2026-12-01", None, Some("priority"), 4.0),
+        ] {
+            assert_ne!(
+                table.fingerprint(),
+                PricingTable::with_overrides(&format!("{first}{changed}"))
+                    .unwrap()
+                    .fingerprint()
+            );
+        }
+    }
 
     #[test]
     fn gemini_prices_include_cached_input_and_thinking_output() {
@@ -1567,6 +1975,7 @@ output_per_mtok = 10.0
                 timestamp: Some(Utc::now()),
                 model: "claude-custom-model".into(),
                 tokens,
+                project: Default::default(),
                 dedup_key: None,
                 dedup_aliases: Vec::new(),
             });

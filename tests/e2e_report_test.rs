@@ -84,6 +84,30 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    fn projects(&self) -> Value {
+        let output = self
+            .command()
+            .args([
+                "session",
+                "--provider",
+                "claude",
+                "--by-project",
+                "--json",
+                "--since",
+                "2025-01-02T00:00:00Z",
+                "--until",
+                "2025-01-03T00:00:00Z",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
     async fn monitor(&self) -> (tokio::process::Child, String) {
         use std::process::Stdio;
         use tokio::io::AsyncReadExt;
@@ -300,6 +324,178 @@ fn assert_dollars(actual: &Value, expected: f64) {
     assert!(
         (actual.as_f64().unwrap() - expected).abs() < 1e-9,
         "{actual} != {expected}"
+    );
+}
+
+#[test]
+fn projects_follow_response_context_across_resumed_sessions_periods_and_log_rotation() {
+    let fixture = Fixture::new();
+    let project_receipt = |id, timestamp, input, project| {
+        let mut receipt = receipt(id, Some(timestamp), "claude-sonnet-4-5", input);
+        receipt["cwd"] = json!(project);
+        receipt
+    };
+    fixture.write(
+        "claude/projects/project/session.jsonl",
+        &[
+            project_receipt(
+                "previous",
+                "2025-01-01T12:00:00Z",
+                100_000,
+                "/work/previous",
+            ),
+            project_receipt("alpha", "2025-01-02T00:00:00Z", 200_000, "/work/alpha"),
+            project_receipt("beta", "2025-01-02T12:00:00Z", 300_000, "/work/beta"),
+            project_receipt("future", "2025-01-03T00:00:00Z", 9_000_000, "/work/future"),
+        ],
+    );
+    // A copied receipt without context may fill counters, but cannot erase
+    // the original response's observed working directory.
+    fixture.write(
+        "claude/projects/copy/partial.jsonl",
+        &[receipt(
+            "alpha",
+            Some("2025-01-02T00:00:00Z"),
+            "claude-sonnet-4-5",
+            200_000,
+        )],
+    );
+    for _ in 0..2 {
+        let report = fixture.json(&[]);
+        let current = &report["data"][0]["current"];
+        assert_eq!(current["projectAttributionComplete"], true);
+        assert_eq!(current["projects"].as_array().unwrap().len(), 2);
+        assert_eq!(current["totals"]["sessionCount"], 1);
+        assert_eq!(current["totals"]["responseCount"], 2);
+        assert_dollars(&current["totals"]["knownCostUsd"], 1.5);
+        assert_eq!(current["projects"][0]["projectPath"], "/work/beta");
+        assert_dollars(&current["projects"][0]["totals"]["knownCostUsd"], 0.9);
+        assert_eq!(current["projects"][1]["projectPath"], "/work/alpha");
+        assert_dollars(&current["projects"][1]["totals"]["knownCostUsd"], 0.6);
+        assert_eq!(
+            report["data"][0]["previous"]["projects"][0]["projectPath"],
+            "/work/previous"
+        );
+        let session = fixture.projects();
+        assert_eq!(session["projectAttributionComplete"], true);
+        assert_eq!(session["sessions"][0]["project_attribution"], "mixed");
+        assert!(session["sessions"][0]["project_path"].is_null());
+        assert_eq!(session["projects"].as_array().unwrap().len(), 2);
+        assert_eq!(session["totals"]["sessionCount"], 1);
+        for (index, tokens, dollars) in [(0, 300_000, 0.9), (1, 200_000, 0.6)] {
+            assert_eq!(session["projects"][index]["sessionCount"], 1);
+            assert_eq!(session["projects"][index]["totalInputTokens"], tokens);
+            assert_dollars(&session["projects"][index]["totalCostUsd"], dollars);
+            assert_eq!(session["projects"][index]["coverageComplete"], true);
+        }
+    }
+    let limited = fixture.json(&["--limit", "1"]);
+    assert_eq!(limited["data"][0]["current"]["omittedProjects"], 1);
+    assert_dollars(
+        &limited["data"][0]["current"]["totals"]["knownCostUsd"],
+        1.5,
+    );
+    std::fs::rename(
+        fixture.path("claude/projects"),
+        fixture.path("rotated-projects"),
+    )
+    .unwrap();
+    let retained = fixture.json(&[]);
+    assert_eq!(
+        retained["data"][0]["current"]["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        retained["data"][0]["current"]["projectAttributionComplete"],
+        true
+    );
+    assert_eq!(
+        retained["data"][0]["current"]["projects"][0]["totals"]["coverageComplete"],
+        false
+    );
+    assert_dollars(
+        &retained["data"][0]["current"]["totals"]["knownCostUsd"],
+        1.5,
+    );
+    assert_dollars(&fixture.projects()["projects"][0]["totalCostUsd"], 0.9);
+}
+
+#[test]
+fn missing_and_conflicting_project_evidence_remains_unknown_without_losing_total_spending() {
+    let fixture = Fixture::new();
+    let mut conflict = receipt(
+        "conflict",
+        Some("2025-01-02T10:00:00Z"),
+        "claude-sonnet-4-5",
+        100_000,
+    );
+    conflict["cwd"] = json!("/work/alpha");
+    let mut known = receipt(
+        "known",
+        Some("2025-01-02T11:00:00Z"),
+        "claude-sonnet-4-5",
+        200_000,
+    );
+    known["cwd"] = json!("/work/known|project\n\u{001b}[31m");
+    fixture.write(
+        "claude/projects/project/session.jsonl",
+        &[
+            receipt(
+                "unknown",
+                Some("2025-01-02T09:00:00Z"),
+                "claude-sonnet-4-5",
+                70_000,
+            ),
+            conflict.clone(),
+            known,
+        ],
+    );
+    conflict["cwd"] = json!("/work/beta");
+    fixture.write("claude/projects/copy/replay.jsonl", &[conflict]);
+    let report = fixture.json(&[]);
+    let current = &report["data"][0]["current"];
+    assert_eq!(current["totals"]["coverageComplete"], true);
+    assert_eq!(current["projectAttributionComplete"], false);
+    assert_eq!(current["totals"]["responseCount"], 3);
+    assert_eq!(current["totals"]["totalTokens"], 370_000);
+    assert_dollars(&current["totals"]["knownCostUsd"], 1.11);
+    let projects = current["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 3);
+    assert_eq!(projects[0]["attribution"], "known");
+    assert_eq!(projects[1]["attribution"], "ambiguous");
+    assert_eq!(projects[2]["attribution"], "unknown");
+    assert!(projects[1]["projectPath"].is_null());
+    assert!(projects[2]["projectPath"].is_null());
+    assert!(
+        projects
+            .iter()
+            .all(|row| row["totals"]["coverageComplete"] == false)
+    );
+    let session = fixture.projects();
+    assert_eq!(session["coverageComplete"], true);
+    assert_eq!(session["projectAttributionComplete"], false);
+    assert_eq!(session["sessions"][0]["project_attribution"], "ambiguous");
+    assert_eq!(session["projects"].as_array().unwrap().len(), 3);
+    assert_dollars(&session["totals"]["totalCostUsd"], 1.11);
+    for format in ["human", "md"] {
+        let output = fixture.report(&["--format", format]);
+        let rendered = String::from_utf8(output.stdout).unwrap();
+        assert!(rendered.contains("Projects in reported period"));
+        assert!(rendered.contains("Unknown project (conflicting evidence)"));
+        assert!(rendered.contains("≥$0.600000"));
+        assert!(!rendered.contains('\x1b'));
+        if format == "md" {
+            assert!(rendered.contains("/work/known\\|project"));
+        }
+    }
+    let limited = fixture.json(&["--limit", "1"]);
+    assert_eq!(limited["data"][0]["current"]["omittedProjects"], 2);
+    assert_dollars(
+        &limited["data"][0]["current"]["totals"]["knownCostUsd"],
+        1.11,
     );
 }
 

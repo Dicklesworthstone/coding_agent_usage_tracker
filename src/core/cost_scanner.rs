@@ -763,7 +763,9 @@ fn add_responses(
                 let undated = scan.undated.get_or_insert_with(UndatedCostUsage::default);
                 undated.responses += 1;
                 undated.total_tokens = undated.total_tokens.saturating_add(tokens);
-                if let Some(cost) = pricing.response_cost(&response.model, &response.tokens) {
+                if let Some(cost) =
+                    pricing.response_cost_at(&response.model, &response.tokens, None)
+                {
                     *undated.known_cost_usd.get_or_insert(0.0) += cost;
                 } else {
                     undated.unpriced_tokens = undated.unpriced_tokens.saturating_add(tokens);
@@ -789,7 +791,7 @@ fn add_responses(
             .entry(canonical_model_id(&response.model))
             .or_default();
         model.tokens = model.tokens.saturating_add(tokens.total_tokens());
-        if let Some(cost) = pricing.response_cost(&response.model, &tokens) {
+        if let Some(cost) = pricing.response_cost_at(&response.model, &tokens, Some(timestamp)) {
             day.cost_usd += cost;
             day.priced_responses += 1;
             *model.cost.get_or_insert(0.0) += cost;

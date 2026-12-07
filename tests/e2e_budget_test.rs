@@ -51,6 +51,29 @@ impl BudgetHome {
             .unwrap()
     }
 
+    fn local_json(&self, arguments: &[&str]) -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_caut"))
+            .args(arguments)
+            .arg("--json")
+            .env("CAUT_CONFIG_DIR", self.root.path())
+            .env("CAUT_DATA_DIR", self.root.path().join("data"))
+            .env("CAUT_CACHE_DIR", self.root.path().join("cache"))
+            .env("CLAUDE_CONFIG_DIR", self.root.path().join("claude"))
+            .env("CODEX_HOME", self.root.path().join("codex"))
+            .env("GEMINI_CLI_HOME", self.root.path())
+            .env_remove("CAUT_PRICING_PATH")
+            .env_remove("SANDBOX")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        json(&output)
+    }
+
     fn mcp_budget(&self, provider: Option<&str>, configured_path: bool) -> Value {
         use std::io::Write as _;
         use std::process::Stdio;
@@ -281,6 +304,159 @@ fn json(output: &Output) -> Value {
             String::from_utf8_lossy(&output.stderr)
         )
     })
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // One retained evidence set is checked across every pricing consumer.
+fn dated_tariffs_agree_across_reports_and_keep_uncovered_history_unpriced() {
+    #[track_caller]
+    fn assert_cost(value: &Value, expected: f64) {
+        let Some(actual) = value.as_f64() else {
+            panic!("expected numeric cost {expected}, got {value}");
+        };
+        assert!(
+            (actual - expected).abs() < 1e-10,
+            "expected {expected}, got {value}"
+        );
+    }
+
+    let home = BudgetHome::new();
+    home.write_config(100.0);
+    fs::create_dir_all(home.log().parent().unwrap()).unwrap();
+    let now = Utc::now();
+    let start = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let change = start + (now - start) / 2;
+    let receipt = |id: &str, at: chrono::DateTime<Utc>| {
+        serde_json::json!({
+            "type": "assistant", "sessionId": "dated-session",
+            "timestamp": at.to_rfc3339(), "cwd": "/work/dated-prices",
+            "requestId": id, "message": {
+                "id": id, "model": "claude-dated-test",
+                "usage": {"input_tokens": 1000, "output_tokens": 0}
+            }
+        })
+    };
+    let early = receipt("early", start);
+    let late = receipt("late", change);
+    fs::write(home.log(), format!("{early}\n{late}\n{early}\n")).unwrap();
+    let tariff = |at: chrono::DateTime<Utc>, rate: f64| {
+        format!(
+            "\n[[historical]]\nmodel = 'claude-dated-test'\neffective_from = '{}'\n\
+             [historical.rates]\ninput_per_million = {rate}\noutput_per_million = {rate}\n\
+             cache_read_per_million = {rate}\ncache_creation_per_million = {rate}\n",
+            at.to_rfc3339()
+        )
+    };
+    let pricing = home.root.path().join("pricing.toml");
+    let first_tariff = tariff(start, 2.0);
+    let since = start.to_rfc3339();
+    let until = now.to_rfc3339();
+    let report_args = [
+        "report",
+        "--provider",
+        "claude",
+        "--since",
+        &since,
+        "--until",
+        &until,
+    ];
+
+    // Updating the later tariff must not reprice the earlier response. Cost
+    // deliberately omits --refresh to exercise pricing-fingerprint invalidation.
+    for (later_rate, expected) in [(4.0, 0.006), (5.0, 0.007)] {
+        fs::write(
+            &pricing,
+            format!("{first_tariff}{}", tariff(change, later_rate)),
+        )
+        .unwrap();
+        let cost = home.local_json(&["cost", "--provider", "claude"]);
+        assert_eq!(cost["data"][0]["last30DaysTokens"], 2000);
+        assert_cost(&cost["data"][0]["last30DaysCostUsd"], expected);
+        let session =
+            home.local_json(&["session", "--provider", "claude", "--id", "dated-session"]);
+        assert_eq!(session["sessions"][0]["session_id"], "dated-session");
+        assert_cost(&session["sessions"][0]["total_cost_usd"], expected);
+        assert_cost(&session["sessions"][0]["fallback_cost_usd"], 0.0);
+        let period = home.local_json(&report_args);
+        assert_cost(
+            &period["data"][0]["current"]["totals"]["knownCostUsd"],
+            expected,
+        );
+        assert_eq!(
+            period["data"][0]["current"]["totals"]["pricingComplete"],
+            true
+        );
+        let output = home.run(&["--provider", "claude", "--check", "--json"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let budget = json(&output);
+        for window in budget["providers"][0]["budgets"].as_array().unwrap() {
+            assert_cost(&window["spentUsd"], expected);
+            assert_eq!(window["pricedResponses"], 2);
+            assert_eq!(window["unpricedResponses"], 0);
+        }
+        let mcp = home.mcp_budget(Some("claude"), false);
+        assert_eq!(mcp["checkPasses"], true);
+        assert_cost(&mcp["providers"][0]["budgets"][0]["spentUsd"], expected);
+    }
+
+    // Before the first dated entry, even a model with other known prices has
+    // unresolved historical cost. It must not authorize a passing budget.
+    fs::write(&pricing, tariff(change, 5.0)).unwrap();
+    let output = home.run(&["--provider", "claude", "--check", "--json"]);
+    assert_eq!(output.status.code(), Some(3));
+    let budget = json(&output);
+    assert_eq!(budget["health"], "unknown");
+    for window in budget["providers"][0]["budgets"].as_array().unwrap() {
+        assert!(window["spentUsd"].is_null());
+        assert_cost(&window["knownCostUsd"], 0.005);
+        assert_eq!(window["pricedResponses"], 1);
+        assert_eq!(window["unpricedResponses"], 1);
+    }
+    let period = home.local_json(&report_args);
+    assert_eq!(
+        period["data"][0]["current"]["totals"]["pricingComplete"],
+        false
+    );
+    assert_cost(
+        &period["data"][0]["current"]["totals"]["knownCostUsd"],
+        0.005,
+    );
+    let session = home.local_json(&["session", "--provider", "claude", "--id", "dated-session"]);
+    assert!(
+        session["sessions"][0]["fallback_cost_usd"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    assert_eq!(home.mcp_budget(Some("claude"), false)["checkPasses"], false);
+
+    // Native log disappearance does not erase response timestamps or tariffs.
+    // Retained known costs survive, while source incompleteness remains visible.
+    fs::write(&pricing, format!("{first_tariff}{}", tariff(change, 5.0))).unwrap();
+    fs::rename(home.log(), home.root.path().join("retired-source.jsonl")).unwrap();
+    let cost = home.local_json(&["cost", "--provider", "claude"]);
+    assert_cost(&cost["data"][0]["last30DaysCostUsd"], 0.007);
+    let session = home.local_json(&["session", "--provider", "claude", "--id", "dated-session"]);
+    assert_cost(&session["sessions"][0]["total_cost_usd"], 0.007);
+    assert_eq!(session["coverageComplete"], false);
+    let period = home.local_json(&report_args);
+    assert_cost(
+        &period["data"][0]["current"]["totals"]["knownCostUsd"],
+        0.007,
+    );
+    assert_eq!(
+        period["data"][0]["current"]["totals"]["coverageComplete"],
+        false
+    );
+    let output = home.run(&["--provider", "claude", "--check", "--json"]);
+    assert_eq!(output.status.code(), Some(3));
+    let budget = json(&output);
+    assert_cost(&budget["providers"][0]["budgets"][0]["knownCostUsd"], 0.007);
+    assert!(budget["providers"][0]["budgets"][0]["spentUsd"].is_null());
 }
 
 async fn wait_monitored_budget(

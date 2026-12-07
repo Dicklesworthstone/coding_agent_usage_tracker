@@ -6,7 +6,7 @@
 use crate::cli::args::{OutputFormat, SessionArgs};
 use crate::core::pricing::{PricingTable, SessionCostCalculator, SessionModelCost};
 use crate::core::provider::Provider;
-use crate::core::session_logs::{SessionLogFinder, SessionUsage};
+use crate::core::session_logs::{ResponseProject, SessionLogFinder, SessionUsage};
 use crate::error::{CautError, Result};
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde::Serialize;
@@ -128,6 +128,9 @@ pub struct SessionSummary {
     pub model_breakdown: BTreeMap<String, SessionModelCost>,
     pub primary_model: String,
     pub confidence: String,
+    /// Whether all selected responses establish one project, several projects,
+    /// partial evidence, no evidence, or conflicting replay evidence.
+    pub project_attribution: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_path: Option<String>,
 }
@@ -149,6 +152,11 @@ impl SessionSummary {
 
         let mut models: Vec<String> = usage.models_used.iter().cloned().collect();
         models.sort();
+        let project_attribution = usage.project_attribution();
+        let project_path = (project_attribution == "known")
+            .then(|| usage.responses.first().and_then(|row| row.project.path()))
+            .flatten()
+            .map(|path| path.display().to_string());
 
         Self {
             session_id: usage.session_id.clone(),
@@ -166,7 +174,8 @@ impl SessionSummary {
             model_breakdown,
             primary_model: cost.model,
             confidence: cost.confidence.description().to_string(),
-            project_path: usage.project_path.as_ref().map(|p| p.display().to_string()),
+            project_attribution,
+            project_path,
         }
     }
 }
@@ -182,6 +191,9 @@ pub struct SessionOutput {
     /// False when discovery, damaged records or undated responses hide usage.
     /// Numeric values then describe observed subtotals, not complete totals.
     pub coverage_complete: bool,
+    /// False when included usage cannot be assigned to a known project.
+    /// This does not invalidate provider-wide token or cost totals.
+    pub project_attribution_complete: bool,
     pub sessions: Vec<SessionSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<ProjectSummary>,
@@ -215,7 +227,9 @@ pub struct SessionTotals {
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSummary {
     pub project_path: Option<String>,
+    pub attribution: &'static str,
     pub providers: Vec<String>,
+    pub coverage_complete: bool,
     #[serde(flatten)]
     pub totals: SessionTotals,
 }
@@ -304,6 +318,7 @@ fn build_session_output_selected(
     })?;
 
     let mut sessions = Vec::new();
+    let mut project_sessions = Vec::new();
     let mut undated_by_provider = BTreeMap::new();
     for (provider, mut usage) in usages {
         if period.is_bounded() {
@@ -316,6 +331,14 @@ fn build_session_output_selected(
             }
             if usage.responses.is_empty() {
                 continue;
+            }
+        }
+        if args.by_project {
+            for (project, part) in usage.project_usages() {
+                project_sessions.push((
+                    project,
+                    SessionSummary::from_usage(&part, provider, &calculator, false),
+                ));
             }
         }
         sessions.push(SessionSummary::from_usage(
@@ -351,20 +374,15 @@ fn build_session_output_selected(
         sessions.truncate(args.limit);
     }
 
-    // Calculate totals if showing multiple sessions
-    let totals = if sessions.len() > 1
-        || args.list
-        || args.today
-        || args.by_project
-        || args.by_model
-        || period.is_bounded()
-    {
-        Some(calculate_totals(&sessions))
-    } else {
-        None
-    };
+    let totals = selection_totals(&sessions, args, &period);
+    let project_attribution_complete = sessions
+        .iter()
+        .all(|session| matches!(session.project_attribution, "known" | "mixed"));
     let projects = if args.by_project {
-        aggregate_projects(&sessions)
+        aggregate_projects(
+            &project_sessions,
+            errors.is_empty() && project_attribution_complete,
+        )
     } else {
         Vec::new()
     };
@@ -380,12 +398,27 @@ fn build_session_output_selected(
         command: "session",
         period,
         coverage_complete: errors.is_empty(),
+        project_attribution_complete,
         sessions,
         projects,
         models,
         totals,
         errors,
     })
+}
+
+fn selection_totals(
+    sessions: &[SessionSummary],
+    args: &SessionArgs,
+    period: &SessionPeriod,
+) -> Option<SessionTotals> {
+    (sessions.len() > 1
+        || args.list
+        || args.today
+        || args.by_project
+        || args.by_model
+        || period.is_bounded())
+    .then(|| calculate_totals(sessions))
 }
 
 fn validate_session_selection(args: &SessionArgs) -> Result<Vec<Provider>> {
@@ -468,24 +501,29 @@ fn select_session_id(sessions: &mut Vec<(Provider, SessionUsage)>, id: Option<&s
     }
 }
 
-fn aggregate_projects(sessions: &[SessionSummary]) -> Vec<ProjectSummary> {
-    let mut grouped = BTreeMap::<Option<String>, Vec<SessionSummary>>::new();
-    for session in sessions {
+fn aggregate_projects(
+    sessions: &[(ResponseProject, SessionSummary)],
+    coverage_complete: bool,
+) -> Vec<ProjectSummary> {
+    let mut grouped = BTreeMap::<ResponseProject, Vec<SessionSummary>>::new();
+    for (project, session) in sessions {
         grouped
-            .entry(session.project_path.clone())
+            .entry(project.clone())
             .or_default()
             .push(session.clone());
     }
     let mut projects: Vec<_> = grouped
         .into_iter()
-        .map(|(project_path, sessions)| {
+        .map(|(project, sessions)| {
             let providers: BTreeSet<_> = sessions
                 .iter()
                 .map(|session| session.provider.clone())
                 .collect();
             ProjectSummary {
-                project_path,
+                project_path: project.path().map(|path| path.display().to_string()),
+                attribution: project.status(),
                 providers: providers.into_iter().collect(),
+                coverage_complete,
                 totals: calculate_totals(&sessions),
             }
         })
@@ -495,6 +533,7 @@ fn aggregate_projects(sessions: &[SessionSummary]) -> Vec<ProjectSummary> {
             .total_cost_usd
             .total_cmp(&a.totals.total_cost_usd)
             .then_with(|| a.project_path.cmp(&b.project_path))
+            .then_with(|| a.attribution.cmp(b.attribution))
     });
     projects
 }
@@ -648,6 +687,7 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
     } else {
         writeln!(buf, "Cost by Project\n").ok();
         for project in &output.projects {
+            let subtotal = if project.coverage_complete { "" } else { "≥" };
             let qualifier = if project.totals.fallback_cost_usd > 0.0 {
                 " (includes fallback pricing)"
             } else {
@@ -656,12 +696,12 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
             writeln!(
                 buf,
                 "{}",
-                project.project_path.as_deref().unwrap_or("Unknown project")
+                crate::render::safe_text(project_label(project), false)
             )
             .ok();
             writeln!(
                 buf,
-                "  {} sessions | ${:.2}{qualifier} | {}",
+                "  {} sessions | {subtotal}${:.2}{qualifier} | {}",
                 project.totals.session_count,
                 project.totals.total_cost_usd,
                 project.providers.join(", ")
@@ -675,7 +715,11 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
             )
             .ok();
         }
-        writeln!(buf).ok();
+        writeln!(
+            buf,
+            "\nA session spanning projects counts once in each project row.\n"
+        )
+        .ok();
     }
 
     // Totals if available
@@ -748,6 +792,13 @@ fn render_coverage(buf: &mut String, output: &SessionOutput) {
         writeln!(
             buf,
             "Partial source coverage: costs and tokens are observed subtotals; additional usage may be missing.\n"
+        )
+        .ok();
+    }
+    if !output.project_attribution_complete && !output.sessions.is_empty() {
+        writeln!(
+            buf,
+            "Project attribution is incomplete: usage with missing or conflicting working-directory evidence remains unknown. Known project costs are observed subtotals.\n"
         )
         .ok();
     }
@@ -871,15 +922,34 @@ fn render_session(buf: &mut String, session: &SessionSummary, no_color: bool) {
     }
 
     render_session_models(buf, session);
+    render_session_project(buf, session);
+}
 
-    // Project if available
+fn render_session_project(buf: &mut String, session: &SessionSummary) {
+    use std::fmt::Write;
+
+    // A session summary may describe several projects, but never borrows the
+    // last cwd for all of its earlier response costs.
     if let Some(ref project) = session.project_path {
         // Show just the project name, not full path
         let project_name = std::path::Path::new(project)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(project);
-        writeln!(buf, "  Project: {project_name}").ok();
+        writeln!(
+            buf,
+            "  Project: {}",
+            crate::render::safe_text(project_name, false)
+        )
+        .ok();
+    } else {
+        let description = match session.project_attribution {
+            "mixed" => "multiple projects; use --by-project for the breakdown",
+            "partial" => "partly unknown; use --by-project for the breakdown",
+            "ambiguous" => "unknown (conflicting response metadata)",
+            _ => "unknown",
+        };
+        writeln!(buf, "  Project: {description}").ok();
     }
 }
 
@@ -1124,6 +1194,17 @@ fn markdown_cell(value: &str) -> String {
     value.replace('|', "\\|").replace(['\n', '\r'], " ")
 }
 
+fn project_label(project: &ProjectSummary) -> &str {
+    project
+        .project_path
+        .as_deref()
+        .unwrap_or(if project.attribution == "ambiguous" {
+            "Unknown project (conflicting evidence)"
+        } else {
+            "Unknown project"
+        })
+}
+
 fn render_markdown_projects(buf: &mut String, projects: &[ProjectSummary]) {
     use std::fmt::Write;
     if projects.is_empty() {
@@ -1141,6 +1222,7 @@ fn render_markdown_projects(buf: &mut String, projects: &[ProjectSummary]) {
     )
     .ok();
     for project in projects {
+        let subtotal = if project.coverage_complete { "" } else { "≥" };
         let qualifier = if project.totals.fallback_cost_usd > 0.0 {
             " (includes fallback pricing)"
         } else {
@@ -1148,8 +1230,8 @@ fn render_markdown_projects(buf: &mut String, projects: &[ProjectSummary]) {
         };
         writeln!(
             buf,
-            "| {} | {} | {} | ${:.2}{qualifier} | {} | {} | {} | {} |",
-            markdown_cell(project.project_path.as_deref().unwrap_or("Unknown project")),
+            "| {} | {} | {} | {subtotal}${:.2}{qualifier} | {} | {} | {} | {} |",
+            crate::render::safe_text(project_label(project), true),
             project.providers.join(", "),
             project.totals.session_count,
             project.totals.total_cost_usd,
@@ -1160,7 +1242,11 @@ fn render_markdown_projects(buf: &mut String, projects: &[ProjectSummary]) {
         )
         .ok();
     }
-    writeln!(buf).ok();
+    writeln!(
+        buf,
+        "\nA session spanning projects counts once in each project row.\n"
+    )
+    .ok();
 }
 
 #[cfg(test)]
@@ -1290,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_session_scan_preserves_project_path_fallback() {
+    fn diagnostic_session_scan_never_substitutes_a_log_storage_directory_for_cwd() {
         let temp = tempfile::tempdir().unwrap();
         let mut record: serde_json::Value = serde_json::from_str(&claude_record(
             "without-cwd",
@@ -1313,14 +1399,13 @@ mod tests {
         )
         .unwrap();
         assert!(output.coverage_complete);
-        assert_eq!(
-            output.sessions[0].project_path.as_deref(),
-            temp.path().join("projects").join("project").to_str()
-        );
+        assert!(!output.project_attribution_complete);
+        assert!(output.sessions[0].project_path.is_none());
+        assert_eq!(output.sessions[0].project_attribution, "unknown");
     }
 
     #[test]
-    fn explicit_project_metadata_wins_over_an_archive_path_fallback() {
+    fn later_project_metadata_cannot_attribute_older_unknown_responses() {
         let temp = tempfile::tempdir().unwrap();
         let mut archive: serde_json::Value = serde_json::from_str(&claude_record(
             "shared-session",
@@ -1353,16 +1438,25 @@ mod tests {
         .unwrap();
         assert!(output.coverage_complete);
         assert_eq!(output.sessions.len(), 1);
-        assert_eq!(
-            output.sessions[0].project_path.as_deref(),
-            Some("/work/project")
-        );
-        assert_eq!(output.projects.len(), 1);
+        assert!(output.sessions[0].project_path.is_none());
+        assert_eq!(output.sessions[0].project_attribution, "partial");
+        assert!(!output.project_attribution_complete);
+        assert_eq!(output.projects.len(), 2);
         assert_eq!(
             output.projects[0].project_path.as_deref(),
             Some("/work/project")
         );
-        assert_eq!(output.projects[0].totals.total_input_tokens, 3_000);
+        assert_eq!(output.projects[0].totals.total_input_tokens, 2_000);
+        assert_eq!(output.projects[1].attribution, "unknown");
+        assert_eq!(output.projects[1].totals.total_input_tokens, 1_000);
+        assert!(
+            output
+                .projects
+                .iter()
+                .all(|project| !project.coverage_complete)
+        );
+        assert!(render_human(&output, true).contains("≥$"));
+        assert!(render_markdown(&output).contains("≥$"));
     }
 
     #[test]
@@ -1694,7 +1788,15 @@ mod tests {
         let mut unknown = expensive.clone();
         unknown.project_path = None;
         unknown.total_cost_usd = 1.0;
-        let projects = aggregate_projects(&[unknown, same_project, expensive]);
+        let project = ResponseProject::Known("/work/project".into());
+        let projects = aggregate_projects(
+            &[
+                (ResponseProject::Unknown, unknown),
+                (project.clone(), same_project),
+                (project, expensive),
+            ],
+            false,
+        );
         assert_eq!(projects.len(), 2);
         assert_eq!(projects[0].providers, vec!["claude", "codex"]);
         assert_eq!(projects[0].totals.session_count, 2);
@@ -2103,6 +2205,7 @@ mod tests {
             command: "session",
             period: SessionPeriod::default(),
             coverage_complete: true,
+            project_attribution_complete: true,
             sessions: vec![],
             projects: vec![],
             models: vec![],
@@ -2133,6 +2236,7 @@ mod tests {
             command: "session",
             period: SessionPeriod::default(),
             coverage_complete: true,
+            project_attribution_complete: false,
             sessions: vec![summary],
             projects: vec![],
             models: vec![],

@@ -140,18 +140,35 @@
         "totals": { "$ref": "#/$defs/ReportTotals" }
       }
     },
+    "ReportProject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["projectPath", "attribution", "providers", "totals"],
+      "properties": {
+        "projectPath": { "type": ["string", "null"] },
+        "attribution": { "enum": ["known", "unknown", "ambiguous"] },
+        "providers": { "type": "array", "items": { "$ref": "#/$defs/ReportProvider" } },
+        "totals": { "$ref": "#/$defs/ReportTotals" }
+      },
+      "if": { "properties": { "attribution": { "const": "known" } } },
+      "then": { "properties": { "projectPath": { "type": "string", "minLength": 1 } } },
+      "else": { "properties": { "projectPath": { "type": "null" } } }
+    },
     "PeriodReport": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["period", "totals", "providers", "sessions", "models", "omittedSessions", "omittedModels"],
+      "required": ["period", "totals", "providers", "sessions", "models", "projects", "projectAttributionComplete", "omittedSessions", "omittedModels", "omittedProjects"],
       "properties": {
         "period": { "$ref": "#/$defs/ReportPeriod" },
         "totals": { "$ref": "#/$defs/ReportTotals" },
         "providers": { "type": "array", "items": { "$ref": "#/$defs/ReportProviderTotals" } },
         "sessions": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportSession" } },
         "models": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportModel" } },
+        "projects": { "type": "array", "maxItems": 1000, "items": { "$ref": "#/$defs/ReportProject" } },
+        "projectAttributionComplete": { "type": "boolean" },
         "omittedSessions": { "type": "integer", "minimum": 0 },
-        "omittedModels": { "type": "integer", "minimum": 0 }
+        "omittedModels": { "type": "integer", "minimum": 0 },
+        "omittedProjects": { "type": "integer", "minimum": 0 }
       }
     },
     "ReportUndatedUsage": {

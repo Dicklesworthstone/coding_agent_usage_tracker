@@ -18,8 +18,8 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use super::{
-    ParsedSessionLog, SessionResponse, SessionResponses, SessionUsage, UsageDiagnostics,
-    collect_matching_logs, parse_timestamp, session_id_from_path,
+    ParsedSessionLog, ResponseProject, SessionResponse, SessionResponses, SessionUsage,
+    UsageDiagnostics, collect_matching_logs, parse_timestamp, session_id_from_path,
 };
 use crate::core::pricing::ResponseTokens;
 use crate::error::{CautError, Result};
@@ -187,6 +187,7 @@ impl Parser {
             timestamp,
             model,
             tokens,
+            project: ResponseProject::from_path(self.project_path.clone()),
             // IDs are generated as UUIDs by Gemini CLI and preserved when a
             // conversation is copied or forked. A replay is still billed once.
             dedup_key: identity,
@@ -436,6 +437,7 @@ mod tests {
         assert_eq!(usage.responses[0].tokens.total_tokens(), 160);
         assert_eq!(usage.message_count, 2);
         assert!(usage.project_path.is_none());
+        assert_eq!(usage.responses[0].project, ResponseProject::Unknown);
         let parsed = parse(&path).unwrap();
         assert_eq!(parsed.issues, Vec::<String>::new());
         assert_eq!(parsed.usage_diagnostics.into_issues(), Vec::<String>::new());
@@ -555,7 +557,36 @@ mod tests {
         let observed = scan_directories(Provider::Gemini, &[base.join("tmp")]);
         assert_eq!(observed.log_files, 2);
         assert_eq!(observed.responses.len(), 2);
+        assert!(
+            observed
+                .responses
+                .iter()
+                .all(|response| response.project == ResponseProject::Known(workspace.clone()))
+        );
         assert_eq!(observed.issues, Vec::<String>::new());
+    }
+
+    #[test]
+    fn conflicting_project_markers_on_copied_conversations_do_not_reassign_billing() {
+        let directory = TempDir::new().unwrap();
+        let document =
+            json!({"sessionId": "same-session", "messages": [message("same-response", 100, 10)]});
+        let mut sessions = Vec::new();
+        for project in ["alpha", "beta"] {
+            let root = directory.path().join(project);
+            let chats = root.join("chats");
+            fs::create_dir_all(&chats).unwrap();
+            fs::write(root.join(".project_root"), format!("/work/{project}")).unwrap();
+            let path = chats.join("session.json");
+            fs::write(&path, document.to_string()).unwrap();
+            sessions.extend(GeminiSessionParser.parse_sessions(&path).unwrap());
+        }
+        let sessions = merge_session_usages(sessions);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].responses.len(), 1);
+        assert_eq!(sessions[0].input_tokens, 100);
+        assert!(sessions[0].project_path.is_none());
+        assert_eq!(sessions[0].responses[0].project, ResponseProject::Ambiguous);
     }
 
     #[test]

@@ -893,7 +893,7 @@ model costs for the seven most recent reported dates.
 
 To price a new model or use negotiated rates, add `pricing.toml` to the caut
 configuration directory (`CAUT_CONFIG_DIR` overrides the directory). The cost,
-session and budget commands share these rates with the daemon and MCP reports.
+session, budget and period-report commands share these rates with the daemon and MCP reports.
 `CAUT_PRICING_PATH` can select a separate pricing file:
 
 ```bash
@@ -997,8 +997,60 @@ Cost caches include the effective pricing, so adding, changing or removing an
 override recalculates costs on the next scan without `--refresh`. An invalid
 configuration cannot silently reuse previously cached prices. A missing default
 `pricing.toml` uses bundled rates; a missing file explicitly selected with
-`CAUT_PRICING_PATH` is an error. The selected rates apply to all responses in the
-report, including historical responses; the file does not define dated tariffs.
+`CAUT_PRICING_PATH` is an error.
+
+#### Historical tariffs
+
+Preserve the rates that applied when each response was recorded by adding dated
+versions for an exact model family. These are illustrative negotiated rates:
+
+```toml
+[[historical]]
+model = "claude-team-model"
+effective_from = "2026-11-01"
+[historical.rates]
+input_per_million = 2.0
+output_per_million = 10.0
+cache_read_per_million = 0.2
+cache_creation_per_million = 2.5
+
+[[historical]]
+model = "claude-team-model"
+effective_from = "2026-12-01T00:00:00Z"
+[historical.rates]
+input_per_million = 3.0
+output_per_million = 15.0
+cache_read_per_million = 0.3
+cache_creation_per_million = 3.75
+```
+
+`effective_from` is inclusive. An optional `effective_until` is exclusive; when
+omitted, that version ends at the next version's start, or continues indefinitely
+if it is the last version. Dates mean midnight UTC. RFC 3339 timestamps require
+an explicit offset. Versions are sorted by their effective time, and overlapping
+or duplicate versions of a canonical model and tier are rejected.
+
+Omit `service_tier` for Standard or unspecified returned tiers. Set it to
+`priority`, `flex`, `scale`, `fast`, `ultrafast` or `batch` on a historical entry
+for a separate timeline applying only to that concrete returned API tier.
+`historical.rates` requires the same complete tariff as an ordinary exact model
+entry, including optional `cache_creation_1h_per_million` and
+`historical.rates.long_prompt`. Prompt-size thresholds and response modifiers
+apply within the selected version.
+
+A dated timeline is authoritative for its model and tier. A response before the
+first version, in an explicit gap, after an explicit final end, or without a
+usable timestamp remains unpriced; current rates cannot fill that missing
+historical evidence. Cost and period reports preserve known subtotals, budget
+checks cannot pass with unpriced usage, and session reports identify their
+fallback estimates. Other models and tiers retain their usual pricing.
+
+Selection uses each deduplicated response's event time, including receipts
+retained after native logs disappear. Adding a later rate does not reprice older
+responses. Changing any effective boundary or tariff invalidates cached costs.
+`updated_at` remains the date when rates were reviewed; it does not select a
+billing period. Bundled and ordinary custom prices remain current-rate estimates
+unless a dated timeline is configured.
 
 ### `caut budget`
 
@@ -1189,10 +1241,25 @@ and estimated cost. JSON exposes these rows under `sessions[].model_breakdown`,
 keyed by the model ID recorded in the transcript. Each row's `fallback_cost_usd`
 is the portion estimated for models without a configured or built-in price.
 
-Project reports combine matching working directories across providers and keep
-sessions with unknown project paths in a separate group. Reports flag project
-totals that include unknown-model pricing; `fallbackCostUsd` in JSON totals and
-project summaries identifies the portion calculated at fallback rates.
+Project reports combine matching working directories across providers using the
+directory recorded for each response. A resumed session that changes projects
+contributes its corresponding responses to each project; date filters do not
+borrow a later working directory for earlier usage. A session can count once in
+several project rows, while its token counts and costs are partitioned without
+duplication. Project durations span the included responses in each group, not
+measured active work time.
+
+Missing project evidence and conflicting replay evidence have separate unknown
+buckets. A native transcript's storage directory or an older archive's final
+session path cannot establish the project of every response. New receipts retain
+their project evidence after logs disappear. `projectAttributionComplete` is
+false when any included response has missing or conflicting attribution; named
+project totals are then observed subtotals even when provider-wide totals are
+complete. JSON project rows include `attribution` (`known`, `unknown`, or
+`ambiguous`) and `coverageComplete`. Individual sessions expose
+`project_attribution`, including `mixed` and `partial` for multi-project sessions.
+Reports also flag fallback pricing; `fallbackCostUsd` identifies that estimated
+portion independently of project attribution.
 
 Use `caut session --by-model` to compare model usage across the preceding 30 days,
 or add `--today`, `--since` and `--until` to select another period. Models are
@@ -1243,7 +1310,7 @@ polling, and stops scheduling work when the monitor exits.
 ### `caut report`
 
 Compare native token usage and API cost estimates across two adjacent periods,
-with totals by provider, session and recorded model ID:
+with totals by provider, session, recorded model ID and project:
 
 ```bash
 # Last completed UTC week compared with the week before it
@@ -1273,7 +1340,8 @@ combined with `--period`. Both current and previous bounds are included in JSON.
 The report scans each selected provider once through the same native receipt
 reader and retained history used by cost and session reports. Replays and copied
 responses are reconciled before dates are applied. Both periods use the same
-current pricing configuration. Unknown models or unsupported service tiers keep
+pricing configuration, including each response's dated tariff when configured.
+Unknown models, uncovered tariff periods or unsupported service tiers keep
 their token counts, with `unpricedResponses` and `unpricedTokens`; the report
 never substitutes a guessed dollar rate. `knownCostUsd` contains the priced
 subtotal and is null when no dollar amount can be established.
@@ -1289,12 +1357,14 @@ previous total leaves the percentage change unavailable. A healthy provider's
 comparison remains available when a different provider has missing evidence.
 
 Human and Markdown output show the comparison and the reported period's leading
-models and sessions. JSON uses the `caut.v1` envelope with `command: "report"`
+models, sessions and projects. JSON uses the `caut.v1` envelope with `command: "report"`
 and includes both periods' breakdowns, coverage and per-provider comparisons.
 `--limit` defaults to 20 rows per breakdown and accepts 1–1000; omitted row counts
-are explicit and totals always include every observed response. Project costs
-are omitted because session working-directory metadata does not establish each
-response's project. The report estimates API token costs, without claiming
+are explicit and totals always include every observed response. Project rows
+use the same response-level directory evidence as `session --by-project`, with
+separate unknown and conflicting-evidence buckets. Each period exposes
+`projectAttributionComplete` and `omittedProjects`; incomplete project attribution
+does not change provider-wide token or cost totals. The report estimates API token costs, without claiming
 subscription savings, avoided downtime or productivity gains.
 
 ### API providers: z.ai and Copilot
