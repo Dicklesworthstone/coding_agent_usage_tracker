@@ -1134,7 +1134,7 @@ impl<'a> MultiAccountDb<'a> {
             .conn
             .query_row(&sql, [snapshot_id], |row| {
                 Ok((
-                    map_legacy_usage_row(row)?,
+                    map_legacy_usage_row(row, 0)?,
                     row.get::<_, Option<String>>(12)?,
                 ))
             })
@@ -1143,18 +1143,7 @@ impl<'a> MultiAccountDb<'a> {
         let Some((legacy, document)) = row else {
             return Ok(None);
         };
-        let Some(document) = document else {
-            validate_usage_snapshot(&legacy)?;
-            return Ok(Some(StoredUsageSnapshot {
-                usage: legacy,
-                complete: false,
-            }));
-        };
-        let usage = decode_usage_document(&document, legacy.updated_at)?;
-        Ok(Some(StoredUsageSnapshot {
-            usage,
-            complete: true,
-        }))
+        decode_stored_usage(legacy, document.as_deref()).map(Some)
     }
 
     fn has_usage_document_column(&self) -> Result<bool> {
@@ -1406,6 +1395,24 @@ impl<'a> MultiAccountDb<'a> {
     }
 }
 
+/// Share full-document validation and explicit legacy fallback across readers.
+pub(crate) fn decode_stored_usage(
+    legacy: UsageSnapshot,
+    document: Option<&str>,
+) -> Result<StoredUsageSnapshot> {
+    let Some(document) = document else {
+        validate_usage_snapshot(&legacy)?;
+        return Ok(StoredUsageSnapshot {
+            usage: legacy,
+            complete: false,
+        });
+    };
+    Ok(StoredUsageSnapshot {
+        usage: decode_usage_document(document, legacy.updated_at)?,
+        complete: true,
+    })
+}
+
 /// Decode the full observation against its indexed time and supported schema.
 pub(crate) fn decode_usage_document(
     document: &str,
@@ -1490,9 +1497,12 @@ fn map_legacy_usage_window(
     }))
 }
 
-fn map_legacy_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageSnapshot> {
-    let account_email: Option<String> = row.get(10)?;
-    let account_organization: Option<String> = row.get(11)?;
+pub(crate) fn map_legacy_usage_row(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<UsageSnapshot> {
+    let account_email: Option<String> = row.get(offset + 10)?;
+    let account_organization: Option<String> = row.get(offset + 11)?;
     let identity = if account_email.is_some() || account_organization.is_some() {
         Some(ProviderIdentity {
             account_email,
@@ -1504,13 +1514,13 @@ fn map_legacy_usage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageSnapsh
     };
     Ok(UsageSnapshot {
         ordinary_usage_allowed: None,
-        primary: map_legacy_usage_window(row, 1)?,
-        secondary: map_legacy_usage_window(row, 4)?,
-        tertiary: map_legacy_usage_window(row, 7)?,
+        primary: map_legacy_usage_window(row, offset + 1)?,
+        secondary: map_legacy_usage_window(row, offset + 4)?,
+        tertiary: map_legacy_usage_window(row, offset + 7)?,
         scoped: Vec::new(),
         balances: Vec::new(),
         provider_cost: None,
-        updated_at: parse_usage_timestamp(&row.get::<_, String>(0)?, 0)?,
+        updated_at: parse_usage_timestamp(&row.get::<_, String>(offset)?, offset)?,
         identity,
     })
 }

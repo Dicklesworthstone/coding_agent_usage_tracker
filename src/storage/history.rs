@@ -12,6 +12,8 @@
 //!
 //! Use `HistoryStore::prune()` or `maybe_prune()` to enforce the policy.
 
+pub(crate) mod export;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;

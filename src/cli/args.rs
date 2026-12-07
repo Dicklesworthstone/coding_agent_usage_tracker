@@ -313,9 +313,24 @@ pub struct HistoryPruneArgs {
 
 /// Arguments for `history export`.
 #[derive(Parser, Debug)]
+// Reserve the inherited global ID with its original value type. Export's
+// differently typed --format then has its own ID without a duplicate long flag.
+#[command(arg(
+    clap::Arg::new("format")
+        .long("output-format")
+        .hide(true)
+        .value_parser(clap::value_parser!(OutputFormat))
+        .default_value("human")
+))]
 pub struct HistoryExportArgs {
     /// Export format (json or csv)
-    #[arg(short, long, value_name = "FORMAT", default_value = "json")]
+    #[arg(
+        id = "history_export_format",
+        short = 'f',
+        long = "format",
+        value_name = "FORMAT",
+        default_value = "json"
+    )]
     pub format: ExportFormat,
 
     /// Output file path (defaults to stdout)
@@ -984,6 +999,43 @@ mod tests {
     #[test]
     fn cli_parses() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn history_export_format_is_independent_of_global_output_format() {
+        for (global, expected_global) in [
+            ("human", OutputFormat::Human),
+            ("json", OutputFormat::Json),
+            ("md", OutputFormat::Md),
+        ] {
+            for (export, expected_export) in
+                [("json", ExportFormat::Json), ("csv", ExportFormat::Csv)]
+            {
+                let cli = Cli::try_parse_from([
+                    "caut", "--format", global, "history", "export", "--format", export,
+                ])
+                .unwrap();
+                assert_eq!(cli.format, expected_global);
+                let Some(Commands::History(HistoryCommand::Export(args))) = cli.command else {
+                    panic!("expected history export");
+                };
+                assert_eq!(args.format, expected_export);
+            }
+        }
+        let cli = Cli::try_parse_from(["caut", "history", "export", "-f", "csv"]).unwrap();
+        assert_eq!(cli.format, OutputFormat::Human);
+        let Some(Commands::History(HistoryCommand::Export(args))) = cli.command else {
+            panic!("expected history export");
+        };
+        assert_eq!(args.format, ExportFormat::Csv);
+        assert!(Cli::try_parse_from(["caut", "history", "export", "--format", "md"]).is_err());
+        assert!(Cli::try_parse_from(["caut", "usage", "--format", "csv"]).is_err());
+        assert_eq!(
+            Cli::try_parse_from(["caut", "history", "show", "--format", "md"])
+                .unwrap()
+                .format,
+            OutputFormat::Md,
+        );
     }
 
     #[test]

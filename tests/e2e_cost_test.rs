@@ -2300,6 +2300,12 @@ fn retained_usage_fixture(
             if provider == "claude" { 0.0045 } else { 0.0035 },
         ),
     };
+    if provider == "codex" {
+        // Native Responses records carry a billing identity, not an arbitrary
+        // enclosing event ID. Anonymous live usage cannot prove durable identity.
+        record["payload"]["response"]["id"] = serde_json::json!(format!("resp_{id}"));
+        record["payload"]["response"]["object"] = serde_json::json!("response");
+    }
     record["content"] = serde_json::json!("private-transcript-never-retained");
     (path, record, model, cost)
 }
@@ -2312,6 +2318,16 @@ fn write_retained_budget(root: &Path, provider: &str, limit: f64) {
         format!("[settings]\ntimezone='utc'\n[{provider}]\ndaily_cost_usd={limit}\n"),
     )
     .unwrap();
+}
+
+fn assert_incomplete_budget_cost(report: &serde_json::Value, expected: f64) {
+    let budget = &report["providers"][0]["budgets"][0];
+    assert_eq!(budget["coverageComplete"], false);
+    assert_json_cost(&budget["knownCostUsd"], expected);
+    // A known subtotal must not certify complete spending or safe headroom.
+    for field in ["spentUsd", "remainingUsd", "percentUsed"] {
+        assert!(budget[field].is_null(), "{field}: {budget}");
+    }
 }
 
 #[test]
@@ -2356,11 +2372,7 @@ fn retained_receipts_survive_native_log_loss_and_agree_across_all_local_reports(
         assert_json_cost(&sessions["totals"]["totalCostUsd"], expected);
         let budget = isolated_local_json("budget", provider, root);
         assert_eq!(budget["health"], "exceeded");
-        assert_eq!(
-            budget["providers"][0]["budgets"][0]["coverageComplete"],
-            false
-        );
-        assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
+        assert_incomplete_budget_cost(&budget, expected);
 
         let (_, second, _, _) = retained_usage_fixture(root, provider, "second");
         fs::write(&path, second.to_string()).unwrap();
@@ -2380,7 +2392,7 @@ fn retained_receipts_survive_native_log_loss_and_agree_across_all_local_reports(
         assert_eq!(sessions["totals"]["totalOutputTokens"], 200);
         assert_json_cost(&sessions["totals"]["totalCostUsd"], 0.024);
         let budget = isolated_local_json("budget", provider, root);
-        assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], 0.024);
+        assert_incomplete_budget_cost(&budget, 0.024);
 
         let connection =
             rusqlite::Connection::open(root.join("caut-data/usage-history.sqlite")).unwrap();
@@ -2447,11 +2459,7 @@ fn archive_failure_preserves_live_subtotals_without_certifying_budget_safety() {
     assert_json_cost(&sessions["totals"]["totalCostUsd"], expected);
     let budget = isolated_local_json("budget", "claude", root);
     assert_eq!(budget["health"], "unknown");
-    assert_eq!(
-        budget["providers"][0]["budgets"][0]["coverageComplete"],
-        false
-    );
-    assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
+    assert_incomplete_budget_cost(&budget, expected);
 }
 
 #[test]

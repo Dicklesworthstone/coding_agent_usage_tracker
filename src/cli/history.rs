@@ -8,7 +8,8 @@ pub mod anomalies;
 mod files;
 pub mod patterns;
 
-use std::io::Write;
+use std::collections::BTreeSet;
+use std::io::{BufWriter, Seek, Write};
 use std::path::Path;
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
@@ -20,9 +21,10 @@ use crate::cli::args::{
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::render::human::{HistoryDay, HistoryRenderOptions, render_observed_history_chart};
+use crate::storage::history::export::ExportSnapshot;
 use crate::storage::{
     AppPaths, Config, DEFAULT_AGGREGATE_RETENTION_DAYS, DEFAULT_DETAILED_RETENTION_DAYS,
-    DEFAULT_MAX_SIZE_BYTES, HistoryStore, RetentionPolicy, StoredSnapshot, StoredUsageSnapshot,
+    DEFAULT_MAX_SIZE_BYTES, HistoryStore, RetentionPolicy,
 };
 
 /// Execute history commands.
@@ -638,13 +640,7 @@ fn execute_export(args: &HistoryExportArgs) -> Result<()> {
     Ok(())
 }
 
-/// A history row paired with its complete observation or explicit legacy fallback.
-#[derive(Debug)]
-struct ExportSnapshot {
-    snapshot: StoredSnapshot,
-    usage: StoredUsageSnapshot,
-}
-
+#[cfg(test)]
 fn load_export_snapshots(
     store: &HistoryStore,
     providers: &[Provider],
@@ -652,30 +648,8 @@ fn load_export_snapshots(
     to: DateTime<Utc>,
     limit: Option<usize>,
 ) -> Result<Vec<ExportSnapshot>> {
-    let mut all_snapshots: Vec<StoredSnapshot> = Vec::new();
-    for provider in providers {
-        let mut snapshots = store.get_snapshots(provider, from, to)?;
-        all_snapshots.append(&mut snapshots);
-    }
-
-    // A repeated provider timestamp still has a stable, newest-insertion-first order.
-    all_snapshots.sort_by_key(|snapshot| std::cmp::Reverse((snapshot.fetched_at, snapshot.id)));
-
-    if let Some(limit) = limit {
-        all_snapshots.truncate(limit);
-    }
-
-    all_snapshots
-        .into_iter()
-        .map(|snapshot| {
-            let usage = store.get_usage_snapshot(snapshot.id)?.ok_or_else(|| {
-                CautError::Other(anyhow::anyhow!(
-                    "History snapshot {} disappeared during export; retry the export",
-                    snapshot.id
-                ))
-            })?;
-            Ok(ExportSnapshot { snapshot, usage })
-        })
+    store
+        .export_snapshots(providers, from, to, limit)?
         .collect()
 }
 
@@ -687,21 +661,40 @@ fn export_selected_history(
     args: &HistoryExportArgs,
     destination: Option<&Path>,
 ) -> Result<usize> {
-    // Validate every selected document before opening or truncating the output.
-    // Corrupt rows outside the requested filter or limit do not block an export.
-    let snapshots = load_export_snapshots(store, providers, from, to, args.limit)?;
-
-    let write = |writer: &mut dyn Write| match args.format {
-        ExportFormat::Json => export_json(writer, &snapshots, from, to),
-        ExportFormat::Csv => export_csv(writer, &snapshots),
+    let snapshots = store.export_snapshots(providers, from, to, args.limit)?;
+    let mut count = 0;
+    let write = |writer: &mut dyn Write| {
+        count = match args.format {
+            ExportFormat::Json => export_json(writer, snapshots, from, to)?,
+            ExportFormat::Csv => export_csv(writer, snapshots)?,
+        };
+        Ok(())
     };
     if let Some(path) = destination {
         files::write_export(path, write)?;
     } else {
-        write(&mut std::io::stdout().lock())?;
+        write_validated_stdout(write, &mut std::io::stdout().lock())?;
     }
 
-    Ok(snapshots.len())
+    Ok(count)
+}
+
+/// A selected corrupt document must not publish even a header to stdout.
+/// The spool bounds memory without retaining all decoded observations or JSON.
+fn write_validated_stdout(
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+    output: &mut impl Write,
+) -> Result<()> {
+    let mut spool = tempfile::tempfile()?;
+    {
+        let mut writer = BufWriter::new(&mut spool);
+        write(&mut writer)?;
+        writer.flush()?;
+    }
+    spool.rewind()?;
+    std::io::copy(&mut spool, output)?;
+    output.flush()?;
+    Ok(())
 }
 
 /// Parse a date argument (RFC3339 or YYYY-MM-DD format).
@@ -727,27 +720,28 @@ fn parse_date_arg(s: &str) -> Result<DateTime<Utc>> {
 /// Export snapshots to JSON format.
 fn export_json(
     mut writer: impl Write,
-    snapshots: &[ExportSnapshot],
+    snapshots: impl IntoIterator<Item = Result<ExportSnapshot>>,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<()> {
-    // Collect unique providers
-    let mut providers: Vec<String> = snapshots
-        .iter()
-        .map(|entry| entry.snapshot.provider.cli_name().to_string())
-        .collect();
-    providers.sort();
-    providers.dedup();
-
-    // Calculate date range in days
-    let date_range_days = (to - from).num_days();
-
-    // Build snapshot data
-    let snapshot_data: Vec<serde_json::Value> = snapshots
-        .iter()
-        .map(|entry| {
-            let s = &entry.snapshot;
-            serde_json::json!({
+) -> Result<usize> {
+    write!(
+        writer,
+        "{{\n  \"schemaVersion\": \"caut.export.v1\",\n  \"exported_at\": \"{}\",\n  \"range\": {{\"start\": \"{}\", \"end\": \"{}\"}},\n  \"snapshots\": [",
+        Utc::now().to_rfc3339(),
+        from.to_rfc3339(),
+        to.to_rfc3339(),
+    )?;
+    let mut providers = BTreeSet::new();
+    let mut count = 0;
+    for entry in snapshots {
+        let entry = entry?;
+        let s = &entry.snapshot;
+        providers.insert(s.provider.cli_name());
+        if count > 0 {
+            write!(writer, ",")?;
+        }
+        write!(writer, "\n    ")?;
+        let value = serde_json::json!({
                 "id": s.id,
                 "provider": s.provider.cli_name(),
                 "fetched_at": s.fetched_at.to_rfc3339(),
@@ -769,38 +763,33 @@ fn export_json(
                 "fetch_duration_ms": s.fetch_duration_ms,
                 "usage": entry.usage.usage,
                 "usage_complete": entry.usage.complete,
-            })
-        })
-        .collect();
-
-    let output = serde_json::json!({
-        "schemaVersion": "caut.export.v1",
-        "exported_at": Utc::now().to_rfc3339(),
-        "range": {
-            "start": from.to_rfc3339(),
-            "end": to.to_rfc3339(),
-        },
-        "snapshots": snapshot_data,
-        "summary": {
-            "total_snapshots": snapshots.len(),
-            "providers": providers,
-            "date_range_days": date_range_days,
-        }
+        });
+        serde_json::to_writer(&mut writer, &value)
+            .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to write JSON: {e}")))?;
+        count += 1;
+    }
+    let summary = serde_json::json!({
+        "total_snapshots": count,
+        "providers": providers,
+        "date_range_days": (to - from).num_days(),
     });
-
-    serde_json::to_writer_pretty(&mut writer, &output)
+    write!(writer, "\n  ],\n  \"summary\": ")?;
+    serde_json::to_writer(&mut writer, &summary)
         .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to write JSON: {e}")))?;
-    writeln!(writer)
+    writeln!(writer, "\n}}")
         .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to write newline: {e}")))?;
     writer
         .flush()
         .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to flush JSON export: {e}")))?;
 
-    Ok(())
+    Ok(count)
 }
 
 /// Export snapshots to CSV format.
-fn export_csv(mut writer: impl Write, snapshots: &[ExportSnapshot]) -> Result<()> {
+fn export_csv(
+    mut writer: impl Write,
+    snapshots: impl IntoIterator<Item = Result<ExportSnapshot>>,
+) -> Result<usize> {
     // Write CSV header
     writeln!(
         writer,
@@ -813,7 +802,9 @@ fn export_csv(mut writer: impl Write, snapshots: &[ExportSnapshot]) -> Result<()
     .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to write CSV header: {e}")))?;
 
     // Write data rows
+    let mut count = 0;
     for entry in snapshots {
+        let entry = entry?;
         let s = &entry.snapshot;
         let usage_json = serde_json::to_string(&entry.usage.usage)?;
         writeln!(
@@ -842,12 +833,13 @@ fn export_csv(mut writer: impl Write, snapshots: &[ExportSnapshot]) -> Result<()
             csv_escape(&usage_json),
         )
         .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to write CSV row: {e}")))?;
+        count += 1;
     }
     writer
         .flush()
         .map_err(|e| CautError::Other(anyhow::anyhow!("Failed to flush CSV export: {e}")))?;
 
-    Ok(())
+    Ok(count)
 }
 
 /// Escape a string for CSV (quote if contains comma, quote, or newline).
@@ -1035,7 +1027,7 @@ mod tests {
         let mut output = Vec::new();
         export_json(
             &mut output,
-            &snapshots,
+            snapshots.into_iter().map(Ok),
             observed_at() - Duration::hours(1),
             observed_at() + Duration::hours(1),
         )
@@ -1086,7 +1078,7 @@ mod tests {
     fn csv_export_round_trips_json_quotes_commas_and_embedded_line_breaks() {
         let (snapshots, expected) = sample_exports();
         let mut output = Vec::new();
-        export_csv(&mut output, &snapshots).unwrap();
+        export_csv(&mut output, snapshots.into_iter().map(Ok)).unwrap();
         let records = parse_csv_records(&String::from_utf8(output).unwrap());
         assert_eq!(records.len(), 3);
         assert_eq!(
@@ -1160,7 +1152,13 @@ mod tests {
         assert!(!rows[0].usage.complete);
 
         let mut json = Vec::new();
-        export_json(&mut json, &rows, observed_at(), observed_at()).unwrap();
+        export_json(
+            &mut json,
+            rows.iter().cloned().map(Ok),
+            observed_at(),
+            observed_at(),
+        )
+        .unwrap();
         let document: serde_json::Value = serde_json::from_slice(&json).unwrap();
         let row = &document["snapshots"][0];
         assert_eq!(row["usage_complete"], false);
@@ -1172,7 +1170,7 @@ mod tests {
         assert!(row["usage"]["identity"].get("loginMethod").is_none());
 
         let mut csv = Vec::new();
-        export_csv(&mut csv, &rows).unwrap();
+        export_csv(&mut csv, rows.into_iter().map(Ok)).unwrap();
         let records = parse_csv_records(&String::from_utf8(csv).unwrap());
         assert_eq!(
             records[1][csv_column(&records[0], "usage_complete")],
@@ -1317,7 +1315,7 @@ mod tests {
 
     #[test]
     fn exports_report_buffer_flush_failures() {
-        assert!(export_json(FailsOnFlush, &[], observed_at(), observed_at()).is_err());
-        assert!(export_csv(FailsOnFlush, &[]).is_err());
+        assert!(export_json(FailsOnFlush, [], observed_at(), observed_at()).is_err());
+        assert!(export_csv(FailsOnFlush, []).is_err());
     }
 }

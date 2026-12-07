@@ -1478,9 +1478,20 @@ JSON adds `usage` and `usage_complete`; CSV appends `usage_complete` and a quote
 and identity metadata survive either format. Older records are explicitly marked
 incomplete because those fields were not retained when they were captured.
 
-Only selected rows are validated. If one is corrupt or disappears during export,
-the command fails before opening the output file, preserving any existing file.
-Rows excluded by the provider, date or row limit do not block the export.
+Exports read one consistent SQLite snapshot, so concurrent collection and
+retention cannot change the records between pages. Full observations are decoded
+in bounded pages and written through temporary disk storage; memory does not
+grow with the total number of exported observations. Newest observations come
+first, with snapshot IDs breaking timestamp ties. Time-zone offsets and
+subsecond timestamps retain their exact chronological order.
+
+The command first scans the selected providers' timestamp metadata to build a
+temporary ordering index. `--limit` bounds the full observations read and
+exported; it still requires that metadata scan and valid indexed timestamps.
+Full observation documents excluded by the provider, date or row limit are not
+decoded and cannot block the export. If a selected document is corrupt, the
+command preserves any existing output file and emits no partial export to
+stdout. A completed file export replaces its destination atomically.
 
 ### `caut history backup`
 

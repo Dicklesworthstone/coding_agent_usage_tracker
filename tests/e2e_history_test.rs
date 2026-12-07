@@ -4,6 +4,133 @@
 //! - history stats
 //! - history prune
 
+mod bounded_exports {
+    use std::path::Path;
+
+    use caut::core::models::{RateWindow, UsageSnapshot};
+    use caut::core::provider::Provider;
+    use caut::storage::HistoryStore;
+    use chrono::{DateTime, Utc};
+    use serde_json::Value;
+
+    fn command(root: &Path, format: &str) -> assert_cmd::Command {
+        let mut command = super::caut_cmd();
+        command
+            .env("CAUT_DATA_DIR", root.join("history data"))
+            .env("CAUT_CONFIG_DIR", root.join("config"))
+            .env("CAUT_CACHE_DIR", root.join("cache"))
+            .env_remove("CAUT_CONFIG")
+            .args([
+                "history",
+                "export",
+                "--format",
+                format,
+                "--provider",
+                "claude",
+                "--since",
+                "2026-11-30T12:00:00Z",
+                "--until",
+                "2026-11-30T12:00:00Z",
+            ]);
+        command
+    }
+
+    #[test]
+    fn corruption_after_a_full_page_never_publishes_partial_stdout_or_replaces_a_file() {
+        let (_, directory) = super::setup_env();
+        let database = directory.path().join("history data/usage-history.sqlite");
+        let store = HistoryStore::open(&database).unwrap();
+        let at = DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let usage = UsageSnapshot {
+            updated_at: at,
+            primary: Some(RateWindow::new(25.0)),
+            ..UsageSnapshot::empty()
+        };
+        let corrupt_id = store.record_snapshot(&usage, &Provider::Claude).unwrap();
+        let mut expected = Vec::new();
+        for _ in 0..128 {
+            expected.push(store.record_snapshot(&usage, &Provider::Claude).unwrap());
+        }
+        expected.reverse();
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute(
+                "UPDATE usage_snapshots SET usage_json='broken document' WHERE id=?1",
+                [corrupt_id],
+            )
+            .unwrap();
+        drop(store);
+
+        for format in ["json", "csv"] {
+            let output = command(directory.path(), format).output().unwrap();
+            assert!(!output.status.success());
+            assert!(
+                output.stdout.is_empty(),
+                "{format}: corrupt export published bytes"
+            );
+            let destination = directory.path().join(format!("existing.{format}"));
+            std::fs::write(&destination, b"previous successful export").unwrap();
+            let output = command(directory.path(), format)
+                .arg("--output")
+                .arg(&destination)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert_eq!(
+                std::fs::read(&destination).unwrap(),
+                b"previous successful export"
+            );
+
+            let output = command(directory.path(), format)
+                .args(["--limit", "128"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if format == "json" {
+                let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(document["summary"]["total_snapshots"], 128);
+                let ids: Vec<_> = document["snapshots"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["id"].as_i64().unwrap())
+                    .collect();
+                assert_eq!(ids, expected);
+                assert!(
+                    document["snapshots"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|row| row["usage_complete"] == true)
+                );
+            } else {
+                let csv = String::from_utf8(output.stdout).unwrap();
+                assert_eq!(csv.lines().count(), 129);
+                assert!(
+                    csv.lines()
+                        .next()
+                        .unwrap()
+                        .ends_with("usage_complete,usage_json")
+                );
+            }
+        }
+        let zero = command(directory.path(), "json")
+            .args(["--limit", "0"])
+            .output()
+            .unwrap();
+        assert!(zero.status.success());
+        let document: Value = serde_json::from_slice(&zero.stdout).unwrap();
+        assert_eq!(document["summary"]["total_snapshots"], 0);
+        assert_eq!(document["snapshots"], serde_json::json!([]));
+    }
+}
+
 mod anomaly_command {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
