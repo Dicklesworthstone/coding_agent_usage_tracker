@@ -10,7 +10,7 @@ mod reads;
 mod refresh;
 mod reports;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -49,7 +49,7 @@ use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
 use crate::core::credential_watcher::{CredentialWatcher, WatchEvent};
 use crate::core::models::ProviderPayload;
 use crate::core::provider::Provider;
-use crate::core::quota_alerts::{AlertOrigin, QuotaAlerts};
+use crate::core::quota_alerts::{AlertOrigin, QuotaAlertMonitor, QuotaAlertPermit, QuotaAlerts};
 use crate::error::{CautError, Result};
 use crate::storage::history::AccountUsageSummary;
 use crate::storage::multi_account::SnapshotTrigger;
@@ -1211,12 +1211,13 @@ async fn request_refresh(
     refresh::Admission::Unavailable
 }
 
+#[allow(clippy::too_many_lines)] // Keep credential checks, commit boundaries and ordered alert admission in one state machine.
 fn spawn_refresh_task(
     state: Arc<RwLock<ServerState>>,
     refresh_interval: Duration,
     usage_args: crate::cli::args::UsageArgs,
     mut watcher: Option<CredentialWatcher>,
-    mut quota_alerts: QuotaAlerts,
+    mut quota_alerts: Option<QuotaAlertMonitor>,
     mut requests: tokio::sync::mpsc::Receiver<refresh::RefreshRequest>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1226,35 +1227,128 @@ fn spawn_refresh_task(
         credential_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut circuits = HashMap::new();
         let mut refreshes = ProviderRefreshes::new();
+        let mut ready: VecDeque<RefreshCompletion<Result<PendingUsageReport>>> = VecDeque::new();
+        let mut alerts = quota_alerts.as_ref().map(QuotaAlertMonitor::sink);
+        let mut alert_admission: Option<QuotaAlertPermit> = None;
         loop {
+            // Keep collecting network responses during notification-history
+            // contention. A current completion retains its provider's running
+            // slot; retired generations are drained without alert admission.
+            // Thus credential churn cannot grow a second unbounded work queue
+            // or erase a received Retry-After while storage is unavailable.
+            let completable = if alerts.is_none() || alert_admission.is_some() {
+                (!ready.is_empty()).then_some(0)
+            } else {
+                ready.iter().position(|completed| {
+                    !refreshes.is_current(completed) || !matches!(&completed.result, Ok(Ok(_)))
+                })
+            };
+            if let Some(index) = completable {
+                let completed = ready.remove(index).expect("ready completion");
+                let provider = completed.provider;
+                let (published, changed, payloads) = {
+                    let mut state = state.write().await;
+                    // Admission can wait, so recheck credentials only after
+                    // obtaining the state lock, immediately before commit.
+                    let mut changed =
+                        pending_credential_changes(watcher.as_ref(), usage_args.all_accounts);
+                    let published = finish_refresh(
+                        completed,
+                        &usage_args,
+                        &mut state,
+                        &mut circuits,
+                        &mut refreshes,
+                        &mut changed,
+                    );
+                    let payloads = if published {
+                        state
+                            .payloads
+                            .iter()
+                            .filter(|payload| payload.provider == provider.cli_name())
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    drop(state);
+                    (published, changed, payloads)
+                };
+                if !payloads.is_empty()
+                    && let Some(admission) = alert_admission.take()
+                {
+                    admission.submit(payloads, chrono::Utc::now());
+                }
+                if !changed.is_empty() {
+                    schedule_refreshes(
+                        &usage_args,
+                        &state,
+                        &mut circuits,
+                        &mut refreshes,
+                        Some(&changed),
+                        None,
+                    )
+                    .await;
+                }
+                if published {
+                    match HistoryStore::open(&AppPaths::new().history_db_file())
+                        .and_then(|store| store.get_account_summaries())
+                    {
+                        Ok(accounts) => state.write().await.accounts = accounts,
+                        Err(error) => tracing::warn!("Account history unavailable: {error}"),
+                    }
+                }
+                continue;
+            }
             tokio::select! {
                 // Consume already completed responses first so a received 429
                 // establishes its cooldown even when a switch is also pending.
                 biased;
                 Some(completed) = refreshes.pending.next(), if !refreshes.pending.is_empty() => {
-                    let (published, changed) = {
-                        let mut state = state.write().await;
-                        // Drain after acquiring the lock: waiting readers must
-                        // not allow an already queued switch to publish old data.
-                        let mut changed = pending_credential_changes(watcher.as_ref(), usage_args.all_accounts);
-                        let published = finish_refresh(completed, &usage_args, &mut state, &mut circuits, &mut refreshes, &mut changed);
-                        drop(state);
-                        (published, changed)
-                    };
-                    if !changed.is_empty() {
-                        schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, Some(&changed), None).await;
+                    ready.push_back(completed);
+                }
+                () = async {
+                    match &alerts {
+                        Some(alerts) => alerts.closed().await,
+                        None => std::future::pending().await,
                     }
-                    if published {
-                        match HistoryStore::open(&AppPaths::new().history_db_file())
-                            .and_then(|store| store.get_account_summaries())
-                        {
-                            Ok(accounts) => state.write().await.accounts = accounts,
-                            Err(error) => tracing::warn!("Account history unavailable: {error}"),
+                } => {
+                    // Keep draining already detected alerts below, but stop
+                    // retaining admission to a worker that can no longer receive.
+                    alerts = None;
+                    alert_admission = None;
+                }
+                admission = async {
+                    match &alerts {
+                        Some(alerts) => alerts.reserve().await,
+                        None => std::future::pending().await,
+                    }
+                }, if alert_admission.is_none() => {
+                    match admission {
+                        Ok(admission) => alert_admission = Some(admission),
+                        Err(error) => {
+                            tracing::warn!("{error}");
+                            alerts = None;
                         }
                     }
-                    let payloads = state.read().await.payloads.clone();
-                    for alert in quota_alerts.observe(&payloads, chrono::Utc::now()) {
-                        eprintln!("{}", alert.message());
+                }
+                detections = async {
+                    match &mut quota_alerts {
+                        Some(monitor) => monitor.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match detections {
+                        Ok(detections) => {
+                            for alert in detections {
+                                eprintln!("{}", alert.message());
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("{error}");
+                            quota_alerts = None;
+                            alerts = None;
+                            alert_admission = None;
+                        }
                     }
                 }
                 _ = credential_timer.tick() => {
@@ -1383,6 +1477,10 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     let limits = Arc::new(Mutex::new(ApiRateLimiter::new(&config.api.rate_limit)?));
     let notifications_enabled = config.notifications.enabled;
     let quota_alerts = QuotaAlerts::persistent(config.notifications, AlertOrigin::Daemon);
+    let alert_delivery = quota_alerts.budget_delivery();
+    let quota_alerts = notifications_enabled
+        .then(|| QuotaAlertMonitor::start(quota_alerts))
+        .transpose()?;
     let paths = AppPaths::new();
     paths.ensure_dirs()?;
     let addr = SocketAddr::new(ip, args.port);
@@ -1394,7 +1492,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     let watcher = watch_credentials(&providers);
     let budget_monitor = BudgetMonitor::start(
         AlertOrigin::Daemon,
-        quota_alerts.budget_delivery(),
+        alert_delivery,
         notifications_enabled,
         true,
     );

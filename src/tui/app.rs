@@ -11,7 +11,9 @@ use crate::cli::usage::{UsageResults, resolve_usage_providers};
 use crate::cli::watch::BudgetMonitor;
 use crate::core::local_collection::CollectionMonitor;
 use crate::core::models::ProviderPayload;
-use crate::core::quota_alerts::{AlertOrigin, QuotaAlert, QuotaAlertConfig, QuotaAlerts};
+use crate::core::quota_alerts::{
+    AlertOrigin, QuotaAlert, QuotaAlertConfig, QuotaAlertMonitor, QuotaAlerts,
+};
 use crate::error::{CautError, Result};
 
 use super::Tui;
@@ -75,7 +77,9 @@ pub struct App {
     /// At most one history read runs; navigation queues only the current account.
     history_pending: Option<AccountKey>,
     /// Direct live monitoring shares watch's persistent detector and delivery workers.
-    quota_alerts: Option<QuotaAlerts>,
+    quota_alerts: Option<QuotaAlertMonitor>,
+    /// A failed notification worker stays visible after unrelated usage refreshes.
+    quota_alert_error: Option<String>,
     /// Most recent detections, separate from transient fetch errors.
     recent_alerts: Vec<QuotaAlert>,
 }
@@ -106,6 +110,7 @@ impl App {
             history: None,
             history_pending: None,
             quota_alerts: None,
+            quota_alert_error: None,
             recent_alerts: Vec::new(),
         }
     }
@@ -116,6 +121,7 @@ impl App {
         self.collection = None;
         self.budgets = None;
         self.quota_alerts = None;
+        self.quota_alert_error = None;
         self.recent_alerts.clear();
         self
     }
@@ -124,7 +130,13 @@ impl App {
         // A daemon owns delivery for its saved observations. Opening a viewer
         // must never create another detector or mutate alert history.
         if self.daemon.is_none() && !self.args.offline && config.enabled {
-            self.quota_alerts = Some(QuotaAlerts::persistent(config, AlertOrigin::Watch));
+            match QuotaAlertMonitor::start(QuotaAlerts::persistent(config, AlertOrigin::Watch)) {
+                Ok(monitor) => {
+                    self.quota_alerts = Some(monitor);
+                    self.quota_alert_error = None;
+                }
+                Err(error) => self.quota_alert_failed(&error),
+            }
         }
         self
     }
@@ -192,6 +204,7 @@ impl App {
                     self.handle_action(action, tx.clone());
                 }
                 Ok(Event::Tick) => {
+                    self.drain_alerts();
                     if let Some(results) = self.poller.as_mut().and_then(UsagePoller::take_update) {
                         self.update_from_results(results);
                     }
@@ -251,7 +264,7 @@ impl App {
         if self.daemon.is_none() && !self.args.offline && self.budgets.is_none() {
             let delivery = self.quota_alerts.as_ref().map_or_else(
                 || QuotaAlerts::new(QuotaAlertConfig::default()).budget_delivery(),
-                QuotaAlerts::budget_delivery,
+                QuotaAlertMonitor::budget_delivery,
             );
             self.budgets = Some(BudgetMonitor::start(
                 AlertOrigin::Watch,
@@ -267,6 +280,7 @@ impl App {
             .collection
             .as_ref()
             .map_or_else(Vec::new, |collection| collection.health().warnings());
+        errors.extend(self.quota_alert_error.iter().cloned());
         errors.extend(self.errors.iter().cloned());
         errors
     }
@@ -385,7 +399,11 @@ impl App {
             if let Some(poller) = &self.poller {
                 poller.refresh();
             } else {
-                self.poller = Some(UsagePoller::start(self.args.clone(), self.refresh_interval));
+                self.poller = Some(UsagePoller::start(
+                    self.args.clone(),
+                    self.refresh_interval,
+                    self.quota_alerts.as_ref().map(QuotaAlertMonitor::sink),
+                ));
             }
             self.last_refresh = Instant::now();
             self.refresh_pending = true;
@@ -489,17 +507,28 @@ impl App {
         }
     }
 
-    /// Evaluate only this fetch's observations; a failure must not replay
-    /// retained data as new evidence. Cached/stale/invalid suppression and
-    /// cooldowns remain in the shared detector. Delivery submits to workers.
-    fn observe_alerts(&mut self, payloads: &[ProviderPayload], now: DateTime<Utc>) {
-        if self.daemon.is_some() || payloads.is_empty() {
-            return;
+    /// Detection is ordered independently of the UI's coalesced usage frames.
+    /// Draining completed alerts never opens SQLite or waits for its writer.
+    fn drain_alerts(&mut self) {
+        while let Some(monitor) = &mut self.quota_alerts {
+            match monitor.take_update() {
+                Ok(Some(alerts)) => self.record_alerts(alerts),
+                Ok(None) => break,
+                Err(error) => {
+                    self.quota_alert_failed(&error);
+                    break;
+                }
+            }
         }
-        let Some(monitor) = &mut self.quota_alerts else {
-            return;
-        };
-        for alert in monitor.observe(payloads, now) {
+    }
+
+    fn quota_alert_failed(&mut self, error: &CautError) {
+        self.quota_alert_error = Some(error.to_string());
+        self.quota_alerts = None;
+    }
+
+    fn record_alerts(&mut self, alerts: Vec<QuotaAlert>) {
+        for alert in alerts {
             self.recent_alerts.insert(0, alert);
             self.recent_alerts.truncate(3);
         }
@@ -508,7 +537,6 @@ impl App {
     /// Update state from fetch results.
     fn update_from_results(&mut self, results: UsageResults) {
         self.refresh_pending = false;
-        self.observe_alerts(&results.payloads, Utc::now());
 
         // The coordinator owns scoped fallback retention. An empty result can
         // invalidate a previous login; the view must not resurrect its data.
@@ -1007,7 +1035,8 @@ mod tests {
         let mut app = App::new(test_args(), 30);
         // In-memory injection exercises the real detector without configuring
         // any external desktop or webhook destination.
-        app.quota_alerts = Some(QuotaAlerts::new(notification_config()));
+        app.quota_alerts =
+            Some(QuotaAlertMonitor::start(QuotaAlerts::new(notification_config())).unwrap());
         app
     }
 
@@ -1023,6 +1052,20 @@ mod tests {
     }
 
     fn show_observation(app: &mut App, payload: ProviderPayload) {
+        // Emulate the live coordinator's FIFO handoff, before the view sees its
+        // latest usage frame. Wait for this frame even when it emits no alert.
+        if let Some(monitor) = &mut app.quota_alerts {
+            let alerts = tokio_test::block_on(async {
+                monitor
+                    .sink()
+                    .reserve()
+                    .await
+                    .unwrap()
+                    .submit(vec![payload.clone()], Utc::now());
+                monitor.changed().await.unwrap()
+            });
+            app.record_alerts(alerts);
+        }
         app.update_from_results(UsageResults {
             payloads: vec![payload],
             errors: Vec::new(),
@@ -1067,6 +1110,68 @@ mod tests {
                 .iter()
                 .any(|alert| matches!(alert.condition, AlertCondition::Threshold { percent: 70 }))
         );
+    }
+
+    #[tokio::test]
+    async fn direct_tui_keeps_transient_alerts_when_usage_frames_are_coalesced() {
+        let at = Utc::now() - chrono::Duration::seconds(10);
+        let mut app = notifying_app();
+        let sink = app.quota_alerts.as_ref().unwrap().sink();
+        let mut latest = None;
+        for (offset, percent) in [(0, 90.0), (1, 20.0), (2, 90.0)] {
+            let observed = at + chrono::Duration::seconds(offset);
+            let payload = alert_payload("work", percent, observed);
+            sink.reserve()
+                .await
+                .unwrap()
+                .submit(vec![payload.clone()], observed);
+            latest = Some(payload);
+        }
+        // A slow terminal may see only the latest usage frame. The detector's
+        // separate FIFO must retain both crossings and their intervening recovery.
+        app.update_from_results(UsageResults {
+            payloads: vec![latest.unwrap()],
+            errors: Vec::new(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.recent_alerts.len() != 2 {
+                app.drain_alerts();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            app.recent_alerts[0].observed_at,
+            at + chrono::Duration::seconds(2)
+        );
+        assert_eq!(app.recent_alerts[1].observed_at, at);
+        assert_eq!(app.payloads.len(), 1);
+    }
+
+    #[test]
+    fn notification_worker_failure_remains_visible_after_usage_updates() {
+        let mut app = notifying_app();
+        let failure =
+            CautError::Config("Quota alert monitoring ended before its next update".into());
+        let message = failure.to_string();
+        // Startup and receive failures share this path. A usage frame can
+        // already be ready in the same UI tick that handles disconnection.
+        app.quota_alert_failed(&failure);
+        app.update_from_results(UsageResults {
+            payloads: Vec::new(),
+            errors: vec!["provider request failed".into()],
+        });
+        assert_eq!(
+            app.display_errors(),
+            [message.clone(), "provider request failed".into()]
+        );
+        app.update_from_results(UsageResults {
+            payloads: vec![alert_payload("work", 50.0, Utc::now())],
+            errors: Vec::new(),
+        });
+        assert_eq!(app.display_errors(), [message]);
+        assert!(app.quota_alerts.is_none());
     }
 
     #[test]

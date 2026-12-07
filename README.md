@@ -595,6 +595,16 @@ daemon processes with matching notification settings share those decisions.
 Recovery below a threshold and a newly observed quota period rearm alerts; these
 transitions persist even when no warning is emitted.
 
+Quota detection, including its SQLite initialization and checkpoint transactions,
+runs in a separate worker. Its bounded queue receives each accepted provider
+result before the display combines refreshes, preserving brief high → low → high
+transitions. Slow alert storage applies backpressure to new observations while
+the detector's waits remain outside the display and control loops. Exiting
+cancels queued observations without waiting for the alert worker's SQLite call;
+an outstanding detection checks shutdown before submitting new desktop or
+webhook delivery. A failed notification worker remains visible in a direct
+dashboard across subsequent usage refreshes.
+
 If the database cannot be opened or updated, the monitor logs a warning,
 continues with in-memory cooldowns and retries on later observations. Retry
 delays increase from 5 to 60 seconds, so a storage outage does not cause a write

@@ -574,9 +574,10 @@ mod tests {
         let mut sessions = Vec::new();
         for project in ["alpha", "beta"] {
             let root = directory.path().join(project);
+            let workspace = directory.path().join("workspaces").join(project);
             let chats = root.join("chats");
             fs::create_dir_all(&chats).unwrap();
-            fs::write(root.join(".project_root"), format!("/work/{project}")).unwrap();
+            fs::write(root.join(".project_root"), workspace.to_str().unwrap()).unwrap();
             let path = chats.join("session.json");
             fs::write(&path, document.to_string()).unwrap();
             sessions.extend(GeminiSessionParser.parse_sessions(&path).unwrap());

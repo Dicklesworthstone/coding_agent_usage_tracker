@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use caut::core::provider::Provider;
 use caut::storage::{TokenAccount, TokenAccountStore};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
@@ -157,6 +158,23 @@ printf '████████████████████ %s%%\n' "$p
         self.child.kill().await.unwrap();
         self.child.wait().await.unwrap();
     }
+
+    async fn interrupt(&mut self) {
+        let signal = Command::new("/bin/kill")
+            .arg("-INT")
+            .arg(self.child.id().unwrap().to_string())
+            .status()
+            .await
+            .unwrap();
+        assert!(signal.success());
+        let stopped = tokio::time::timeout(Duration::from_secs(3), self.child.wait())
+            .await
+            .expect(
+                "Ctrl+C must stop watch without waiting for pending provider or notification work",
+            )
+            .unwrap();
+        assert!(stopped.success());
+    }
 }
 
 fn accounts(home: &Path, entries: &[(Provider, &str, &str)]) {
@@ -202,6 +220,122 @@ impl Respond for HealthyQuota {
     fn respond(&self, _: &Request) -> ResponseTemplate {
         self.0.fetch_add(1, Ordering::SeqCst);
         quota(90)
+    }
+}
+
+struct TransientQuota(AtomicUsize);
+
+impl Respond for TransientQuota {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        quota(if self.0.fetch_add(1, Ordering::SeqCst) == 1 {
+            20
+        } else {
+            90
+        })
+    }
+}
+
+fn threshold_detections(history: &rusqlite::Connection) -> i64 {
+    history
+        .query_row(
+            "SELECT COUNT(*) FROM quota_alert_events
+             WHERE provider = 'zai' AND account = 'work' AND kind = 'threshold' AND origin = 'watch'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn checkpoint_observed_at(history: &rusqlite::Connection) -> DateTime<Utc> {
+    let document: String = history
+        .query_row(
+            "SELECT state_json FROM quota_alert_checkpoints",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let checkpoint: Value = serde_json::from_str(&document).unwrap();
+    checkpoint["states"][0][1]["observed_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_quota_crossings_survive_watch_restart_without_duplicate_alerts() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let server = MockServer::start().await;
+    accounts(home, &[(Provider::Zai, "work", "quota-key")]);
+    Mock::given(method("GET"))
+        .and(path("/api/monitor/usage/quota/limit"))
+        .respond_with(TransientQuota(AtomicUsize::new(0)))
+        .mount(&server)
+        .await;
+    let mut watch = Watch::start(home, &server, "zai", false, true);
+    let mut diagnostics = BufReader::new(watch.child.stderr.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for percent in [90.0, 20.0, 90.0] {
+            watch
+                .until(|frame| frame["data"][0]["usage"]["primary"]["usedPercent"] == percent)
+                .await;
+        }
+        let mut detections = 0;
+        while detections < 2 {
+            let line = diagnostics.next_line().await.unwrap().unwrap();
+            if line.contains("[quota] zai") && line.contains("85% threshold reached") {
+                detections += 1;
+            }
+        }
+    })
+    .await
+    .expect("the recovery between high observations must preserve both threshold crossings");
+    let history = rusqlite::Connection::open_with_flags(
+        home.join("data/usage-history.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(threshold_detections(&history), 2);
+    watch.interrupt().await;
+
+    let previous = checkpoint_observed_at(&history);
+    let mut restarted = Watch::start(home, &server, "zai", false, true);
+    let mut diagnostics = BufReader::new(restarted.child.stderr.take().unwrap()).lines();
+    let fresh = restarted
+        .until(|frame| {
+            let usage = &frame["data"][0]["usage"];
+            usage["primary"]["usedPercent"] == 90.0
+                && usage["updatedAt"]
+                    .as_str()
+                    .is_some_and(|time| time.parse::<DateTime<Utc>>().unwrap() > previous)
+        })
+        .await;
+    let observed_at: DateTime<Utc> = fresh["data"][0]["usage"]["updatedAt"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // A usage frame precedes alert processing. Wait for its durable checkpoint
+    // so stopping the worker cannot hide an incorrectly repeated warning.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while checkpoint_observed_at(&history) < observed_at {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restarted worker must process and checkpoint its fresh observation");
+    assert_eq!(
+        threshold_detections(&history),
+        2,
+        "restart must restore the cooldown from the second threshold crossing"
+    );
+    restarted.interrupt().await;
+    while let Some(line) = diagnostics.next_line().await.unwrap() {
+        assert!(
+            !line.contains("85% threshold reached"),
+            "restart repeated a delivered threshold warning: {line}"
+        );
     }
 }
 
@@ -294,18 +428,7 @@ async fn healthy_provider_keeps_publishing_and_alerting_while_another_request_is
         detections, 1,
         "progressive snapshots must preserve alert cooldowns"
     );
-    let signal = Command::new("/bin/kill")
-        .arg("-INT")
-        .arg(watch.child.id().unwrap().to_string())
-        .status()
-        .await
-        .unwrap();
-    assert!(signal.success());
-    let stopped = tokio::time::timeout(Duration::from_secs(3), watch.child.wait())
-        .await
-        .expect("Ctrl+C must cancel the stalled provider instead of waiting for its timeout")
-        .unwrap();
-    assert!(stopped.success());
+    watch.interrupt().await;
 }
 
 async fn cooldown_accounts(home: &Path, server: &MockServer) -> Arc<AtomicUsize> {

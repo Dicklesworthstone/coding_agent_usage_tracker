@@ -24,7 +24,9 @@ use crate::core::budget_status::{
 };
 use crate::core::local_collection::CollectionMonitor;
 use crate::core::models::UsageCacheInfo;
-use crate::core::quota_alerts::{AlertOrigin, BudgetAlertDelivery, QuotaAlertConfig, QuotaAlerts};
+use crate::core::quota_alerts::{
+    AlertOrigin, BudgetAlertDelivery, QuotaAlertConfig, QuotaAlertMonitor, QuotaAlerts,
+};
 use crate::error::{CautError, Result};
 use crate::storage::AppPaths;
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
@@ -731,21 +733,31 @@ pub async fn run_watch(
     }
 
     let notifications_enabled = config.notifications.enabled;
-    let mut quota_alerts = if args.offline {
-        QuotaAlerts::new(QuotaAlertConfig::default())
-    } else {
-        QuotaAlerts::persistent(config.notifications, AlertOrigin::Watch)
-    };
+    let mut quota_alerts = (!args.offline && notifications_enabled)
+        .then(|| {
+            QuotaAlertMonitor::start(QuotaAlerts::persistent(
+                config.notifications,
+                AlertOrigin::Watch,
+            ))
+        })
+        .transpose()?;
     let _budget_monitor = (!args.offline).then(|| {
         BudgetMonitor::start(
             AlertOrigin::Watch,
-            quota_alerts.budget_delivery(),
+            quota_alerts.as_ref().map_or_else(
+                || QuotaAlerts::new(QuotaAlertConfig::default()).budget_delivery(),
+                QuotaAlertMonitor::budget_delivery,
+            ),
             notifications_enabled,
             true,
         )
     });
 
-    let mut poller = UsagePoller::start(args.clone(), interval_duration);
+    let mut poller = UsagePoller::start(
+        args.clone(),
+        interval_duration,
+        quota_alerts.as_ref().map(QuotaAlertMonitor::sink),
+    );
 
     // Ctrl+C handler for clean shutdown.
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
@@ -767,10 +779,15 @@ pub async fn run_watch(
                 results.apply_credit_visibility(args, format);
                 state.update(Ok(results));
                 render_watch_frame(&state, format, pretty, no_color)?;
-                if let Some(payloads) = &state.last_results {
-                    for alert in quota_alerts.observe(payloads, Utc::now()) {
-                        eprintln!("{}", alert.message());
-                    }
+            }
+            alerts = async {
+                match &mut quota_alerts {
+                    Some(monitor) => monitor.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                for alert in alerts? {
+                    eprintln!("{}", alert.message());
                 }
             }
             () = async {

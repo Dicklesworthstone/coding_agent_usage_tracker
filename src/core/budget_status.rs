@@ -970,7 +970,7 @@ fn combine_health(values: impl IntoIterator<Item = BudgetHealth>) -> BudgetHealt
 mod tests {
     use super::*;
     use crate::core::pricing::ResponseTokens;
-    use crate::core::session_logs::SessionResponse;
+    use crate::core::session_logs::{ResponseProject, SessionResponse};
 
     fn timestamp(value: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(value)
@@ -998,7 +998,7 @@ mod tests {
                 output,
                 ..ResponseTokens::default()
             },
-            project: Default::default(),
+            project: ResponseProject::default(),
             dedup_key: None,
             dedup_aliases: Vec::new(),
         }

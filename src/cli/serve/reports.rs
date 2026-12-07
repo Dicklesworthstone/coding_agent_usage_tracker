@@ -674,6 +674,7 @@ mod tests {
                 .iter()
                 .all(|slot| slot.running_generation.is_none() && slot.report.is_none())
         );
+        drop(cache);
     }
 
     #[tokio::test]

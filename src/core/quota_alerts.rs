@@ -5,9 +5,11 @@
 //! so watch mode and the daemon can share the same rules.
 
 mod desktop;
+mod monitor;
 mod schedule;
 mod webhook;
 
+pub use monitor::{QuotaAlertMonitor, QuotaAlertPermit, QuotaAlertSink};
 pub use schedule::QuietHoursConfig;
 pub use webhook::WebhookConfig;
 
@@ -556,14 +558,29 @@ impl QuotaAlerts {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
         payloads: &[ProviderPayload],
         now: DateTime<Utc>,
     ) -> Vec<QuotaAlert> {
+        self.observe_guarded(payloads, now, || true)
+    }
+
+    fn observe_guarded(
+        &mut self,
+        payloads: &[ProviderPayload],
+        now: DateTime<Utc>,
+        still_running: impl Fn() -> bool,
+    ) -> Vec<QuotaAlert> {
         let alerts = self.detect(payloads, now);
-        if self.desktop.is_some() || self.webhooks.is_some() {
+        // Detection may have waited for SQLite. A closed view must not start
+        // desktop or webhook delivery when that outstanding operation returns.
+        if still_running() && (self.desktop.is_some() || self.webhooks.is_some()) {
             for delivery in self.deferred.select(&alerts, payloads, &self.config, now) {
+                if !still_running() {
+                    break;
+                }
                 let alert = std::slice::from_ref(&delivery.alert);
                 if let Some(desktop) = &self.desktop {
                     desktop.submit(alert, &self.config, delivery.deferred_at());

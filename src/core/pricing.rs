@@ -1516,6 +1516,7 @@ impl SessionCostCalculator {
 mod tests {
     use super::*;
     use crate::assert_float_eq;
+    use crate::core::session_logs::ResponseProject;
     use std::collections::HashSet;
 
     fn historical_rates(
@@ -1537,8 +1538,8 @@ mod tests {
         )
     }
 
-    fn historical_time(value: &str) -> Option<DateTime<Utc>> {
-        Some(value.parse().unwrap())
+    fn historical_time(value: &str) -> DateTime<Utc> {
+        value.parse().unwrap()
     }
 
     #[test]
@@ -1559,14 +1560,18 @@ mod tests {
         ] {
             assert_float_eq!(
                 table
-                    .response_cost_at("gpt-5.6-sol-2026-12-01", &tokens, historical_time(at))
+                    .response_cost_at("gpt-5.6-sol-2026-12-01", &tokens, Some(historical_time(at)))
                     .unwrap(),
                 expected
             );
         }
         assert!(
             table
-                .response_cost_at("gpt-5.6", &tokens, historical_time("2026-10-31T23:59:59Z"))
+                .response_cost_at(
+                    "gpt-5.6",
+                    &tokens,
+                    Some(historical_time("2026-10-31T23:59:59Z"))
+                )
                 .is_none()
         );
         assert!(table.response_cost("gpt-5.6", &tokens).is_none());
@@ -1593,7 +1598,7 @@ mod tests {
         ] {
             assert!(
                 table
-                    .response_cost_at("gpt-4o", &tokens, historical_time(at))
+                    .response_cost_at("gpt-4o", &tokens, Some(historical_time(at)))
                     .is_none(),
                 "{at}"
             );
@@ -1631,13 +1636,17 @@ mod tests {
             cache_write_5m: 100_000,
             ..ResponseTokens::default()
         };
-        let at = historical_time("2026-11-20T12:00:00Z");
+        let at = Some(historical_time("2026-11-20T12:00:00Z"));
         assert_float_eq!(table.response_cost_at("gpt-4o", &tokens, at).unwrap(), 2.0);
         tokens.service_tier = Some(OpenAiServiceTier::Priority);
         assert_float_eq!(table.response_cost_at("gpt-4o", &tokens, at).unwrap(), 7.0);
         assert!(
             table
-                .response_cost_at("gpt-4o", &tokens, historical_time("2026-11-10T12:00:00Z"))
+                .response_cost_at(
+                    "gpt-4o",
+                    &tokens,
+                    Some(historical_time("2026-11-10T12:00:00Z"))
+                )
                 .is_none()
         );
         for tier in [
@@ -1660,7 +1669,7 @@ mod tests {
              cache_creation_1h_per_million = 4\n"
         ))
         .unwrap();
-        let at = historical_time("2026-11-20T12:00:00Z");
+        let at = Some(historical_time("2026-11-20T12:00:00Z"));
         let mut tokens = ResponseTokens {
             input: 500_000,
             cache_write_1h: 500_000,
@@ -1975,7 +1984,7 @@ output_per_mtok = 10.0
                 timestamp: Some(Utc::now()),
                 model: "claude-custom-model".into(),
                 tokens,
-                project: Default::default(),
+                project: ResponseProject::default(),
                 dedup_key: None,
                 dedup_aliases: Vec::new(),
             });

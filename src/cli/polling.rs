@@ -3,7 +3,7 @@
 //! Saved-account selection stays identical to `usage`. Each provider has an
 //! independent fetch batch, so one account's 429 cannot cancel another provider.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use super::usage::{
 use crate::core::circuit_breaker::{CircuitBreaker, FailureKind};
 use crate::core::models::{ProviderPayload, UsageCacheInfo};
 use crate::core::provider::Provider;
+use crate::core::quota_alerts::{QuotaAlertPermit, QuotaAlertSink};
 use crate::error::{CautError, Result};
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 use crate::storage::config::Config;
@@ -38,7 +39,11 @@ pub struct UsagePoller {
 }
 
 impl UsagePoller {
-    pub(crate) fn start(args: UsageArgs, interval: Duration) -> Self {
+    pub(crate) fn start(
+        args: UsageArgs,
+        interval: Duration,
+        alerts: Option<QuotaAlertSink>,
+    ) -> Self {
         let selection_args = args.clone();
         Self::start_with(
             args,
@@ -50,10 +55,17 @@ impl UsagePoller {
                 ))
             },
             |args, provider| async move { fetch_polled_usage(&args, &[provider]).await },
+            alerts,
         )
     }
 
-    fn start_with<S, F, Fut>(args: UsageArgs, interval: Duration, selection: S, fetch: F) -> Self
+    fn start_with<S, F, Fut>(
+        args: UsageArgs,
+        interval: Duration,
+        selection: S,
+        fetch: F,
+        alerts: Option<QuotaAlertSink>,
+    ) -> Self
     where
         S: FnMut() -> Result<(Config, PollingScopes)> + Send + 'static,
         F: Fn(UsageArgs, Provider) -> Fut + Send + 'static,
@@ -62,7 +74,7 @@ impl UsagePoller {
         let (publish, updates) = watch::channel(None);
         let (refresh, requested) = mpsc::channel(1);
         let task = tokio::spawn(monitor(
-            args, interval, selection, fetch, publish, requested,
+            args, interval, selection, fetch, publish, requested, alerts,
         ));
         Self {
             updates,
@@ -209,7 +221,7 @@ impl Coordinator {
         provider: Provider,
         generation: u64,
         pending: Result<PendingUsageReport>,
-    ) {
+    ) -> Vec<ProviderPayload> {
         self.pending.remove(&provider);
         let now = Instant::now();
         let wall = Utc::now();
@@ -228,9 +240,11 @@ impl Coordinator {
                 .or_default()
                 .record_failure(error, now, wall);
         }
+        let mut observed = Vec::new();
         match pending {
             Ok(report) if current => {
                 let committed = report.commit();
+                observed.clone_from(&committed.results.payloads);
                 if let Some(config) = &self.config {
                     self.state
                         .observe_automatic(args, config, provider, &committed);
@@ -248,6 +262,7 @@ impl Coordinator {
                 now
             },
         );
+        observed
     }
 
     fn publish(&self, updates: &watch::Sender<Option<UsageResults>>) {
@@ -270,6 +285,7 @@ async fn monitor<S, F, Fut>(
     fetch: F,
     updates: watch::Sender<Option<UsageResults>>,
     mut refresh: mpsc::Receiver<()>,
+    mut alerts: Option<QuotaAlertSink>,
 ) where
     S: FnMut() -> Result<(Config, PollingScopes)>,
     F: Fn(UsageArgs, Provider) -> Fut,
@@ -281,9 +297,37 @@ async fn monitor<S, F, Fut>(
         state.publish(&updates);
     }
     let mut requests = FuturesUnordered::new();
+    let mut ready: VecDeque<(Provider, u64, Result<PendingUsageReport>)> = VecDeque::new();
+    let mut alert_admission: Option<QuotaAlertPermit> = None;
     let mut selections = tokio::time::interval(interval.min(SELECTION_CHECK_INTERVAL));
     selections.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        // Continue polling network responses even while alert history is busy.
+        // Completed requests retain their provider slot, bounding this queue to
+        // one per provider and preserving received 429s across selection changes.
+        let completable = if alerts.is_none() || alert_admission.is_some() {
+            (!ready.is_empty()).then_some(0)
+        } else {
+            ready.iter().position(|(provider, generation, report)| {
+                !report.as_ref().is_ok_and(|report| {
+                    state.accepts(*provider, *generation, &report.polling_scopes())
+                })
+            })
+        };
+        if let Some(index) = completable {
+            let (provider, generation, report) = ready.remove(index).expect("ready completion");
+            state.reselect(selection(), args.offline);
+            let observed = state.complete(&args, interval, provider, generation, report);
+            if !observed.is_empty()
+                && let Some(admission) = alert_admission.take()
+            {
+                // This FIFO receives every accepted observation before the UI's
+                // latest-state stream can coalesce high/low/high transitions.
+                admission.submit(observed, Utc::now());
+            }
+            state.publish(&updates);
+            continue;
+        }
         let (admitted, cooling_down) = state.admit(args.offline, interval);
         if cooling_down {
             state.publish(&updates);
@@ -297,11 +341,34 @@ async fn monitor<S, F, Fut>(
             // Observe ready cooldown responses before a timer/manual refresh.
             biased;
             Some((provider, generation, report)) = requests.next(), if !requests.is_empty() => {
-                state.reselect(selection(), args.offline);
-                state.complete(&args, interval, provider, generation, report);
-                state.publish(&updates);
+                ready.push_back((provider, generation, report));
             }
             () = updates.closed() => return,
+            () = async {
+                match &alerts {
+                    Some(alerts) => alerts.closed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // The view owns the visible failure message. Release both the
+                // dead sender and any reserved slot even if requests never finish.
+                alerts = None;
+                alert_admission = None;
+            }
+            admission = async {
+                match &alerts {
+                    Some(alerts) => alerts.reserve().await,
+                    None => std::future::pending().await,
+                }
+            }, if alert_admission.is_none() => {
+                match admission {
+                    Ok(admission) => alert_admission = Some(admission),
+                    Err(error) => {
+                        tracing::warn!("{error}");
+                        alerts = None;
+                    }
+                }
+            }
             requested = refresh.recv() => {
                 if requested.is_none() { return; }
                 if state.reselect(selection(), args.offline) { state.publish(&updates); }
@@ -623,7 +690,7 @@ mod tests {
     use crate::cli::usage::{ProviderFetchResult, ProviderPollingScope};
     use crate::test_utils::make_test_provider_payload;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     struct ActiveRequest(Arc<AtomicUsize>);
@@ -688,6 +755,7 @@ mod tests {
                     Err(CautError::Config(format!("fast result {sequence}")))
                 }
             },
+            None,
         );
         for sequence in 1..=2 {
             let result = tokio::time::timeout(Duration::from_secs(2), monitor.changed())
@@ -738,10 +806,136 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
                 async { Err(CautError::Config("unexpected request".into())) }
             },
+            None,
         );
         drop(monitor);
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn full_alert_queue_preserves_selection_controls_and_bounded_shutdown() {
+        use crate::core::quota_alerts::{QuotaAlertConfig, QuotaAlertMonitor, QuotaAlerts};
+
+        let detector =
+            QuotaAlertMonitor::start(QuotaAlerts::new(QuotaAlertConfig::default())).unwrap();
+        let sink = detector.sink();
+        let mut occupied = Vec::new();
+        for _ in 0..64 {
+            let Ok(admission) =
+                tokio::time::timeout(Duration::from_millis(20), sink.reserve()).await
+            else {
+                break;
+            };
+            occupied.push(admission.unwrap());
+        }
+        assert!(!occupied.is_empty() && occupied.len() < 64);
+
+        let retired = Arc::new(AtomicBool::new(false));
+        let selected = Arc::clone(&retired);
+        let active = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::clone(&active);
+        let mut poller = UsagePoller::start_with(
+            UsageArgs {
+                offline: true,
+                ..UsageArgs::default()
+            },
+            Duration::from_secs(30),
+            move || {
+                let scopes = if selected.load(Ordering::SeqCst) {
+                    HashMap::new()
+                } else {
+                    HashMap::from([(Provider::Codex, selected_scope(&[Some("work")]))])
+                };
+                Ok((Config::default(), scopes))
+            },
+            move |_, _| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    let _active = ActiveRequest::start(requests);
+                    std::future::pending().await
+                }
+            },
+            Some(sink),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        retired.store(true, Ordering::SeqCst);
+        poller.refresh();
+        let update = tokio::time::timeout(Duration::from_secs(2), poller.changed())
+            .await
+            .expect("a full alert FIFO must not block credential or refresh controls")
+            .unwrap();
+        assert!(update.payloads.is_empty());
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        drop(poller);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("queued alert admission must not hold monitor shutdown");
+    }
+
+    #[tokio::test]
+    async fn alert_worker_disconnect_releases_idle_admission_without_stopping_usage() {
+        use crate::core::quota_alerts::{QuotaAlertConfig, QuotaAlertMonitor, QuotaAlerts};
+
+        let detector =
+            QuotaAlertMonitor::start(QuotaAlerts::new(QuotaAlertConfig::default())).unwrap();
+        let sink = detector.sink();
+        let active = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::clone(&active);
+        let poller = UsagePoller::start_with(
+            UsageArgs {
+                offline: true,
+                ..UsageArgs::default()
+            },
+            Duration::from_secs(30),
+            || {
+                Ok((
+                    Config::default(),
+                    HashMap::from([(Provider::Codex, selected_scope(&[Some("work")]))]),
+                ))
+            },
+            move |_, _| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    let _active = ActiveRequest::start(requests);
+                    std::future::pending().await
+                }
+            },
+            Some(sink.clone()),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            // The view, this test, the coordinator and its reserved permit each
+            // hold one sender. No response will arrive to consume that permit.
+            while sink.input_owners() != 4 || active.load(Ordering::SeqCst) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(detector);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sink.input_owners() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker disconnection must release an idle permit and producer");
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        assert!(
+            !poller.task.is_finished(),
+            "usage monitoring remains available"
+        );
+        drop(poller);
     }
 
     #[test]
