@@ -7,7 +7,8 @@ use tokio::sync::mpsc;
 
 use crate::cli::args::UsageArgs;
 use crate::cli::polling::UsagePoller;
-use crate::cli::usage::UsageResults;
+use crate::cli::usage::{UsageResults, resolve_usage_providers};
+use crate::core::local_collection::CollectionMonitor;
 use crate::core::models::ProviderPayload;
 use crate::core::quota_alerts::{AlertOrigin, QuotaAlert, QuotaAlertConfig, QuotaAlerts};
 use crate::error::{CautError, Result};
@@ -47,6 +48,8 @@ pub struct App {
     payloads: Vec<ProviderPayload>,
     /// Current error messages.
     errors: Vec<String>,
+    /// Direct live views retain receipts independently of quota requests.
+    collection: Option<CollectionMonitor>,
     /// Currently selected panel index.
     selected: usize,
     /// Columns in the last rendered layout, also used by keyboard navigation.
@@ -86,6 +89,7 @@ impl App {
             poller: UsagePoller::default(),
             payloads: Vec::new(),
             errors: Vec::new(),
+            collection: None,
             selected: 0,
             columns: 1,
             view: PanelView::Grid,
@@ -105,6 +109,7 @@ impl App {
 
     pub(super) fn with_daemon(mut self, source: DaemonSource) -> Self {
         self.daemon = Some(FleetState::new(source));
+        self.collection = None;
         self.quota_alerts = None;
         self.recent_alerts.clear();
         self
@@ -113,7 +118,7 @@ impl App {
     pub(super) fn with_notifications(mut self, config: QuotaAlertConfig) -> Self {
         // A daemon owns delivery for its saved observations. Opening a viewer
         // must never create another detector or mutate alert history.
-        if self.daemon.is_none() && config.enabled {
+        if self.daemon.is_none() && !self.args.offline && config.enabled {
             self.quota_alerts = Some(QuotaAlerts::persistent(config, AlertOrigin::Watch));
         }
         self
@@ -125,6 +130,7 @@ impl App {
     ///
     /// Returns an error if rendering or event handling fails.
     pub async fn run(mut self, terminal: &mut Tui) -> Result<()> {
+        self.start_collection();
         let event_handler = EventHandler::new(100); // 100ms tick rate
         let (tx, mut rx) = mpsc::channel::<RefreshMessage>(1);
 
@@ -133,6 +139,7 @@ impl App {
 
         while !self.should_quit {
             // Render the current state
+            let errors = self.display_errors();
             terminal
                 .draw(|frame| {
                     self.columns = if self.view == PanelView::Grid {
@@ -145,7 +152,7 @@ impl App {
                     let fleet = self.daemon.as_ref().map(|state| state.view(Utc::now()));
                     let mut dashboard = Dashboard::new(
                         &self.payloads,
-                        &self.errors,
+                        &errors,
                         self.selected,
                         self.last_update,
                         self.show_help,
@@ -214,6 +221,26 @@ impl App {
         }
 
         Ok(())
+    }
+
+    fn start_collection(&mut self) {
+        // The daemon captures its own sources. A remote viewer or offline
+        // snapshot must never ingest this machine's unrelated native logs.
+        if self.daemon.is_none() && !self.args.offline && self.collection.is_none() {
+            let args = self.args.clone();
+            self.collection = Some(CollectionMonitor::start(self.refresh_interval, move || {
+                resolve_usage_providers(&args)
+            }));
+        }
+    }
+
+    fn display_errors(&self) -> Vec<String> {
+        let mut errors = self
+            .collection
+            .as_ref()
+            .map_or_else(Vec::new, |collection| collection.health().warnings());
+        errors.extend(self.errors.iter().cloned());
+        errors
     }
 
     /// Handle a key action.
@@ -478,6 +505,54 @@ mod tests {
         // provider can be contacted, so lifecycle tests require no credentials.
         UsageArgs::try_parse_from(["caut", "--provider", "invalid-provider"])
             .expect("parse usage arguments")
+    }
+
+    #[test]
+    fn daemon_and_offline_views_never_start_local_receipt_collection() {
+        let mut daemon = daemon_app();
+        daemon.start_collection();
+        assert!(daemon.collection.is_none());
+
+        let mut offline_args = test_args();
+        offline_args.offline = true;
+        let mut offline = App::new(offline_args, 30).with_notifications(notification_config());
+        offline.start_collection();
+        assert!(offline.collection.is_none());
+        assert!(offline.quota_alerts.is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_view_collection_failures_survive_quota_refreshes() {
+        let mut app = App::new(test_args(), 30);
+        app.start_collection();
+        let mut updates = app.collection.as_ref().unwrap().subscribe();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.display_errors().is_empty() {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let warnings = app.display_errors();
+        assert_eq!(
+            warnings,
+            ["Local receipt capture: provider selection is unavailable"]
+        );
+        app.update_from_results(UsageResults {
+            payloads: Vec::new(),
+            errors: vec!["quota fetch failed".into()],
+        });
+        assert_eq!(app.display_errors()[0], warnings[0]);
+        assert_eq!(app.display_errors()[1], "quota fetch failed");
+        app.update_from_results(UsageResults {
+            payloads: Vec::new(),
+            errors: Vec::new(),
+        });
+        assert_eq!(app.display_errors(), warnings);
+        let mut daemon = app.with_daemon(daemon_app().daemon.unwrap().source);
+        daemon.start_collection();
+        assert!(daemon.collection.is_none());
+        assert!(daemon.display_errors().is_empty());
     }
 
     #[tokio::test]

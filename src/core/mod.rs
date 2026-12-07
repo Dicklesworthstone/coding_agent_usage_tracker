@@ -13,6 +13,7 @@ pub mod credential_watcher;
 pub mod doctor;
 pub mod fetch_plan;
 pub mod http;
+pub(crate) mod local_collection;
 pub mod logging;
 pub mod models;
 pub mod pipeline;

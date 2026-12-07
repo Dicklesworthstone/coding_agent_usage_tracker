@@ -310,6 +310,16 @@ changing credentials removes the previous login's displayed data. Authentication
 failures can recover when the selected credentials change, while provider rate
 limits remain in force. Automatic polling records periodic history observations.
 
+Live watch and direct dashboards also retain native Claude, Codex and Gemini
+token receipts in the background, independently of quota requests. This keeps
+observed costs and sessions available when native logs rotate, even if a quota
+request is stalled. Provider selection follows the same configuration as usage
+polling. Watch prints receipt-capture failures and recovery transitions on
+stderr; direct dashboards show current capture warnings with their errors.
+Offline watch and dashboards do not collect receipts or run budget and
+notification monitors. Daemon-backed dashboards leave collection and alerts to
+their daemon.
+
 Fresh usage observations automatically include time-to-limit forecasts in human,
 JSON and Markdown output, including repeated `--watch` refreshes:
 
@@ -1128,9 +1138,12 @@ limit was exceeded by the known subtotal. Responses without stable billing IDs
 remain visible in live reports but cannot be retained safely. Database failures
 preserve live subtotals and expose a coverage warning. The archive begins with
 the first scan; it cannot recover logs removed before caut observed them.
-Running `caut serve` or `caut daemon start` starts automatic local receipt
-collection for the selected supported providers, so retention continues between
-report requests.
+Running `caut serve`, `caut daemon start`, live `caut usage --watch` or a direct
+live dashboard starts automatic local receipt collection for the selected
+supported providers, so retention continues between report requests. Collection
+does not require configured prices or budgets. A monitor runs one collection
+batch at a time, observes provider-selection changes independently of quota
+polling, and stops scheduling work when the monitor exits.
 
 ### API providers: z.ai and Copilot
 

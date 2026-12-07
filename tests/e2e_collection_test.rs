@@ -1,14 +1,16 @@
-//! Daemon receipt capture is independent of pricing, budgets and report reads.
+//! Continuous receipt capture is independent of pricing, budgets and report reads.
 
 #![cfg(target_os = "linux")]
 
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::process::Child;
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStderr};
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -73,6 +75,65 @@ impl Fixture {
             .kill_on_drop(true)
             .spawn()
             .unwrap()
+    }
+
+    fn start_watch(&self, provider: Option<&str>, offline: bool, bad_pricing: bool) -> Child {
+        let mut command = self.command();
+        command
+            .args([
+                "usage",
+                "--watch",
+                "--interval",
+                "1",
+                "--source",
+                "cli",
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if let Some(provider) = provider {
+            command.args(["--provider", provider]);
+        }
+        if offline {
+            command.arg("--offline");
+        }
+        if bad_pricing {
+            std::fs::write(self.path("broken-pricing.toml"), "invalid = [").unwrap();
+            command.env("CAUT_PRICING_PATH", self.path("broken-pricing.toml"));
+        }
+        tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    fn slow_claude(&self) {
+        std::fs::create_dir_all(self.path("bin")).unwrap();
+        let executable = self.path("bin/claude");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf started > "$HOME/quota-started"
+while [ ! -e "$HOME/quota-release" ]; do /bin/sleep 0.02; done
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    async fn wait_receipts(&self, provider: &str, count: i64) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if archive_responses(&self.path("data/usage-history.sqlite"), provider) == count {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{provider} did not retain {count} receipts"));
     }
 
     async fn wait_collection(&self, accepts: impl Fn(&Value) -> bool) -> Value {
@@ -190,6 +251,52 @@ fn archive_providers(path: &Path) -> Vec<String> {
         .unwrap()
 }
 
+fn archive_responses(path: &Path, provider: &str) -> i64 {
+    let Ok(connection) =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return 0;
+    };
+    connection
+        .query_row(
+            "SELECT COALESCE(SUM(json_array_length(usage_json, '$.responses')), 0)
+             FROM session_usage_archive JOIN session_usage_scopes USING (scope_key)
+             WHERE provider = ?1",
+            [provider],
+            |row| row.get(0),
+        )
+        // Opening the database may race with its initial schema migration.
+        .unwrap_or_default()
+}
+
+async fn next_collection_message(lines: &mut Lines<BufReader<ChildStderr>>) -> String {
+    loop {
+        let line = lines
+            .next_line()
+            .await
+            .unwrap()
+            .expect("watch exited before reporting collection health");
+        if line.starts_with("[receipts]") {
+            return line;
+        }
+    }
+}
+
+async fn stop_watch(mut child: Child) {
+    let status = tokio::process::Command::new("/bin/kill")
+        .args(["-s", "INT"])
+        .arg(child.id().unwrap().to_string())
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    let exited = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("watch must stop without waiting for a quota request or native scan")
+        .unwrap();
+    assert!(exited.success());
+}
+
 async fn stop(mut child: Child) {
     child.kill().await.unwrap();
     child.wait().await.unwrap();
@@ -290,4 +397,134 @@ async fn unused_local_sources_report_idle_without_claiming_saved_receipts() {
     assert_eq!(idle["providers"][0]["problems"], json!([]));
     assert!(archive_providers(&fixture.path("data/usage-history.sqlite")).is_empty());
     stop(child).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_retains_receipts_without_budgets_despite_failed_quota_requests_and_bad_pricing() {
+    let fixture = Fixture::new();
+    let path = fixture.claude_log();
+    let first = claude_response("watch-first", 1000, 100);
+    std::fs::write(&path, format!("{first}\n")).unwrap();
+    let _unselected = fixture.gemini_log();
+    let child = fixture.start_watch(Some("claude"), false, true);
+    fixture.wait_receipts("claude", 1).await;
+    assert!(!fixture.path("config/budgets.toml").exists());
+    assert_eq!(
+        archive_providers(&fixture.path("data/usage-history.sqlite")),
+        ["claude"]
+    );
+
+    let second = claude_response("watch-second", 2000, 200);
+    std::fs::write(&path, format!("{first}\n{first}\n{second}\n")).unwrap();
+    fixture.wait_receipts("claude", 2).await;
+    // The archive must already exist before any report request or log loss.
+    std::fs::rename(path, fixture.path("rotated-transcript.jsonl")).unwrap();
+    stop_watch(child).await;
+    let sessions = fixture.report("session", "claude").await;
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(sessions["sessions"][0]["input_tokens"], 3000);
+    assert_eq!(sessions["sessions"][0]["output_tokens"], 300);
+    let cost = fixture.report("cost", "claude").await;
+    assert_eq!(cost["data"][0]["last30DaysTokens"], 3300);
+    assert!(cost["data"][0]["last30DaysCostUsd"].as_f64().unwrap() > 0.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_collection_changes_provider_selection_while_quota_requests_are_blocked() {
+    let fixture = Fixture::new();
+    fixture.slow_claude();
+    let path = fixture.claude_log();
+    let first = claude_response("selected-first", 1000, 100);
+    std::fs::write(&path, format!("{first}\n")).unwrap();
+    let _gemini = fixture.gemini_log();
+    std::fs::write(
+        fixture.path("config/config.toml"),
+        "[api.rate_limit]\nenabled = false\n[providers]\ndefault_providers = ['claude']\n",
+    )
+    .unwrap();
+    let child = fixture.start_watch(None, false, false);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fixture.path("quota-started").exists() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("the quota request must be in flight");
+    fixture.wait_receipts("claude", 1).await;
+    std::fs::write(
+        fixture.path("config/config.toml"),
+        "[api.rate_limit]\nenabled = false\n[providers]\ndefault_providers = ['gemini']\n",
+    )
+    .unwrap();
+    fixture.wait_receipts("gemini", 1).await;
+
+    let second = claude_response("no-longer-selected", 9000, 900);
+    std::fs::write(path, format!("{first}\n{second}\n")).unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        archive_responses(&fixture.path("data/usage-history.sqlite"), "claude"),
+        1,
+        "a removed provider must not be collected again"
+    );
+    assert!(!fixture.path("quota-release").exists());
+    stop_watch(child).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_collection_failures_are_sanitized_nonrepeating_and_recover() {
+    let fixture = Fixture::new();
+    let _native = fixture.gemini_log();
+    let history = fixture.path("data/usage-history.sqlite");
+    std::fs::create_dir(&history).unwrap();
+    let mut child = fixture.start_watch(Some("gemini"), false, false);
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let warning =
+        tokio::time::timeout(Duration::from_secs(10), next_collection_message(&mut lines))
+            .await
+            .unwrap();
+    assert!(warning.contains("history storage is unavailable"));
+    assert!(!warning.contains(&fixture.directory.path().display().to_string()));
+    assert!(!warning.contains("private-transcript-content"));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(2200),
+            next_collection_message(&mut lines)
+        )
+        .await
+        .is_err(),
+        "repeated failed scans must not repeat the same warning"
+    );
+
+    std::fs::rename(history, fixture.path("blocked-history-directory")).unwrap();
+    let recovered =
+        tokio::time::timeout(Duration::from_secs(10), next_collection_message(&mut lines))
+            .await
+            .unwrap();
+    assert_eq!(
+        recovered,
+        "[receipts] Local receipt capture warnings cleared"
+    );
+    fixture.wait_receipts("gemini", 1).await;
+    stop_watch(child).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_watch_never_writes_history_even_with_budgets_and_notifications_enabled() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.claude_log(), claude_response("offline", 1000, 100)).unwrap();
+    std::fs::write(
+        fixture.path("config/budgets.toml"),
+        "[settings]\ntimezone = 'utc'\n[claude]\ndaily_cost_usd = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.path("config/config.toml"),
+        "[api.rate_limit]\nenabled = false\n[notifications]\nenabled = true\n",
+    )
+    .unwrap();
+    let mut child = fixture.start_watch(Some("claude"), true, false);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(!fixture.path("data/usage-history.sqlite").exists());
+    stop_watch(child).await;
 }

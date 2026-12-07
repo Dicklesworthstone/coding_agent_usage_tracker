@@ -10,11 +10,12 @@ use tokio::time::{Duration, MissedTickBehavior, interval, sleep};
 
 use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::polling::UsagePoller;
-use crate::cli::usage::{UsageResults, render_usage_results};
+use crate::cli::usage::{UsageResults, render_usage_results, resolve_usage_providers};
 use crate::core::budget_alerts::BudgetAlertMonitor;
 use crate::core::budget_status::{
     BudgetHealth, BudgetReport, CostBudgetStatus, build_budget_report,
 };
+use crate::core::local_collection::CollectionMonitor;
 use crate::core::models::UsageCacheInfo;
 use crate::core::quota_alerts::{AlertOrigin, BudgetAlertDelivery, QuotaAlertConfig, QuotaAlerts};
 use crate::error::{CautError, Result};
@@ -452,6 +453,20 @@ pub(super) async fn monitor_budgets(
     }
 }
 
+fn collection_messages(previous: &mut Vec<String>, current: Vec<String>) -> Vec<String> {
+    let messages = if current.is_empty() && !previous.is_empty() {
+        vec!["[receipts] Local receipt capture warnings cleared".into()]
+    } else {
+        current
+            .iter()
+            .filter(|warning| !previous.contains(warning))
+            .map(|warning| format!("[receipts] {warning}"))
+            .collect()
+    };
+    *previous = current;
+    messages
+}
+
 /// Run watch mode for the usage command.
 ///
 /// # Errors
@@ -469,9 +484,31 @@ pub async fn run_watch(
     let mut ticker = interval(interval_duration);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let mut quota_alerts = QuotaAlerts::persistent(config.notifications, AlertOrigin::Watch);
+    // Offline observation must not create or extend the receipt archive.
+    let collection = (!args.offline).then(|| {
+        let args = args.clone();
+        CollectionMonitor::start(interval_duration, move || resolve_usage_providers(&args))
+    });
+    let mut collection_updates = collection.as_ref().map(CollectionMonitor::subscribe);
+    let mut collection_warnings = Vec::new();
+    if let Some(collection) = &collection {
+        for message in collection_messages(&mut collection_warnings, collection.health().warnings())
+        {
+            eprintln!("{message}");
+        }
+    }
+
+    let mut quota_alerts = if args.offline {
+        QuotaAlerts::new(QuotaAlertConfig::default())
+    } else {
+        QuotaAlerts::persistent(config.notifications, AlertOrigin::Watch)
+    };
     let budget_monitor = monitor_budgets(
-        budget_config_path(),
+        if args.offline {
+            None
+        } else {
+            budget_config_path()
+        },
         AlertOrigin::Watch,
         quota_alerts.budget_delivery(),
         async |_| {},
@@ -510,6 +547,21 @@ pub async fn run_watch(
                 }
             }
             () = &mut budget_monitor => unreachable!("budget monitoring continues until shutdown"),
+            () = async {
+                if let Some(updates) = &mut collection_updates {
+                    let _ = updates.changed().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if let Some(collection) = &collection {
+                    for message in collection_messages(
+                        &mut collection_warnings, collection.health().warnings(),
+                    ) {
+                        eprintln!("{message}");
+                    }
+                }
+            }
             _ = ticker.tick(), if !fetching_usage => {
                 usage_fetch.set(poller.poll(args));
                 fetching_usage = true;
@@ -558,6 +610,25 @@ mod tests {
     };
     use crate::core::budgets::BudgetPriority;
     use crate::test_utils::make_test_provider_payload;
+
+    #[test]
+    fn collection_warnings_report_new_failures_and_recovery_without_repeating() {
+        let mut previous = Vec::new();
+        let failed = vec!["claude receipt capture: history storage is unavailable".into()];
+        assert_eq!(collection_messages(&mut previous, failed.clone()).len(), 1);
+        assert!(collection_messages(&mut previous, failed.clone()).is_empty());
+        let mut partial = failed.clone();
+        partial.push("gemini receipt capture: some local usage could not be verified".into());
+        let additional = collection_messages(&mut previous, partial);
+        assert_eq!(additional.len(), 1);
+        assert!(additional[0].contains("gemini"));
+        assert!(collection_messages(&mut previous, failed).is_empty());
+        assert_eq!(
+            collection_messages(&mut previous, Vec::new()),
+            ["[receipts] Local receipt capture warnings cleared"]
+        );
+        assert!(collection_messages(&mut previous, Vec::new()).is_empty());
+    }
 
     fn budget(
         start: &str,
