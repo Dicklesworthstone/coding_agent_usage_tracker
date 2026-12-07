@@ -619,7 +619,12 @@
             "properties": {
               "modelName": {"type": "string"},
               "totalTokens": {"type": "integer", "minimum": 0},
-              "cost": {"type": "number", "minimum": 0}
+              "cost": {"type": "number", "minimum": 0},
+              "unpricedTokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Tokens omitted from this model's known cost when only some responses have a known tariff"
+              }
             }
           }
         }

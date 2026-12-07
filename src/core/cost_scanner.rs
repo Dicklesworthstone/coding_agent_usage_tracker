@@ -33,7 +33,7 @@ fn reporting_days(now: DateTime<Utc>) -> RangeInclusive<NaiveDate> {
 
 /// Version of the on-disk envelope. The build revision also invalidates cached
 /// prices and parser results when a new binary is installed.
-const COST_CACHE_VERSION: u32 = 7;
+const COST_CACHE_VERSION: u32 = 8;
 const COST_CACHE_BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     ":",
@@ -223,6 +223,7 @@ struct DailyUsage {
 struct ModelUsage {
     tokens: i64,
     cost: Option<f64>,
+    unpriced_tokens: i64,
 }
 
 impl DailyUsage {
@@ -603,6 +604,7 @@ impl CostScanner {
                         model_name,
                         total_tokens: tokens.max(0),
                         cost: None,
+                        unpriced_tokens: None,
                     })
                     .collect();
                 days.insert(day.date, (!models.is_empty()).then_some(models));
@@ -742,7 +744,7 @@ fn scan_session_logs(
         tracing::warn!(
             provider = provider.cli_name(),
             models = ?scan.unpriced_models,
-            "No price for these models: their tokens are counted, not costed"
+            "Some responses have no known tariff: their tokens are counted, not costed"
         );
     }
     scan
@@ -794,7 +796,20 @@ fn add_responses(
                 *model.cost.get_or_insert(0.0) += cost;
             }
             None => {
-                scan.unpriced_models.insert(response.model.clone());
+                model.unpriced_tokens = model.unpriced_tokens.saturating_add(tokens.total_tokens());
+                let unpriced = tokens
+                    .service_tier
+                    .filter(|tier| *tier != crate::core::pricing::OpenAiServiceTier::Standard)
+                    .map_or_else(
+                        || response.model.clone(),
+                        |tier| {
+                            format!(
+                                "{} (unsupported returned service tier: {tier:?})",
+                                response.model
+                            )
+                        },
+                    );
+                scan.unpriced_models.insert(unpriced);
             }
         }
     }
@@ -833,6 +848,8 @@ fn payload_from_logs(provider: &str, scan: &SessionLogScan, now: DateTime<Utc>) 
                         model_name: model_name.clone(),
                         total_tokens: model.tokens,
                         cost: model.cost,
+                        unpriced_tokens: (model.unpriced_tokens > 0)
+                            .then_some(model.unpriced_tokens),
                     })
                     .collect(),
             ),
@@ -1474,6 +1491,88 @@ mod tests {
         let usage = CodexSessionParser.parse(&session).unwrap();
         let cost = crate::core::pricing::SessionCostCalculator::new().calculate(&usage);
         assert_cost(payload.last_30_days_cost_usd, cost.total_usd);
+    }
+
+    #[test]
+    fn mixed_tariff_coverage_within_one_model_stays_visible_after_caching() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sessions/writes.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = claude_scan_now();
+        let mut records = Vec::new();
+        for (id, input, cached, write) in [
+            ("known-read", 2_000, 1_000, 0),
+            ("unknown-write", 1_000, 0, 100),
+        ] {
+            records.push(
+                serde_json::json!({
+                    "type": "token_usage_record", "timestamp": now.to_rfc3339(),
+                    "payload": {"thread_id": "writes", "response_id": id,
+                        "model": "gpt-6.2-sol", "usage": {
+                            "input_tokens": input, "cached_input_tokens": cached,
+                            "cache_write_input_tokens": write, "output_tokens": 100
+                        }}
+                })
+                .to_string(),
+            );
+        }
+        std::fs::write(&path, records.join("\n")).unwrap();
+        let scanner = isolated_scanner(dir.path());
+        let roots = vec![dir.path().to_path_buf()];
+        let payload = scanner
+            .scan_cached(Provider::Codex, &roots, false, now)
+            .unwrap();
+        assert_eq!(payload.last_30_days_tokens, Some(3_200));
+        assert_cost(payload.last_30_days_cost_usd, 0.003_1);
+        assert_eq!(payload.daily[0].unpriced_tokens(), Some(1_100));
+        let models = payload.daily[0].model_breakdowns.as_ref().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].unpriced_tokens, Some(1_100));
+        assert_cost(models[0].cost, 0.003_1);
+
+        let human =
+            crate::render::human::render_cost(std::slice::from_ref(&payload), true).unwrap();
+        assert!(human.contains("Unpriced (30 days): 1,100 tokens"));
+        assert!(human.contains("3,200 tokens · ≥$0.0031"));
+        let md = crate::render::robot::render_cost_md(std::slice::from_ref(&payload)).unwrap();
+        assert!(md.contains("last_30d_unpriced_tokens: 1100"));
+        assert!(md.contains("| gpt-6.2-sol | 3200 | ≥$0.0031 |"));
+        let compatibility: serde_json::Value = serde_json::from_str(
+            &crate::render::codexbar::cost(std::slice::from_ref(&payload), false).unwrap(),
+        )
+        .unwrap();
+        assert!(compatibility[0]["sessionCostUSD"].is_null());
+        assert!(compatibility[0]["last30DaysCostUSD"].is_null());
+        assert!(compatibility[0]["daily"][0]["totalCost"].is_null());
+        assert_eq!(
+            compatibility[0]["daily"][0]["modelBreakdowns"],
+            serde_json::json!([])
+        );
+
+        let usage = CodexSessionParser.parse(&path).unwrap();
+        let session = crate::core::pricing::SessionCostCalculator::new().calculate(&usage);
+        assert!(session.fallback_cost_usd > 0.0);
+        assert_eq!(
+            session.confidence,
+            crate::core::pricing::CostConfidence::Low
+        );
+
+        // Old caches could not express partial coverage inside one model. Even
+        // under the same build identity, their apparently complete costs must
+        // be replaced rather than reused after the accounting change.
+        let cache_path = scanner.paths.cost_usage_cache("codex");
+        let mut cached: CachedCostScan =
+            serde_json::from_reader(File::open(&cache_path).unwrap()).unwrap();
+        cached.version = COST_CACHE_VERSION - 1;
+        cached.payload.totals.as_mut().unwrap().unpriced_tokens = Some(0);
+        cached.payload.daily[0].model_breakdowns.as_mut().unwrap()[0].unpriced_tokens = None;
+        serde_json::to_writer(File::create(&cache_path).unwrap(), &cached).unwrap();
+        let refreshed = scanner
+            .scan_cached(Provider::Codex, &roots, false, now + Duration::minutes(1))
+            .unwrap();
+        assert_eq!(refreshed.updated_at, now + Duration::minutes(1));
+        assert_eq!(refreshed.totals.unwrap().unpriced_tokens, Some(1_100));
+        assert_eq!(refreshed.daily[0].unpriced_tokens(), Some(1_100));
     }
 
     #[test]

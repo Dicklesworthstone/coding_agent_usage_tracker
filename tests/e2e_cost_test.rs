@@ -1220,6 +1220,200 @@ fn direct_codex_api_responses_charge_cache_hits_once_across_archive_copies() {
 }
 
 #[test]
+fn current_codex_rates_are_shared_by_cost_session_and_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let sessions = root.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    write_retained_budget(root, "codex", 10.0);
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let mut records = Vec::new();
+    for (id, model, input, cached, output) in [
+        ("short", "gpt-6.2-sol", 2_000, 1_000, 100),
+        ("long", "gpt-6.2-astra", 300_000, 100_000, 1_000),
+        ("mini", "gpt-5.4-mini-2026-03-17", 1_000, 400, 100),
+    ] {
+        records.push(
+            serde_json::json!({
+                "type": "token_usage_record", "timestamp": timestamp,
+                "payload": {"thread_id": "current-prices", "response_id": id,
+                    "model": model, "usage": {
+                        "input_tokens": input, "cached_input_tokens": cached,
+                        "output_tokens": output, "reasoning_output_tokens": 50
+                    }}
+            })
+            .to_string(),
+        );
+    }
+    fs::write(sessions.join("current.jsonl"), records.join("\n")).unwrap();
+    // Long Astra input pays $16/M, cached input $0.80/M and output $60/M.
+    // The short Sol and mini requests keep their own ordinary tariffs.
+    let expected = 3.344_03;
+    let cost = isolated_local_json("cost", "codex", root);
+    assert_eq!(cost["data"][0]["last30DaysTokens"], 304_200);
+    assert_eq!(cost["data"][0]["totals"]["unpricedTokens"], 0);
+    assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], expected);
+    assert_eq!(
+        isolated_local_json("cost", "codex", root)["data"],
+        cost["data"],
+        "cached reports preserve the verified tariff"
+    );
+    let session = isolated_local_json_with("session", "codex", root, &["--list"]);
+    assert_json_cost(&session["totals"]["totalCostUsd"], expected);
+    assert_json_cost(&session["totals"]["fallbackCostUsd"], 0.0);
+    let budget = isolated_local_json("budget", "codex", root);
+    assert_eq!(budget["health"], "ok");
+    assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
+    isolated_local_command("budget", "codex", root)
+        .arg("--check")
+        .assert()
+        .success();
+}
+
+#[test]
+fn codex_cache_write_lifetime_uncertainty_requires_custom_prices() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let sessions = root.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    write_retained_budget(root, "codex", 1.0);
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    let mut records = Vec::new();
+    for (id, input, cached, write) in [
+        ("known-read", 2_000, 1_000, 0),
+        ("unknown-write", 1_000, 0, 100),
+    ] {
+        records.push(
+            serde_json::json!({
+                "type": "token_usage_record", "timestamp": timestamp,
+                "payload": {"thread_id": "cache-writes", "response_id": id,
+                    "model": "gpt-6.2-sol", "usage": {
+                        "input_tokens": input, "cached_input_tokens": cached,
+                        "cache_write_input_tokens": write, "output_tokens": 100
+                    }}
+            })
+            .to_string(),
+        );
+    }
+    fs::write(sessions.join("writes.jsonl"), records.join("\n")).unwrap();
+    let cost = isolated_local_json("cost", "codex", root);
+    assert_eq!(cost["data"][0]["last30DaysTokens"], 3_200);
+    assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], 0.003_1);
+    assert_eq!(cost["data"][0]["totals"]["unpricedTokens"], 1_100);
+    assert_eq!(
+        cost["data"][0]["daily"][0]["modelBreakdowns"][0]["unpricedTokens"], 1_100,
+        "a priced response must not hide unpriced usage of the same model"
+    );
+    let schema = serde_json::from_str(include_str!("../schemas/caut-v1.schema.json")).unwrap();
+    jsonschema::validator_for(&schema)
+        .unwrap()
+        .validate(&cost)
+        .unwrap();
+    isolated_local_command("cost", "codex", root)
+        .args(["--json", "--codexbar"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("1100 tokens have no price"));
+    let session = isolated_local_json_with("session", "codex", root, &["--list"]);
+    assert!(session["totals"]["fallbackCostUsd"].as_f64().unwrap() > 0.0);
+    let budget = isolated_local_json("budget", "codex", root);
+    assert_eq!(budget["health"], "unknown");
+    assert_incomplete_budget_cost(&budget, 0.003_1);
+    isolated_local_command("budget", "codex", root)
+        .arg("--check")
+        .assert()
+        .failure();
+
+    // The user can provide the applicable write tariff. Each edit must reprice
+    // both the cached scan and retained receipts, restoring complete budgets.
+    for (write_rate, expected) in [(5, 0.006_4), (7, 0.006_6)] {
+        fs::write(root.join("caut-config/pricing.toml"), format!(
+            "[models.'gpt-6.2-sol']\ninput_per_million=2\noutput_per_million=10\ncache_read_per_million=0.1\ncache_creation_per_million={write_rate}\n"
+        )).unwrap();
+        let repriced = isolated_local_json("cost", "codex", root);
+        assert_eq!(repriced["data"][0]["totals"]["unpricedTokens"], 0);
+        assert_json_cost(&repriced["data"][0]["last30DaysCostUsd"], expected);
+        let session = isolated_local_json_with("session", "codex", root, &["--list"]);
+        assert_json_cost(&session["totals"]["totalCostUsd"], expected);
+        assert_json_cost(&session["totals"]["fallbackCostUsd"], 0.0);
+        let budget = isolated_local_json("budget", "codex", root);
+        assert_eq!(budget["health"], "ok");
+        assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
+        isolated_local_command("budget", "codex", root)
+            .arg("--check")
+            .assert()
+            .success();
+    }
+}
+
+#[test]
+fn observed_codex_service_tiers_survive_archive_and_tierless_replays() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = root.join("sessions/tiers.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    write_retained_budget(root, "codex", 1.0);
+    let now = chrono::Utc::now();
+    let native = serde_json::json!({
+        "type": "token_usage_record", "timestamp": now.to_rfc3339(),
+        "payload": {"thread_id": "tiers", "response_id": "resp_priority",
+            "model": "gpt-6.2-sol", "usage": {"input_tokens": 2_000,
+                "cached_input_tokens": 1_000, "output_tokens": 100}}
+    });
+    let standard = serde_json::json!({
+        "type": "response.completed", "payload": {"response": {
+            "object": "response", "id": "resp_standard", "created_at": now.timestamp(),
+            "model": "gpt-6.2-sol", "service_tier": "default",
+            "usage": {"input_tokens": 500, "output_tokens": 100}
+        }}
+    });
+    let original = format!("{native}\n{standard}\n");
+    fs::write(&path, &original).unwrap();
+    // Older retained receipts without a returned tier keep Standard estimates.
+    let initial = isolated_local_json("cost", "codex", root);
+    assert_json_cost(&initial["data"][0]["last30DaysCostUsd"], 0.005_1);
+    assert_eq!(initial["data"][0]["totals"]["unpricedTokens"], 0);
+
+    let returned = serde_json::json!({
+        "type": "response.completed", "payload": {"response": {
+            "object": "response", "id": "resp_priority", "created_at": now.timestamp(),
+            "model": "gpt-6.2-sol", "service_tier": "priority", "usage": {
+                "input_tokens": 1_000, "output_tokens": 50,
+                "input_tokens_details": {"cached_tokens": 500}
+            }
+        }}
+    });
+    fs::write(&path, format!("{original}{returned}\n")).unwrap();
+    let assert_unknown = || {
+        let cost = isolated_local_json("cost", "codex", root);
+        assert_eq!(cost["data"][0]["last30DaysTokens"], 2_700);
+        assert_eq!(cost["data"][0]["totals"]["unpricedTokens"], 2_100);
+        assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], 0.002);
+        let session = isolated_local_json_with("session", "codex", root, &["--list"]);
+        assert!(session["totals"]["fallbackCostUsd"].as_f64().unwrap() > 0.0);
+        let budget = isolated_local_json("budget", "codex", root);
+        assert_eq!(budget["health"], "unknown");
+        assert_incomplete_budget_cost(&budget, 0.002);
+        isolated_local_command("budget", "codex", root)
+            .arg("--check")
+            .assert()
+            .failure();
+    };
+    assert_unknown();
+
+    // One tariff for the model cannot price its mixed standard/priority usage.
+    fs::write(root.join("caut-config/pricing.toml"),
+        "[models.'gpt-6.2-sol']\ninput_per_million=2\noutput_per_million=10\ncache_read_per_million=0.1\ncache_creation_per_million=2.5\n"
+    ).unwrap();
+    assert_unknown();
+    fs::rename(&path, root.join("saved-native.backup")).unwrap();
+    assert_unknown();
+    // Replaying a tier-less copy must not erase the archived returned tier.
+    fs::write(&path, original).unwrap();
+    assert_unknown();
+}
+
+#[test]
 fn codex_native_response_records_reconcile_mixed_and_partial_archive_copies() {
     let temp = tempfile::TempDir::new().unwrap();
     let now = chrono::Utc::now();

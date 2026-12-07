@@ -596,9 +596,13 @@ impl ProviderPayload {
 pub struct CostModelBreakdown {
     pub model_name: String,
     pub total_tokens: i64,
-    /// Missing when no price or input/output split is available.
+    /// Cost of priced responses; missing when no response has a known tariff.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
+    /// Tokens excluded from this model's known cost, including partially priced models.
+    /// Absent in older reports, which treated a model as entirely priced or unpriced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpriced_tokens: Option<i64>,
 }
 
 /// Daily cost entry for local cost scanning.
@@ -640,8 +644,14 @@ impl CostDailyEntry {
             self.model_breakdowns
                 .as_ref()?
                 .iter()
-                .filter(|row| row.cost.is_none())
-                .fold(0_i64, |sum, row| sum.saturating_add(row.total_tokens)),
+                .fold(0_i64, |sum, row| {
+                    let unpriced = row.unpriced_tokens.unwrap_or(if row.cost.is_none() {
+                        row.total_tokens
+                    } else {
+                        0
+                    });
+                    sum.saturating_add(unpriced)
+                }),
         )
     }
 }

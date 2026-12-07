@@ -422,7 +422,7 @@ mod tests {
         alerts.push(forecast);
         store
             .alert_history()
-            .observe("fixture", AlertOrigin::Watch, now(), |_| {
+            .observe("fixture", AlertOrigin::Watch, now(), &[], |_| {
                 Ok((
                     serde_json::from_str(r#"{"version":1,"states":[]}"#).unwrap(),
                     alerts,

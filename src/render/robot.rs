@@ -384,9 +384,17 @@ fn write_model_costs(output: &mut String, daily: &[CostDailyEntry]) {
         );
         for (date, row) in models {
             let name = super::safe_text(&row.model_name, true);
-            let cost = row
-                .cost
-                .map_or_else(|| "unpriced".to_string(), |c| format!("${c:.4}"));
+            let cost = row.cost.map_or_else(
+                || "unpriced".to_string(),
+                |c| {
+                    let prefix = if row.unpriced_tokens.is_some_and(|tokens| tokens > 0) {
+                        "≥"
+                    } else {
+                        ""
+                    };
+                    format!("{prefix}${c:.4}")
+                },
+            );
             let _ = writeln!(
                 output,
                 "| {date} | {name} | {} | {cost} |",

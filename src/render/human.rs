@@ -638,9 +638,17 @@ pub fn render_cost(results: &[CostPayload], no_color: bool) -> Result<String> {
                     &row.model_name,
                     false,
                 ))]);
-                let cost = row
-                    .cost
-                    .map_or_else(|| "unpriced".to_string(), |v| format!("${v:.4}"));
+                let cost = row.cost.map_or_else(
+                    || "unpriced".to_string(),
+                    |v| {
+                        let prefix = if row.unpriced_tokens.is_some_and(|tokens| tokens > 0) {
+                            "≥"
+                        } else {
+                            ""
+                        };
+                        format!("{prefix}${v:.4}")
+                    },
+                );
                 content_lines.push(vec![Segment::plain(format!(
                     "  {} tokens · {cost}",
                     format_number(row.total_tokens)

@@ -201,6 +201,25 @@ fn validate_prices(pricing: &ModelPricing) -> Result<()> {
     Ok(())
 }
 
+/// Service tier observed on a returned `OpenAI` API response.
+///
+/// Requested tiers are not evidence of how a response was served. Unknown or
+/// conflicting observed tiers stay unpriced until a matching tariff is supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiServiceTier {
+    Standard,
+    Auto,
+    Flex,
+    Scale,
+    Priority,
+    Fast,
+    Ultrafast,
+    Batch,
+    #[serde(other)]
+    Other,
+}
+
 /// Disjoint token counts of one billable response; output includes reasoning.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponseTokens {
@@ -215,6 +234,10 @@ pub struct ResponseTokens {
     pub fast: bool,
     /// Pinned to US-only inference (`usage.inference_geo == "us"`): 1.1x every token rate.
     pub us_only_inference: bool,
+    /// Actual returned API service tier, if recorded. Absent tiers use standard
+    /// API estimates; a requested tier is never copied into this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<OpenAiServiceTier>,
 }
 
 impl ResponseTokens {
@@ -286,6 +309,7 @@ pub fn canonical_model_id(model: &str) -> String {
         "claude-4-sonnet" => "claude-sonnet-4",
         "claude-3.5-sonnet" => "claude-3-5-sonnet",
         "claude-3.5-haiku" => "claude-3-5-haiku",
+        "gpt-5.6" => "gpt-5.6-sol",
         _ => id,
     }
     .to_string()
@@ -471,7 +495,8 @@ impl PricingTable {
     /// Pricing sources:
     /// - Anthropic (Claude API, first-party rates, November 2026):
     ///   <https://platform.claude.com/docs/en/about-claude/pricing>
-    /// - `OpenAI`: <https://openai.com/pricing>
+    /// - `OpenAI` (standard API rates, December 2026):
+    ///   <https://developers.openai.com/api/docs/pricing>
     /// - Google Gemini (standard text-token rates): <https://aistudio.google.com/docs/pricing>
     ///
     /// Claude entries are `(input, output, cache read, 5-minute cache write)` per million
@@ -591,7 +616,45 @@ impl PricingTable {
         );
         Self::add_model(&mut models, "claude-3-haiku", 0.25, 1.25, 0.03, 0.30);
 
-        // OpenAI standard API rates; verified against the linked model pages.
+        // OpenAI standard API rates (December 2026). These estimate API token
+        // costs, not subscription charges or discounted/premium service tiers.
+        // https://developers.openai.com/api/docs/pricing
+        // Long-context rates apply to the whole response once input exceeds
+        // 272,000 tokens, including cached input. The default cache-write rate
+        // below is the 30-minute rate for rough session estimates only: native
+        // Codex records do not distinguish 30-minute from 12-hour writes, so
+        // response_breakdown requires a custom tariff to price those writes.
+        for (model, input, output, cached, write) in [
+            ("gpt-6.2-astra", 8.0, 40.0, 0.40, 10.0),
+            ("gpt-6.2-sol", 2.0, 10.0, 0.10, 2.5),
+            ("gpt-6.1-sol", 2.0, 10.0, 0.10, 2.5),
+            ("gpt-6.1-terra", 1.0, 5.0, 0.05, 1.25),
+            ("gpt-6-astra", 10.0, 50.0, 1.0, 12.5),
+            ("gpt-6-sol", 2.0, 10.0, 0.20, 2.5),
+            ("gpt-6-luna", 0.10, 0.50, 0.01, 0.125),
+            ("gpt-5.6-sol", 5.0, 30.0, 0.50, 6.25),
+            ("gpt-5.6-terra", 2.0, 12.0, 0.20, 2.5),
+            ("gpt-5.6-luna", 0.20, 1.20, 0.02, 0.25),
+            // These older models have no separately published write tariff.
+            ("gpt-5.5", 5.0, 30.0, 0.50, 5.0),
+            ("gpt-5.4", 2.5, 15.0, 0.25, 2.5),
+        ] {
+            Self::add_model(&mut models, model, input, output, cached, write);
+            long_prompt.insert(
+                model.to_string(),
+                (
+                    272_000,
+                    ModelPricing::from_static(
+                        model,
+                        input * 2.0,
+                        output * 1.5,
+                        cached * 2.0,
+                        write * 2.0,
+                    ),
+                ),
+            );
+        }
+
         // GPT-4o: $2.50/$10 per million
         Self::add_model(&mut models, "gpt-4o", 2.5, 10.0, 1.25, 2.5);
         Self::add_model(&mut models, "gpt-4o-2024-11-20", 2.5, 10.0, 1.25, 2.5);
@@ -619,16 +682,36 @@ impl PricingTable {
         Self::add_model(&mut models, "gpt-5-codex", 1.25, 10.0, 0.125, 1.25);
         Self::add_model(&mut models, "gpt-5.2-codex", 1.75, 14.0, 0.175, 1.75);
 
+        // Smaller models and earlier Codex models have no long-context tier.
+        // Codex-specific prices: /api/docs/models/{model} on developers.openai.com.
+        for (model, input, output, cached) in [
+            ("gpt-5.4-mini", 0.75, 4.50, 0.075),
+            ("gpt-5.4-nano", 0.20, 1.25, 0.02),
+            ("gpt-5.3-codex", 1.75, 14.0, 0.175),
+            ("gpt-5.1", 1.25, 10.0, 0.125),
+            ("gpt-5.1-codex", 1.25, 10.0, 0.125),
+            ("gpt-5.1-codex-max", 1.25, 10.0, 0.125),
+            ("gpt-5.1-codex-mini", 0.25, 2.0, 0.025),
+            ("gpt-5-mini", 0.25, 2.0, 0.025),
+            ("gpt-5-nano", 0.05, 0.40, 0.005),
+            ("gpt-4.1-mini", 0.40, 1.60, 0.10),
+            ("codex-mini-latest", 1.50, 6.0, 0.375),
+            ("o3", 2.0, 8.0, 0.50),
+            ("o4-mini", 1.10, 4.40, 0.275),
+        ] {
+            Self::add_model(&mut models, model, input, output, cached, input);
+        }
+
         // o1 reasoning models
         Self::add_model(&mut models, "o1", 15.0, 60.0, 7.5, 15.0);
         Self::add_model(&mut models, "o1-2024-12-17", 15.0, 60.0, 7.5, 15.0);
         Self::add_model(&mut models, "o1-preview", 15.0, 60.0, 7.5, 15.0);
 
-        // o1-mini
-        Self::add_model(&mut models, "o1-mini", 3.0, 12.0, 1.5, 3.0);
-        Self::add_model(&mut models, "o1-mini-2024-09-12", 3.0, 12.0, 1.5, 3.0);
+        // https://developers.openai.com/api/docs/models/o1-mini
+        Self::add_model(&mut models, "o1-mini", 1.1, 4.4, 0.55, 1.1);
+        Self::add_model(&mut models, "o1-mini-2024-09-12", 1.1, 4.4, 0.55, 1.1);
 
-        // o3-mini (latest reasoning model)
+        // o3-mini
         Self::add_model(&mut models, "o3-mini", 1.1, 4.4, 0.55, 1.1);
         Self::add_model(&mut models, "o3-mini-2025-01-31", 1.1, 4.4, 0.55, 1.1);
 
@@ -758,7 +841,7 @@ impl PricingTable {
             .or_else(|| self.models.get(&id))
     }
 
-    /// API-rate cost in USD of one response, or None when the model is not priced.
+    /// API-rate cost in USD of one response, or None when its tariff is unknown.
     #[must_use]
     pub fn response_cost(&self, model: &str, tokens: &ResponseTokens) -> Option<f64> {
         self.response_breakdown(model, tokens)
@@ -772,6 +855,31 @@ impl PricingTable {
         model: &str,
         tokens: &ResponseTokens,
     ) -> Option<TokenCostBreakdown> {
+        // A generic model override cannot distinguish standard and priority
+        // responses of the same model. Never apply it to a known other tier.
+        if tokens
+            .service_tier
+            .is_some_and(|tier| tier != OpenAiServiceTier::Standard)
+        {
+            return None;
+        }
+        if tokens.cache_write_5m > 0 || tokens.cache_write_1h > 0 {
+            let id = canonical_model_id(model);
+            let openai = ["gpt-", "codex-", "o1", "o3", "o4"]
+                .iter()
+                .any(|&prefix| id.starts_with(prefix));
+            let custom = self.exact_overrides.contains(&id)
+                || self
+                    .overrides
+                    .iter()
+                    .any(|(matcher, _)| matcher.is_match(&id));
+            // Codex's cache_write_input_tokens does not identify the retention
+            // period. Treating it as a Claude 5-minute write would invent a
+            // tariff, and could certify an incomplete budget as safe.
+            if openai && !custom {
+                return None;
+            }
+        }
         let pricing = self.get_for_prompt(model, tokens.prompt_tokens())?;
         Some(response_breakdown(pricing, tokens))
     }
@@ -1747,6 +1855,29 @@ cache_creation_1h_per_million = 21
             ("gpt-5-codex", 1.25, 10.0, 0.125),
             ("gpt-5.2", 1.75, 14.0, 0.175),
             ("gpt-5.2-codex", 1.75, 14.0, 0.175),
+            ("gpt-5.3-codex", 1.75, 14.0, 0.175),
+            ("gpt-5.4-2026-03-05", 2.5, 15.0, 0.25),
+            ("gpt-5.4-mini-2026-03-17", 0.75, 4.50, 0.075),
+            ("gpt-5.4-nano", 0.20, 1.25, 0.02),
+            ("gpt-5.5-2026-04-23", 5.0, 30.0, 0.50),
+            ("gpt-5.6", 5.0, 30.0, 0.50),
+            ("gpt-5.6-sol", 5.0, 30.0, 0.50),
+            ("gpt-5.6-terra", 2.0, 12.0, 0.20),
+            ("gpt-5.6-luna", 0.20, 1.20, 0.02),
+            ("gpt-6-astra", 10.0, 50.0, 1.0),
+            ("gpt-6-sol", 2.0, 10.0, 0.20),
+            ("gpt-6-luna", 0.10, 0.50, 0.01),
+            ("gpt-6.1-sol", 2.0, 10.0, 0.10),
+            ("gpt-6.1-terra", 1.0, 5.0, 0.05),
+            ("gpt-6.2-astra", 8.0, 40.0, 0.40),
+            ("gpt-6.2-sol", 2.0, 10.0, 0.10),
+            ("gpt-5.1-codex", 1.25, 10.0, 0.125),
+            ("gpt-5.1-codex-max", 1.25, 10.0, 0.125),
+            ("gpt-5.1-codex-mini", 0.25, 2.0, 0.025),
+            ("codex-mini-latest", 1.50, 6.0, 0.375),
+            ("o1-mini-2024-09-12", 1.10, 4.40, 0.55),
+            ("o3", 2.0, 8.0, 0.50),
+            ("o4-mini-2025-04-16", 1.10, 4.40, 0.275),
         ] {
             let price = table.get(model).unwrap();
             assert!((price.input_per_million - input).abs() < 1e-12);
@@ -1754,5 +1885,149 @@ cache_creation_1h_per_million = 21
             assert!((price.cache_read_per_million - cached).abs() < 1e-12);
         }
         assert_eq!(canonical_model_id("unknown-model-ééé"), "unknown-model-ééé");
+    }
+
+    #[test]
+    fn openai_long_context_prices_each_full_prompt_including_cache_reads() {
+        let table = PricingTable::current();
+        let short = ResponseTokens {
+            input: 172_000,
+            cache_read: 100_000,
+            output: 1_000,
+            ..ResponseTokens::default()
+        };
+        // Exactly 272K input tokens pays the short rate despite additional output.
+        assert_float_eq!(
+            table.response_cost("gpt-6.2-sol", &short).unwrap(),
+            0.364,
+            1e-12
+        );
+        // A single cache hit over the boundary raises every input and output rate.
+        let long = ResponseTokens {
+            cache_read: 100_001,
+            ..short
+        };
+        assert_float_eq!(
+            table.response_cost("gpt-6.2-sol", &long).unwrap(),
+            0.723_000_2,
+            1e-12
+        );
+        assert_float_eq!(
+            table.response_cost("gpt-6.2-astra", &long).unwrap(),
+            2.892_000_8,
+            1e-12
+        );
+        assert_float_eq!(
+            table.response_cost("gpt-5.6", &long).unwrap(),
+            1.865_001,
+            1e-12
+        );
+        // Smaller models do not inherit another family's long-context surcharge.
+        assert_float_eq!(
+            table.response_cost("gpt-5.4-mini", &long).unwrap(),
+            0.141_000_075,
+            1e-12
+        );
+    }
+
+    #[test]
+    fn openai_cache_writes_require_an_explicit_tariff() {
+        let table = PricingTable::current();
+        let tokens = ResponseTokens {
+            input: 1_000,
+            output: 100,
+            cache_read: 400,
+            cache_write_5m: 50,
+            ..ResponseTokens::default()
+        };
+        for model in [
+            "gpt-6.2-sol",
+            "gpt-5.6",
+            "gpt-4o",
+            "o1",
+            "o3",
+            "o4-mini",
+            "codex-mini-latest",
+        ] {
+            assert!(table.response_cost(model, &tokens).is_none(), "{model}");
+        }
+        let long_write = ResponseTokens {
+            cache_write_5m: 0,
+            cache_write_1h: 50,
+            ..tokens
+        };
+        assert!(table.response_cost("gpt-6.2-sol", &long_write).is_none());
+
+        let exact =
+            PricingTable::with_overrides(&CUSTOM_RATES.replace("claude-custom-model", "gpt-5.6"))
+                .unwrap();
+        // The alias and canonical family share one complete override.
+        for model in ["gpt-5.6", "gpt-5.6-sol"] {
+            assert_float_eq!(
+                exact.response_cost(model, &tokens).unwrap(),
+                0.002_75,
+                1e-12
+            );
+            assert_float_eq!(
+                exact
+                    .get_for_prompt(model, 300_000)
+                    .unwrap()
+                    .input_per_million,
+                2.0
+            );
+        }
+        let pattern = PricingTable::with_overrides(
+            "[[model]]\npattern='gpt-.*'\ninput_per_mtok=2\noutput_per_mtok=4\ncache_read_per_mtok=0.5\ncache_write_per_mtok=3\n",
+        )
+        .unwrap();
+        assert_float_eq!(
+            pattern.response_cost("gpt-6.2-sol", &tokens).unwrap(),
+            0.002_75,
+            1e-12
+        );
+    }
+
+    #[test]
+    fn observed_nonstandard_tiers_cannot_use_generic_model_tariffs() {
+        let exact = PricingTable::with_overrides(
+            &CUSTOM_RATES.replace("claude-custom-model", "gpt-6.2-sol"),
+        )
+        .unwrap();
+        let pattern = PricingTable::with_overrides(
+            "[[model]]\npattern='gpt-.*'\ninput_per_mtok=2\noutput_per_mtok=4\n",
+        )
+        .unwrap();
+        let tokens = ResponseTokens {
+            input: 1_000,
+            output: 100,
+            ..ResponseTokens::default()
+        };
+        for table in [PricingTable::current(), exact, pattern] {
+            assert!(table.response_cost("gpt-6.2-sol", &tokens).is_some());
+            let standard = ResponseTokens {
+                service_tier: Some(OpenAiServiceTier::Standard),
+                ..tokens
+            };
+            assert_eq!(
+                table.response_cost("gpt-6.2-sol", &tokens),
+                table.response_cost("gpt-6.2-sol", &standard),
+            );
+            for tier in [
+                OpenAiServiceTier::Auto,
+                OpenAiServiceTier::Flex,
+                OpenAiServiceTier::Scale,
+                OpenAiServiceTier::Priority,
+                OpenAiServiceTier::Fast,
+                OpenAiServiceTier::Ultrafast,
+                OpenAiServiceTier::Batch,
+                OpenAiServiceTier::Other,
+            ] {
+                let observed = ResponseTokens {
+                    service_tier: Some(tier),
+                    ..tokens
+                };
+                assert!(table.response_cost("gpt-6.2-sol", &observed).is_none());
+            }
+        }
     }
 }

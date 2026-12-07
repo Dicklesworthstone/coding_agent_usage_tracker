@@ -121,6 +121,7 @@ fn cost_row(payload: &CostPayload) -> Value {
                 entry["modelBreakdowns"] = Value::Array(
                     models
                         .iter()
+                        .filter(|model| model.unpriced_tokens.is_none_or(|tokens| tokens == 0))
                         .filter_map(|model| {
                             model
                                 .cost

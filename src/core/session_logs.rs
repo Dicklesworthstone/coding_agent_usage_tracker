@@ -5,7 +5,7 @@
 
 mod gemini;
 
-use crate::core::pricing::ResponseTokens;
+use crate::core::pricing::{OpenAiServiceTier, ResponseTokens};
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::storage::session_history::ArchiveRevision;
@@ -280,6 +280,13 @@ impl SessionResponse {
 
     fn merge_observation(&mut self, other: Self) {
         let timestamp = first_observed(self.timestamp, other.timestamp);
+        // Tier evidence is independent of counter completeness. An older
+        // archive or native token record with larger counters must not erase
+        // a direct response's observed nonstandard tier.
+        let service_tier = match (self.tokens.service_tier, other.tokens.service_tier) {
+            (Some(left), Some(right)) if left != right => Some(OpenAiServiceTier::Other),
+            (left, right) => left.or(right),
+        };
         let keys: BTreeSet<_> = self
             .dedup_keys()
             .chain(other.dedup_keys())
@@ -289,6 +296,7 @@ impl SessionResponse {
             *self = other;
         }
         self.timestamp = timestamp;
+        self.tokens.service_tier = service_tier;
         self.dedup_aliases = keys
             .into_iter()
             .filter(|key| Some(key) != self.dedup_key.as_ref())
@@ -873,6 +881,7 @@ fn response_tokens(value: &Value) -> std::result::Result<ResponseTokens, &'stati
         cache_write_1h: long,
         fast: value.get("speed").and_then(Value::as_str) == Some("fast"),
         us_only_inference: value.get("inference_geo").and_then(Value::as_str) == Some("us"),
+        service_tier: None,
     };
     tokens
         .input
@@ -1283,6 +1292,30 @@ impl CodexUsageParser {
                 cache_write: cache_write.unwrap_or_default(),
             }
             .tokens()?;
+        }
+        // Only a returned API response supplies an actual billed tier. Turn
+        // context, request options and native token records cannot establish
+        // which tier served the response.
+        if codex_direct_response_key(record).is_some()
+            || matches!(
+                record.get("object").and_then(Value::as_str),
+                Some("response" | "chat.completion" | "chat.completion.chunk")
+            )
+        {
+            tokens.service_tier = record
+                .get("service_tier")
+                .filter(|value| !value.is_null())
+                .map(|value| match value.as_str() {
+                    Some("default") => OpenAiServiceTier::Standard,
+                    Some("auto") => OpenAiServiceTier::Auto,
+                    Some("flex") => OpenAiServiceTier::Flex,
+                    Some("scale") => OpenAiServiceTier::Scale,
+                    Some("priority") => OpenAiServiceTier::Priority,
+                    Some("fast") => OpenAiServiceTier::Fast,
+                    Some("ultrafast") => OpenAiServiceTier::Ultrafast,
+                    Some("batch") => OpenAiServiceTier::Batch,
+                    _ => OpenAiServiceTier::Other,
+                });
         }
         Ok(Some(SessionResponse {
             timestamp: extract_timestamp(event)
@@ -2450,6 +2483,109 @@ malformed-line
             records.iter().map(|r| r.tokens.total_tokens()).sum::<i64>(),
             240
         );
+    }
+
+    #[test]
+    fn codex_service_tiers_come_only_from_returned_api_responses() {
+        let mut parser = CodexUsageParser::new("tiers".into());
+        assert!(
+            parser
+                .parse(&serde_json::json!({
+                    "type": "turn_context", "payload": {
+                        "model": "gpt-6.2-sol", "service_tier": "priority"
+                    }
+                }))
+                .is_none()
+        );
+        for (tier, expected) in [
+            (Value::Null, None),
+            (
+                serde_json::json!("default"),
+                Some(OpenAiServiceTier::Standard),
+            ),
+            (serde_json::json!("auto"), Some(OpenAiServiceTier::Auto)),
+            (serde_json::json!("scale"), Some(OpenAiServiceTier::Scale)),
+            (
+                serde_json::json!("standard"),
+                Some(OpenAiServiceTier::Other),
+            ),
+            (
+                serde_json::json!("priority"),
+                Some(OpenAiServiceTier::Priority),
+            ),
+            (serde_json::json!("flex"), Some(OpenAiServiceTier::Flex)),
+            (serde_json::json!("fast"), Some(OpenAiServiceTier::Fast)),
+            (
+                serde_json::json!("ultrafast"),
+                Some(OpenAiServiceTier::Ultrafast),
+            ),
+            (serde_json::json!("batch"), Some(OpenAiServiceTier::Batch)),
+            (
+                serde_json::json!("future-tier"),
+                Some(OpenAiServiceTier::Other),
+            ),
+            (serde_json::json!(42), Some(OpenAiServiceTier::Other)),
+        ] {
+            let returned = serde_json::json!({
+                "type": "response.completed", "payload": {"response": {
+                    "object": "response", "id": "resp_tier", "model": "gpt-6.2-sol",
+                    "service_tier": tier, "usage": {"input_tokens": 1_000,
+                        "output_tokens": 100, "input_tokens_details": {"cached_tokens": 400}}
+                }}
+            });
+            let response = parser.parse(&returned).unwrap();
+            assert_eq!(response.tokens.service_tier, expected);
+            assert_eq!(response.tokens.input, 600);
+            assert_eq!(response.tokens.cache_read, 400);
+        }
+        let native = serde_json::json!({
+            "type": "token_usage_record", "payload": {
+                "response_id": "resp_native", "service_tier": "priority",
+                "model": "gpt-6.2-sol", "usage": {"input_tokens": 1_000, "output_tokens": 100}
+            }
+        });
+        assert_eq!(parser.parse(&native).unwrap().tokens.service_tier, None);
+    }
+
+    #[test]
+    fn duplicate_receipts_merge_tier_evidence_independently_of_counter_completeness() {
+        let returned = serde_json::json!({
+            "type": "response.completed", "payload": {"response": {
+                "object": "response", "id": "resp_shared", "model": "gpt-6.2-sol",
+                "service_tier": "priority", "usage": {"input_tokens": 100, "output_tokens": 20}
+            }}
+        });
+        let native = serde_json::json!({
+            "type": "token_usage_record", "payload": {
+                "response_id": "resp_shared", "model": "gpt-6.2-sol",
+                "usage": {"input_tokens": 200, "output_tokens": 50}
+            }
+        });
+        for records in [[&returned, &native], [&native, &returned]] {
+            let mut parser = CodexUsageParser::new("tiers".into());
+            let mut responses = SessionResponses::default();
+            for record in records {
+                responses.extend(parser.parse(record));
+            }
+            let mut merged = responses.into_records();
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].tokens.total_tokens(), 250);
+            assert_eq!(
+                merged[0].tokens.service_tier,
+                Some(OpenAiServiceTier::Priority)
+            );
+            // Disagreement must stay unknown, even when the other copy has
+            // larger counters or is visited after the unsupported tier.
+            let mut conflicting = merged[0].clone();
+            conflicting.tokens.service_tier = Some(OpenAiServiceTier::Standard);
+            conflicting.tokens.output += 1;
+            merged[0].merge_observation(conflicting);
+            assert_eq!(merged[0].tokens.total_tokens(), 251);
+            assert_eq!(
+                merged[0].tokens.service_tier,
+                Some(OpenAiServiceTier::Other)
+            );
+        }
     }
 
     #[test]

@@ -839,6 +839,13 @@ are unavailable when usage exists but none can be priced. Claude's stats-cache f
 without estimating dollars. `caut session` can use fallback prices for unknown
 models and marks those estimates with low confidence.
 
+Built-in OpenAI prices estimate the Standard API tier. A returned API response
+that explicitly reports another or an unrecognized service tier remains
+unpriced, even with a generic model-price override. Native Codex token records
+do not establish the billed tier; missing tier information retains the Standard
+estimate. Nonzero Codex cache-write counts also remain unpriced unless an
+applicable custom tariff is configured.
+
 Responses without a usable billing timestamp appear in `undatedUsage` across
 native JSON, the daemon, and MCP. This object gives their response count, token
 total, unpriced tokens, and estimated dollars for the priced portion. Dated
@@ -874,10 +881,12 @@ the cached scan does not make the underlying Claude cache current.
 
 Each daily JSON entry includes `modelBreakdowns` when the log supplies model
 usage. Each row has `modelName`, `totalTokens`, and an estimated `cost` in USD
-when it can be calculated. The 30-day `totals.unpricedTokens` gives the number
-of tokens excluded from the dollar amount. The human report shows today's
-models and marks partial dollar totals with ≥. Markdown lists daily model costs
-for the seven most recent reported dates.
+for its priced responses. A row with unpriced responses also includes
+`unpricedTokens`, preserving the known subtotal even when the same model has
+both priced and unpriced usage. The 30-day `totals.unpricedTokens` gives the
+number of tokens excluded from the dollar amount. The human report shows
+today's models and marks partial dollar totals with ≥. Markdown lists daily
+model costs for the seven most recent reported dates.
 
 ### Custom model pricing
 
@@ -1932,6 +1941,14 @@ requests double the wait, up to 15 minutes, while a provider's `Retry-After` can
 extend it further. Healthy providers keep updating, and failed providers retain
 cached observations with their original timestamps.
 
+Partial account refreshes also preserve each verified account's freshness. If one
+account fails while a sibling account succeeds, the daemon retains the failed
+account's existing observation with `cache.reason: "fallback"` and
+`cache.fetchError`, while publishing the successful account's live result. The
+retained observation keeps its original `updatedAt`, continues aging and carries
+no forecasts. Matching uses the verified account scope; a reused display label
+cannot attach an earlier login's observations to new credentials.
+
 Credential changes clear observations from the previous login and retry the
 affected provider, while preserving any active rate-limit cooldown. `/health`
 reports each circuit's state, failures and next retry time. Circuit state lasts
@@ -2088,7 +2105,7 @@ alone do not trigger notifications.
 ### Global Options
 
 ```
---format <human|json|md>  Output format (default: human)
+--format <human|json|md>  Output format (built-in default: human)
 --json                    Shorthand for --format json
 --pretty                  Pretty-print JSON
 --no-color                Disable colored output
@@ -2096,6 +2113,25 @@ alone do not trigger notifications.
 --json-output             Emit JSONL logs to stderr
 -v, --verbose             Enable debug logging
 ```
+
+Report commands resolve output defaults in this order: explicit CLI options,
+`CAUT_FORMAT` / `CAUT_PRETTY` / `CAUT_NO_COLOR`, the main config's `[output]`
+section, then built-in defaults. Explicit `--format human` overrides an
+environment or file preference for JSON. `--json` and the `--codexbar`
+compatibility option force JSON even when another format is configured.
+
+Boolean environment values accept `1` / `true` / `yes` / `on` and
+`0` / `false` / `no` / `off`, case-insensitively. For example,
+`CAUT_PRETTY=false` overrides `pretty = true`, and `CAUT_NO_COLOR=false`
+overrides `color = false`. `--no-color` and the presence of `NO_COLOR` still
+disable color; terminal detection also applies.
+
+Command errors use the same resolved format, pretty-printing and color settings.
+If the main config cannot be read or parsed, error formatting falls back to the
+available CLI and environment settings. Output defaults do not change MCP,
+prompt/statusline, daemon-query or export protocols. Quickstart and recovery
+commands such as `config path`, `config init` and `doctor` remain available to
+diagnose or replace a malformed main config.
 
 ---
 
