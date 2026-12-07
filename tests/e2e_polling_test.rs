@@ -22,10 +22,16 @@ struct Watch {
 }
 
 impl Watch {
-    fn start(home: &Path, server: &MockServer, providers: &str, all_accounts: bool) -> Self {
+    fn start(
+        home: &Path,
+        server: &MockServer,
+        providers: &str,
+        all_accounts: bool,
+        notifications: bool,
+    ) -> Self {
         let config = home.join("config.toml");
         std::fs::write(&config, format!(
-            "[storage]\nretention = 'unlimited'\n[providers.zai]\napi_base = {:?}\n[providers.kimik2]\napi_base = {:?}\n",
+            "[storage]\nretention = 'unlimited'\n[notifications]\nenabled = {notifications}\n[providers.zai]\napi_base = {:?}\n[providers.kimik2]\napi_base = {:?}\n",
             server.uri(), format!("{}/api", server.uri()),
         )).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_caut"));
@@ -134,6 +140,19 @@ printf '████████████████████ %s%%\n' "$p
         .expect("watch did not publish a frame")
     }
 
+    async fn until(&mut self, mut matches: impl FnMut(&Value) -> bool) -> Value {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let frame = self.next().await;
+                if matches(&frame) {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("watch did not publish the expected provider state")
+    }
+
     async fn stop(mut self) {
         self.child.kill().await.unwrap();
         self.child.wait().await.unwrap();
@@ -177,6 +196,118 @@ impl Respond for QuotaThenCooldown {
     }
 }
 
+struct HealthyQuota(Arc<AtomicUsize>);
+
+impl Respond for HealthyQuota {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        quota(90)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthy_provider_keeps_publishing_and_alerting_while_another_request_is_stalled() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let server = MockServer::start().await;
+    accounts(
+        home,
+        &[
+            (Provider::Zai, "work", "healthy-key"),
+            (Provider::KimiK2, "wallet", "stalled-key"),
+        ],
+    );
+    let healthy_calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/api/monitor/usage/quota/limit"))
+        .respond_with(HealthyQuota(Arc::clone(&healthy_calls)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/user/credits"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Credits-Remaining", "500")
+                .set_delay(Duration::from_secs(30)),
+        )
+        .mount(&server)
+        .await;
+
+    let mut watch = Watch::start(home, &server, "zai,kimik2", false, true);
+    let mut diagnostics = BufReader::new(watch.child.stderr.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let first = watch
+            .until(|frame| {
+                frame["data"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["provider"] == "zai"))
+            })
+            .await;
+        let rows = first["data"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the other provider should still be pending: {first}"
+        );
+        assert_eq!(rows[0]["usage"]["primary"]["usedPercent"], 90.0);
+        let first_observed = rows[0]["usage"]["updatedAt"].clone();
+        watch
+            .until(|frame| {
+                let rows = frame["data"].as_array().unwrap();
+                assert!(rows.iter().all(|row| row["provider"] == "zai"), "{frame}");
+                rows.first()
+                    .is_some_and(|row| row["usage"]["updatedAt"] != first_observed)
+            })
+            .await;
+        loop {
+            let line = diagnostics.next_line().await.unwrap().unwrap();
+            if line.contains("[quota] zai") && line.contains("85% threshold reached") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect(
+        "healthy observations, a second poll and quota alerts must not await a stalled provider",
+    );
+    assert!(healthy_calls.load(Ordering::SeqCst) >= 2);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/api/user/credits")
+            .count(),
+        1,
+        "a pending provider must not accumulate overlapping requests"
+    );
+    let history = rusqlite::Connection::open_with_flags(
+        home.join("data/usage-history.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let detections: i64 = history
+        .query_row("SELECT COUNT(*) FROM quota_alert_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        detections, 1,
+        "progressive snapshots must preserve alert cooldowns"
+    );
+    let signal = Command::new("/bin/kill")
+        .arg("-INT")
+        .arg(watch.child.id().unwrap().to_string())
+        .status()
+        .await
+        .unwrap();
+    assert!(signal.success());
+    let stopped = tokio::time::timeout(Duration::from_secs(3), watch.child.wait())
+        .await
+        .expect("Ctrl+C must cancel the stalled provider instead of waiting for its timeout")
+        .unwrap();
+    assert!(stopped.success());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_preserves_accounts_and_healthy_progress_during_provider_cooldowns() {
     let temp = tempfile::tempdir().unwrap();
@@ -204,8 +335,10 @@ async fn watch_preserves_accounts_and_healthy_progress_during_provider_cooldowns
             .mount(&server)
             .await;
     }
-    let mut watch = Watch::start(home, &server, "zai,kimik2", true);
-    let first = watch.next().await;
+    let mut watch = Watch::start(home, &server, "zai,kimik2", true, false);
+    let first = watch
+        .until(|frame| frame["data"].as_array().is_some_and(|rows| rows.len() == 3))
+        .await;
     assert_eq!(first["data"].as_array().unwrap().len(), 3, "{first}");
     let observed = first["data"]
         .as_array()
@@ -214,12 +347,32 @@ async fn watch_preserves_accounts_and_healthy_progress_during_provider_cooldowns
         .find(|row| row["provider"] == "zai")
         .unwrap()["usage"]["updatedAt"]
         .clone();
-    let failed = watch.next().await;
+    let failed = watch
+        .until(|frame| frame["errors"].to_string().contains("cooldown"))
+        .await;
     assert!(
         failed["errors"].to_string().contains("cooldown"),
         "{failed}"
     );
-    let later = watch.next().await;
+    let later = watch
+        .until(|frame| {
+            frame["data"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["provider"] == "kimik2"
+                        && row["usage"]["updatedAt"]
+                            != first["data"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .find(|first| {
+                                    first["provider"] == row["provider"]
+                                        && first["account"] == row["account"]
+                                })
+                                .unwrap()["usage"]["updatedAt"]
+                })
+            })
+        })
+        .await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         2,
@@ -262,7 +415,30 @@ async fn watch_preserves_accounts_and_healthy_progress_during_provider_cooldowns
         2,
         "token changes must preserve Retry-After"
     );
-    let requests = server.received_requests().await.unwrap();
+    let requests = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let requests = server.received_requests().await.unwrap();
+            if requests
+                .iter()
+                .filter(|request| request.url.path() == "/api/user/credits")
+                .count()
+                >= 8
+            {
+                break requests;
+            }
+            let frame = watch.next().await;
+            assert_eq!(frame["data"].as_array().unwrap().len(), 2, "{frame}");
+            assert!(
+                frame["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row["provider"] == "kimik2")
+            );
+        }
+    })
+    .await
+    .expect("healthy accounts must continue polling through the other provider's cooldown");
     assert!(
         requests
             .iter()
@@ -292,9 +468,11 @@ async fn replacing_credentials_recovers_authentication_without_waiting_for_old_b
         .respond_with(quota(33))
         .mount(&server)
         .await;
-    let mut watch = Watch::start(home, &server, "zai", false);
+    let mut watch = Watch::start(home, &server, "zai", false, false);
     for _ in 0..2 {
-        let failed = watch.next().await;
+        let failed = watch
+            .until(|frame| frame["errors"].to_string().contains("cooldown"))
+            .await;
         assert!(failed["data"].as_array().unwrap().is_empty(), "{failed}");
         assert!(failed["errors"].to_string().contains("cooldown"));
     }
@@ -336,7 +514,7 @@ async fn replaced_credentials_cannot_publish_or_persist_an_in_flight_old_account
         .respond_with(quota(80))
         .mount(&server)
         .await;
-    let mut watch = Watch::start(home, &server, "zai", false);
+    let mut watch = Watch::start(home, &server, "zai", false, false);
     tokio::time::timeout(Duration::from_secs(10), async {
         while server.received_requests().await.unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -345,12 +523,20 @@ async fn replaced_credentials_cannot_publish_or_persist_an_in_flight_old_account
     .await
     .unwrap();
     replace_token(home, Provider::Zai, "work", "new-key");
-    let superseded = watch.next().await;
-    assert!(
-        superseded["data"].as_array().unwrap().is_empty(),
-        "{superseded}"
-    );
-    let current = watch.next().await;
+    // A latest-state stream can coalesce retirement with the fresh result.
+    // Every visible frame must still exclude the retired account's data.
+    let current = watch
+        .until(|frame| {
+            let rows = frame["data"].as_array().unwrap();
+            assert!(
+                rows.iter()
+                    .all(|row| row["usage"]["primary"]["usedPercent"] != 10.0),
+                "superseded data was published: {frame}"
+            );
+            rows.first()
+                .is_some_and(|row| row["usage"]["primary"]["usedPercent"] == 80.0)
+        })
+        .await;
     assert_eq!(
         current["data"][0]["usage"]["primary"]["usedPercent"], 80.0,
         "{current}"
@@ -404,15 +590,20 @@ async fn native_policy_changes_cannot_publish_or_persist_an_in_flight_uncacheabl
         .unwrap();
         std::fs::write(&config, replacement).unwrap();
         std::fs::write(home.join("release"), "continue").unwrap();
-        let superseded = watch.next().await;
-        assert_eq!(superseded["data"], json!([]), "{superseded}");
-        assert!(
-            superseded["errors"]
-                .to_string()
-                .contains("provider policy changed"),
-            "{superseded}"
-        );
-        let current = watch.next().await;
+        // Coalescing may skip an intermediate selection-change diagnostic,
+        // but it must never publish or save the old policy's observation.
+        let current = watch
+            .until(|frame| {
+                let rows = frame["data"].as_array().unwrap();
+                assert!(
+                    rows.iter()
+                        .all(|row| row["usage"]["primary"]["usedPercent"] != 10.0),
+                    "old policy data was published: {frame}"
+                );
+                rows.first()
+                    .is_some_and(|row| row["usage"]["primary"]["usedPercent"] == 80.0)
+            })
+            .await;
         assert_eq!(
             current["data"][0]["usage"]["primary"]["usedPercent"], 80.0,
             "{current}"

@@ -303,12 +303,20 @@ previous login's data, including an observation still in flight. Copilot's
 active account cannot be established by the passive credential check.
 
 Continuous watch and the direct terminal dashboard keep separate provider
-cooldowns. A provider's `Retry-After` delay pauses its requests while healthy
-providers continue polling. Manual dashboard refreshes share those cooldowns.
+refresh schedules and publish results as each provider finishes. A slow or
+stalled provider does not delay another provider's updates, next refresh or
+quota alerts. Each provider has at most one request batch in flight, and its
+next scheduled refresh is measured from completion. A provider's `Retry-After`
+delay pauses its requests while healthy providers continue polling. Manual
+dashboard refreshes share those cooldowns and cannot overlap an active request.
 Retained account observations show their original age and degraded provenance;
-changing credentials removes the previous login's displayed data. Authentication
-failures can recover when the selected credentials change, while provider rate
-limits remain in force. Automatic polling records periodic history observations.
+account, credential and source-selection changes are checked independently of
+pending requests and remove the previous selection's displayed data. Obsolete
+results cannot update history or trigger account rotation; an eventual rate-limit
+response still preserves its provider cooldown. Authentication failures can
+recover when the selected credentials change, while provider rate limits remain
+in force. Automatic polling records periodic history observations. Closing a
+direct monitor cancels its owned provider requests.
 
 Live watch and direct dashboards also retain native Claude, Codex and Gemini
 token receipts in the background, independently of quota requests. This keeps

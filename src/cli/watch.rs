@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use tokio::time::{Duration, MissedTickBehavior, interval, sleep};
+use tokio::time::{Duration, sleep};
 
 use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::cli::polling::UsagePoller;
@@ -481,8 +481,6 @@ pub async fn run_watch(
 ) -> Result<()> {
     let config = super::rotation::automatic::monitor_config(args)?;
     let mut state = WatchState::new();
-    let mut ticker = interval(interval_duration);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     // Offline observation must not create or extend the receipt archive.
     let collection = (!args.offline).then(|| {
@@ -515,10 +513,7 @@ pub async fn run_watch(
     );
     tokio::pin!(budget_monitor);
 
-    let poller = UsagePoller::default();
-    let usage_fetch = poller.poll(args);
-    tokio::pin!(usage_fetch);
-    let mut fetching_usage = false;
+    let mut poller = UsagePoller::start(args.clone(), interval_duration);
 
     // Ctrl+C handler for clean shutdown.
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
@@ -535,8 +530,8 @@ pub async fn run_watch(
                 render_final_snapshot(&state, format, pretty, no_color)?;
                 break;
             }
-            mut results = &mut usage_fetch, if fetching_usage => {
-                fetching_usage = false;
+            results = poller.changed() => {
+                let mut results = results?;
                 results.apply_credit_visibility(args, format);
                 state.update(Ok(results));
                 render_watch_frame(&state, format, pretty, no_color)?;
@@ -561,10 +556,6 @@ pub async fn run_watch(
                         eprintln!("{message}");
                     }
                 }
-            }
-            _ = ticker.tick(), if !fetching_usage => {
-                usage_fetch.set(poller.poll(args));
-                fetching_usage = true;
             }
         }
     }

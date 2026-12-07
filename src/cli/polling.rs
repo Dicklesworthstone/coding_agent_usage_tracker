@@ -4,116 +4,321 @@
 //! independent fetch batch, so one account's 429 cannot cancel another provider.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 use super::args::UsageArgs;
 use super::rotation::automatic::{self, AutomaticOutcome};
 use super::usage::{
-    PollingScopes, UsageFetchReport, UsageResults, fetch_polled_usage, polling_selection_scopes,
+    PendingUsageReport, PollingScopes, UsageFetchReport, UsageResults, fetch_polled_usage,
+    polling_selection_scopes,
 };
 use crate::core::circuit_breaker::{CircuitBreaker, FailureKind};
 use crate::core::models::{ProviderPayload, UsageCacheInfo};
 use crate::core::provider::Provider;
-use crate::error::CautError;
+use crate::error::{CautError, Result};
 use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
+use crate::storage::config::Config;
 
-/// Clones share admission state; a manual dashboard refresh cannot bypass a
-/// cooldown or overlap another request using the same coordinator.
-#[derive(Clone, Default)]
+const SELECTION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const SELECTION_CHANGED: &str = "credentials, account selection, or provider policy changed during refresh; retrying the current selection";
+
+/// One owner for independent provider schedules and a bounded latest-state
+/// stream. Manual refresh cannot overlap a request or bypass its cooldown.
 pub struct UsagePoller {
-    inner: Arc<Mutex<PollingState>>,
+    updates: watch::Receiver<Option<UsageResults>>,
+    refresh: mpsc::Sender<()>,
+    task: JoinHandle<()>,
 }
 
 impl UsagePoller {
-    pub(crate) async fn poll(&self, args: &UsageArgs) -> UsageResults {
-        let mut state = self.inner.lock().await;
-        // A cancelled previous poll may have reserved a recovery probe. The
-        // mutex proves no previous poll remains active when this one begins.
-        for circuit in state.circuits.values_mut() {
-            circuit.cancel_probe();
+    pub(crate) fn start(args: UsageArgs, interval: Duration) -> Self {
+        let selection_args = args.clone();
+        Self::start_with(
+            args,
+            interval.max(Duration::from_secs(1)),
+            move || {
+                Ok((
+                    automatic::monitor_config(&selection_args)?,
+                    polling_selection_scopes(&selection_args)?,
+                ))
+            },
+            |args, provider| async move { fetch_polled_usage(&args, &[provider]).await },
+        )
+    }
+
+    fn start_with<S, F, Fut>(args: UsageArgs, interval: Duration, selection: S, fetch: F) -> Self
+    where
+        S: FnMut() -> Result<(Config, PollingScopes)> + Send + 'static,
+        F: Fn(UsageArgs, Provider) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<PendingUsageReport>> + Send + 'static,
+    {
+        let (publish, updates) = watch::channel(None);
+        let (refresh, requested) = mpsc::channel(1);
+        let task = tokio::spawn(monitor(
+            args, interval, selection, fetch, publish, requested,
+        ));
+        Self {
+            updates,
+            refresh,
+            task,
         }
-        let config = match automatic::monitor_config(args) {
-            Ok(config) => config,
+    }
+
+    pub(crate) fn refresh(&self) {
+        let _ = self.refresh.try_send(());
+    }
+
+    pub(crate) async fn changed(&mut self) -> Result<UsageResults> {
+        self.updates.changed().await.map_err(|_| {
+            CautError::Config("Usage monitoring ended before its next update".into())
+        })?;
+        self.updates
+            .borrow_and_update()
+            .clone()
+            .ok_or_else(|| CautError::Config("Usage monitoring produced no observation".into()))
+    }
+
+    pub(crate) fn take_update(&mut self) -> Option<UsageResults> {
+        self.updates.has_changed().ok().filter(|changed| *changed)?;
+        self.updates.borrow_and_update().clone()
+    }
+}
+
+impl Drop for UsagePoller {
+    fn drop(&mut self) {
+        // The task owns the provider futures directly, so aborting it also
+        // cancels all in-flight requests and prevents later commits/rotation.
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+struct Coordinator {
+    state: PollingState,
+    config: Option<Config>,
+    generations: HashMap<Provider, u64>,
+    pending: HashMap<Provider, u64>,
+    next: HashMap<Provider, Instant>,
+}
+
+impl Coordinator {
+    fn reselect(&mut self, selected: Result<(Config, PollingScopes)>, offline: bool) -> bool {
+        let now = Instant::now();
+        let wall = Utc::now();
+        let previous = self.state.selected.clone();
+        let was_failed = self.state.selection_error.is_some();
+        let (config, scopes) = match selected {
+            Ok(selection) => selection,
             Err(error) => {
-                invalidate_prompt(&state.selected);
-                state.selection_failed(&error);
-                return state.snapshot(Instant::now(), Utc::now());
+                let message = error.to_string();
+                let changed = self.state.selection_error.as_deref() != Some(message.as_str());
+                if !offline {
+                    invalidate_prompt(&previous);
+                }
+                for provider in previous {
+                    *self.generations.entry(provider).or_default() += 1;
+                }
+                self.config = None;
+                self.state.selection_failed(&error);
+                return changed;
             }
         };
-        state
+        self.state
             .automatic_outcomes
             .retain(|provider, _| config.auto_switch.policy(*provider).is_some());
-        let scopes = match polling_selection_scopes(args) {
-            Ok(scopes) => scopes,
-            Err(error) => {
-                invalidate_prompt(&state.selected);
-                state.selection_failed(&error);
-                return state.snapshot(Instant::now(), Utc::now());
-            }
-        };
-        let changed = state.select(scopes, Instant::now(), Utc::now());
-        invalidate_prompt(&changed);
-        let permitted = state.admit(args.offline, Instant::now(), Utc::now());
-        let mut requests: FuturesUnordered<_> = permitted
-            .into_iter()
-            .map(|provider| async move { (provider, fetch_polled_usage(args, &[provider]).await) })
-            .collect();
-        while let Some((provider, pending)) = requests.next().await {
-            let now = Instant::now();
-            let wall_now = Utc::now();
-            let selected = polling_selection_scopes(args);
-            let current = match (&pending, &selected) {
-                (Ok(report), Ok(scopes)) => {
-                    let captured = report.polling_scopes();
-                    captured.contains_key(&provider)
-                        && captured.get(&provider) == scopes.get(&provider)
-                }
-                _ => false,
-            };
-            // A received cooldown survives a credential switch or broken
-            // registry, even when its observation must never be committed.
-            if !current
-                && let Ok(report) = &pending
-                && let Some(error) = report.rate_limit_error()
-            {
-                state
-                    .circuits
-                    .entry(provider)
-                    .or_default()
-                    .record_failure(error, now, wall_now);
-            }
-            match selected {
-                Ok(scopes) => {
-                    let changed = state.select(scopes, now, wall_now);
-                    invalidate_prompt(&changed);
-                }
-                Err(error) => {
-                    invalidate_prompt(&state.selected);
-                    state.selection_failed(&error);
-                    continue;
-                }
-            }
-            match pending {
-                Ok(report) if current => {
-                    let committed = report.commit();
-                    state.observe_automatic(args, &config, provider, &committed);
-                    state.apply(provider, committed, now, wall_now);
-                }
-                Ok(_) => state.failed(
-                    provider,
-                    "credentials, account selection, or provider policy changed during refresh; retrying the current selection",
-                    wall_now,
-                ),
-                Err(error) => state.failed(provider, &error.to_string(), wall_now),
+        let mut retired = self.state.select(scopes, now, wall);
+        retired.extend(
+            previous
+                .iter()
+                .copied()
+                .filter(|provider| !self.state.selected.contains(provider)),
+        );
+        if !offline {
+            invalidate_prompt(&retired);
+        }
+        for &provider in &retired {
+            *self.generations.entry(provider).or_default() += 1;
+            self.next.insert(provider, now);
+            self.state.failed(provider, SELECTION_CHANGED, wall);
+        }
+        for &provider in &self.state.selected {
+            if !previous.contains(&provider) {
+                *self.generations.entry(provider).or_default() += 1;
+                self.next.insert(provider, now);
             }
         }
-        state.snapshot(Instant::now(), Utc::now())
+        let changed = was_failed || previous != self.state.selected || !retired.is_empty();
+        self.config = Some(config);
+        changed
+    }
+
+    fn request_refresh(&mut self) {
+        for &provider in &self.state.selected {
+            if !self.pending.contains_key(&provider) {
+                self.next.insert(provider, Instant::now());
+            }
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.state
+            .selected
+            .iter()
+            .filter(|provider| !self.pending.contains_key(*provider))
+            .filter_map(|provider| self.next.get(provider).copied())
+            .min()
+    }
+
+    fn admit(&mut self, offline: bool, interval: Duration) -> (Vec<(Provider, u64)>, bool) {
+        let now = Instant::now();
+        let wall = Utc::now();
+        let mut admitted = Vec::new();
+        let mut cooling_down = false;
+        for provider in self.state.selected.clone() {
+            if self.pending.contains_key(&provider)
+                || self
+                    .next
+                    .get(&provider)
+                    .is_some_and(|deadline| *deadline > now)
+            {
+                continue;
+            }
+            if self.state.admit_provider(provider, offline, now, wall) {
+                let generation = self.generations[&provider];
+                self.pending.insert(provider, generation);
+                admitted.push((provider, generation));
+            } else {
+                cooling_down = true;
+                self.next.insert(provider, now + interval);
+            }
+        }
+        (admitted, cooling_down)
+    }
+
+    fn complete(
+        &mut self,
+        args: &UsageArgs,
+        interval: Duration,
+        provider: Provider,
+        generation: u64,
+        pending: Result<PendingUsageReport>,
+    ) {
+        self.pending.remove(&provider);
+        let now = Instant::now();
+        let wall = Utc::now();
+        let current = pending
+            .as_ref()
+            .is_ok_and(|report| self.accepts(provider, generation, &report.polling_scopes()));
+        // Retired requests still own their admission slot until completion.
+        // Preserve any received Retry-After even if their data is obsolete.
+        if !current
+            && let Ok(report) = &pending
+            && let Some(error) = report.rate_limit_error()
+        {
+            self.state
+                .circuits
+                .entry(provider)
+                .or_default()
+                .record_failure(error, now, wall);
+        }
+        match pending {
+            Ok(report) if current => {
+                let committed = report.commit();
+                if let Some(config) = &self.config {
+                    self.state
+                        .observe_automatic(args, config, provider, &committed);
+                }
+                self.state.apply(provider, committed, now, wall);
+            }
+            Ok(_) => self.state.failed(provider, SELECTION_CHANGED, wall),
+            Err(error) => self.state.failed(provider, &error.to_string(), wall),
+        }
+        self.next.insert(
+            provider,
+            if self.generations.get(&provider) == Some(&generation) {
+                now + interval
+            } else {
+                now
+            },
+        );
+    }
+
+    fn publish(&self, updates: &watch::Sender<Option<UsageResults>>) {
+        updates.send_replace(Some(self.state.snapshot(Instant::now(), Utc::now())));
+    }
+
+    fn accepts(&self, provider: Provider, generation: u64, captured: &PollingScopes) -> bool {
+        self.config.is_some()
+            && self.state.selected.contains(&provider)
+            && self.generations.get(&provider) == Some(&generation)
+            && captured.contains_key(&provider)
+            && captured.get(&provider) == self.state.credentials.get(&provider)
+    }
+}
+
+async fn monitor<S, F, Fut>(
+    args: UsageArgs,
+    interval: Duration,
+    mut selection: S,
+    fetch: F,
+    updates: watch::Sender<Option<UsageResults>>,
+    mut refresh: mpsc::Receiver<()>,
+) where
+    S: FnMut() -> Result<(Config, PollingScopes)>,
+    F: Fn(UsageArgs, Provider) -> Fut,
+    Fut: Future<Output = Result<PendingUsageReport>>,
+{
+    let mut state = Coordinator::default();
+    state.reselect(selection(), args.offline);
+    if state.state.selection_error.is_some() {
+        state.publish(&updates);
+    }
+    let mut requests = FuturesUnordered::new();
+    let mut selections = tokio::time::interval(interval.min(SELECTION_CHECK_INTERVAL));
+    selections.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let (admitted, cooling_down) = state.admit(args.offline, interval);
+        if cooling_down {
+            state.publish(&updates);
+        }
+        for (provider, generation) in admitted {
+            let request = fetch(args.clone(), provider);
+            requests.push(async move { (provider, generation, request.await) });
+        }
+        let deadline = state.deadline();
+        tokio::select! {
+            // Observe ready cooldown responses before a timer/manual refresh.
+            biased;
+            Some((provider, generation, report)) = requests.next(), if !requests.is_empty() => {
+                state.reselect(selection(), args.offline);
+                state.complete(&args, interval, provider, generation, report);
+                state.publish(&updates);
+            }
+            () = updates.closed() => return,
+            requested = refresh.recv() => {
+                if requested.is_none() { return; }
+                if state.reselect(selection(), args.offline) { state.publish(&updates); }
+                state.request_refresh();
+                if state.state.selection_error.is_some() { state.publish(&updates); }
+            }
+            _ = selections.tick() => {
+                if state.reselect(selection(), args.offline) { state.publish(&updates); }
+            }
+            () = async {
+                if let Some(deadline) = deadline {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                } else { std::future::pending().await }
+            } => {
+                if state.reselect(selection(), args.offline) { state.publish(&updates); }
+            }
+        }
     }
 }
 
@@ -213,20 +418,31 @@ impl PollingState {
         }
     }
 
-    fn admit(&mut self, offline: bool, now: Instant, wall_now: DateTime<Utc>) -> Vec<Provider> {
-        let mut permitted = Vec::new();
-        for &provider in &self.selected {
-            if offline || self.circuits.entry(provider).or_default().try_acquire(now) {
-                permitted.push(provider);
-            } else {
-                for payload in &mut self.payloads {
-                    if payload.provider == provider.cli_name() {
-                        mark_cached(payload, "Provider refresh is in cooldown", wall_now);
-                    }
-                }
+    fn admit_provider(
+        &mut self,
+        provider: Provider,
+        offline: bool,
+        now: Instant,
+        wall_now: DateTime<Utc>,
+    ) -> bool {
+        if offline || self.circuits.entry(provider).or_default().try_acquire(now) {
+            return true;
+        }
+        for payload in &mut self.payloads {
+            if payload.provider == provider.cli_name() {
+                mark_cached(payload, "Provider refresh is in cooldown", wall_now);
             }
         }
-        permitted
+        false
+    }
+
+    #[cfg(test)]
+    fn admit(&mut self, offline: bool, now: Instant, wall_now: DateTime<Utc>) -> Vec<Provider> {
+        self.selected
+            .clone()
+            .into_iter()
+            .filter(|&provider| self.admit_provider(provider, offline, now, wall_now))
+            .collect()
     }
 
     fn failed(&mut self, provider: Provider, message: &str, now: DateTime<Utc>) {
@@ -406,7 +622,207 @@ mod tests {
     use super::*;
     use crate::cli::usage::{ProviderFetchResult, ProviderPollingScope};
     use crate::test_utils::make_test_provider_payload;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    struct ActiveRequest(Arc<AtomicUsize>);
+
+    impl ActiveRequest {
+        fn start(active: Arc<AtomicUsize>) -> Self {
+            assert_eq!(
+                active.fetch_add(1, Ordering::SeqCst),
+                0,
+                "overlapping provider requests"
+            );
+            Self(active)
+        }
+    }
+
+    impl Drop for ActiveRequest {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn fixture_selection() -> Result<(Config, PollingScopes)> {
+        Ok((
+            Config::default(),
+            HashMap::from([
+                (Provider::Codex, selected_scope(&[Some("slow")])),
+                (Provider::Claude, selected_scope(&[Some("fast")])),
+            ]),
+        ))
+    }
+
+    #[tokio::test]
+    async fn completed_provider_publishes_and_repeats_while_peer_remains_pending() {
+        let slow_calls = Arc::new(AtomicUsize::new(0));
+        let fast_calls = Arc::new(AtomicUsize::new(0));
+        let slow_active = Arc::new(AtomicUsize::new(0));
+        let fast_active = Arc::new(AtomicUsize::new(0));
+        let slow = Arc::clone(&slow_calls);
+        let fast = Arc::clone(&fast_calls);
+        let pending_slow = Arc::clone(&slow_active);
+        let pending_fast = Arc::clone(&fast_active);
+        let mut monitor = UsagePoller::start_with(
+            UsageArgs::default(),
+            Duration::from_millis(30),
+            fixture_selection,
+            move |_, provider| {
+                let slow = Arc::clone(&slow);
+                let fast = Arc::clone(&fast);
+                let pending_slow = Arc::clone(&pending_slow);
+                let pending_fast = Arc::clone(&pending_fast);
+                async move {
+                    if provider == Provider::Codex {
+                        let _active = ActiveRequest::start(pending_slow);
+                        slow.fetch_add(1, Ordering::SeqCst);
+                        return std::future::pending().await;
+                    }
+                    let _active = ActiveRequest::start(pending_fast);
+                    let sequence = fast.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    // A completed preparation error is still a publishable
+                    // provider result; no provider credentials are needed here.
+                    Err(CautError::Config(format!("fast result {sequence}")))
+                }
+            },
+        );
+        for sequence in 1..=2 {
+            let result = tokio::time::timeout(Duration::from_secs(2), monitor.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                result
+                    .errors
+                    .iter()
+                    .any(|error| error.contains(&format!("fast result {sequence}"))),
+                "{:?}",
+                result.errors
+            );
+            assert_eq!(slow_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(slow_active.load(Ordering::SeqCst), 1);
+        }
+        // Multiple keypresses coalesce and never overlap an active provider.
+        for _ in 0..100 {
+            monitor.refresh();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), monitor.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(fast_calls.load(Ordering::SeqCst) >= 3);
+        assert_eq!(slow_calls.load(Ordering::SeqCst), 1);
+        drop(monitor);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while slow_active.load(Ordering::SeqCst) != 0 || fast_active.load(Ordering::SeqCst) != 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the monitor must cancel owned requests");
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unpolled_usage_monitor_starts_no_requests() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let monitor = UsagePoller::start_with(
+            UsageArgs::default(),
+            Duration::from_millis(20),
+            fixture_selection,
+            move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { Err(CautError::Config("unexpected request".into())) }
+            },
+        );
+        drop(monitor);
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn selection_generations_retire_pending_results_even_after_returning_to_old_credentials() {
+        let mut state = Coordinator::default();
+        state.reselect(fixture_selection(), true);
+        let (started, _) = state.admit(true, Duration::from_secs(30));
+        let generation = started
+            .iter()
+            .find(|(provider, _)| *provider == Provider::Codex)
+            .unwrap()
+            .1;
+        let captured = fixture_selection().unwrap().1;
+        assert!(state.accepts(Provider::Codex, generation, &captured));
+        let mut replacement = captured.clone();
+        replacement.insert(Provider::Codex, selected_scope(&[Some("replacement")]));
+        state.reselect(Ok((Config::default(), replacement)), true);
+        assert!(!state.accepts(Provider::Codex, generation, &captured));
+        state.reselect(fixture_selection(), true);
+        assert!(!state.accepts(Provider::Codex, generation, &captured));
+        state.request_refresh();
+        assert!(
+            state.admit(true, Duration::from_secs(30)).0.is_empty(),
+            "a retired request still owns its provider's admission slot"
+        );
+        state.reselect(Err(CautError::Config("broken selection".into())), true);
+        state.reselect(fixture_selection(), true);
+        assert!(!state.accepts(Provider::Codex, generation, &captured));
+    }
+
+    #[test]
+    fn manual_refresh_preserves_active_probe_and_server_cooldown() {
+        let mut state = Coordinator::default();
+        state.reselect(fixture_selection(), true);
+        let now = Instant::now();
+        let wall = Utc::now();
+        state
+            .state
+            .circuits
+            .entry(Provider::Codex)
+            .or_default()
+            .record_failure(&limited(Provider::Codex, 3600), now, wall);
+        state
+            .state
+            .circuits
+            .entry(Provider::Claude)
+            .or_default()
+            .record_failure(
+                &limited(Provider::Claude, 1),
+                now - Duration::from_secs(61),
+                wall - chrono::Duration::seconds(61),
+            );
+        for _ in 0..3 {
+            state.reselect(fixture_selection(), true);
+            state.request_refresh();
+            let (admitted, cooling) = state.admit(false, Duration::from_secs(30));
+            assert!(cooling);
+            assert!(
+                admitted
+                    .iter()
+                    .all(|(provider, _)| *provider == Provider::Claude)
+            );
+            assert_eq!(
+                state.state.circuits[&Provider::Claude]
+                    .health("claude", now, wall)
+                    .state,
+                crate::storage::CircuitState::HalfOpen
+            );
+        }
+        assert_eq!(state.pending.len(), 1);
+        assert!(state.pending.contains_key(&Provider::Claude));
+        assert!(!state.pending.contains_key(&Provider::Codex));
+        assert!(
+            state
+                .state
+                .snapshot(now, wall)
+                .errors
+                .iter()
+                .any(|error| error.contains("cooldown"))
+        );
+    }
 
     fn selected_scope(scopes: &[Option<&str>]) -> ProviderPollingScope {
         ProviderPollingScope {

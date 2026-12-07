@@ -31,7 +31,6 @@ enum PanelView {
 }
 
 enum RefreshMessage {
-    Providers(UsageResults),
     Daemon(Result<FleetSnapshot>),
     History(AccountKey, Result<AccountHistory>),
 }
@@ -43,7 +42,7 @@ pub struct App {
     /// Read-only daemon fleet mode; provider polling is disabled in this mode.
     daemon: Option<FleetState>,
     /// Direct-mode refreshes share provider cooldowns across timer and keypresses.
-    poller: UsagePoller,
+    poller: Option<UsagePoller>,
     /// Current provider payloads.
     payloads: Vec<ProviderPayload>,
     /// Current error messages.
@@ -86,7 +85,7 @@ impl App {
         Self {
             args,
             daemon: None,
-            poller: UsagePoller::default(),
+            poller: None,
             payloads: Vec::new(),
             errors: Vec::new(),
             collection: None,
@@ -109,6 +108,7 @@ impl App {
 
     pub(super) fn with_daemon(mut self, source: DaemonSource) -> Self {
         self.daemon = Some(FleetState::new(source));
+        self.poller = None;
         self.collection = None;
         self.quota_alerts = None;
         self.recent_alerts.clear();
@@ -182,10 +182,12 @@ impl App {
                     self.handle_action(action, tx.clone());
                 }
                 Ok(Event::Tick) => {
+                    if let Some(results) = self.poller.as_mut().and_then(UsagePoller::take_update) {
+                        self.update_from_results(results);
+                    }
                     // Check for fetch results
                     if let Ok(message) = rx.try_recv() {
                         match message {
-                            RefreshMessage::Providers(results) => self.update_from_results(results),
                             RefreshMessage::Daemon(result) => self.update_from_daemon(result),
                             RefreshMessage::History(key, result) => {
                                 self.update_history(&key, result);
@@ -205,7 +207,8 @@ impl App {
                     }
 
                     // Check if we need to refresh
-                    if self.last_refresh.elapsed() >= self.refresh_interval {
+                    if self.daemon.is_some() && self.last_refresh.elapsed() >= self.refresh_interval
+                    {
                         self.spawn_fetch(tx.clone());
                     }
                     self.spawn_history_fetch(tx.clone());
@@ -351,6 +354,18 @@ impl App {
 
     /// Spawn a background fetch task.
     fn spawn_fetch(&mut self, tx: mpsc::Sender<RefreshMessage>) {
+        if self.daemon.is_none() {
+            // One live coordinator owns all direct refreshes. A keypress can
+            // refresh idle providers while a peer is still waiting on I/O.
+            if let Some(poller) = &self.poller {
+                poller.refresh();
+            } else {
+                self.poller = Some(UsagePoller::start(self.args.clone(), self.refresh_interval));
+            }
+            self.last_refresh = Instant::now();
+            self.refresh_pending = true;
+            return;
+        }
         if self.refresh_pending {
             return; // Already fetching
         }
@@ -358,15 +373,14 @@ impl App {
         self.refresh_pending = true;
         self.last_refresh = Instant::now();
 
-        let args = self.args.clone();
-        let poller = self.poller.clone();
-        let daemon = self.daemon.as_ref().map(|state| state.source.clone());
+        let daemon = self
+            .daemon
+            .as_ref()
+            .expect("direct mode returned above")
+            .source
+            .clone();
         tokio::spawn(async move {
-            let message = if let Some(source) = daemon {
-                RefreshMessage::Daemon(source.fetch().await)
-            } else {
-                RefreshMessage::Providers(poller.poll(&args).await)
-            };
+            let message = RefreshMessage::Daemon(daemon.fetch().await);
             let _ = tx.send(message).await;
         });
     }
@@ -564,15 +578,18 @@ mod tests {
         app.spawn_fetch(tx.clone());
         assert!(app.refresh_pending);
         app.handle_action(KeyAction::Refresh, tx.clone());
-        assert_eq!(tx.strong_count(), 2, "only one background fetch is active");
 
-        let result = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("initial fetch must complete")
-            .expect("initial result");
-        let RefreshMessage::Providers(result) = result else {
-            panic!("expected a provider refresh");
-        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            app.poller.as_mut().unwrap().changed(),
+        )
+        .await
+        .expect("initial fetch must complete")
+        .expect("initial result");
+        assert!(
+            rx.try_recv().is_err(),
+            "direct providers use their bounded snapshot stream"
+        );
         assert!(result.payloads.is_empty());
         assert_ne!(result.errors, Vec::<String>::new());
         app.update_from_results(result);
@@ -581,13 +598,13 @@ mod tests {
 
         app.handle_action(KeyAction::Refresh, tx);
         assert!(app.refresh_pending);
-        let retry = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("manual retry must complete")
-            .expect("retry result");
-        let RefreshMessage::Providers(retry) = retry else {
-            panic!("expected a provider refresh");
-        };
+        let retry = tokio::time::timeout(
+            Duration::from_secs(5),
+            app.poller.as_mut().unwrap().changed(),
+        )
+        .await
+        .expect("manual retry must complete")
+        .expect("retry result");
         app.update_from_results(retry);
         assert!(!app.refresh_pending);
     }
