@@ -786,6 +786,78 @@ fn mcp_budget_uses_cli_costs_quota_evidence_and_check_decision() {
 }
 
 #[test]
+fn mcp_local_reports_preserve_provider_selection_errors_and_budget_results() {
+    let home = BudgetHome::new();
+    home.write_config(1.0);
+    home.write_responses(false);
+    home.write_codex_response();
+    home.write_gemini_responses(None);
+    let requests = serde_json::json!([
+        {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"caut_cost","arguments":{"provider":"all"}}},
+        {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"caut_cost","arguments":{"provider":"copilot"}}},
+        {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"caut_budget","arguments":{"provider":"claude"}}},
+        {"jsonrpc":"2.0","id":4,"method":"ping"},
+    ]);
+    let output = assert_cmd::Command::new(env!("CARGO_BIN_EXE_caut"))
+        .arg("mcp")
+        .env("CAUT_CONFIG_DIR", home.root.path())
+        .env("CAUT_CACHE_DIR", home.root.path().join("cache"))
+        .env("CAUT_DATA_DIR", home.root.path().join("data"))
+        .env("CLAUDE_CONFIG_DIR", home.root.path().join("claude"))
+        .env("CODEX_HOME", home.root.path().join("codex"))
+        .env("GEMINI_CLI_HOME", home.root.path())
+        .env_remove("SANDBOX")
+        .env_remove("CAUT_BUDGETS")
+        .env_remove("CAUT_PRICING_PATH")
+        .timeout(std::time::Duration::from_secs(10))
+        .write_stdin(format!("{requests}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies = json(&output);
+    let replies = replies.as_array().unwrap();
+    assert_eq!(replies.len(), 4);
+    let response = |id| {
+        &replies
+            .iter()
+            .find(|response| response["id"] == id)
+            .unwrap()["result"]
+    };
+    assert_eq!(response(4), &serde_json::json!({}));
+    let costs = response(1);
+    assert_eq!(costs["isError"], false, "{costs}");
+    let costs = &costs["structuredContent"];
+    assert_eq!(costs["errors"], serde_json::json!([]), "{costs}");
+    let mut providers: Vec<_> = costs["costs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cost| cost["provider"].as_str().unwrap())
+        .collect();
+    providers.sort_unstable();
+    assert_eq!(providers, ["claude", "codex", "gemini"]);
+    assert_eq!(response(2)["isError"], true);
+    assert!(
+        response(2)["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("supports claude, codex and gemini")
+    );
+    let budget = response(3);
+    assert_eq!(budget["isError"], false, "{budget}");
+    assert_eq!(budget["structuredContent"]["checkPasses"], true);
+    assert_eq!(
+        budget["structuredContent"]["providers"][0]["provider"],
+        "claude"
+    );
+    assert_eq!(
+        budget["structuredContent"]["providers"][0]["budgets"][0]["pricedResponses"],
+        1
+    );
+}
+
+#[test]
 fn quota_budgets_check_each_tracked_account_and_real_window_without_cost_logs() {
     let home = BudgetHome::new();
     fs::write(

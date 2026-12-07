@@ -15,6 +15,8 @@
 //! Resources expose provider metadata and stored account observations.
 //! Subscriptions observe local persistence only; they never fetch provider APIs.
 
+mod local_work;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -28,6 +30,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::Duration;
 
+use self::local_work::{LocalWork, WorkError};
 use crate::cli::args::UsageArgs;
 use crate::cli::rotation::{self, DEFAULT_MIN_REMAINING, ranked_accounts};
 use crate::cli::usage::{UsageReadSelection, UsageResults, fetch_usage, usage_read_selections};
@@ -61,10 +64,9 @@ const CRITICAL_PERCENT: f64 = 90.0;
 /// Bound per-client resource subscriptions and unfinished input messages.
 const MAX_SUBSCRIPTIONS: usize = 128;
 const MAX_TOOL_CALLS: usize = 8;
-// A cancelled RPC can release its transport slot before its blocking scan finishes.
-static BUDGET_SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_TOOL_CALLS);
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const RESOURCE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 type ProtocolResult<T> = std::result::Result<T, (i64, String)>;
 
@@ -76,6 +78,7 @@ mod code {
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL_ERROR: i64 = -32603;
     pub const SERVER_BUSY: i64 = -32000;
+    pub const REQUEST_TIMEOUT: i64 = -32001;
     pub const RESOURCE_NOT_FOUND: i64 = -32002;
 }
 
@@ -102,13 +105,17 @@ async fn serve_transport<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut chunk = [0_u8; 8192];
     let server = Arc::new(server);
     let mut calls = PendingCalls::default();
+    let mut resource_polls = JoinSet::new();
     let mut eof = false;
+    let mut eof_deadline = None;
     while !eof || !calls.tasks.is_empty() {
         tokio::select! {
             received = input.read(&mut chunk), if !eof => {
                 let received = received?;
                 if received == 0 {
                     eof = true;
+                    eof_deadline = Some(tokio::time::Instant::now() + EOF_DRAIN_TIMEOUT);
+                    resource_polls.abort_all();
                     if let Some(line) = buffer.finish()
                         && let Some(response) = calls.receive(&server, line).await
                     {
@@ -129,9 +136,27 @@ async fn serve_transport<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
             }
             _ = ticker.tick(), if !eof => {
-                for notification in server.resource_updates(Utc::now()) {
+                if resource_polls.is_empty() && server.has_subscriptions() {
+                    let server = Arc::clone(&server);
+                    resource_polls.spawn(async move { server.poll_resources(Utc::now()).await });
+                }
+            }
+            Some(Ok(updates)) = resource_polls.join_next(), if !eof && !resource_polls.is_empty() => {
+                for notification in server.publish_resource_updates(updates) {
                     write_message(&mut output, &notification).await?;
                 }
+            }
+            () = async {
+                if let Some(deadline) = eof_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending().await
+                }
+            }, if eof => {
+                for response in calls.expire() {
+                    write_message(&mut output, &response).await?;
+                }
+                break;
             }
         }
     }
@@ -178,7 +203,7 @@ impl MessageBuffer {
 /// operations, including changes to the active account, stay in receive order.
 #[derive(Default)]
 struct PendingCalls {
-    tasks: JoinSet<Option<Value>>,
+    tasks: JoinSet<CallResponse>,
     requests: HashMap<Id, PendingRequest>,
     batches: HashMap<u64, PendingBatch>,
     next_batch: u64,
@@ -186,9 +211,16 @@ struct PendingCalls {
 
 struct PendingRequest {
     id: Value,
+    tool: bool,
     handle: AbortHandle,
     cancelled: bool,
     batch: Option<u64>,
+    subscription: Option<SubscriptionRead>,
+}
+
+enum CallResponse {
+    Message(Option<Value>),
+    Subscription(ProtocolResult<String>),
 }
 
 #[derive(Default)]
@@ -265,8 +297,9 @@ impl PendingCalls {
                 "Request ID is already in use",
             ));
         }
-        if message["method"] != "tools/call"
-            || !matches!(
+        let tool = message["method"] == "tools/call";
+        let concurrent_tool = tool
+            && matches!(
                 message.pointer("/params/name").and_then(Value::as_str),
                 Some(
                     "caut_usage_status"
@@ -276,29 +309,52 @@ impl PendingCalls {
                         | "caut_budget"
                         | "caut_history"
                 )
-            )
-        {
+            );
+        let resource_request = matches!(
+            message["method"].as_str(),
+            Some("resources/read" | "resources/subscribe")
+        );
+        if !concurrent_tool && !resource_request {
             return server.handle_message(message).await;
         }
         if self.tasks.len() >= MAX_TOOL_CALLS {
             return Some(error_response(
                 id,
                 code::SERVER_BUSY,
-                "Too many concurrent tool calls",
+                "Too many concurrent requests",
             ));
         }
+        // Reserve subscriptions while receiving messages, before spawning a
+        // read. A subsequent unsubscribe must invalidate this exact request,
+        // even if the worker has not had a chance to run yet.
+        let subscription = if message["method"] == "resources/subscribe" {
+            match server.prepare_subscription(&message["params"]) {
+                Ok(Some(subscription)) => Some(subscription),
+                Ok(None) => return Some(protocol_response(id, Ok(json!({})))),
+                Err(error) => return Some(protocol_response(id, Err(error))),
+            }
+        } else {
+            None
+        };
         let id = id.clone();
         let server = Arc::clone(server);
-        let handle = self
-            .tasks
-            .spawn(async move { server.handle_message(message).await });
+        let resource = subscription.as_ref().map(|read| read.resource.clone());
+        let handle = self.tasks.spawn(async move {
+            if let Some(resource) = resource {
+                CallResponse::Subscription(server.read_subscription(resource).await)
+            } else {
+                CallResponse::Message(server.handle_message(message).await)
+            }
+        });
         self.requests.insert(
             handle.id(),
             PendingRequest {
                 id,
+                tool,
                 handle,
                 cancelled: false,
                 batch,
+                subscription,
             },
         );
         None
@@ -306,18 +362,25 @@ impl PendingCalls {
 
     fn complete(
         &mut self,
-        result: std::result::Result<(Id, Option<Value>), JoinError>,
+        result: std::result::Result<(Id, CallResponse), JoinError>,
     ) -> Option<Value> {
         let task_id = match &result {
             Ok((id, _)) => *id,
             Err(error) => error.id(),
         };
-        let request = self.requests.remove(&task_id)?;
+        let mut request = self.requests.remove(&task_id)?;
         let response = if request.cancelled {
             None
         } else {
             match result {
-                Ok((_, response)) => response,
+                Ok((_, CallResponse::Message(response))) => response,
+                Ok((_, CallResponse::Subscription(revision))) => {
+                    let subscription = request.subscription.take()?;
+                    Some(protocol_response(
+                        &request.id,
+                        revision.and_then(|revision| subscription.complete(revision)),
+                    ))
+                }
                 Err(_) => Some(error_response(
                     &request.id,
                     code::INTERNAL_ERROR,
@@ -325,6 +388,10 @@ impl PendingCalls {
                 )),
             }
         };
+        self.finish(request, response)
+    }
+
+    fn finish(&mut self, request: PendingRequest, response: Option<Value>) -> Option<Value> {
         let Some(batch_id) = request.batch else {
             return response;
         };
@@ -337,6 +404,39 @@ impl PendingCalls {
         let responses = self.batches.remove(&batch_id)?.responses;
         (!responses.is_empty()).then_some(Value::Array(responses))
     }
+
+    /// Closed input cannot cancel requests later. Give normal piped requests a
+    /// short drain, then explicitly finish the rest without joining native I/O.
+    fn expire(&mut self) -> Vec<Value> {
+        self.tasks.abort_all();
+        let pending: Vec<_> = self.requests.drain().map(|(_, request)| request).collect();
+        let mut responses = Vec::new();
+        for request in pending {
+            let response = (!request.cancelled).then(|| {
+                if request.tool {
+                    protocol_response(
+                        &request.id,
+                        Ok(tool_result(
+                            &json!({
+                                "error": "MCP input closed before this request finished; retry with the connection open",
+                                "errorCode": "input_closed_deadline",
+                                "retryable": true,
+                            }),
+                            true,
+                        )),
+                    )
+                } else {
+                    error_response(
+                        &request.id,
+                        code::REQUEST_TIMEOUT,
+                        "MCP input closed before this request finished",
+                    )
+                }
+            });
+            responses.extend(self.finish(request, response));
+        }
+        responses
+    }
 }
 
 async fn write_message<W: AsyncWrite + Unpin>(output: &mut W, message: &Value) -> Result<()> {
@@ -347,11 +447,20 @@ async fn write_message<W: AsyncWrite + Unpin>(output: &mut W, message: &Value) -
     Ok(())
 }
 
+fn protocol_response(id: &Value, result: ProtocolResult<Value>) -> Value {
+    match result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => error_response(id, code, &message),
+    }
+}
+
 /// The protocol handler, independent of the transport.
+#[derive(Clone)]
 pub struct McpServer {
     token_accounts_path: PathBuf,
     history_path: PathBuf,
-    subscriptions: Mutex<BTreeMap<String, ResourceSubscription>>,
+    subscriptions: Arc<Mutex<BTreeMap<String, ResourceSubscription>>>,
+    local_work: LocalWork,
 }
 
 impl McpServer {
@@ -361,7 +470,8 @@ impl McpServer {
         Self {
             token_accounts_path,
             history_path: AppPaths::new().history_db_file(),
-            subscriptions: Mutex::new(BTreeMap::new()),
+            subscriptions: Arc::new(Mutex::new(BTreeMap::new())),
+            local_work: LocalWork::default(),
         }
     }
 
@@ -404,8 +514,15 @@ impl McpServer {
             "tools/call" => self.call_tool(&params).await,
             "resources/list" => Ok(json!({ "resources": resource_definitions() })),
             "resources/templates/list" => Ok(json!({ "resourceTemplates": resource_templates() })),
-            "resources/read" => self.read_resource(&params),
-            "resources/subscribe" => self.subscribe_resource(&params),
+            "resources/read" => self.read_resource_async(&params).await,
+            "resources/subscribe" => match self.prepare_subscription(&params) {
+                Ok(Some(subscription)) => self
+                    .read_subscription(subscription.resource.clone())
+                    .await
+                    .and_then(|revision| subscription.complete(revision)),
+                Ok(None) => Ok(json!({})),
+                Err(error) => Err(error),
+            },
             "resources/unsubscribe" => self.unsubscribe_resource(&params),
             "prompts/list" => Ok(json!({ "prompts": [] })),
             _ => Err((
@@ -413,10 +530,7 @@ impl McpServer {
                 format!("Method not found: {method}"),
             )),
         };
-        Some(match result {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err((code, message)) => error_response(&id, code, &message),
-        })
+        Some(protocol_response(&id, result))
     }
 
     /// `tools/call`: tool failures are results with `isError`, so the
@@ -443,14 +557,23 @@ impl McpServer {
             "caut_recommend_account" => self.recommend_account(&args).await,
             "caut_switch_account" => self.switch_account(&args),
             "caut_forecast" => self.forecast(&args).await,
-            "caut_cost" => cost(&args).await,
-            "caut_budget" => budget(&args).await,
+            "caut_cost" => cost(&args, &self.local_work).await,
+            "caut_budget" => budget(&args, &self.local_work).await,
             "caut_history" => self.history(&args).await,
             _ => return Err((code::INVALID_PARAMS, format!("Unknown tool: {name}"))),
         };
         Ok(match outcome {
             Ok(value) => tool_result(&value, false),
-            Err(error) => tool_result(&json!({ "error": error.to_string() }), true),
+            Err(error) => {
+                let mut value = json!({ "error": error.to_string() });
+                if let CautError::Other(cause) = &error
+                    && let Some(work_error) = cause.downcast_ref::<WorkError>()
+                {
+                    value["errorCode"] = json!(work_error.error_code());
+                    value["retryable"] = json!(true);
+                }
+                tool_result(&value, true)
+            }
         })
     }
 
@@ -496,9 +619,12 @@ impl McpServer {
                 };
             parameters.insert(key.clone(), value);
         }
-        let mut output =
-            crate::cli::serve::history::query_saved_history(self.history_path.clone(), parameters)
-                .await?;
+        let path = self.history_path.clone();
+        let mut output = self
+            .local_work
+            .run(move || crate::cli::serve::history::query_saved_history(path, parameters))
+            .await
+            .map_err(WorkError::into_tool_error)??;
         output["meta"]["runtime"] = json!("mcp");
         Ok(output)
     }
@@ -557,14 +683,37 @@ impl McpServer {
     async fn forecast(&self, args: &Value) -> Result<Value> {
         let usage_args = usage_args_from_tool(args)?;
         let results = fetch_usage(&usage_args).await?;
-        let now = Utc::now();
-        let history = HistoryStore::open(&AppPaths::new().history_db_file()).ok();
-        let forecasts: Vec<Value> = results
-            .payloads
-            .iter()
-            .map(|payload| forecast_from_store(payload, history.as_ref(), now))
-            .collect();
-        Ok(json!({ "forecasts": forecasts, "errors": results.errors }))
+        let path = self.history_path.clone();
+        self.local_work
+            .run(move || {
+                let now = Utc::now();
+                let history = HistoryStore::open(&path).ok();
+                let forecasts: Vec<Value> = results
+                    .payloads
+                    .iter()
+                    .map(|payload| forecast_from_store(payload, history.as_ref(), now))
+                    .collect();
+                json!({ "forecasts": forecasts, "errors": results.errors })
+            })
+            .await
+            .map_err(WorkError::into_tool_error)
+    }
+
+    async fn read_resource_async(&self, params: &Value) -> ProtocolResult<Value> {
+        // Validate before admission so malformed requests remain actionable
+        // even when all storage workers are occupied.
+        if matches!(
+            StoredResource::parse(resource_uri(params)?)?,
+            StoredResource::Providers
+        ) {
+            return self.read_resource(params);
+        }
+        let server = self.clone();
+        let params = params.clone();
+        self.local_work
+            .run(move || server.read_resource(&params))
+            .await
+            .map_err(|error| error.protocol_error())?
     }
 
     fn read_resource(&self, params: &Value) -> ProtocolResult<Value> {
@@ -580,13 +729,20 @@ impl McpServer {
         }))
     }
 
-    fn subscribe_resource(&self, params: &Value) -> ProtocolResult<Value> {
+    fn prepare_subscription(&self, params: &Value) -> ProtocolResult<Option<SubscriptionRead>> {
         let uri = resource_uri(params)?;
         let resource = StoredResource::parse(uri)?;
         let mut subscriptions = self.subscriptions.lock().map_err(resource_error)?;
         // Repeated subscriptions are idempotent and preserve pending updates.
-        if subscriptions.contains_key(uri) {
-            return Ok(json!({}));
+        if let Some(subscription) = subscriptions.get(uri) {
+            return if subscription.revision.is_some() {
+                Ok(None)
+            } else {
+                Err((
+                    code::SERVER_BUSY,
+                    "Resource subscription is still being initialized; retry shortly".into(),
+                ))
+            };
         }
         if subscriptions.len() >= MAX_SUBSCRIPTIONS {
             return Err((
@@ -594,16 +750,43 @@ impl McpServer {
                 format!("At most {MAX_SUBSCRIPTIONS} resource subscriptions are allowed"),
             ));
         }
-        let snapshot = ResourceReader::new(self, Utc::now()).read(&resource)?;
+        let generation = Arc::new(());
         subscriptions.insert(
             uri.to_string(),
             ResourceSubscription {
-                resource,
-                revision: Ok(snapshot.revision),
+                resource: resource.clone(),
+                generation: Arc::clone(&generation),
+                revision: None,
             },
         );
         drop(subscriptions);
-        Ok(json!({}))
+        Ok(Some(SubscriptionRead {
+            uri: uri.to_string(),
+            resource,
+            generation,
+            subscriptions: Arc::clone(&self.subscriptions),
+        }))
+    }
+
+    async fn read_subscription(&self, resource: StoredResource) -> ProtocolResult<String> {
+        let server = self.clone();
+        self.local_work
+            .run(move || {
+                ResourceReader::new(&server, Utc::now())
+                    .read(&resource)
+                    .map(|snapshot| snapshot.revision)
+            })
+            .await
+            .map_err(|error| error.protocol_error())?
+    }
+
+    #[cfg(test)]
+    fn subscribe_resource(&self, params: &Value) -> ProtocolResult<Value> {
+        let Some(subscription) = self.prepare_subscription(params)? else {
+            return Ok(json!({}));
+        };
+        let snapshot = ResourceReader::new(self, Utc::now()).read(&subscription.resource)?;
+        subscription.complete(snapshot.revision)
     }
 
     fn unsubscribe_resource(&self, params: &Value) -> ProtocolResult<Value> {
@@ -616,39 +799,100 @@ impl McpServer {
         Ok(json!({}))
     }
 
-    /// Age counters change on reads, but only data/error transitions notify.
-    /// Reuse one read-only database connection for the entire polling pass.
-    fn resource_updates(&self, now: DateTime<Utc>) -> Vec<Value> {
-        let Ok(mut subscriptions) = self.subscriptions.lock() else {
+    fn has_subscriptions(&self) -> bool {
+        self.subscriptions
+            .lock()
+            .is_ok_and(|subscriptions| subscriptions.values().any(|entry| entry.revision.is_some()))
+    }
+
+    fn subscribed_resources(&self) -> Vec<ResourceRead> {
+        let Ok(subscriptions) = self.subscriptions.lock() else {
             tracing::error!("MCP resource subscriptions are unavailable");
             return Vec::new();
         };
-        if subscriptions.is_empty() {
+        subscriptions
+            .iter()
+            .filter(|(_, subscription)| subscription.revision.is_some())
+            .map(|(uri, subscription)| ResourceRead {
+                uri: uri.clone(),
+                resource: subscription.resource.clone(),
+                generation: Arc::clone(&subscription.generation),
+            })
+            .collect()
+    }
+
+    /// One read-only database snapshot per polling pass; no subscription lock
+    /// is held while a native read is running.
+    fn read_subscriptions(
+        &self,
+        resources: Vec<ResourceRead>,
+        now: DateTime<Utc>,
+    ) -> Vec<ResourceUpdate> {
+        let mut reader = ResourceReader::new(self, now);
+        resources
+            .into_iter()
+            .map(|resource| {
+                let revision = reader
+                    .read(&resource.resource)
+                    .map(|snapshot| snapshot.revision);
+                ResourceUpdate { resource, revision }
+            })
+            .collect()
+    }
+
+    async fn poll_resources(&self, now: DateTime<Utc>) -> Vec<ResourceUpdate> {
+        let resources = self.subscribed_resources();
+        if resources.is_empty() {
             return Vec::new();
         }
-        let mut reader = ResourceReader::new(self, now);
+        let server = self.clone();
+        // Busy/deadline are executor state, not a change in saved observations.
+        // Skip this pass and retry on a later tick instead of reporting a fake
+        // resource failure or queuing another native read.
+        self.local_work
+            .run(move || server.read_subscriptions(resources, now))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Apply only to the subscription that requested this snapshot. This also
+    /// runs on the transport immediately before publishing notifications.
+    fn publish_resource_updates(&self, updates: Vec<ResourceUpdate>) -> Vec<Value> {
+        let Ok(mut subscriptions) = self.subscriptions.lock() else {
+            return Vec::new();
+        };
         let mut notifications = Vec::new();
-        for (uri, subscription) in subscriptions.iter_mut() {
-            let revision = reader
-                .read(&subscription.resource)
-                .map(|snapshot| snapshot.revision);
-            if revision != subscription.revision {
-                subscription.revision = revision;
+        for ResourceUpdate { resource, revision } in updates {
+            let Some(subscription) = subscriptions.get_mut(&resource.uri) else {
+                continue;
+            };
+            if Arc::ptr_eq(&resource.generation, &subscription.generation)
+                && subscription
+                    .revision
+                    .as_ref()
+                    .is_some_and(|previous| *previous != revision)
+            {
+                subscription.revision = Some(revision);
                 notifications.push(json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/resources/updated",
-                    "params": { "uri": uri },
+                    "params": { "uri": resource.uri },
                 }));
             }
         }
         drop(subscriptions);
         notifications
     }
+
+    #[cfg(test)]
+    fn resource_updates(&self, now: DateTime<Utc>) -> Vec<Value> {
+        self.publish_resource_updates(self.read_subscriptions(self.subscribed_resources(), now))
+    }
 }
 
 /// Evaluate the same local report as `caut budget --check`. An over-budget or
 /// incomplete report is a successful tool response with `checkPasses: false`.
-async fn budget(args: &Value) -> Result<Value> {
+async fn budget(args: &Value, workers: &LocalWork) -> Result<Value> {
     use crate::cli::budget::{default_config_path, status};
 
     if args
@@ -660,26 +904,20 @@ async fn budget(args: &Value) -> Result<Value> {
         ));
     }
     let provider = str_arg(args, "provider")?;
-    // Scanning local logs may outlive a cancelled RPC. Keep the permit in
-    // the worker so cancelled scans still count towards the concurrency cap.
-    let permit = BUDGET_SCANS
-        .acquire()
+    workers
+        .run(move || {
+            let report = status(&default_config_path(), provider.as_deref())?;
+            let check_passes = report.check_passes();
+            let mut value = serde_json::to_value(report)?;
+            value["checkPasses"] = Value::Bool(check_passes);
+            Ok(value)
+        })
         .await
-        .map_err(|err| CautError::Other(err.into()))?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let report = status(&default_config_path(), provider.as_deref())?;
-        let check_passes = report.check_passes();
-        let mut value = serde_json::to_value(report)?;
-        value["checkPasses"] = Value::Bool(check_passes);
-        Ok(value)
-    })
-    .await
-    .map_err(|err| CautError::Other(err.into()))?
+        .map_err(WorkError::into_tool_error)?
 }
 
 /// `caut_cost`: local cost scan (Claude, Codex and Gemini logs).
-async fn cost(args: &Value) -> Result<Value> {
+async fn cost(args: &Value, workers: &LocalWork) -> Result<Value> {
     let selection = str_arg(args, "provider")?
         .as_deref()
         .map(ProviderSelection::from_arg)
@@ -695,16 +933,24 @@ async fn cost(args: &Value) -> Result<Value> {
             "Local cost scanning supports claude, codex and gemini".to_string(),
         ));
     }
-    let scanner = CostScanner::configured()?;
-    let mut costs = Vec::new();
-    let mut errors = Vec::new();
-    for provider in providers {
-        match scanner.scan(provider, false).await {
-            Ok(payload) => costs.push(serde_json::to_value(payload)?),
-            Err(e) => errors.push(format!("{}: {e}", provider.cli_name())),
-        }
-    }
-    Ok(json!({ "costs": costs, "errors": errors }))
+    let runtime = tokio::runtime::Handle::current();
+    workers
+        .run(move || {
+            runtime.block_on(async move {
+                let scanner = CostScanner::configured()?;
+                let mut costs = Vec::new();
+                let mut errors = Vec::new();
+                for provider in providers {
+                    match scanner.scan(provider, false).await {
+                        Ok(payload) => costs.push(serde_json::to_value(payload)?),
+                        Err(error) => errors.push(format!("{}: {error}", provider.cli_name())),
+                    }
+                }
+                Ok(json!({ "costs": costs, "errors": errors }))
+            })
+        })
+        .await
+        .map_err(WorkError::into_tool_error)?
 }
 
 // =============================================================================
@@ -1668,6 +1914,54 @@ fn account_uri(provider: &str, account_id: &str) -> String {
 
 struct ResourceSubscription {
     resource: StoredResource,
+    generation: Arc<()>,
+    // None reserves a URI while its initial read is in flight.
+    revision: Option<ProtocolResult<String>>,
+}
+
+struct SubscriptionRead {
+    uri: String,
+    resource: StoredResource,
+    generation: Arc<()>,
+    subscriptions: Arc<Mutex<BTreeMap<String, ResourceSubscription>>>,
+}
+
+impl SubscriptionRead {
+    fn complete(self, revision: String) -> ProtocolResult<Value> {
+        let mut subscriptions = self.subscriptions.lock().map_err(resource_error)?;
+        if let Some(subscription) = subscriptions.get_mut(&self.uri)
+            && Arc::ptr_eq(&subscription.generation, &self.generation)
+        {
+            subscription.revision = Some(Ok(revision));
+        }
+        drop(subscriptions);
+        Ok(json!({}))
+    }
+}
+
+impl Drop for SubscriptionRead {
+    fn drop(&mut self) {
+        if let Ok(mut subscriptions) = self.subscriptions.lock()
+            && subscriptions.get(&self.uri).is_some_and(|subscription| {
+                Arc::ptr_eq(&subscription.generation, &self.generation)
+                    && subscription.revision.is_none()
+            })
+        {
+            // Cancelled, failed and timed-out reads cannot leave reservations
+            // consuming the subscription limit or install a late subscription.
+            subscriptions.remove(&self.uri);
+        }
+    }
+}
+
+struct ResourceRead {
+    uri: String,
+    resource: StoredResource,
+    generation: Arc<()>,
+}
+
+struct ResourceUpdate {
+    resource: ResourceRead,
     revision: ProtocolResult<String>,
 }
 
@@ -2107,6 +2401,270 @@ mod tests {
         let mut server = McpServer::new(dir.path().join("token-accounts.json"));
         server.history_path = dir.path().join("history.db");
         (server, dir)
+    }
+
+    fn hold_local_worker(
+        server: &mut McpServer,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let blocked = Mutex::new(blocked);
+        let started = Mutex::new(Some(started));
+        server.local_work = LocalWork::gated(
+            1,
+            Duration::from_secs(30),
+            Arc::new(move || {
+                if let Some(started) = started.lock().unwrap().take() {
+                    let _ = started.send(());
+                }
+                let _ = blocked.lock().unwrap().recv();
+            }),
+        );
+        (release, running)
+    }
+
+    async fn next_response<R: AsyncRead + Unpin>(
+        responses: &mut tokio::io::Lines<BufReader<R>>,
+    ) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(5), responses.next_line())
+            .await
+            .expect("stdio stalled while native work was blocked")
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn blocked_local_work_keeps_ping_cancel_and_busy_responses_responsive() {
+        let (mut server, _dir) = server();
+        let (release, running) = hold_local_worker(&mut server);
+        let (mut client_write, server_read) = tokio::io::duplex(8192);
+        let (server_write, client_read) = tokio::io::duplex(8192);
+        let task = tokio::spawn(serve_transport(server, server_read, server_write));
+        let mut responses = BufReader::new(client_read).lines();
+        client_write
+            .write_all(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",",
+                    "\"params\":{\"name\":\"caut_history\",\"arguments\":{}}}\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap();
+        for message in [
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"caut_history"}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"caut://status/codex"}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"caut_cost","arguments":{"provider":"copilot"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"caut_budget"}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"caut_cost","arguments":{"provider":"claude"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"caut://providers"}}),
+        ] {
+            write_message(&mut client_write, &message).await.unwrap();
+        }
+        let mut replies = BTreeMap::new();
+        for _ in 0..7 {
+            let response = next_response(&mut responses).await;
+            replies.insert(response["id"].as_u64().unwrap(), response);
+        }
+        assert!(!replies.contains_key(&1), "cancelled RPC must not reply");
+        assert_eq!(replies[&2]["result"], json!({}));
+        for id in [3, 6, 7] {
+            assert_eq!(replies[&id]["result"]["isError"], true);
+            assert_eq!(
+                replies[&id]["result"]["structuredContent"]["errorCode"],
+                "local_work_busy"
+            );
+        }
+        assert_eq!(replies[&4]["error"]["code"], code::SERVER_BUSY);
+        assert!(
+            replies[&5]["result"]["structuredContent"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("supports claude, codex and gemini")
+        );
+        assert!(replies[&8]["result"]["contents"].is_array());
+        drop(client_write);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // The native read is still blocked after cancellation and EOF. Neither
+        // event may keep the transport alive or admit replacement workers.
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eof_finishes_blocked_requests_with_an_explicit_bounded_drain_error() {
+        let (mut server, _dir) = server();
+        let (release, running) = hold_local_worker(&mut server);
+        let (mut client_write, server_read) = tokio::io::duplex(8192);
+        let (server_write, client_read) = tokio::io::duplex(8192);
+        let task = tokio::spawn(serve_transport(server, server_read, server_write));
+        let mut responses = BufReader::new(client_read).lines();
+        write_message(
+            &mut client_write,
+            &json!([
+                {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"caut_history"}},
+                {"jsonrpc":"2.0","id":2,"method":"ping"},
+            ]),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client_write);
+        let response = next_response(&mut responses).await;
+        let batch = response.as_array().unwrap();
+        let history = batch.iter().find(|response| response["id"] == 1).unwrap();
+        assert_eq!(history["result"]["isError"], true);
+        assert_eq!(
+            history["result"]["structuredContent"]["errorCode"],
+            "input_closed_deadline"
+        );
+        assert_eq!(
+            batch.iter().find(|response| response["id"] == 2).unwrap()["result"],
+            json!({})
+        );
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_resource_poll_does_not_hold_subscription_or_transport_locks() {
+        let (mut server, _dir) = server();
+        let uri = "caut://status/codex";
+        server.subscribe_resource(&json!({"uri":uri})).unwrap();
+        let (release, running) = hold_local_worker(&mut server);
+        let (mut client_write, server_read) = tokio::io::duplex(8192);
+        let (server_write, client_read) = tokio::io::duplex(8192);
+        let task = tokio::spawn(serve_transport(server, server_read, server_write));
+        let mut responses = BufReader::new(client_read).lines();
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap();
+        write_message(
+            &mut client_write,
+            &json!({
+                "jsonrpc":"2.0","id":1,"method":"resources/unsubscribe","params":{"uri":uri},
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_response(&mut responses).await["result"], json!({}));
+        write_message(
+            &mut client_write,
+            &json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_response(&mut responses).await["id"], 2);
+        drop(client_write);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn cancelled_subscription_reads_cannot_replace_a_later_subscription() {
+        let (server, _dir) = server();
+        let params = json!({"uri":"caut://status/codex"});
+        let first = server.prepare_subscription(&params).unwrap().unwrap();
+        server.unsubscribe_resource(&params).unwrap();
+        let second = server.prepare_subscription(&params).unwrap().unwrap();
+        first.complete("old result".into()).unwrap();
+        assert!(!server.has_subscriptions());
+        second.complete("new result".into()).unwrap();
+        assert!(server.has_subscriptions());
+        server.unsubscribe_resource(&params).unwrap();
+        let cancelled = server.prepare_subscription(&params).unwrap().unwrap();
+        drop(cancelled);
+        assert!(server.subscriptions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancellation_discards_subscription_results_before_transport_publication() {
+        let (server, _dir) = server();
+        let server = Arc::new(server);
+        let mut calls = PendingCalls::default();
+        assert!(
+            calls
+                .submit(
+                    &server,
+                    json!({
+                        "jsonrpc":"2.0","id":1,"method":"resources/subscribe",
+                        "params":{"uri":"caut://status/codex"},
+                    }),
+                    None
+                )
+                .await
+                .is_none()
+        );
+        let ready = calls.tasks.join_next_with_id().await.unwrap();
+        assert!(!server.has_subscriptions());
+        calls
+            .submit(
+                &server,
+                json!({
+                    "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1},
+                }),
+                None,
+            )
+            .await;
+        assert!(calls.complete(ready).is_none());
+        assert!(server.subscriptions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_poll_does_not_publish_into_a_replacement_subscription() {
+        let (server, _dir) = server();
+        let store = HistoryStore::open(&server.history_path).unwrap();
+        let now = Utc::now();
+        let params = json!({"uri":"caut://status/codex"});
+        persist_observation(&store, "codex", "team", "a", 30.0, now);
+        server.subscribe_resource(&params).unwrap();
+        let resources = server.subscribed_resources();
+        persist_observation(
+            &store,
+            "codex",
+            "team",
+            "a",
+            40.0,
+            now + chrono::Duration::seconds(1),
+        );
+        let updates = server.read_subscriptions(resources, now);
+        persist_observation(
+            &store,
+            "codex",
+            "team",
+            "a",
+            50.0,
+            now + chrono::Duration::seconds(2),
+        );
+        server.unsubscribe_resource(&params).unwrap();
+        server.subscribe_resource(&params).unwrap();
+        assert!(server.publish_resource_updates(updates).is_empty());
+        assert!(server.resource_updates(now).is_empty());
     }
 
     fn window(used: f64) -> RateWindow {

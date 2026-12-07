@@ -1928,7 +1928,20 @@ claude mcp add caut -- caut mcp
 ```
 
 The transport is newline-delimited JSON-RPC over stdin/stdout, with logs on stderr.
-It runs independently of the HTTP server. The client can discover these tools:
+It runs independently of the HTTP server. Local cost, budget and history reports,
+stored-resource reads and subscription polling run outside the protocol loop, so
+slow disks do not prevent pings, cancellation or subscription changes. Up to four
+local operations can run at once. A full worker pool returns a retryable busy
+error; a local operation has a 30-second response deadline. Cancelling or timing
+out a request stops its response, while its native read keeps its worker slot
+until it finishes. This prevents repeated cancellations from starting unlimited
+scans.
+
+Keep stdin open while awaiting responses. After stdin closes, the server allows
+two seconds for pending requests to finish and returns explicit timeout errors
+for the rest. Account-selection changes are processed in receive order. Tool
+failures retain MCP's `isError` result format; worker failures also include
+`errorCode` and `retryable` fields. The client can discover these tools:
 
 | Tool | Example arguments | Purpose |
 |------|-------------------|---------|
