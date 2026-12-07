@@ -398,7 +398,7 @@ impl BudgetNotifications {
                 if self.failure.take().is_some() {
                     tracing::info!("Budget alert persistence restored");
                 }
-                self.delivery.submit(&alerts, report.generated_at);
+                self.delivery.submit(&alerts, report);
             }
             Err(error) => {
                 let message = error.to_string();

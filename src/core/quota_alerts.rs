@@ -5,12 +5,14 @@
 //! so watch mode and the daemon can share the same rules.
 
 mod desktop;
+mod schedule;
 mod webhook;
 
+pub use schedule::QuietHoursConfig;
 pub use webhook::WebhookConfig;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,8 @@ pub struct QuotaAlertConfig {
     pub forecast: ForecastAlertConfig,
     #[serde(skip_serializing_if = "NotificationChannels::is_empty")]
     pub channels: NotificationChannels,
+    #[serde(skip_serializing_if = "QuietHoursConfig::is_default")]
+    pub quiet_hours: QuietHoursConfig,
 }
 
 /// Additional delivery destinations. Terminal warnings remain available.
@@ -59,6 +63,7 @@ impl Default for QuotaAlertConfig {
             cooldown_seconds: 15 * 60,
             forecast: ForecastAlertConfig::default(),
             channels: NotificationChannels::default(),
+            quiet_hours: QuietHoursConfig::default(),
         }
     }
 }
@@ -117,6 +122,7 @@ impl QuotaAlertConfig {
             ));
         }
         webhook::validate(&self.channels.webhooks)?;
+        self.quiet_hours.validate()?;
         Ok(())
     }
 }
@@ -273,6 +279,7 @@ pub struct QuotaAlerts {
     persistence: Option<AlertPersistence>,
     desktop: Option<Arc<desktop::DesktopDelivery>>,
     webhooks: Option<Arc<webhook::WebhookDelivery>>,
+    deferred: schedule::DeferredQuotas,
 }
 
 /// Budget detections use the same bounded native and webhook transports as
@@ -282,19 +289,36 @@ pub struct QuotaAlerts {
 pub struct BudgetAlertDelivery {
     desktop: Option<Arc<desktop::DesktopDelivery>>,
     webhooks: Option<Arc<webhook::WebhookDelivery>>,
+    quiet_hours: QuietHoursConfig,
+    deferred: Arc<Mutex<schedule::DeferredBudgets>>,
 }
 
 impl BudgetAlertDelivery {
     pub(crate) fn submit(
         &self,
         alerts: &[crate::core::budget_alerts::BudgetAlert],
-        now: DateTime<Utc>,
+        report: &crate::core::budget_status::BudgetReport,
     ) {
-        if let Some(desktop) = &self.desktop {
-            desktop.submit_budgets(alerts);
+        if self.desktop.is_none() && self.webhooks.is_none() {
+            return;
         }
-        if let Some(webhooks) = &self.webhooks {
-            webhooks.submit_budgets(alerts, now);
+        let deliveries = self
+            .deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .select(alerts, report, &self.quiet_hours, Utc::now());
+        for delivery in deliveries {
+            let alert = std::slice::from_ref(&delivery.alert);
+            if let Some(desktop) = &self.desktop {
+                desktop.submit_budgets(alert, delivery.deferred_at());
+            }
+            if let Some(webhooks) = &self.webhooks {
+                webhooks.submit_budgets(
+                    alert,
+                    delivery.detected_at,
+                    delivery.deferred_at().is_some(),
+                );
+            }
         }
     }
 }
@@ -307,6 +331,7 @@ impl QuotaAlerts {
             persistence: None,
             desktop: None,
             webhooks: None,
+            deferred: schedule::DeferredQuotas::new(),
         }
     }
 
@@ -341,6 +366,8 @@ impl QuotaAlerts {
         BudgetAlertDelivery {
             desktop: self.desktop.clone(),
             webhooks: self.webhooks.clone(),
+            quiet_hours: self.config.quiet_hours.clone(),
+            deferred: Arc::new(Mutex::new(schedule::DeferredBudgets::default())),
         }
     }
 
@@ -350,10 +377,11 @@ impl QuotaAlerts {
         history: HistoryStore,
     ) -> Result<Self> {
         config.validate()?;
-        // Delivery settings must never reset a cooldown. The empty channel
-        // configuration serializes exactly like the original detector policy.
+        // Delivery settings must never reset a cooldown. Empty channels and
+        // default quiet hours serialize exactly like the original detector policy.
         let policy = QuotaAlertConfig {
             channels: NotificationChannels::default(),
+            quiet_hours: QuietHoursConfig::default(),
             ..config.clone()
         };
         let config_key = hex::encode(Sha256::digest(serde_json::to_vec(&policy)?));
@@ -362,6 +390,7 @@ impl QuotaAlerts {
             states: BTreeMap::new(),
             desktop: None,
             webhooks: None,
+            deferred: schedule::DeferredQuotas::new(),
             persistence: Some(AlertPersistence {
                 history,
                 config_key,
@@ -376,11 +405,21 @@ impl QuotaAlerts {
         now: DateTime<Utc>,
     ) -> Vec<QuotaAlert> {
         let alerts = self.detect(payloads, now);
-        if let Some(desktop) = &self.desktop {
-            desktop.submit(&alerts, &self.config);
-        }
-        if let Some(webhooks) = &self.webhooks {
-            webhooks.submit(&alerts, &self.config, now);
+        if self.desktop.is_some() || self.webhooks.is_some() {
+            for delivery in self.deferred.select(&alerts, payloads, &self.config, now) {
+                let alert = std::slice::from_ref(&delivery.alert);
+                if let Some(desktop) = &self.desktop {
+                    desktop.submit(alert, &self.config, delivery.deferred_at());
+                }
+                if let Some(webhooks) = &self.webhooks {
+                    webhooks.submit(
+                        alert,
+                        &self.config,
+                        delivery.detected_at,
+                        delivery.deferred_at().is_some(),
+                    );
+                }
+            }
         }
         alerts
     }
@@ -1515,6 +1554,12 @@ mod tests {
             url: "https://example.com/notifications".into(),
             ..WebhookConfig::default()
         });
+        config.quiet_hours = QuietHoursConfig {
+            enabled: true,
+            start: "22:00".into(),
+            end: "08:00".into(),
+            timezone: "America/New_York".into(),
+        };
         let mut second = QuotaAlerts::with_history(
             config,
             AlertOrigin::Daemon,

@@ -583,6 +583,48 @@ may be absent from history. Settings are read at startup. Percentages must be
 strictly increasing from 1 through 100, cooldowns must be 1–86400 seconds, and
 forecast minutes must satisfy `0 < critical < urgent < warning <= 1440`.
 
+#### Quiet hours for desktop and webhook alerts
+
+A daily quiet interval can defer routine notifications while monitors continue
+collecting observations and recording detections:
+
+```toml
+[notifications]
+enabled = true
+
+[notifications.quiet_hours]
+enabled = true
+start = "22:00"
+end = "08:00"
+timezone = "America/New_York"  # or "local" for the monitor machine
+```
+
+Merge this into your notification settings and restart the monitor. Times use
+strict `HH:MM` notation; the start is inclusive and the end is exclusive, and
+they must differ. Overnight intervals and daylight-saving changes follow the
+selected local wall clock. Quiet hours are disabled by default. Delivery
+settings do not reset persisted detection cooldowns.
+
+Terminal warnings and alert history remain available during quiet hours. Desktop
+and webhook delivery defer nonurgent quota and budget warnings. The highest
+configured quota threshold, utilization of at least 95%, urgent or critical
+forecast alerts, and exceeded budgets bypass the interval.
+
+On later monitor refreshes outside quiet hours, pending warnings are delivered
+only if fresh observations still confirm the same account, source, allowance or
+budget period and warning condition. Recovery, resets, stale or ambiguous
+observations, changed accounts and changed budget limits discard the pending
+warning. Deferred messages retain their original event ID and detection time;
+desktop, generic webhook, Slack and Discord text identifies when they were
+first detected.
+
+Pending quota and budget queues each hold at most 256 events, with a 16 KiB
+limit per event. They are kept in memory; restarting a monitor retains detection
+history and cooldowns but does not replay deferred notifications. Delivery is
+best effort: a previously admitted noncritical desktop batch or webhook retry
+that reaches quiet hours is discarded rather than held without fresh evidence.
+Urgent delivery continues through the schedule.
+
 #### Webhook delivery for headless monitors
 
 Watch mode and the daemon can send quota warnings to a generic HTTP receiver,

@@ -6,10 +6,11 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use super::{AlertCondition, QuotaAlert, QuotaAlertConfig};
+use super::{AlertCondition, QuietHoursConfig, QuotaAlert, QuotaAlertConfig, schedule};
 use crate::core::budget_alerts::BudgetAlert;
 
 const COALESCE: Duration = Duration::from_millis(600);
@@ -68,17 +69,30 @@ struct Batch {
 }
 
 impl Batch {
-    fn add(&mut self, alert: &QuotaAlert, config: &QuotaAlertConfig) {
-        self.add_message(&alert.message(), Urgency::for_alert(alert, config), false);
+    fn add(
+        &mut self,
+        alert: &QuotaAlert,
+        config: &QuotaAlertConfig,
+        deferred_at: Option<DateTime<Utc>>,
+    ) {
+        self.add_message(
+            &schedule::message(&alert.message(), deferred_at),
+            Urgency::for_alert(alert, config),
+            false,
+        );
     }
 
-    fn add_budget(&mut self, alert: &BudgetAlert) {
+    fn add_budget(&mut self, alert: &BudgetAlert, deferred_at: Option<DateTime<Utc>>) {
         let urgency = if alert.is_critical() {
             Urgency::Critical
         } else {
             Urgency::Normal
         };
-        self.add_message(&alert.message(), urgency, true);
+        self.add_message(
+            &schedule::message(&alert.message(), deferred_at),
+            urgency,
+            true,
+        );
     }
 
     fn add_message(&mut self, message: &str, urgency: Urgency, budget: bool) {
@@ -111,6 +125,43 @@ impl Batch {
             format!("{}\n+{} more. See {command}.", self.lead, self.count - 1)
         } else {
             self.lead.clone()
+        }
+    }
+}
+
+/// Two bounded summaries allow a quiet-hours boundary to discard ordinary
+/// messages without hiding an urgent event coalesced into the same batch.
+#[derive(Default)]
+struct Pending {
+    all: Batch,
+    urgent: Batch,
+}
+
+impl Pending {
+    fn add(
+        &mut self,
+        alert: &QuotaAlert,
+        config: &QuotaAlertConfig,
+        deferred_at: Option<DateTime<Utc>>,
+    ) {
+        self.all.add(alert, config, deferred_at);
+        if schedule::urgent(alert, config) {
+            self.urgent.add(alert, config, deferred_at);
+        }
+    }
+
+    fn add_budget(&mut self, alert: &BudgetAlert, deferred_at: Option<DateTime<Utc>>) {
+        self.all.add_budget(alert, deferred_at);
+        if alert.is_critical() {
+            self.urgent.add_budget(alert, deferred_at);
+        }
+    }
+
+    fn into_delivery(self, quiet_hours: &QuietHoursConfig, now: DateTime<Utc>) -> Batch {
+        if quiet_hours.contains(now) {
+            self.urgent
+        } else {
+            self.all
         }
     }
 }
@@ -191,7 +242,7 @@ impl Backend {
 /// One pending summary and one wakeup, regardless of how many providers cross
 /// a threshold simultaneously. The complete set of events stays in history.
 pub(super) struct DesktopDelivery {
-    pending: Arc<Mutex<Batch>>,
+    pending: Arc<Mutex<Pending>>,
     wake: mpsc::Sender<()>,
 }
 
@@ -208,8 +259,9 @@ impl DesktopDelivery {
                 return None;
             }
         };
-        let pending = Arc::new(Mutex::new(Batch::default()));
+        let pending = Arc::new(Mutex::new(Pending::default()));
         let worker = Arc::clone(&pending);
+        let quiet_hours = config.quiet_hours.clone();
         let (wake, mut rx) = mpsc::channel(1);
         tokio::spawn(async move {
             let mut failed = false;
@@ -219,7 +271,8 @@ impl DesktopDelivery {
                     &mut *worker
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
+                )
+                .into_delivery(&quiet_hours, Utc::now());
                 if batch.count == 0 {
                     continue;
                 }
@@ -238,7 +291,12 @@ impl DesktopDelivery {
         Some(Self { pending, wake })
     }
 
-    pub(super) fn submit(&self, alerts: &[QuotaAlert], config: &QuotaAlertConfig) {
+    pub(super) fn submit(
+        &self,
+        alerts: &[QuotaAlert],
+        config: &QuotaAlertConfig,
+        deferred_at: Option<DateTime<Utc>>,
+    ) {
         if alerts.is_empty() {
             return;
         }
@@ -247,14 +305,18 @@ impl DesktopDelivery {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for alert in alerts {
-            pending.add(alert, config);
+            pending.add(alert, config, deferred_at);
         }
         drop(pending);
         // A full channel already has a wakeup for this same shared summary.
         let _ = self.wake.try_send(());
     }
 
-    pub(super) fn submit_budgets(&self, alerts: &[BudgetAlert]) {
+    pub(super) fn submit_budgets(
+        &self,
+        alerts: &[BudgetAlert],
+        deferred_at: Option<DateTime<Utc>>,
+    ) {
         if alerts.is_empty() {
             return;
         }
@@ -263,7 +325,7 @@ impl DesktopDelivery {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for alert in alerts {
-            pending.add_budget(alert);
+            pending.add_budget(alert, deferred_at);
         }
         drop(pending);
         let _ = self.wake.try_send(());
@@ -293,7 +355,7 @@ mod tests {
         let config = QuotaAlertConfig::default();
         let mut batch = Batch::default();
         let warning = alert("first", AlertCondition::Threshold { percent: 70 });
-        batch.add(&warning, &config);
+        batch.add(&warning, &config, None);
         assert_eq!(batch.urgency, Urgency::Low);
         let imminent = alert(
             &"模型".repeat(256),
@@ -302,8 +364,8 @@ mod tests {
                 seconds: 450.0,
             },
         );
-        batch.add(&imminent, &config);
-        batch.add(&warning, &config);
+        batch.add(&imminent, &config, None);
+        batch.add(&warning, &config, None);
         assert_eq!(batch.urgency, Urgency::Critical);
         assert_eq!(batch.count, 3);
         assert_eq!(batch.lead.chars().count(), 241);
@@ -357,5 +419,49 @@ mod tests {
                 .body()
                 .contains("caut alerts list and caut alerts budgets")
         );
+    }
+
+    #[test]
+    fn deferred_desktop_message_retains_the_original_detection_time() {
+        let at = "2026-12-07T13:30:00Z".parse().unwrap();
+        let mut batch = Batch::default();
+        let warning = alert("primary", AlertCondition::Threshold { percent: 85 });
+        batch.add(&warning, &QuotaAlertConfig::default(), Some(at));
+        assert!(
+            batch
+                .body()
+                .starts_with("Deferred from 2026-12-07 13:30 UTC:")
+        );
+        assert!(batch.body().contains("85% threshold reached"));
+    }
+
+    #[test]
+    fn desktop_worker_filters_ordinary_messages_at_the_quiet_hours_boundary() {
+        let config = QuotaAlertConfig::default();
+        let quiet = QuietHoursConfig {
+            enabled: true,
+            start: "13:00".into(),
+            end: "14:00".into(),
+            timezone: "UTC".into(),
+        };
+        for (at, expected) in [("2026-12-07T12:59:59Z", 2), ("2026-12-07T13:00:00Z", 1)] {
+            let mut pending = Pending::default();
+            let mut ordinary = alert("ordinary", AlertCondition::Threshold { percent: 70 });
+            ordinary.used_percent = 70.0;
+            let mut urgent = alert(
+                "urgent",
+                AlertCondition::Forecast {
+                    within_minutes: config.forecast.urgent_minutes,
+                    seconds: 60.0,
+                },
+            );
+            urgent.used_percent = 50.0;
+            pending.add(&ordinary, &config, None);
+            pending.add(&urgent, &config, None);
+            let batch = pending.into_delivery(&quiet, at.parse().unwrap());
+            assert_eq!(batch.count, expected);
+            assert!(batch.lead.contains("urgent"));
+            assert!(!batch.lead.contains("ordinary"));
+        }
     }
 }

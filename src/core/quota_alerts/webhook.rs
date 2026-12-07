@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{AlertCondition, QuotaAlert, QuotaAlertConfig};
+use super::{AlertCondition, QuietHoursConfig, QuotaAlert, QuotaAlertConfig, schedule};
 use crate::core::budget_alerts::BudgetAlert;
 use crate::error::{CautError, Result};
 
@@ -155,6 +155,7 @@ struct Delivery {
     body: Vec<u8>,
     event_id: String,
     queued_at: Instant,
+    bypass_quiet_hours: bool,
 }
 
 fn severity(alert: &QuotaAlert, config: &QuotaAlertConfig) -> &'static str {
@@ -167,8 +168,8 @@ fn severity(alert: &QuotaAlert, config: &QuotaAlertConfig) -> &'static str {
     if critical { "critical" } else { "warning" }
 }
 
-fn message(alert: &QuotaAlert) -> String {
-    bounded_message(&alert.message())
+fn message(alert: &QuotaAlert, deferred_at: Option<DateTime<Utc>>) -> String {
+    bounded_message(&schedule::message(&alert.message(), deferred_at))
 }
 
 fn bounded_message(message: &str) -> String {
@@ -188,12 +189,13 @@ fn prepare(
     config: &QuotaAlertConfig,
     format: WebhookFormat,
     now: DateTime<Utc>,
+    deferred: bool,
 ) -> Option<Delivery> {
     // The private scope contributes only to an opaque identifier. It is never
     // included in the public alert document (QuotaAlert skips scope_key).
     let identity = serde_json::to_vec(&(now, &alert.scope_key, alert)).ok()?;
     let event_id = hex::encode(Sha256::digest(identity));
-    let message = message(alert);
+    let message = message(alert, deferred.then_some(now));
     let value = match format {
         WebhookFormat::Generic => serde_json::json!({
             "schemaVersion": "caut.v1",
@@ -225,6 +227,7 @@ fn prepare(
         body,
         event_id,
         queued_at: Instant::now(),
+        bypass_quiet_hours: schedule::urgent(alert, config),
     })
 }
 
@@ -232,8 +235,12 @@ fn prepare_budget(
     alert: &BudgetAlert,
     format: WebhookFormat,
     now: DateTime<Utc>,
+    deferred: bool,
 ) -> Option<Delivery> {
-    let message = bounded_message(&alert.message());
+    let message = bounded_message(&schedule::message(
+        &alert.message(),
+        deferred.then_some(now),
+    ));
     let value = match format {
         WebhookFormat::Generic => serde_json::json!({
             "schemaVersion": "caut.v1",
@@ -263,6 +270,7 @@ fn prepare_budget(
         body,
         event_id: alert.event_id.clone(),
         queued_at: Instant::now(),
+        bypass_quiet_hours: alert.is_critical(),
     })
 }
 
@@ -318,17 +326,44 @@ enum Outcome {
     Rejected(u16),
     Exhausted(Option<u16>),
     Deferred,
+    Suppressed,
 }
 
-async fn deliver(client: &Client, url: &Url, item: &Delivery, ready: &mut ReadyAt) -> Outcome {
+async fn deliver(
+    client: &Client,
+    url: &Url,
+    item: &Delivery,
+    ready: &mut ReadyAt,
+    quiet_hours: &QuietHoursConfig,
+) -> Outcome {
+    deliver_using_clock(client, url, item, ready, quiet_hours, Utc::now).await
+}
+
+async fn deliver_using_clock(
+    client: &Client,
+    url: &Url,
+    item: &Delivery,
+    ready: &mut ReadyAt,
+    quiet_hours: &QuietHoursConfig,
+    clock: impl Fn() -> DateTime<Utc>,
+) -> Outcome {
     let deadline = Instant::now() + DELIVERY_BUDGET;
     let mut backoff = Duration::from_millis(500);
     let mut last_status = None;
     for _ in 0..MAX_ATTEMPTS {
+        if !item.bypass_quiet_hours && quiet_hours.contains(clock()) {
+            return Outcome::Suppressed;
+        }
         if !ready.within(deadline) {
             return Outcome::Deferred;
         }
         ready.wait().await;
+        // Retries can cross the schedule boundary. The monitor owns fresh
+        // revalidation, so discard these best-effort attempts instead of
+        // retaining a potentially obsolete warning until the next morning.
+        if !item.bypass_quiet_hours && quiet_hours.contains(clock()) {
+            return Outcome::Suppressed;
+        }
         let response = tokio::time::timeout_at(
             deadline,
             client
@@ -414,10 +449,14 @@ impl WebhookDelivery {
             };
             let (sender, mut receiver) = mpsc::channel::<Delivery>(QUEUE_CAPACITY);
             let client = client.clone();
+            let quiet_hours = config.quiet_hours.clone();
             tasks.push(tokio::spawn(async move {
                 let mut ready = ReadyAt::default();
                 let mut failed = false;
                 while let Some(item) = receiver.recv().await {
+                    if !item.bypass_quiet_hours && quiet_hours.contains(Utc::now()) {
+                        continue;
+                    }
                     ready.wait().await;
                     if item.queued_at.elapsed() > MAX_QUEUE_AGE {
                         if !failed {
@@ -429,11 +468,11 @@ impl WebhookDelivery {
                         failed = true;
                         continue;
                     }
-                    let outcome = deliver(&client, &url, &item, &mut ready).await;
+                    let outcome = deliver(&client, &url, &item, &mut ready, &quiet_hours).await;
                     if outcome == Outcome::Delivered {
                         tracing::debug!(endpoint = number, "Quota webhook delivered");
                         failed = false;
-                    } else {
+                    } else if outcome != Outcome::Suppressed {
                         if !failed {
                             tracing::warn!(
                                 endpoint = number,
@@ -461,13 +500,14 @@ impl WebhookDelivery {
         alerts: &[QuotaAlert],
         config: &QuotaAlertConfig,
         now: DateTime<Utc>,
+        deferred: bool,
     ) {
         for endpoint in &self.endpoints {
             for alert in alerts {
                 if !endpoint.events.contains(&WebhookEvent::for_alert(alert)) {
                     continue;
                 }
-                let Some(item) = prepare(alert, config, endpoint.format, now) else {
+                let Some(item) = prepare(alert, config, endpoint.format, now, deferred) else {
                     tracing::warn!(
                         endpoint = endpoint.number,
                         "Quota webhook alert exceeds the payload limit or cannot be encoded"
@@ -486,7 +526,12 @@ impl WebhookDelivery {
         }
     }
 
-    pub(super) fn submit_budgets(&self, alerts: &[BudgetAlert], now: DateTime<Utc>) {
+    pub(super) fn submit_budgets(
+        &self,
+        alerts: &[BudgetAlert],
+        now: DateTime<Utc>,
+        deferred: bool,
+    ) {
         for endpoint in &self.endpoints {
             for alert in alerts {
                 if !endpoint
@@ -496,7 +541,7 @@ impl WebhookDelivery {
                 {
                     continue;
                 }
-                let Some(item) = prepare_budget(alert, endpoint.format, now) else {
+                let Some(item) = prepare_budget(alert, endpoint.format, now, deferred) else {
                     tracing::warn!(
                         endpoint = endpoint.number,
                         "Budget webhook alert exceeds the payload limit or cannot be encoded"
@@ -561,6 +606,21 @@ mod tests {
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap()
+    }
+
+    fn delivery_report(now: DateTime<Utc>) -> crate::core::budget_status::BudgetReport {
+        crate::core::budget_status::BudgetReport {
+            schema_version: "caut.v1",
+            command: "budget",
+            generated_at: now,
+            config_path: String::new(),
+            configuration_present: true,
+            settings: crate::core::budget_status::BudgetSettings::default(),
+            health: crate::core::budget_status::BudgetHealth::Exceeded,
+            providers: Vec::new(),
+            aggregate: None,
+            note: "",
+        }
     }
 
     fn budget_alert() -> BudgetAlert {
@@ -642,7 +702,7 @@ mod tests {
         alert.account = Some(format!("<!everyone> @everyone {}", "模型".repeat(1000)));
         let config = QuotaAlertConfig::default();
         let now = Utc::now();
-        let generic = prepare(&alert, &config, WebhookFormat::Generic, now).unwrap();
+        let generic = prepare(&alert, &config, WebhookFormat::Generic, now, false).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&generic.body).unwrap();
         assert_eq!(json["event"], "usage.threshold");
         assert_eq!(json["data"]["condition"]["percent"], 85);
@@ -654,17 +714,17 @@ mod tests {
                 .contains("private-scope")
         );
 
-        let slack = prepare(&alert, &config, WebhookFormat::Slack, now).unwrap();
+        let slack = prepare(&alert, &config, WebhookFormat::Slack, now, false).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&slack.body).unwrap();
         assert_eq!(json["blocks"][0]["text"]["type"], "plain_text");
         assert!(json.get("text").is_none());
-        let discord = prepare(&alert, &config, WebhookFormat::Discord, now).unwrap();
+        let discord = prepare(&alert, &config, WebhookFormat::Discord, now, false).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&discord.body).unwrap();
         assert_eq!(json["allowed_mentions"]["parse"], serde_json::json!([]));
         assert!(json["content"].as_str().unwrap().len() < 2000);
 
         alert.account = Some("x".repeat(MAX_PAYLOAD_BYTES));
-        assert!(prepare(&alert, &config, WebhookFormat::Generic, now).is_none());
+        assert!(prepare(&alert, &config, WebhookFormat::Generic, now, false).is_none());
         let endpoint = WebhookConfig {
             url: "https://discord.com/api/webhooks/id/secret?thread_id=123&wait=false".into(),
             format: WebhookFormat::Discord,
@@ -690,7 +750,7 @@ mod tests {
         let mut alert = budget_alert();
         alert.account = Some(format!("<!everyone> @everyone {}", "模型".repeat(1000)));
         let now = Utc::now();
-        let generic = prepare_budget(&alert, WebhookFormat::Generic, now).unwrap();
+        let generic = prepare_budget(&alert, WebhookFormat::Generic, now, false).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&generic.body).unwrap();
         assert_eq!(generic.event_id, alert.event_id);
         assert_eq!(json["eventId"], alert.event_id);
@@ -699,16 +759,53 @@ mod tests {
         assert_eq!(json["severity"], "critical");
         assert_eq!(json["data"]["details"]["kind"], "quota");
         assert!(json["message"].as_str().unwrap().len() <= 1803);
-        let slack = prepare_budget(&alert, WebhookFormat::Slack, now).unwrap();
+        let slack = prepare_budget(&alert, WebhookFormat::Slack, now, false).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&slack.body).unwrap();
         assert_eq!(json["blocks"][0]["text"]["type"], "plain_text");
         assert!(json.get("text").is_none());
-        let discord = prepare_budget(&alert, WebhookFormat::Discord, now).unwrap();
+        let discord = prepare_budget(&alert, WebhookFormat::Discord, now, false).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&discord.body).unwrap();
         assert_eq!(json["allowed_mentions"]["parse"], serde_json::json!([]));
         assert!(json["content"].as_str().unwrap().len() < 2000);
         alert.account = Some("x".repeat(MAX_PAYLOAD_BYTES));
-        assert!(prepare_budget(&alert, WebhookFormat::Generic, now).is_none());
+        assert!(prepare_budget(&alert, WebhookFormat::Generic, now, false).is_none());
+    }
+
+    #[test]
+    fn deferred_webhook_formats_show_original_time_without_rewriting_events() {
+        let detected = "2026-12-07T13:30:00Z".parse().unwrap();
+        let quota = alert();
+        let budget = budget_alert();
+        let config = QuotaAlertConfig::default();
+        for format in [
+            WebhookFormat::Generic,
+            WebhookFormat::Slack,
+            WebhookFormat::Discord,
+        ] {
+            let immediate = prepare(&quota, &config, format, detected, false).unwrap();
+            let deferred = prepare(&quota, &config, format, detected, true).unwrap();
+            assert_eq!(immediate.event_id, deferred.event_id);
+            assert!(
+                String::from_utf8_lossy(&deferred.body)
+                    .contains("Deferred from 2026-12-07 13:30 UTC:")
+            );
+            assert!(!String::from_utf8_lossy(&immediate.body).contains("Deferred from"));
+            let immediate_budget = prepare_budget(&budget, format, detected, false).unwrap();
+            let deferred_budget = prepare_budget(&budget, format, detected, true).unwrap();
+            assert_eq!(immediate_budget.event_id, deferred_budget.event_id);
+            assert!(
+                String::from_utf8_lossy(&deferred_budget.body)
+                    .contains("Deferred from 2026-12-07 13:30 UTC:")
+            );
+            if format == WebhookFormat::Generic {
+                let quota_json: serde_json::Value = serde_json::from_slice(&deferred.body).unwrap();
+                let budget_json: serde_json::Value =
+                    serde_json::from_slice(&deferred_budget.body).unwrap();
+                assert_eq!(quota_json["data"], serde_json::to_value(&quota).unwrap());
+                assert_eq!(budget_json["data"], serde_json::to_value(&budget).unwrap());
+                assert_eq!(budget_json["timestamp"], serde_json::json!(detected));
+            }
+        }
     }
 
     #[tokio::test]
@@ -723,7 +820,7 @@ mod tests {
         let mut config = config(format!("{}/budget", server.uri()));
         config.channels.webhooks[0].events = vec![WebhookEvent::BudgetUnknown];
         let delivery = WebhookDelivery::with_client(&config, &client());
-        delivery.submit(&[alert()], &config, Utc::now());
+        delivery.submit(&[alert()], &config, Utc::now(), false);
         let exceeded = budget_alert();
         let mut unknown = exceeded.clone();
         unknown.event_id = "b".repeat(64);
@@ -731,7 +828,7 @@ mod tests {
         if let BudgetAlertDetails::Quota(quota) = &mut unknown.details {
             quota.evidence = BudgetQuotaEvidence::Stale;
         }
-        delivery.submit_budgets(&[exceeded, unknown.clone()], Utc::now());
+        delivery.submit_budgets(&[exceeded, unknown.clone()], Utc::now(), false);
         tokio::time::timeout(Duration::from_secs(3), async {
             while server.received_requests().await.unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -799,11 +896,19 @@ mod tests {
             &QuotaAlertConfig::default(),
             WebhookFormat::Generic,
             Utc::now(),
+            false,
         )
         .unwrap();
         let url = Url::parse(&format!("{}/alerts", server.uri())).unwrap();
         assert_eq!(
-            deliver(&client(), &url, &item, &mut ReadyAt::default()).await,
+            deliver(
+                &client(),
+                &url,
+                &item,
+                &mut ReadyAt::default(),
+                &QuietHoursConfig::default(),
+            )
+            .await,
             Outcome::Delivered
         );
         let requests = server.received_requests().await.unwrap();
@@ -817,6 +922,110 @@ mod tests {
             requests[0].headers.get("idempotency-key").unwrap(),
             item.event_id.as_str()
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_worker_stops_nonurgent_attempts_when_quiet_hours_begin() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let before = "2026-12-07T12:59:59Z".parse().unwrap();
+        let during = "2026-12-07T13:00:00Z".parse().unwrap();
+        let quiet = QuietHoursConfig {
+            enabled: true,
+            start: "13:00".into(),
+            end: "14:00".into(),
+            timezone: "UTC".into(),
+        };
+        let config = QuotaAlertConfig::default();
+        let item = prepare(&alert(), &config, WebhookFormat::Generic, before, false).unwrap();
+        assert!(!item.bypass_quiet_hours);
+        let reads = std::cell::Cell::new(0);
+        let clock = || {
+            let count = reads.get();
+            reads.set(count + 1);
+            if count < 2 { before } else { during }
+        };
+        let url = Url::parse(&server.uri()).unwrap();
+        assert_eq!(
+            deliver_using_clock(
+                &client(),
+                &url,
+                &item,
+                &mut ReadyAt::default(),
+                &quiet,
+                clock,
+            )
+            .await,
+            Outcome::Suppressed,
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        // A delivery admitted before quiet hours must also be checked before
+        // its very first attempt after waiting behind another endpoint job.
+        assert_eq!(
+            deliver_using_clock(
+                &client(),
+                &url,
+                &item,
+                &mut ReadyAt::default(),
+                &quiet,
+                || during,
+            )
+            .await,
+            Outcome::Suppressed,
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn webhook_worker_retains_critical_and_urgent_quiet_hours_bypass() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let now = "2026-12-07T13:30:00Z".parse().unwrap();
+        let quiet = QuietHoursConfig {
+            enabled: true,
+            start: "13:00".into(),
+            end: "14:00".into(),
+            timezone: "UTC".into(),
+        };
+        let config = QuotaAlertConfig::default();
+        let mut critical = alert();
+        critical.used_percent = 99.0;
+        critical.condition = AlertCondition::Threshold { percent: 95 };
+        let mut urgent = alert();
+        urgent.condition = AlertCondition::Forecast {
+            within_minutes: config.forecast.urgent_minutes,
+            seconds: 60.0,
+        };
+        let items = [
+            prepare(&critical, &config, WebhookFormat::Generic, now, false).unwrap(),
+            prepare(&urgent, &config, WebhookFormat::Generic, now, false).unwrap(),
+            prepare_budget(&budget_alert(), WebhookFormat::Generic, now, false).unwrap(),
+        ];
+        let url = Url::parse(&server.uri()).unwrap();
+        for item in items {
+            assert!(item.bypass_quiet_hours);
+            assert_eq!(
+                deliver_using_clock(
+                    &client(),
+                    &url,
+                    &item,
+                    &mut ReadyAt::default(),
+                    &quiet,
+                    || now,
+                )
+                .await,
+                Outcome::Delivered,
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -834,6 +1043,7 @@ mod tests {
                 &QuotaAlertConfig::default(),
                 WebhookFormat::Generic,
                 Utc::now(),
+                false,
             )
             .unwrap();
             assert_eq!(
@@ -842,6 +1052,7 @@ mod tests {
                     &Url::parse(&server.uri()).unwrap(),
                     &item,
                     &mut ReadyAt::default(),
+                    &QuietHoursConfig::default(),
                 )
                 .await,
                 Outcome::Rejected(status)
@@ -863,19 +1074,34 @@ mod tests {
             &QuotaAlertConfig::default(),
             WebhookFormat::Generic,
             Utc::now(),
+            false,
         )
         .unwrap();
         let client = client();
         let url = Url::parse(&server.uri()).unwrap();
         let mut ready = ReadyAt::default();
         assert_eq!(
-            deliver(&client, &url, &item, &mut ready).await,
+            deliver(
+                &client,
+                &url,
+                &item,
+                &mut ready,
+                &QuietHoursConfig::default(),
+            )
+            .await,
             Outcome::Deferred
         );
         assert!(!ready.within(Instant::now() + Duration::from_secs(3599)));
         // A second alert cannot obtain a new retry budget to bypass the endpoint cooldown.
         assert_eq!(
-            deliver(&client, &url, &item, &mut ready).await,
+            deliver(
+                &client,
+                &url,
+                &item,
+                &mut ready,
+                &QuietHoursConfig::default(),
+            )
+            .await,
             Outcome::Deferred
         );
     }
@@ -931,7 +1157,7 @@ mod tests {
             .webhooks
             .as_ref()
             .unwrap()
-            .submit(&[forecast], &config, now);
+            .submit(&[forecast], &config, now, false);
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if !server.received_requests().await.unwrap().is_empty() {
@@ -952,6 +1178,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quiet_hours_archive_warnings_then_deliver_only_revalidated_events() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = config(server.uri());
+        config.cooldown_seconds = 3600;
+        // End the synthetic monitoring interval at the current minute so the
+        // real worker's wall-clock boundary check also permits the flush.
+        let detected = Utc::now() - chrono::Duration::minutes(30);
+        config.quiet_hours = super::super::QuietHoursConfig {
+            enabled: true,
+            start: (detected - chrono::Duration::minutes(30))
+                .format("%H:%M")
+                .to_string(),
+            end: (detected + chrono::Duration::minutes(30))
+                .format("%H:%M")
+                .to_string(),
+            timezone: "UTC".into(),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let history = directory.path().join("history.sqlite");
+        let mut monitor = QuotaAlerts::with_history(
+            config.clone(),
+            super::super::AlertOrigin::Daemon,
+            crate::storage::HistoryStore::open(&history).unwrap(),
+        )
+        .unwrap();
+        monitor.webhooks = Some(Arc::new(WebhookDelivery::with_client(&config, &client())));
+        let mut payload = ProviderPayload {
+            provider: "claude".into(),
+            account: Some("work".into()),
+            source: "oauth".into(),
+            observation_scope: Some("private-credential-scope".into()),
+            selected_account_id: Some("private-account-id".into()),
+            version: None,
+            cache: None,
+            forecasts: None,
+            status: None,
+            usage: UsageSnapshot {
+                primary: Some(RateWindow {
+                    resets_at: Some(detected + chrono::Duration::hours(5)),
+                    ..RateWindow::new(90.0)
+                }),
+                updated_at: detected,
+                ..UsageSnapshot::empty()
+            },
+            credits: None,
+            antigravity_plan_info: None,
+            openai_dashboard: None,
+            auth_warning: None,
+        };
+        let alerts = monitor.observe(std::slice::from_ref(&payload), detected);
+        assert_eq!(
+            alerts.len(),
+            1,
+            "terminal reporting must retain the warning"
+        );
+        let saved = crate::storage::HistoryStore::open(&history)
+            .unwrap()
+            .alert_history()
+            .list(&crate::storage::alerts::AlertFilter::default())
+            .unwrap();
+        assert_eq!(
+            saved.len(),
+            1,
+            "quiet hours must preserve durable detections"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let released = detected + chrono::Duration::minutes(30);
+        payload.usage.updated_at = released;
+        payload.usage.primary.as_mut().unwrap().used_percent = 91.0;
+        assert!(
+            monitor.observe(&[payload], released).is_empty(),
+            "the detector is still in cooldown"
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let delivered: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(delivered["timestamp"], serde_json::json!(detected));
+        assert_eq!(delivered["data"], serde_json::to_value(&alerts[0]).unwrap());
+        assert!(!String::from_utf8_lossy(&requests[0].body).contains("private-"));
+        let saved = crate::storage::HistoryStore::open(&history)
+            .unwrap()
+            .alert_history()
+            .list(&crate::storage::alerts::AlertFilter::default())
+            .unwrap();
+        assert_eq!(
+            saved.len(),
+            1,
+            "delivery must not manufacture another detection"
+        );
+    }
+
+    #[tokio::test]
     async fn quota_and_budget_alerts_share_endpoint_cooldowns_and_worker_lifetime() {
         for budget_first in [false, true] {
             let server = MockServer::start().await;
@@ -969,12 +1300,13 @@ mod tests {
             let budget = budget_alert();
             let now = Utc::now();
             if budget_first {
-                budgets.submit(std::slice::from_ref(&budget), now);
+                budgets.submit(std::slice::from_ref(&budget), &delivery_report(now));
             } else {
                 monitor.webhooks.as_ref().unwrap().submit(
                     std::slice::from_ref(&quota),
                     &config,
                     now,
+                    false,
                 );
             }
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -989,9 +1321,9 @@ mod tests {
                     .webhooks
                     .as_ref()
                     .unwrap()
-                    .submit(&[quota], &config, now);
+                    .submit(&[quota], &config, now, false);
             } else {
-                budgets.submit(&[budget], now);
+                budgets.submit(&[budget], &delivery_report(now));
             }
             // Both paths queue behind the receiver's existing Retry-After,
             // including when only the budget monitor still owns the transport.
@@ -1016,7 +1348,7 @@ mod tests {
         let config = config("http://127.0.0.1:1/alerts".into());
         let delivery = WebhookDelivery::with_client(&config, &client());
         let alerts = vec![alert(); QUEUE_CAPACITY + 10];
-        delivery.submit(&alerts, &config, Utc::now());
+        delivery.submit(&alerts, &config, Utc::now(), false);
         assert_eq!(delivery.endpoints[0].sender.capacity(), 0);
         let task = delivery.tasks[0].abort_handle();
         drop(delivery);
