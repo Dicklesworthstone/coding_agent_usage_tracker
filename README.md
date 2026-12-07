@@ -1128,6 +1128,9 @@ limit was exceeded by the known subtotal. Responses without stable billing IDs
 remain visible in live reports but cannot be retained safely. Database failures
 preserve live subtotals and expose a coverage warning. The archive begins with
 the first scan; it cannot recover logs removed before caut observed them.
+Running `caut serve` or `caut daemon start` starts automatic local receipt
+collection for the selected supported providers, so retention continues between
+report requests.
 
 ### API providers: z.ai and Copilot
 
@@ -1685,6 +1688,23 @@ caut daemon status --json
 caut daemon logs --lines 20
 caut daemon stop
 ```
+
+Alongside quota polling, the daemon captures native token receipts for the
+selected Claude, Codex and Gemini providers. Capture starts immediately and
+repeats after the configured interval following each completed scan. It runs
+independently of report requests, budget configuration, provider logins and
+custom model pricing. Each batch scans the selected sources without overlapping
+another background batch; a slow filesystem does not queue more scans or delay
+daemon shutdown.
+
+`caut query health` includes `localCollection` with the collection status,
+timestamps and per-provider counts. `lastSuccessAt` records confirmed archive
+persistence; `idle` means no receipts have been retained for that source yet.
+Partial coverage can still preserve the readable receipts, and fixed problem
+codes distinguish incomplete sources, unavailable history and worker failures.
+`sourceFiles` counts currently discovered files; session and response counts
+describe known live and retained usage, including earlier scans. Coverage
+warnings identify evidence that could not be retained or may be incomplete.
 
 Add `--all-accounts` to `caut daemon start` or `caut serve` to refresh every
 saved token account of the selected providers. Providers with no saved accounts

@@ -3,6 +3,7 @@
 //! The server monitors installed provider logins, captures account-aware
 //! history on both a timer and credential changes, and exposes cached data.
 
+mod collection;
 mod events;
 pub(super) mod history;
 mod reads;
@@ -217,6 +218,7 @@ impl MonitoredBudget {
 struct ServerState {
     providers: Vec<Provider>,
     local_reports: Arc<reports::LocalReports>,
+    local_collection: Arc<collection::LocalCollection>,
     refresh_requests: Option<tokio::sync::mpsc::Sender<refresh::RefreshRequest>>,
     events: events::UsageEvents,
     budget: Arc<MonitoredBudget>,
@@ -248,6 +250,7 @@ struct HealthResponse {
     cached_errors: usize,
     credential_watches: usize,
     auto_switch: Vec<AutomaticOutcome>,
+    local_collection: collection::Health,
     last_credential_change: Option<chrono::DateTime<chrono::Utc>>,
     circuits: Vec<CircuitHealth>,
 }
@@ -388,8 +391,9 @@ fn discovery_response() -> Response<ApiBody> {
 }
 
 fn health_response(state: &ServerState, started_at: std::time::Instant) -> HealthResponse {
+    let local_collection = state.local_collection.health();
     HealthResponse {
-        status: if !state.errors.is_empty() {
+        status: if !state.errors.is_empty() || local_collection.degraded() {
             "degraded"
         } else if state.last_refresh.is_none() {
             "starting"
@@ -403,6 +407,7 @@ fn health_response(state: &ServerState, started_at: std::time::Instant) -> Healt
         cached_providers: state.payloads.len(),
         cached_errors: state.errors.len(),
         credential_watches: state.credential_watches,
+        local_collection,
         auto_switch: Provider::ALL
             .iter()
             .filter_map(|provider| state.automatic_outcomes.get(provider).cloned())
@@ -597,6 +602,7 @@ fn reconcile_selection<T: Send + 'static>(
     }
     retain_selected_provider_data(state, &providers);
     state.local_reports.select(&providers);
+    state.local_collection.select(&providers);
     state.providers = providers;
     state.selection_scopes = scopes;
     changed
@@ -761,6 +767,7 @@ where
         .collect();
     {
         let mut state = state.write().await;
+        state.local_collection.select(providers);
         state.providers = providers.to_vec();
         update_polling_state(&mut state, circuits, now, chrono::Utc::now());
         drop(state);
@@ -1411,8 +1418,11 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
     };
     let budget_path = super::watch::budget_config_path();
     let (refresh_requests, requests) = refresh::channel();
+    let local_collection = Arc::new(collection::LocalCollection::default());
+    local_collection.select(&providers);
     let state = Arc::new(RwLock::new(ServerState {
         providers,
+        local_collection: Arc::clone(&local_collection),
         local_reports: Arc::new(reports::LocalReports::new(Duration::from_secs(
             args.interval,
         ))),
@@ -1447,6 +1457,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
         () = super::watch::monitor_budgets(budget_path, AlertOrigin::Daemon, budget_delivery, async |result| {
             state.write().await.budget = Arc::new(MonitoredBudget::from_check(result));
         }) => unreachable!("budget monitoring continues until shutdown"),
+        () = local_collection.monitor(Duration::from_secs(args.interval)) => unreachable!("receipt collection continues until shutdown"),
     }
     refresh_task.abort();
     let _ = refresh_task.await;
