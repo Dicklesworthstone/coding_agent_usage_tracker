@@ -560,14 +560,36 @@ fn gemini_replays_repair_pending_usage_but_cannot_authorize_budgets_after_corrup
     assert_eq!(json(&healthy)["health"], "ok");
     assert_eq!(home.mcp_budget(Some("gemini"), true)["checkPasses"], true);
 
-    for tokens in [
-        serde_json::json!({"input": 1_000, "output": -1, "cached": 0}),
-        serde_json::json!({"input": 1_000, "output": "private-invalid-counter", "cached": 0}),
-        serde_json::json!({"input": 1_000, "cached": 0}),
-        serde_json::json!({"input": 1_000, "output": null, "cached": 0}),
-        serde_json::json!({"input": 1_000, "output": 100, "cached": 1_001}),
-        serde_json::json!({"input": 1_000, "output": 100, "cached": 0, "total": 10_000}),
-        serde_json::json!({"input": i64::MAX, "output": 1, "cached": 0}),
+    let mut retained_issues = std::collections::BTreeSet::new();
+    for (tokens, reason) in [
+        (
+            serde_json::json!({"input": 1_000, "output": -1, "cached": 0}),
+            "contain an invalid token count",
+        ),
+        (
+            serde_json::json!({"input": 1_000, "output": "private-invalid-counter", "cached": 0}),
+            "contain an invalid token count",
+        ),
+        (
+            serde_json::json!({"input": 1_000, "cached": 0}),
+            "are missing required token counts",
+        ),
+        (
+            serde_json::json!({"input": 1_000, "output": null, "cached": 0}),
+            "are missing required token counts",
+        ),
+        (
+            serde_json::json!({"input": 1_000, "output": 100, "cached": 1_001}),
+            "have cached tokens exceeding their prompt tokens",
+        ),
+        (
+            serde_json::json!({"input": 1_000, "output": 100, "cached": 0, "total": 10_000}),
+            "have a total inconsistent with their token components",
+        ),
+        (
+            serde_json::json!({"input": i64::MAX, "output": 1, "cached": 0}),
+            "have token counts outside the supported range",
+        ),
     ] {
         let mut damaged = complete.clone();
         damaged["tokens"] = tokens;
@@ -583,9 +605,14 @@ fn gemini_replays_repair_pending_usage_but_cannot_authorize_budgets_after_corrup
             assert!(budget["remainingUsd"].is_null());
             assert!((budget["knownCostUsd"].as_f64().unwrap() - 0.000_55).abs() < 1e-9);
         }
+        // Replacing one damaged record with another does not establish that
+        // earlier missing usage was repaired. Retained coverage keeps each
+        // fixed diagnostic until every implicated native source parses cleanly.
+        retained_issues.insert(format!("1 usage record(s) {reason}; totals are incomplete"));
         assert_eq!(
-            report["providers"][0]["issues"].as_array().unwrap().len(),
-            1
+            report["providers"][0]["issues"],
+            serde_json::json!(retained_issues),
+            "{report}"
         );
         assert!(!report.to_string().contains("private"));
         let mcp = home.mcp_budget(Some("gemini"), true);
@@ -846,7 +873,7 @@ fn mcp_local_reports_preserve_provider_selection_errors_and_budget_results() {
     );
     let budget = response(3);
     assert_eq!(budget["isError"], false, "{budget}");
-    assert_eq!(budget["structuredContent"]["checkPasses"], true);
+    assert_eq!(budget["structuredContent"]["checkPasses"], true, "{budget}");
     assert_eq!(
         budget["structuredContent"]["providers"][0]["provider"],
         "claude"

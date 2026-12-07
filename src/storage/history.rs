@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::models::{ProviderPayload, UsageSnapshot};
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
-use crate::storage::history_schema::{cleanup_old_snapshots, run_migrations};
+use crate::storage::history_schema::{cleanup_old_snapshots, configure_wal, run_migrations};
 use crate::storage::multi_account::{
     Account, MultiAccountDb, NewUsageSnapshot, SnapshotTrigger, StoredUsageSnapshot,
     UsageSnapshotRecord,
@@ -259,10 +259,7 @@ impl HistoryStore {
         // WAL lets the daemon and CLI read and write concurrently. The mode is
         // persistent per file, and must be set outside a transaction, so it is
         // applied here rather than in a migration.
-        conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(|e| CautError::Other(anyhow::anyhow!("enable WAL: {e}")))?;
+        configure_wal(&conn).map_err(|e| CautError::Other(anyhow::anyhow!("enable WAL: {e}")))?;
 
         run_migrations(&mut conn)?;
 

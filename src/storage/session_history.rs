@@ -20,7 +20,7 @@ use crate::core::session_logs::{
 };
 use crate::error::{CautError, Result};
 use crate::storage::RetentionPolicy;
-use crate::storage::history_schema::run_migrations;
+use crate::storage::history_schema::{configure_wal, run_migrations};
 
 const DOCUMENT_VERSION: i64 = 1;
 const ANONYMOUS_NOTICE: &str = "Some live responses lack stable billing identities and cannot be retained after their native logs disappear";
@@ -132,14 +132,7 @@ fn open(path: &Path) -> Result<Connection> {
         std::fs::create_dir_all(parent)?;
     }
     let mut connection = Connection::open(path).map_err(storage_error)?;
-    connection
-        .busy_timeout(Duration::from_secs(5))
-        .map_err(storage_error)?;
-    connection
-        .query_row("PRAGMA journal_mode = WAL", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(storage_error)?;
+    configure_wal(&connection).map_err(storage_error)?;
     run_migrations(&mut connection)?;
     Ok(connection)
 }

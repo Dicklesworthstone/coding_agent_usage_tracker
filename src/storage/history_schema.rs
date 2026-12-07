@@ -5,7 +5,8 @@
 //! build on top of this schema.
 
 use chrono::{Duration, Utc};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use std::time::{Duration as StdDuration, Instant};
 
 use crate::error::{CautError, Result};
 
@@ -54,6 +55,45 @@ const HISTORY_MIGRATIONS: &[Migration] = &[
 
 /// Default retention window for usage history.
 pub const DEFAULT_RETENTION_DAYS: i64 = 90;
+
+const HISTORY_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+
+/// Configure a writable history connection before taking migration locks.
+/// Concurrent first openers can both hold a read lock while changing journal
+/// mode. SQLite may reject that lock upgrade without invoking its busy handler,
+/// so retry the complete pragma after releasing the failed statement.
+pub(crate) fn configure_wal(conn: &Connection) -> rusqlite::Result<()> {
+    configure_wal_with_timeout(conn, HISTORY_BUSY_TIMEOUT)
+}
+
+fn configure_wal_with_timeout(conn: &Connection, timeout: StdDuration) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + timeout;
+    // Bound the whole initialization wait, including repeated pragma attempts.
+    // Ordinary migration and write transactions regain their normal timeout.
+    conn.busy_timeout(StdDuration::ZERO)?;
+    let result = loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(_) => break Ok(()),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Err(error);
+                }
+                std::thread::sleep(remaining.min(StdDuration::from_millis(10)));
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    conn.busy_timeout(HISTORY_BUSY_TIMEOUT)?;
+    result
+}
 
 /// Upgrade history atomically, serializing concurrent database openers.
 ///
@@ -272,6 +312,84 @@ mod tests {
 
     fn open_in_memory() -> Connection {
         Connection::open_in_memory().expect("open in-memory db")
+    }
+
+    #[test]
+    fn wal_initialization_retries_a_real_lock_until_its_deadline_and_recovers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch(
+                "CREATE TABLE preserved(value TEXT);
+                 INSERT INTO preserved VALUES ('existing history');
+                 BEGIN EXCLUSIVE;",
+            )
+            .unwrap();
+        let opener = Connection::open(&path).unwrap();
+        let timeout = StdDuration::from_millis(25);
+        let started = Instant::now();
+        let error = configure_wal_with_timeout(&opener, timeout).unwrap_err();
+        assert!(matches!(
+            error.sqlite_error_code(),
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+        ));
+        assert!(started.elapsed() >= timeout, "lock upgrade was not retried");
+        assert!(
+            started.elapsed() < StdDuration::from_secs(2),
+            "initialization exceeded its bounded wait"
+        );
+        let busy_timeout: i64 = opener
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000, "restore normal transaction waiting");
+
+        holder.execute_batch("COMMIT").unwrap();
+        configure_wal(&opener).unwrap();
+        let mode: String = opener
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let preserved: String = opener
+            .query_row("SELECT value FROM preserved", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(preserved, "existing history");
+    }
+
+    #[test]
+    fn simultaneous_cold_history_openers_share_wal_and_one_complete_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    crate::storage::HistoryStore::open(&path).map(|_| ())
+                })
+            })
+            .collect();
+        barrier.wait();
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let versions: i32 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(versions, 10);
+        assert_eq!(
+            inspect_schema(&conn).unwrap().missing_tables,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
