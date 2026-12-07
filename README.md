@@ -1917,6 +1917,7 @@ routes use the same authentication and request limits.
 | GET | `/usage` or `/usage/{provider}` | Latest cached usage, including every monitored account |
 | GET | `/status` or `/status/{provider}` | Last observed provider service status; `null` when unknown |
 | GET | `/history` or `/history/{provider}` | Retained observations and daily summaries, with account and time filters |
+| GET | `/report` | Native usage and API cost comparisons for calendar or custom periods |
 | POST | `/usage/{provider}/refresh` | Request a refresh through the daemon's polling scheduler |
 
 `/accounts`, `/budget`, `/cost`, `/session`, `/health`, and `/events` also accept
@@ -2052,7 +2053,30 @@ interval (clamped to 1–60 seconds), and successful stale reports may be served
 for up to five minutes while a refresh runs. `Age`, `X-Caut-Report-Cache`,
 `X-Caut-Report-TTL-Seconds` and `X-Caut-Report-Refresh` describe freshness.
 A cold report that takes more than ten seconds returns `503` with `Retry-After: 1`;
-changing the selected providers invalidates both reports and retires old scans.
+changing the selected providers invalidates all local reports and retires old scans.
+
+`/report` and `/api/v1/report` expose the same comparisons and coverage evidence
+as `caut report`. Omit `provider` to include the daemon's monitored native-log
+providers. An explicit `claude`, `codex`, `gemini`, `both`, or `all` selection must
+be entirely monitored by that daemon; otherwise the endpoint returns `404`.
+`period=week` is the default; use `period=month` or a custom `since` with optional
+`until`. Dates, timestamp boundaries and the `limit` range (1–1000, default 20)
+match the CLI. Conflicting, duplicate, unknown or invalid parameters return `400`
+before starting a scan; this endpoint accepts only `GET`.
+
+```bash
+caut query 'report?period=month'
+caut query 'report?provider=claude&since=2026-10-01&until=2026-10-31&limit=10'
+```
+
+Period reports share the bounded local worker pool and retain one cached request
+at a time. Only identical provider/range/limit requests reuse that result, and a
+UTC date change invalidates it. The response's `asOf` and `generatedAt` retain
+the captured scan time; repeated reads of an open-ended range do not advance its
+end until the next scan. The same age/TTL headers and ten-second preparation
+deadline apply. Requests for another range never receive the preceding range's
+body, including while a scan is still running.
+
 `caut query` discovers the
 listener's port automatically, including ports assigned by `--port 0`. Use
 `caut query health --pid-file PATH` for a separate monitor or supply `--host`
@@ -2123,8 +2147,20 @@ failures retain MCP's `isError` result format; worker failures also include
 | `caut_recommend_account` | `{"provider":"zai","min_remaining_percent":20}` | Find the saved account with the most headroom in its tightest window |
 | `caut_switch_account` | `{"provider":"zai","account":"team"}` | Set caut's active token account |
 | `caut_cost` | `{"provider":"both"}` | Scan local costs; select `claude`, `codex`, `gemini`, `both`, or `all` |
+| `caut_report` | `{"provider":"all","period":"month","limit":20}` | Compare adjacent periods using native receipts and retained history |
 | `caut_history` | `{"provider":"claude","account":"Work","days":30,"resolution":"daily"}` | Read saved account observations or daily summaries |
 | `caut_budget` | `{"provider":"claude"}` | Check calendar spending limits and each account’s daily or weekly quota thresholds |
+
+Call `caut_report` with `{}` for the last completed UTC week compared with its
+predecessor, using Claude and Codex. `provider: "all"` adds Gemini. Calendar
+`period` accepts `week` or `month`; alternatively provide `since` and optional
+`until`, using the same UTC dates or offset-bearing timestamps as the CLI.
+The tool returns the same `caut.v1` report envelope with `meta.runtime: "mcp"`,
+including both periods, breakdowns, unpriced usage and incomplete source coverage.
+Unknown or incomplete usage remains a successful report with explicit evidence
+limits. Invalid arguments return a tool error before any native scan. The tool
+uses the existing bounded local workers and does not require a daemon or provider
+API request.
 
 For repeated status reads, `caut_usage_status` can reuse the running local
 monitor's observations:

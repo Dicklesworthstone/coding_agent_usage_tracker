@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -26,6 +27,8 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_caut"));
         command
             .env_clear()
+            // Windows socket initialization needs this even in an isolated environment.
+            .envs(std::env::var_os("SYSTEMROOT").map(|value| ("SYSTEMROOT", value)))
             .env("HOME", self.directory.path())
             .env("USERPROFILE", self.directory.path())
             .env("CAUT_CONFIG_DIR", self.path("config"))
@@ -80,6 +83,201 @@ impl Fixture {
         assert!(!output.stdout.contains(&b'\x1b'));
         serde_json::from_slice(&output.stdout).unwrap()
     }
+
+    async fn monitor(&self) -> (tokio::process::Child, String) {
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt;
+
+        let discovery = self.path("monitor.json");
+        let mut command = self.command();
+        command
+            .args([
+                "serve",
+                "--provider",
+                "claude",
+                "--source",
+                "local",
+                "--interval",
+                "3600",
+                "--port",
+                "0",
+                "--pid-file",
+            ])
+            .arg(&discovery)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let address = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    let mut error = String::new();
+                    if let Some(mut stderr) = child.stderr.take() {
+                        stderr.read_to_string(&mut error).await.unwrap();
+                    }
+                    panic!("report monitor exited: {status}\n{error}");
+                }
+                if let Ok(bytes) = std::fs::read(&discovery)
+                    && let Ok(info) = serde_json::from_slice::<Value>(&bytes)
+                    && let Some(port) = info["port"].as_u64()
+                {
+                    break format!("http://127.0.0.1:{port}");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the report monitor must publish its listener");
+        (child, address)
+    }
+}
+
+fn comparison_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.write(
+        "claude/projects/project/session.jsonl",
+        &[
+            receipt(
+                "previous",
+                Some("2025-01-01T12:00:00Z"),
+                "claude-sonnet-4-5",
+                100_000,
+            ),
+            receipt(
+                "current",
+                Some("2025-01-02T12:00:00Z"),
+                "claude-sonnet-4-5",
+                200_000,
+            ),
+            receipt(
+                "unknown",
+                Some("2025-01-02T13:00:00Z"),
+                "unpriced-model",
+                1_000,
+            ),
+        ],
+    );
+    fixture
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_reports_share_cli_evidence_without_reusing_another_requested_period() {
+    let fixture = comparison_fixture();
+    let cli = fixture.json(&[]);
+    let (mut monitor, address) = fixture.monitor().await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let route = "/api/v1/report?since=2025-01-02&until=2025-01-02";
+    let response = client
+        .get(format!("{address}{route}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let first: Value = response.json().await.unwrap();
+    assert_eq!(first["meta"]["runtime"], "daemon");
+    assert_eq!(first["command"], "report");
+    for field in [
+        "current",
+        "previous",
+        "comparison",
+        "coverage",
+        "providerComparisons",
+    ] {
+        assert_eq!(first["data"][0][field], cli["data"][0][field], "{field}");
+    }
+    let repeated: Value = client
+        .get(format!("{address}{route}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        repeated, first,
+        "identical reads share the completed report and asOf"
+    );
+
+    let earlier: Value = client
+        .get(format!(
+            "{address}/report?since=2025-01-01&until=2025-01-01"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        earlier["data"][0]["current"]["totals"]["totalTokens"],
+        100_000
+    );
+    assert_eq!(
+        earlier["data"][0]["current"]["period"]["startInclusive"],
+        "2025-01-01T00:00:00Z"
+    );
+    let schema: Value =
+        serde_json::from_str(include_str!("../schemas/caut-v1.schema.json")).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(validator.is_valid(&first));
+    assert!(validator.is_valid(&earlier));
+
+    assert_report_http_errors(&client, &address).await;
+    let mut command = fixture.command();
+    command
+        .args([
+            "query",
+            "report?since=2025-01-02&until=2025-01-02",
+            "--pid-file",
+        ])
+        .arg(fixture.path("monitor.json"));
+    let queried = tokio::process::Command::from(command)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        queried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&queried.stderr)
+    );
+    let queried: Value = serde_json::from_slice(&queried.stdout).unwrap();
+    assert_eq!(queried["data"][0]["current"], first["data"][0]["current"]);
+    monitor.kill().await.unwrap();
+    monitor.wait().await.unwrap();
+}
+
+async fn assert_report_http_errors(client: &reqwest::Client, address: &str) {
+    for (query, status) in [
+        ("period=week&period=month", reqwest::StatusCode::BAD_REQUEST),
+        (
+            "period=month&since=2025-01-01",
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        ("provider=codex", reqwest::StatusCode::NOT_FOUND),
+        ("limit=1001", reqwest::StatusCode::BAD_REQUEST),
+    ] {
+        let response = client
+            .get(format!("{address}/report?{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{query}");
+    }
+    let response = client
+        .post(format!("{address}/api/v1/report"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(response.headers()["allow"], "GET");
 }
 
 fn receipt(id: &str, timestamp: Option<&str>, model: &str, input: i64) -> Value {

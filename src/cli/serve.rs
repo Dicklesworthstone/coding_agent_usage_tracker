@@ -302,6 +302,18 @@ async fn handle_request<B: Send>(
         }
         (Method::GET, "/cost") => reports::response(reports::Kind::Cost, state).await,
         (Method::GET, "/session") => reports::response(reports::Kind::Session, state).await,
+        (Method::GET, "/report") => reports::periodic_response(req.uri().query(), state).await,
+        (_, "/report") => {
+            let mut response = json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &serde_json::json!({ "error": "This endpoint accepts GET requests" }),
+            );
+            response.headers_mut().insert(
+                hyper::header::ALLOW,
+                hyper::header::HeaderValue::from_static("GET"),
+            );
+            response
+        }
         (Method::GET, "/health") => {
             let state = state.read().await;
             json_response(StatusCode::OK, &health_response(&state, started_at))
@@ -345,6 +357,7 @@ fn discovery_response() -> Response<ApiBody> {
                 { "path": "/budget", "method": "GET", "description": "Latest background budget check" },
                 { "path": "/cost", "method": "GET", "description": "Local cost scan" },
                 { "path": "/session", "method": "GET", "description": "Recent session costs" },
+                { "path": "/report", "method": "GET", "description": "Weekly, monthly or custom-period native usage comparison; provider, period, since, until and limit filters" },
                 { "path": "/health", "method": "GET", "description": "Server and monitoring health" }
             ],
             "versionedPrefix": "/api/v1",

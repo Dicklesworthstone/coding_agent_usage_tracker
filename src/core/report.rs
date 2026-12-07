@@ -6,14 +6,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 
+use super::models::RobotOutput;
 use super::pricing::PricingTable;
-use super::provider::Provider;
+use super::provider::{Provider, ProviderSelection};
 use super::session_logs::{SessionLogFinder, SessionResponse, SessionUsage};
 use crate::error::{CautError, Result};
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReportPeriod {
     Week,
@@ -21,8 +22,97 @@ pub enum ReportPeriod {
     Custom,
 }
 
+/// Calendar choices accepted by every report interface.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CalendarPeriod {
+    Week,
+    Month,
+}
+
+/// A bounded report query. Omission uses defaults; an explicit null is invalid.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReportQuery {
+    #[serde(default, deserialize_with = "present_value")]
+    pub period: Option<CalendarPeriod>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub since: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub until: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    pub provider: Option<String>,
+    #[serde(default = "default_report_limit")]
+    pub limit: u32,
+}
+
+const fn default_report_limit() -> u32 {
+    20
+}
+
+fn present_value<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+impl ReportQuery {
+    /// Resolve provider defaults and validate the entire query before any scan.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported providers, invalid dates or row limits,
+    /// or a mixture of calendar and custom period options.
+    pub fn resolve(
+        &self,
+        default_providers: &[Provider],
+        now: DateTime<Utc>,
+    ) -> Result<ReportRequest> {
+        if self.until.is_some() && self.since.is_none() {
+            return Err(CautError::Config(
+                "A report end requires a custom start (--since)".into(),
+            ));
+        }
+        if self.period.is_some() && self.since.is_some() {
+            return Err(CautError::Config(
+                "Choose --period or a custom --since/--until range".into(),
+            ));
+        }
+        let mut providers = self
+            .provider
+            .as_deref()
+            .map(ProviderSelection::from_arg)
+            .transpose()?
+            .map_or_else(
+                || default_providers.to_vec(),
+                |selection| selection.providers(),
+            );
+        providers.retain(|provider| provider.supports_cost_scan());
+        providers.sort_unstable_by_key(|provider| provider.cli_name());
+        providers.dedup();
+        let period = if self.since.is_some() {
+            ReportPeriod::Custom
+        } else {
+            match self.period.unwrap_or(CalendarPeriod::Week) {
+                CalendarPeriod::Week => ReportPeriod::Week,
+                CalendarPeriod::Month => ReportPeriod::Month,
+            }
+        };
+        let request = ReportRequest {
+            period,
+            since: self.since.clone(),
+            until: self.until.clone(),
+            providers,
+            limit: self.limit,
+        };
+        request.validate(now)?;
+        Ok(request)
+    }
+}
+
 /// Explicit half-open bounds. All serialized timestamps are normalized to UTC.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeriodBounds {
     pub start_inclusive: DateTime<Utc>,
@@ -35,6 +125,7 @@ impl PeriodBounds {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportRequest {
     pub period: ReportPeriod,
     pub since: Option<String>,
@@ -44,7 +135,34 @@ pub struct ReportRequest {
 }
 
 impl ReportRequest {
-    fn bounds(&self, now: DateTime<Utc>) -> Result<(PeriodBounds, PeriodBounds)> {
+    /// Validate the request without loading pricing, configuration or sessions.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported providers, row limits or period bounds.
+    pub fn validate(&self, now: DateTime<Utc>) -> Result<()> {
+        if !(1..=1000).contains(&self.limit) || self.providers.is_empty() {
+            return Err(CautError::Config(
+                "Reports require native providers and a row limit from 1 to 1000".into(),
+            ));
+        }
+        if self
+            .providers
+            .iter()
+            .any(|provider| !provider.supports_cost_scan())
+        {
+            return Err(CautError::Config(
+                "Reports support Claude, Codex and Gemini native usage".into(),
+            ));
+        }
+        self.bounds(now)?;
+        Ok(())
+    }
+
+    /// Resolve the current and preceding half-open periods at one captured time.
+    ///
+    /// # Errors
+    /// Returns an error for conflicting, invalid, future or reversed dates.
+    pub fn bounds(&self, now: DateTime<Utc>) -> Result<(PeriodBounds, PeriodBounds)> {
         let (start, end, previous_start) = match self.period {
             ReportPeriod::Week => {
                 self.validate_calendar_args()?;
@@ -448,24 +566,19 @@ impl Source {
 /// Returns an error for invalid bounds, provider selection, configuration or
 /// arithmetic overflow. Source failures remain visible as incomplete reports.
 pub fn build(request: &ReportRequest) -> Result<PeriodicReport> {
-    let now = Utc::now();
+    build_at(request, Utc::now())
+}
+
+/// Build using the same time captured when the caller admitted the request.
+///
+/// # Errors
+/// Returns the same validation, configuration and arithmetic errors as [`build`].
+pub fn build_at(request: &ReportRequest, now: DateTime<Utc>) -> Result<PeriodicReport> {
+    request.validate(now)?;
     let (current, previous) = request.bounds(now)?;
-    if !(1..=1000).contains(&request.limit) || request.providers.is_empty() {
-        return Err(CautError::Config(
-            "Reports require providers and a row limit from 1 to 1000".into(),
-        ));
-    }
     let mut providers = request.providers.clone();
     providers.sort_unstable_by_key(|provider| provider.cli_name());
     providers.dedup();
-    if providers
-        .iter()
-        .any(|provider| !provider.supports_cost_scan())
-    {
-        return Err(CautError::Config(
-            "Reports support Claude, Codex and Gemini native usage".into(),
-        ));
-    }
     let pricing = PricingTable::configured()?;
     let finder = SessionLogFinder::new()?;
     let mut sources = Vec::new();
@@ -482,6 +595,38 @@ pub fn build(request: &ReportRequest) -> Result<PeriodicReport> {
         &pricing,
         request.limit,
     )
+}
+
+/// Build the native report envelope shared by the CLI, HTTP and MCP interfaces.
+///
+/// # Errors
+/// Returns the same errors as [`build`]; source issues remain in the envelope.
+pub fn build_output(request: &ReportRequest) -> Result<RobotOutput<Vec<PeriodicReport>>> {
+    build_output_at(request, Utc::now())
+}
+
+/// Build a native envelope whose bounds and `generatedAt` use one captured time.
+///
+/// # Errors
+/// Returns the same errors as [`build_at`].
+pub fn build_output_at(
+    request: &ReportRequest,
+    as_of: DateTime<Utc>,
+) -> Result<RobotOutput<Vec<PeriodicReport>>> {
+    let report = build_at(request, as_of)?;
+    let errors = report
+        .coverage
+        .iter()
+        .flat_map(|source| {
+            source
+                .issues
+                .iter()
+                .map(|issue| format!("{}: {issue}", source.provider))
+        })
+        .collect();
+    let mut output = RobotOutput::with_errors("report", vec![report], errors);
+    output.generated_at = as_of;
+    Ok(output)
 }
 
 fn assemble(
@@ -740,6 +885,95 @@ mod tests {
             limit,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn report_query_resolves_local_defaults_and_explicit_provider_choices() {
+        let now = at("2026-12-07T00:00:00Z");
+        let query: ReportQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+        let resolved = query
+            .resolve(&[Provider::Cursor, Provider::Claude, Provider::Claude], now)
+            .unwrap();
+        assert_eq!(resolved.period, ReportPeriod::Week);
+        assert_eq!(resolved.providers, [Provider::Claude]);
+        assert_eq!(resolved.limit, 20);
+        assert_eq!(
+            resolved.bounds(now).unwrap().0.end_exclusive,
+            at("2026-12-07T00:00:00Z")
+        );
+        assert_eq!(
+            resolved
+                .bounds(at("2026-12-06T23:59:59Z"))
+                .unwrap()
+                .0
+                .end_exclusive,
+            at("2026-11-30T00:00:00Z")
+        );
+        let all: ReportQuery =
+            serde_json::from_value(serde_json::json!({"provider": "all", "limit": 1000})).unwrap();
+        assert_eq!(
+            all.resolve(&[Provider::Claude], now).unwrap().providers,
+            [Provider::Claude, Provider::Codex, Provider::Gemini]
+        );
+        assert!(query.resolve(&[], now).is_err());
+        assert!(query.resolve(&[Provider::Cursor], now).is_err());
+        let mut invalid = request(ReportPeriod::Week);
+        invalid.providers = vec![Provider::Cursor];
+        assert!(invalid.validate(now).is_err());
+    }
+
+    #[test]
+    fn report_query_rejects_unknown_fields_nulls_and_wrong_types() {
+        for value in [
+            serde_json::json!({"period": null}),
+            serde_json::json!({"since": null}),
+            serde_json::json!({"until": null}),
+            serde_json::json!({"provider": null}),
+            serde_json::json!({"limit": null}),
+            serde_json::json!({"limit": "20"}),
+            serde_json::json!({"limit": -1}),
+            serde_json::json!({"limit": 1.5}),
+            serde_json::json!({"since": false}),
+            serde_json::json!({"provider": ["claude"]}),
+            serde_json::json!({"period": "custom"}),
+            serde_json::json!({"path": "/another/receipt.jsonl"}),
+        ] {
+            assert!(
+                serde_json::from_value::<ReportQuery>(value.clone()).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn report_query_validates_ranges_before_loading_any_evidence() {
+        let now = at("2026-12-07T12:00:00Z");
+        for value in [
+            serde_json::json!({"limit": 0}),
+            serde_json::json!({"limit": 1001}),
+            serde_json::json!({"provider": "cursor"}),
+            serde_json::json!({"provider": ""}),
+            serde_json::json!({"period": "month", "since": "2026-12-01"}),
+            serde_json::json!({"until": "2026-12-01"}),
+            serde_json::json!({"since": "not-a-date"}),
+            serde_json::json!({"since": "2026-12-08"}),
+            serde_json::json!({"since": "2026-12-01", "until": "2026-12-08"}),
+            serde_json::json!({"since": "2026-12-02", "until": "2026-12-01"}),
+        ] {
+            let query: ReportQuery = serde_json::from_value(value.clone()).unwrap();
+            assert!(query.resolve(Provider::PRIMARY, now).is_err(), "{value}");
+        }
+        let query: ReportQuery = serde_json::from_value(serde_json::json!({
+            "since": "2026-12-07T00:00:00Z", "provider": "gemini", "limit": 1
+        }))
+        .unwrap();
+        let request = query.resolve(Provider::PRIMARY, now).unwrap();
+        assert_eq!(request.period, ReportPeriod::Custom);
+        assert_eq!(request.providers, [Provider::Gemini]);
+        let (current, previous) = request.bounds(now).unwrap();
+        assert_eq!(current.end_exclusive, now);
+        assert_eq!(previous.end_exclusive, current.start_inclusive);
+        assert_eq!(previous.start_inclusive, at("2026-12-06T12:00:00Z"));
     }
 
     #[test]

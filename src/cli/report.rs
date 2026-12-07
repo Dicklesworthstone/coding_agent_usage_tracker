@@ -2,15 +2,15 @@
 
 use std::fmt::Write as _;
 
+use chrono::Utc;
 use clap::{Args, ValueEnum};
 
 use crate::cli::args::OutputFormat;
-use crate::core::models::RobotOutput;
-use crate::core::provider::ProviderSelection;
+use crate::core::provider::Provider;
 use crate::core::report::{
-    self, CostChange, CountChange, PeriodicReport, ReportPeriod, ReportRequest, ReportTotals,
+    self, CostChange, CountChange, PeriodicReport, ReportPeriod, ReportQuery, ReportTotals,
 };
-use crate::error::{CautError, Result};
+use crate::error::Result;
 use crate::render::safe_text;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -55,57 +55,21 @@ pub fn execute(
     pretty: bool,
     no_color: bool,
 ) -> Result<()> {
-    let selection = args
-        .provider
-        .as_deref()
-        .map(ProviderSelection::from_arg)
-        .transpose()?
-        .unwrap_or_default();
-    let providers: Vec<_> = selection
-        .providers()
-        .into_iter()
-        .filter(|provider| provider.supports_cost_scan())
-        .collect();
-    if providers.is_empty() {
-        return Err(CautError::Config(
-            "Reports support claude, codex, gemini, both or all".into(),
-        ));
-    }
-    let period = if args.since.is_some() {
-        if args.period.is_some() {
-            return Err(CautError::Config(
-                "Choose --period or a custom date range".into(),
-            ));
-        }
-        ReportPeriod::Custom
-    } else {
-        match args.period.unwrap_or(CalendarPeriod::Week) {
-            CalendarPeriod::Week => ReportPeriod::Week,
-            CalendarPeriod::Month => ReportPeriod::Month,
-        }
-    };
-    let report = report::build(&ReportRequest {
-        period,
+    let as_of = Utc::now();
+    let request = ReportQuery {
+        period: args.period.map(|period| match period {
+            CalendarPeriod::Week => report::CalendarPeriod::Week,
+            CalendarPeriod::Month => report::CalendarPeriod::Month,
+        }),
         since: args.since.clone(),
         until: args.until.clone(),
-        providers,
+        provider: args.provider.clone(),
         limit: args.limit,
-    })?;
+    }
+    .resolve(Provider::PRIMARY, as_of)?;
+    let output = report::build_output_at(&request, as_of)?;
     match format {
         OutputFormat::Json => {
-            let errors = report
-                .coverage
-                .iter()
-                .flat_map(|source| {
-                    source
-                        .issues
-                        .iter()
-                        .map(|issue| format!("{}: {issue}", source.provider))
-                })
-                .collect();
-            let as_of = report.as_of;
-            let mut output = RobotOutput::with_errors("report", vec![report], errors);
-            output.generated_at = as_of;
             println!(
                 "{}",
                 if pretty {
@@ -116,7 +80,9 @@ pub fn execute(
             );
         }
         OutputFormat::Human | OutputFormat::Md => {
-            print!("{}", render(&report, format == OutputFormat::Md, no_color));
+            for report in &output.data {
+                print!("{}", render(report, format == OutputFormat::Md, no_color));
+            }
         }
     }
     Ok(())

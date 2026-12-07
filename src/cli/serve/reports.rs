@@ -1,6 +1,6 @@
 //! Bounded local reports for the HTTP server.
 //!
-//! Cost and session requests share one refresh per report kind. Transcript
+//! Cost, session and period requests share one refresh per report kind. Transcript
 //! discovery, parsing and serialization run outside Tokio's async workers.
 //! Expired reports may be served briefly while a refresh is running, with
 //! explicit age headers; changing the monitored providers retires both reports.
@@ -8,6 +8,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{NaiveDate, Utc};
 use http_body_util::{BodyExt, Full};
 use hyper::header::{AGE, CACHE_CONTROL, RETRY_AFTER};
 use hyper::{Response, StatusCode};
@@ -16,6 +17,7 @@ use tokio::sync::{RwLock, Semaphore, watch};
 use super::{ApiBody, ServerState, json_response};
 use crate::core::models::RobotOutput;
 use crate::core::provider::Provider;
+use crate::core::report::{ReportQuery, ReportRequest};
 use crate::error::{CautError, Result};
 
 const DEFAULT_TTL: Duration = Duration::from_secs(30);
@@ -31,6 +33,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    #[cfg(test)]
     const fn index(self) -> usize {
         match self {
             Self::Cost => 0,
@@ -39,8 +42,40 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReportKey {
+    Cost,
+    Session,
+    Periodic {
+        request: ReportRequest,
+        // Calendar reports and an inclusive "today" range must not reuse the
+        // preceding UTC day's report after a date/week/month boundary.
+        date: NaiveDate,
+    },
+}
+
+impl ReportKey {
+    const fn index(&self) -> usize {
+        match self {
+            Self::Cost => 0,
+            Self::Session => 1,
+            Self::Periodic { .. } => 2,
+        }
+    }
+}
+
+impl From<Kind> for ReportKey {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::Cost => Self::Cost,
+            Kind::Session => Self::Session,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Report {
+    key: ReportKey,
     completed_at: Instant,
     body: std::result::Result<hyper::body::Bytes, String>,
 }
@@ -49,13 +84,14 @@ struct Report {
 struct Slot {
     report: Option<Arc<Report>>,
     running_generation: Option<u64>,
+    running_key: Option<ReportKey>,
 }
 
 #[derive(Debug, Default)]
 struct CacheState {
     providers: Vec<Provider>,
     generation: u64,
-    slots: [Slot; 2],
+    slots: [Slot; 3],
 }
 
 impl CacheState {
@@ -74,7 +110,7 @@ impl CacheState {
     }
 }
 
-/// At most two reports are stored and two scans run, regardless of HTTP concurrency.
+/// At most three reports are stored and two scans run, regardless of HTTP concurrency.
 #[derive(Debug)]
 pub(super) struct LocalReports {
     state: Mutex<CacheState>,
@@ -112,11 +148,12 @@ impl LocalReports {
 
     fn lookup_or_start(
         self: &Arc<Self>,
-        kind: Kind,
+        key: impl Into<ReportKey>,
         providers: &[Provider],
         now: Instant,
         build: impl FnOnce(Vec<Provider>) -> Result<String> + Send + 'static,
     ) -> Option<ReportView> {
+        let key = key.into();
         let (view, work, changed) = {
             let mut state = self
                 .state
@@ -125,14 +162,15 @@ impl LocalReports {
             let changed = state.select(local_providers(providers));
             let generation = state.generation;
             let selected = state.providers.clone();
-            let slot = &mut state.slots[kind.index()];
+            let slot = &mut state.slots[key.index()];
             let fresh = slot.report.as_ref().is_some_and(|report| {
-                now.saturating_duration_since(report.completed_at)
-                    < if report.body.is_ok() {
-                        self.ttl
-                    } else {
-                        ERROR_TTL
-                    }
+                report.key == key
+                    && now.saturating_duration_since(report.completed_at)
+                        < if report.body.is_ok() {
+                            self.ttl
+                        } else {
+                            ERROR_TTL
+                        }
             });
             let work = if fresh || slot.running_generation.is_some() {
                 None
@@ -142,22 +180,24 @@ impl LocalReports {
                     .ok()
                     .map(|permit| {
                         slot.running_generation = Some(generation);
+                        slot.running_key = Some(key.clone());
                         (generation, selected, permit)
                     })
             };
             let view = slot.report.as_ref().and_then(|report| {
                 let age = now.saturating_duration_since(report.completed_at);
-                (fresh || (report.body.is_ok() && age <= MAX_STALE_AGE)).then(|| ReportView {
-                    report: Arc::clone(report),
-                    age,
-                    stale: !fresh,
-                    refreshing: slot.running_generation.is_some(),
-                    ttl: if report.body.is_ok() {
-                        self.ttl
-                    } else {
-                        ERROR_TTL
-                    },
-                })
+                (report.key == key && (fresh || (report.body.is_ok() && age <= MAX_STALE_AGE)))
+                    .then(|| ReportView {
+                        report: Arc::clone(report),
+                        age,
+                        stale: !fresh,
+                        refreshing: slot.running_key.as_ref() == Some(&key),
+                        ttl: if report.body.is_ok() {
+                            self.ttl
+                        } else {
+                            ERROR_TTL
+                        },
+                    })
             });
             drop(state);
             (view, work, changed)
@@ -187,11 +227,11 @@ impl LocalReports {
                             |_| Err("Local report worker ended without a result".into()),
                             |result| result.map_err(|error| error.to_string()),
                         );
-                        cache.complete(kind, generation, result);
+                        cache.complete(key, generation, result);
                     });
                 }
                 Err(error) => self.complete(
-                    kind,
+                    key,
                     generation,
                     Err(format!("Cannot start local report worker: {error}")),
                 ),
@@ -202,7 +242,7 @@ impl LocalReports {
 
     fn complete(
         &self,
-        kind: Kind,
+        key: ReportKey,
         generation: u64,
         body: std::result::Result<hyper::body::Bytes, String>,
     ) {
@@ -212,11 +252,15 @@ impl LocalReports {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let current = state.generation == generation;
-            let slot = &mut state.slots[kind.index()];
-            if slot.running_generation == Some(generation) {
+            let slot = &mut state.slots[key.index()];
+            if slot.running_generation == Some(generation)
+                && slot.running_key.as_ref() == Some(&key)
+            {
                 slot.running_generation = None;
+                slot.running_key = None;
                 if current {
                     slot.report = Some(Arc::new(Report {
+                        key,
                         completed_at: Instant::now(),
                         body,
                     }));
@@ -303,6 +347,10 @@ pub(super) async fn response(kind: Kind, state: Arc<RwLock<ServerState>>) -> Res
             () = tokio::time::sleep_until(deadline) => break,
         }
     }
+    preparing_response()
+}
+
+fn preparing_response() -> Response<ApiBody> {
     let mut response = json_response(
         StatusCode::SERVICE_UNAVAILABLE,
         &serde_json::json!({
@@ -314,6 +362,94 @@ pub(super) async fn response(kind: Kind, state: Arc<RwLock<ServerState>>) -> Res
         .headers_mut()
         .insert(RETRY_AFTER, hyper::header::HeaderValue::from_static("1"));
     response
+}
+
+fn periodic_query(parameters: std::collections::BTreeMap<String, String>) -> Result<ReportQuery> {
+    let values = parameters
+        .into_iter()
+        .map(|(key, value)| {
+            let value = if key == "limit" {
+                serde_json::Value::from(value.parse::<u32>().map_err(|_| {
+                    CautError::Config("Report limit must be an integer from 1 to 1000".into())
+                })?)
+            } else {
+                serde_json::Value::String(value)
+            };
+            Ok((key, value))
+        })
+        .collect::<Result<serde_json::Map<String, serde_json::Value>>>()?;
+    serde_json::from_value(serde_json::Value::Object(values))
+        .map_err(|error| CautError::Config(format!("Invalid report query: {error}")))
+}
+
+pub(super) async fn periodic_response(
+    query: Option<&str>,
+    state: Arc<RwLock<ServerState>>,
+) -> Response<ApiBody> {
+    let parameters = match super::reads::query_parameters(
+        query,
+        &["period", "since", "until", "provider", "limit"],
+    ) {
+        Ok(parameters) => parameters,
+        Err(error) => return error.response(),
+    };
+    let query = match periodic_query(parameters) {
+        Ok(query) => query,
+        Err(error) => return bad_report_request(&error),
+    };
+    let cache = Arc::clone(&state.read().await.local_reports);
+    let mut updates = cache.updates.subscribe();
+    let deadline = tokio::time::Instant::now() + COLD_WAIT;
+    loop {
+        updates.borrow_and_update();
+        let view = {
+            let state = state.read().await;
+            let now = Utc::now();
+            let monitored = local_providers(&state.providers);
+            let request = match query.resolve(&monitored, now) {
+                Ok(request) => request,
+                Err(error) => return bad_report_request(&error),
+            };
+            if request
+                .providers
+                .iter()
+                .any(|provider| !monitored.contains(provider))
+            {
+                return json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": "Requested report providers are not monitored by this server" }),
+                );
+            }
+            let key = ReportKey::Periodic {
+                request: request.clone(),
+                date: now.date_naive(),
+            };
+            cache.lookup_or_start(key, &state.providers, Instant::now(), move |_| {
+                let mut output = crate::core::report::build_output_at(&request, now)?;
+                output.meta.runtime = "daemon".into();
+                serde_json::to_string(&output).map_err(CautError::from)
+            })
+        };
+        if let Some(view) = view {
+            return view.response();
+        }
+        tokio::select! {
+            result = updates.changed() => {
+                if result.is_err() {
+                    break;
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => break,
+        }
+    }
+    preparing_response()
+}
+
+fn bad_report_request(error: &CautError) -> Response<ApiBody> {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        &serde_json::json!({ "error": error.to_string() }),
+    )
 }
 
 async fn build_report(kind: Kind, providers: &[Provider]) -> Result<String> {
@@ -383,14 +519,16 @@ mod tests {
         stopped.expect("runtime shutdown must not wait for an active local scan");
     }
 
-    async fn completion(cache: &LocalReports, kind: Kind) -> Arc<Report> {
+    async fn completion(cache: &LocalReports, key: impl Into<ReportKey>) -> Arc<Report> {
+        let key = key.into();
         let mut updates = cache.updates.subscribe();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 updates.borrow_and_update();
-                let report = cache.state.lock().unwrap().slots[kind.index()]
+                let report = cache.state.lock().unwrap().slots[key.index()]
                     .report
-                    .clone();
+                    .clone()
+                    .filter(|report| report.key == key);
                 if let Some(report) = report {
                     break report;
                 }
@@ -399,6 +537,143 @@ mod tests {
         })
         .await
         .expect("report worker should complete")
+    }
+
+    fn period_key(since: &str, limit: u32, date: &str) -> ReportKey {
+        let now = chrono::DateTime::parse_from_rfc3339(&format!("{date}T12:00:00Z"))
+            .unwrap()
+            .with_timezone(&Utc);
+        let query: ReportQuery = serde_json::from_value(serde_json::json!({
+            "since": since, "until": since, "limit": limit,
+        }))
+        .unwrap();
+        ReportKey::Periodic {
+            request: query.resolve(&[Provider::Claude], now).unwrap(),
+            date: now.date_naive(),
+        }
+    }
+
+    #[tokio::test]
+    async fn period_cache_never_reuses_other_ranges_limits_or_calendar_dates() {
+        let cache = Arc::new(LocalReports::default());
+        let keys = [
+            period_key("2025-01-01", 20, "2025-02-01"),
+            period_key("2025-01-02", 20, "2025-02-01"),
+            period_key("2025-01-02", 1, "2025-02-01"),
+            period_key("2025-01-02", 1, "2025-02-02"),
+        ];
+        for (index, key) in keys.into_iter().enumerate() {
+            let expected = index.to_string();
+            let result = expected.clone();
+            assert!(
+                cache
+                    .lookup_or_start(
+                        key.clone(),
+                        &[Provider::Claude],
+                        Instant::now(),
+                        move |_| { Ok(result) }
+                    )
+                    .is_none(),
+                "a different report identity must not return an existing body"
+            );
+            let report = completion(&cache, key.clone()).await;
+            assert_eq!(report.body.as_ref().unwrap().as_ref(), expected.as_bytes());
+            let reused = cache
+                .lookup_or_start(key, &[Provider::Claude], Instant::now(), |_| {
+                    panic!("identical requests should reuse the completed report")
+                })
+                .unwrap();
+            assert_eq!(
+                reused.report.body.as_ref().unwrap().as_ref(),
+                expected.as_bytes()
+            );
+        }
+        assert_eq!(cache.state.lock().unwrap().slots.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn distinct_period_requests_keep_one_worker_and_cannot_publish_each_others_body() {
+        let cache = Arc::new(LocalReports::default());
+        let first = period_key("2025-01-01", 20, "2025-02-01");
+        let second = period_key("2025-01-02", 20, "2025-02-01");
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        assert!(
+            cache
+                .lookup_or_start(
+                    first.clone(),
+                    &[Provider::Claude],
+                    Instant::now(),
+                    move |_| {
+                        started.send(()).unwrap();
+                        blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                        Ok("first".into())
+                    }
+                )
+                .is_none()
+        );
+        running.await.unwrap();
+        for key in [&first, &second] {
+            assert!(
+                cache
+                    .lookup_or_start(key.clone(), &[Provider::Claude], Instant::now(), |_| {
+                        panic!("another period scan must wait for the actual worker")
+                    })
+                    .is_none()
+            );
+        }
+        assert_eq!(cache.workers.available_permits(), 1);
+        release.send(()).unwrap();
+        completion(&cache, first).await;
+        assert!(
+            cache
+                .lookup_or_start(second.clone(), &[Provider::Claude], Instant::now(), |_| {
+                    Ok("second".into())
+                })
+                .is_none()
+        );
+        let report = completion(&cache, second).await;
+        assert_eq!(report.body.as_ref().unwrap().as_ref(), b"second");
+    }
+
+    #[tokio::test]
+    async fn period_requests_reject_invalid_or_unmonitored_selections_before_scanning() {
+        let cache = Arc::new(LocalReports::default());
+        let state = Arc::new(RwLock::new(ServerState {
+            providers: vec![Provider::Claude],
+            local_reports: Arc::clone(&cache),
+            ..Default::default()
+        }));
+        for query in [
+            "period=day",
+            "period=week&since=2025-01-01",
+            "until=2025-01-01",
+            "limit=0",
+            "limit=1001",
+            "limit=1.5",
+            "provider=zai",
+            "period=week&period=month",
+            "since=%FF",
+            "since=%2",
+            "extra=true",
+            "since=2025-01-02&until=2025-01-01",
+            "since=9999-01-01",
+        ] {
+            let response = periodic_response(Some(query), Arc::clone(&state)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        }
+        for provider in ["codex", "gemini", "both", "all"] {
+            let response =
+                periodic_response(Some(&format!("provider={provider}")), Arc::clone(&state)).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{provider}");
+        }
+        let cache = cache.state.lock().unwrap();
+        assert!(
+            cache
+                .slots
+                .iter()
+                .all(|slot| slot.running_generation.is_none() && slot.report.is_none())
+        );
     }
 
     #[tokio::test]

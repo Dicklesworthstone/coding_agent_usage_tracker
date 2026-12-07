@@ -18,7 +18,7 @@ const MAX_QUERY_BYTES: usize = 4096;
 type ApiResult<T> = std::result::Result<T, ApiError>;
 
 #[derive(Debug)]
-struct ApiError {
+pub(super) struct ApiError {
     status: StatusCode,
     message: String,
 }
@@ -38,7 +38,7 @@ impl ApiError {
         }
     }
 
-    fn response(&self) -> Response<ApiBody> {
+    pub(super) fn response(&self) -> Response<ApiBody> {
         json_response(self.status, &serde_json::json!({ "error": self.message }))
     }
 }
@@ -229,7 +229,10 @@ fn status(state: &ServerState, filter: Option<Provider>) -> Response<ApiBody> {
     )
 }
 
-fn query_parameters(query: Option<&str>, allowed: &[&str]) -> ApiResult<BTreeMap<String, String>> {
+pub(super) fn query_parameters(
+    query: Option<&str>,
+    allowed: &[&str],
+) -> ApiResult<BTreeMap<String, String>> {
     let query = query.unwrap_or_default();
     if query.len() > MAX_QUERY_BYTES {
         return Err(ApiError::bad_query("Query is too long"));

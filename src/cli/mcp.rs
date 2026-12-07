@@ -11,7 +11,8 @@
 //! stderr, so stdout carries protocol messages only.
 //!
 //! Tools: `caut_usage_status`, `caut_recommend_account`,
-//! `caut_switch_account`, `caut_forecast`, `caut_cost`, `caut_budget`, `caut_history`.
+//! `caut_switch_account`, `caut_forecast`, `caut_cost`, `caut_budget`, `caut_history`,
+//! `caut_report`.
 //! Resources expose provider metadata and stored account observations.
 //! Subscriptions observe local persistence only; they never fetch provider APIs.
 
@@ -44,6 +45,7 @@ use crate::core::prediction::{
 #[cfg(test)]
 use crate::core::prediction::{UsageHistorySample, forecast_payload as shared_forecast_payload};
 use crate::core::provider::{Provider, ProviderSelection};
+use crate::core::report::{self, ReportQuery};
 use crate::error::{CautError, Result};
 use crate::storage::cache::{DEFAULT_OFFLINE_TTL_SECS, OfflineCache};
 use crate::storage::history::AccountUsageSummary;
@@ -560,6 +562,7 @@ impl McpServer {
             "caut_cost" => cost(&args, &self.local_work).await,
             "caut_budget" => budget(&args, &self.local_work).await,
             "caut_history" => self.history(&args).await,
+            "caut_report" => periodic_report(&args, &self.local_work).await,
             _ => return Err((code::INVALID_PARAMS, format!("Unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -911,6 +914,22 @@ async fn budget(args: &Value, workers: &LocalWork) -> Result<Value> {
             let mut value = serde_json::to_value(report)?;
             value["checkPasses"] = Value::Bool(check_passes);
             Ok(value)
+        })
+        .await
+        .map_err(WorkError::into_tool_error)?
+}
+
+/// `caut_report`: the shared adjacent-period report, with partial evidence intact.
+async fn periodic_report(args: &Value, workers: &LocalWork) -> Result<Value> {
+    let query: ReportQuery = serde_json::from_value(args.clone())
+        .map_err(|error| CautError::Config(format!("Invalid report arguments: {error}")))?;
+    let as_of = Utc::now();
+    let request = query.resolve(Provider::PRIMARY, as_of)?;
+    workers
+        .run(move || {
+            let mut output = report::build_output_at(&request, as_of)?;
+            output.meta.runtime = "mcp".into();
+            serde_json::to_value(output).map_err(CautError::from)
         })
         .await
         .map_err(WorkError::into_tool_error)?
@@ -1708,6 +1727,7 @@ fn tool_definitions() -> Value {
             }
         },
         history_tool_definition(&providers),
+        report_tool_definition(),
         {
             "name": "caut_budget",
             "title": "Budget status",
@@ -1725,6 +1745,65 @@ fn tool_definitions() -> Value {
                 .expect("the embedded budget tool schema is valid JSON")
         }
     ])
+}
+
+fn report_tool_definition() -> Value {
+    let native: Value = serde_json::from_str(include_str!("../../schemas/caut-v1.schema.json"))
+        .expect("the embedded native output schema is valid JSON");
+    // Reuse the native report definitions without advertising unrelated commands.
+    let definitions: serde_json::Map<String, Value> = native["$defs"]
+        .as_object()
+        .expect("the native schema defines its report types")
+        .iter()
+        .filter(|(name, _)| {
+            name.starts_with("Report")
+                || matches!(
+                    name.as_str(),
+                    "PeriodReport" | "PeriodicReport" | "RobotMeta"
+                )
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let mut output_schema = json!({
+        "$schema": native["$schema"],
+        "type": "object",
+        "required": native["required"],
+        "properties": native["properties"],
+        "$defs": definitions,
+    });
+    output_schema["properties"]["command"] = json!({ "const": "report" });
+    output_schema["properties"]["data"] = json!({
+        "type": "array", "minItems": 1, "maxItems": 1,
+        "items": { "$ref": "#/$defs/PeriodicReport" }
+    });
+    json!({
+        "name": "caut_report",
+        "title": "Periodic usage comparison",
+        "description": "Compare adjacent UTC periods using reconciled local Claude Code, Codex and Gemini CLI receipts. Includes token counts, API-rate cost estimates, provider/model/session breakdowns, and explicit missing or unpriced coverage. Defaults to the last completed UTC week and Codex plus Claude. Costs are estimates, not subscription charges or invoices.",
+        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": { "type": "string", "enum": ["claude", "codex", "gemini", "both", "all"],
+                    "description": "One local provider, both (Codex plus Claude; default), or all (also Gemini)." },
+                "period": { "type": "string", "enum": ["week", "month"], "default": "week",
+                    "description": "Last completed UTC week (Monday to Monday) or calendar month; compares the preceding calendar period. Cannot be combined with since or until." },
+                "since": { "type": "string", "minLength": 1,
+                    "description": "Inclusive custom start: UTC YYYY-MM-DD or RFC 3339 timestamp. The previous period has the same duration and ends exactly at this start." },
+                "until": { "type": "string", "minLength": 1,
+                    "description": "Custom end: an exclusive RFC 3339 timestamp, or an inclusive UTC date capped at now. Requires since. Omit for the captured request time. Future bounds are rejected." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20,
+                    "description": "Maximum session and model rows per period. Totals always include every reconciled receipt." }
+            },
+            "dependentRequired": { "until": ["since"] },
+            "allOf": [
+                { "not": { "required": ["period", "since"] } },
+                { "not": { "required": ["period", "until"] } }
+            ]
+        },
+        "outputSchema": output_schema
+    })
 }
 
 fn history_tool_definition(providers: &[&str]) -> Value {
@@ -2825,12 +2904,61 @@ mod tests {
                 "caut_forecast",
                 "caut_cost",
                 "caut_history",
+                "caut_report",
                 "caut_budget"
             ]
         );
         for tool in tools {
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
+    }
+
+    #[tokio::test]
+    async fn report_tool_validates_before_admitting_bounded_local_work() {
+        let (mut server, _dir) = server();
+        server.local_work = LocalWork::gated(
+            0,
+            Duration::from_secs(30),
+            Arc::new(|| panic!("a saturated worker pool must not start report scans")),
+        );
+        for arguments in [
+            json!({"period": null}),
+            json!({"since": null}),
+            json!({"until": null}),
+            json!({"provider": null}),
+            json!({"limit": null}),
+            json!({"limit": "20"}),
+            json!({"limit": 0}),
+            json!({"limit": 1001}),
+            json!({"provider": "cursor"}),
+            json!({"period": "day"}),
+            json!({"period": "week", "since": "2025-01-01"}),
+            json!({"until": "2025-01-01"}),
+            json!({"since": "2999-01-01"}),
+            json!({"since": "2025-01-02", "until": "2025-01-01"}),
+            json!({"path": "/another/native/log"}),
+        ] {
+            let result = server
+                .call_tool(&json!({"name": "caut_report", "arguments": arguments}))
+                .await
+                .unwrap();
+            assert_eq!(result["isError"], true, "{arguments}: {result}");
+            assert!(result["structuredContent"]["error"].is_string());
+            assert_eq!(result["structuredContent"]["errorCode"], Value::Null);
+        }
+        let busy = server
+            .call_tool(&json!({"name": "caut_report", "arguments": {}}))
+            .await
+            .unwrap();
+        assert_eq!(busy["isError"], true);
+        assert_eq!(busy["structuredContent"]["errorCode"], "local_work_busy");
+        assert_eq!(busy["structuredContent"]["retryable"], true);
+        let ping = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+            .await
+            .unwrap();
+        assert_eq!(ping["result"], json!({}));
+        assert!(!server.history_path.exists());
     }
 
     #[tokio::test]

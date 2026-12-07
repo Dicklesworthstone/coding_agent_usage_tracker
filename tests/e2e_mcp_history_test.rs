@@ -1,4 +1,4 @@
-//! Exercise saved-history MCP calls through the real stdio binary.
+//! Exercise saved-history and period-report MCP calls through the real stdio binary.
 
 use std::path::Path;
 
@@ -42,19 +42,33 @@ fn history_request(id: u32, args: &Value) -> Value {
     })
 }
 
+fn command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_caut"));
+    command
+        .env_clear()
+        .envs(std::env::var_os("SYSTEMROOT").map(|value| ("SYSTEMROOT", value)))
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("CAUT_DATA_DIR", home.join("data"))
+        .env("CAUT_CONFIG_DIR", home.join("config"))
+        .env("CAUT_CACHE_DIR", home.join("cache"))
+        .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+        .env("CODEX_HOME", home.join("codex"))
+        .env("GEMINI_CLI_HOME", home.join("gemini"))
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "off")
+        .timeout(std::time::Duration::from_secs(15));
+    command
+}
+
 fn run_mcp(home: &Path, requests: &[Value]) -> Vec<Value> {
     let input = requests
         .iter()
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    let output = Command::new(env!("CARGO_BIN_EXE_caut"))
+    let output = command(home)
         .arg("mcp")
-        .env("CAUT_DATA_DIR", home.join("data"))
-        .env("CAUT_CONFIG_DIR", home.join("config"))
-        .env("CAUT_CACHE_DIR", home.join("cache"))
-        .env_remove("CAUT_CONFIG")
-        .timeout(std::time::Duration::from_secs(15))
         .write_stdin(format!("{input}\n"))
         .assert()
         .success()
@@ -178,4 +192,201 @@ fn stdio_history_empty_and_invalid_calls_do_not_create_database() {
             .join("usage-history.sqlite")
             .exists()
     );
+}
+
+fn seed_report_receipts(home: &Path) {
+    let mut contents = String::new();
+    for (id, timestamp, model, input) in [
+        (
+            "previous",
+            "2025-01-01T12:00:00Z",
+            "claude-sonnet-4-5",
+            100_000,
+        ),
+        (
+            "current",
+            "2025-01-02T00:00:00Z",
+            "claude-sonnet-4-5",
+            200_000,
+        ),
+        ("unknown", "2025-01-02T12:00:00Z", "unknown-model", 1_000),
+        (
+            "excluded",
+            "2025-01-03T00:00:00Z",
+            "claude-sonnet-4-5",
+            10_000,
+        ),
+    ] {
+        contents.push_str(
+            &json!({
+                "sessionId": "resumed-session", "type": "assistant", "timestamp": timestamp,
+                "message": {"id": id, "model": model,
+                    "usage": {"input_tokens": input, "output_tokens": 0}}
+            })
+            .to_string(),
+        );
+        contents.push('\n');
+    }
+    let projects = home.join("claude").join("projects").join("fixture");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(projects.join("original.jsonl"), &contents).unwrap();
+    std::fs::write(projects.join("replay.jsonl"), &contents).unwrap();
+}
+
+fn report_request(id: u32, arguments: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": "caut_report", "arguments": arguments}})
+}
+
+fn report_arguments() -> Value {
+    json!({"provider": "claude", "since": "2025-01-02", "until": "2025-01-02", "limit": 1})
+}
+
+#[test]
+fn stdio_report_matches_cli_deduplicated_costs_and_advertised_schemas() {
+    let temp = tempfile::tempdir().unwrap();
+    seed_report_receipts(temp.path());
+    let replies = run_mcp(
+        temp.path(),
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            report_request(2, &report_arguments()),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+        ],
+    );
+    assert_eq!(replies.len(), 3);
+    assert_eq!(response(&replies, 3), &json!({}));
+    let definition = response(&replies, 1)["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "caut_report")
+        .unwrap();
+    assert_eq!(definition["annotations"]["readOnlyHint"], true);
+    let result = response(&replies, 2);
+    assert_eq!(result["isError"], false, "{result}");
+    let output = &result["structuredContent"];
+    assert_eq!(output["command"], "report");
+    assert_eq!(output["meta"]["runtime"], "mcp");
+    assert_eq!(output["generatedAt"], output["data"][0]["asOf"]);
+    let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(&text, output);
+    let native: Value =
+        serde_json::from_str(include_str!("../schemas/caut-v1.schema.json")).unwrap();
+    for schema in [&definition["outputSchema"], &native] {
+        let validator = jsonschema::validator_for(schema).unwrap();
+        assert!(validator.is_valid(output), "{output}");
+    }
+    let report = &output["data"][0];
+    assert_eq!(report["current"]["totals"]["responseCount"], 2);
+    assert_eq!(report["current"]["totals"]["sessionCount"], 1);
+    assert_eq!(report["current"]["totals"]["totalTokens"], 201_000);
+    assert_eq!(report["current"]["totals"]["unpricedTokens"], 1_000);
+    assert!(
+        (report["current"]["totals"]["knownCostUsd"]
+            .as_f64()
+            .unwrap()
+            - 0.60)
+            .abs()
+            < 1e-9
+    );
+    assert_eq!(report["current"]["omittedModels"], 1);
+    assert_eq!(report["previous"]["totals"]["totalTokens"], 100_000);
+    assert_eq!(report["comparison"]["totalTokens"]["delta"], 101_000);
+    assert_eq!(report["comparison"]["costUsd"]["delta"], Value::Null);
+    assert_eq!(report["comparison"]["costUsd"]["reason"], "unpricedUsage");
+    let cli = command(temp.path())
+        .args([
+            "report",
+            "--provider",
+            "claude",
+            "--since",
+            "2025-01-02",
+            "--until",
+            "2025-01-02",
+            "--limit",
+            "1",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let cli: Value = serde_json::from_slice(&cli).unwrap();
+    for key in [
+        "current",
+        "previous",
+        "comparison",
+        "providerComparisons",
+        "coverage",
+    ] {
+        assert_eq!(report[key], cli["data"][0][key], "{key}");
+    }
+}
+
+#[test]
+fn stdio_report_retained_receipts_keep_subtotals_and_unknown_trends() {
+    let temp = tempfile::tempdir().unwrap();
+    seed_report_receipts(temp.path());
+    let before = run_mcp(temp.path(), &[report_request(1, &report_arguments())]);
+    assert_eq!(response(&before, 1)["isError"], false);
+    std::fs::rename(
+        temp.path().join("claude"),
+        temp.path().join("archived-claude"),
+    )
+    .unwrap();
+    let after = run_mcp(temp.path(), &[report_request(2, &report_arguments())]);
+    let result = response(&after, 2);
+    assert_eq!(result["isError"], false, "{result}");
+    let output = &result["structuredContent"];
+    let report = &output["data"][0];
+    assert_eq!(report["current"]["totals"]["totalTokens"], 201_000);
+    assert_eq!(report["current"]["totals"]["coverageComplete"], false);
+    assert_eq!(report["comparison"]["totalTokens"]["delta"], Value::Null);
+    assert_eq!(
+        report["comparison"]["costUsd"]["reason"],
+        "incompleteCoverage"
+    );
+    assert_ne!(
+        output["errors"].as_array().unwrap().as_slice(),
+        [] as [Value; 0]
+    );
+    assert_eq!(
+        report["current"]["totals"]["knownCostUsd"],
+        response(&before, 1)["structuredContent"]["data"][0]["current"]["totals"]["knownCostUsd"]
+    );
+}
+
+#[test]
+fn stdio_report_missing_sources_are_unknown_and_invalid_arguments_are_tool_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let replies = run_mcp(
+        temp.path(),
+        &[
+            report_request(1, &json!({"since": "2025-01-02", "until": "2025-01-02"})),
+            report_request(2, &json!({"provider": null})),
+            report_request(3, &json!({"period": "week", "since": "2025-01-02"})),
+            report_request(4, &json!({"path": "/other/receipts"})),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "ping"}),
+        ],
+    );
+    assert_eq!(replies.len(), 5);
+    assert_eq!(response(&replies, 5), &json!({}));
+    let result = response(&replies, 1);
+    assert_eq!(result["isError"], false, "{result}");
+    let report = &result["structuredContent"]["data"][0];
+    assert_eq!(report["coverage"].as_array().unwrap().len(), 2);
+    assert_eq!(report["coverage"][0]["provider"], "claude");
+    assert_eq!(report["coverage"][1]["provider"], "codex");
+    assert_eq!(report["current"]["totals"]["totalTokens"], Value::Null);
+    assert_eq!(report["current"]["totals"]["knownCostUsd"], Value::Null);
+    assert_eq!(
+        report["comparison"]["totalTokens"]["reason"],
+        "incompleteCoverage"
+    );
+    for id in 2..=4 {
+        assert_eq!(response(&replies, id)["isError"], true);
+        assert!(response(&replies, id)["structuredContent"]["error"].is_string());
+    }
 }
