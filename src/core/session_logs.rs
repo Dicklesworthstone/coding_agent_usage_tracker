@@ -8,6 +8,7 @@ mod gemini;
 use crate::core::pricing::ResponseTokens;
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
+use crate::storage::session_history::ArchiveRevision;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1504,7 +1505,7 @@ pub(super) struct CostObservations {
     pub responses: Vec<SessionResponse>,
     pub log_files: usize,
     pub issues: Vec<String>,
-    pub history_revision: Option<i64>,
+    pub history_revision: Option<ArchiveRevision>,
 }
 
 pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> CostObservations {
@@ -1530,7 +1531,7 @@ pub(crate) struct RetainedSessionScan {
     pub sessions: Vec<SessionUsage>,
     pub log_files: usize,
     pub issues: Vec<String>,
-    pub history_revision: Option<i64>,
+    pub history_revision: Option<ArchiveRevision>,
 }
 
 /// Retain identifiable billing receipts before applying any report's time

@@ -312,7 +312,7 @@ fn configured_budget_path(explicit: Option<PathBuf>, default: PathBuf) -> Option
 async fn check_budget(path: PathBuf) -> Result<BudgetReport> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     // A running spawn_blocking task cannot be cancelled and keeps Tokio's
-    // shutdown waiting. A detached read-only worker lets Ctrl+C return promptly.
+    // shutdown waiting. A detached local scan lets Ctrl+C return promptly.
     // Retaining its receiver prevents any overlapping cost scan.
     let _worker = std::thread::Builder::new()
         .name("caut-budget-watch".to_string())

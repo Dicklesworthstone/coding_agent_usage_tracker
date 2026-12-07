@@ -13,6 +13,7 @@ use crate::core::session_logs::{
     scan_directories, scan_directories_retained,
 };
 use crate::error::{CautError, Result};
+use crate::storage::session_history::ArchiveRevision;
 use crate::storage::{cache, paths::AppPaths};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,7 @@ fn reporting_days(now: DateTime<Utc>) -> RangeInclusive<NaiveDate> {
 
 /// Version of the on-disk envelope. The build revision also invalidates cached
 /// prices and parser results when a new binary is installed.
-const COST_CACHE_VERSION: u32 = 6;
+const COST_CACHE_VERSION: u32 = 7;
 const COST_CACHE_BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     ":",
@@ -81,7 +82,7 @@ struct CachedCostScan {
     version: u32,
     build: String,
     pricing_digest: Option<String>,
-    history_revision: Option<i64>,
+    history_revision: Option<ArchiveRevision>,
     history_context: Option<HistoryCacheContext>,
     day: NaiveDate,
     roots: Vec<PathBuf>,
@@ -244,7 +245,7 @@ struct SessionLogScan {
     /// Session log files found, inside the window or not.
     log_files: usize,
     source_issues: Vec<String>,
-    history_revision: Option<i64>,
+    history_revision: Option<ArchiveRevision>,
     /// Usage per UTC date (`YYYY-MM-DD`).
     days: BTreeMap<String, DailyUsage>,
     /// Observed independently of the dated 30-day window.
@@ -352,7 +353,7 @@ impl CostScanner {
             && cached.version == COST_CACHE_VERSION
             && cached.build == COST_CACHE_BUILD
             && cached.pricing_digest == self.pricing.override_digest
-            && cached.history_revision == *history_revision
+            && cached.history_revision.as_ref() == history_revision.as_ref()
             && cached.history_context.as_ref() == history_context.as_ref()
             && cached.day == now.date_naive()
             && cached.roots == roots
@@ -365,29 +366,8 @@ impl CostScanner {
         }
 
         let mut observed_history_revision = None;
-        let mut payload = match provider {
-            Provider::Claude => {
-                self.scan_claude_dirs(&roots, now, &mut observed_history_revision)?
-            }
-            Provider::Codex => {
-                let root = roots.first().ok_or_else(|| {
-                    CautError::Config("Codex scan requires a source directory".to_string())
-                })?;
-                self.scan_codex_dir(root, now, &mut observed_history_revision)?
-            }
-            Provider::Gemini => {
-                let root = roots.first().ok_or_else(|| {
-                    CautError::Config("Gemini scan requires a source directory".to_string())
-                })?;
-                self.scan_gemini_dir(root, now, &mut observed_history_revision)?
-            }
-            _ => {
-                return Err(CautError::Config(format!(
-                    "Provider {} does not support local cost scanning",
-                    provider.cli_name()
-                )));
-            }
-        };
+        let mut payload =
+            self.scan_sources(provider, &roots, now, &mut observed_history_revision)?;
 
         // A provider may append, replace, or archive a transcript while it is
         // being parsed. Return that observation, but never cache it against a
@@ -440,6 +420,34 @@ impl CostScanner {
         Ok(payload)
     }
 
+    fn scan_sources(
+        &self,
+        provider: Provider,
+        roots: &[PathBuf],
+        now: DateTime<Utc>,
+        history_revision: &mut Option<ArchiveRevision>,
+    ) -> Result<CostPayload> {
+        match provider {
+            Provider::Claude => self.scan_claude_dirs(roots, now, history_revision),
+            Provider::Codex => {
+                let root = roots.first().ok_or_else(|| {
+                    CautError::Config("Codex scan requires a source directory".to_string())
+                })?;
+                self.scan_codex_dir(root, now, history_revision)
+            }
+            Provider::Gemini => {
+                let root = roots.first().ok_or_else(|| {
+                    CautError::Config("Gemini scan requires a source directory".to_string())
+                })?;
+                self.scan_gemini_dir(root, now, history_revision)
+            }
+            _ => Err(CautError::Config(format!(
+                "Provider {} does not support local cost scanning",
+                provider.cli_name()
+            ))),
+        }
+    }
+
     fn history_cache_context(&self) -> Result<Option<HistoryCacheContext>> {
         if !self.retain_history {
             return Ok(None);
@@ -462,7 +470,11 @@ impl CostScanner {
         }))
     }
 
-    fn history_revision(&self, provider: Provider, roots: &[PathBuf]) -> Result<Option<i64>> {
+    fn history_revision(
+        &self,
+        provider: Provider,
+        roots: &[PathBuf],
+    ) -> Result<Option<ArchiveRevision>> {
         if !self.retain_history {
             return Ok(None);
         }
@@ -516,13 +528,13 @@ impl CostScanner {
         &self,
         config_dirs: &[PathBuf],
         now: DateTime<Utc>,
-        history_revision: &mut Option<i64>,
+        history_revision: &mut Option<ArchiveRevision>,
     ) -> Result<CostPayload> {
         let window = reporting_days(now);
         let projects_dirs: Vec<PathBuf> =
             config_dirs.iter().map(|dir| dir.join("projects")).collect();
         let scan = self.scan_logs(Provider::Claude, &projects_dirs, &window);
-        *history_revision = scan.history_revision;
+        history_revision.clone_from(&scan.history_revision);
         if scan.log_files > 0 || !scan.days.is_empty() || scan.undated.is_some() {
             return Ok(payload_from_logs("claude", &scan, now));
         }
@@ -662,7 +674,7 @@ impl CostScanner {
         &self,
         codex_dir: &Path,
         now: DateTime<Utc>,
-        history_revision: &mut Option<i64>,
+        history_revision: &mut Option<ArchiveRevision>,
     ) -> Result<CostPayload> {
         let window = reporting_days(now);
         let directories = [
@@ -670,7 +682,7 @@ impl CostScanner {
             codex_dir.join("archived_sessions"),
         ];
         let scan = self.scan_logs(Provider::Codex, &directories, &window);
-        *history_revision = scan.history_revision;
+        history_revision.clone_from(&scan.history_revision);
         if scan.log_files == 0 && scan.source_issues.is_empty() {
             return Err(CautError::Config(format!(
                 "no Codex usage data found: no session logs under {} (sessions or archived_sessions)",
@@ -686,11 +698,11 @@ impl CostScanner {
         &self,
         gemini_dir: &Path,
         now: DateTime<Utc>,
-        history_revision: &mut Option<i64>,
+        history_revision: &mut Option<ArchiveRevision>,
     ) -> Result<CostPayload> {
         let window = reporting_days(now);
         let scan = self.scan_logs(Provider::Gemini, &[gemini_dir.join("tmp")], &window);
-        *history_revision = scan.history_revision;
+        history_revision.clone_from(&scan.history_revision);
         if scan.log_files == 0 && scan.source_issues.is_empty() {
             return Err(CautError::Config(format!(
                 "no Gemini usage data found: no session JSON or JSONL logs under {} (tmp/*/chats)",
@@ -1648,11 +1660,17 @@ mod tests {
             .unwrap();
         std::fs::rename(&source, dir.path().join("removed-native.jsonl")).unwrap();
         assert_eq!(
-            first.history_revision(Provider::Claude, &roots).unwrap(),
+            first
+                .history_revision(Provider::Claude, &roots)
+                .unwrap()
+                .map(|revision| revision.sequence),
             Some(1)
         );
         assert_eq!(
-            second.history_revision(Provider::Claude, &roots).unwrap(),
+            second
+                .history_revision(Provider::Claude, &roots)
+                .unwrap()
+                .map(|revision| revision.sequence),
             Some(1)
         );
 
@@ -1674,6 +1692,71 @@ mod tests {
             .unwrap();
         assert_eq!(same_archive.updated_at, from_second.updated_at);
         assert_eq!(same_archive.last_30_days_tokens, Some(2_000));
+    }
+
+    #[test]
+    fn retained_cost_cache_invalidates_after_in_place_database_restore() {
+        let _env = crate::test_utils::lock_env();
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[storage]\nretention = 'unlimited'\n").unwrap();
+        let _config = HistoryConfigOverride::set(&config);
+        let now = claude_scan_now();
+        let roots = vec![dir.path().join("native")];
+        let source = roots[0].join("projects/p/session.jsonl");
+        let mut active = isolated_scanner(dir.path());
+        active.retain_history = true;
+        let mut replacement = isolated_scanner(dir.path());
+        replacement.retain_history = true;
+        replacement.paths.data = dir.path().join("replacement-history");
+
+        write_lines(&source, &[cached_claude_line("m1", 1_000, now)]);
+        active
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        write_lines(&source, &[cached_claude_line("m1", 2_000, now)]);
+        replacement
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        std::fs::rename(&source, dir.path().join("removed-native.jsonl")).unwrap();
+        let original_revision = active
+            .history_revision(Provider::Claude, &roots)
+            .unwrap()
+            .unwrap();
+        let replacement_revision = replacement
+            .history_revision(Provider::Claude, &roots)
+            .unwrap()
+            .unwrap();
+        assert_eq!(original_revision.sequence, replacement_revision.sequence);
+        assert_ne!(original_revision.token, replacement_revision.token);
+        let original = active
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::seconds(1))
+            .unwrap();
+        assert_eq!(original.last_30_days_tokens, Some(1_000));
+
+        // All SQLite connections are closed. Overwrite the existing DB in
+        // place: its path, source roots, numeric revision and native manifest
+        // stay unchanged, so file-path or sequence-only keys cannot detect it.
+        let restored_bytes = std::fs::read(replacement.paths.history_db_file()).unwrap();
+        std::fs::write(active.paths.history_db_file(), restored_bytes).unwrap();
+        assert_eq!(
+            active.history_revision(Provider::Claude, &roots).unwrap(),
+            Some(replacement_revision.clone())
+        );
+        let restored = active
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::seconds(2))
+            .unwrap();
+        assert_eq!(restored.last_30_days_tokens, Some(2_000));
+        assert_eq!(restored.updated_at, now + Duration::seconds(2));
+        let cached: CachedCostScan =
+            serde_json::from_reader(File::open(active.paths.cost_usage_cache("claude")).unwrap())
+                .unwrap();
+        assert_eq!(cached.history_revision, Some(replacement_revision));
+        let unchanged = active
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::seconds(3))
+            .unwrap();
+        assert_eq!(unchanged.updated_at, restored.updated_at);
+        assert_eq!(unchanged.last_30_days_tokens, Some(2_000));
     }
 
     #[test]

@@ -74,7 +74,7 @@ impl CacheState {
     }
 }
 
-/// At most two reports and two workers exist, regardless of HTTP concurrency.
+/// At most two reports are stored and two scans run, regardless of HTTP concurrency.
 #[derive(Debug)]
 pub(super) struct LocalReports {
     state: Mutex<CacheState>,
@@ -167,19 +167,35 @@ impl LocalReports {
         }
         if let Some((generation, providers, permit)) = work {
             let cache = Arc::clone(self);
-            let worker = tokio::task::spawn_blocking(move || {
-                // Cancellation of an HTTP reader cannot release this slot and
-                // start an unbounded queue of scans behind an unfinished one.
-                let _permit = permit;
-                build(providers).map(hyper::body::Bytes::from)
-            });
-            tokio::spawn(async move {
-                let result = worker.await.map_or_else(
-                    |_| Err("Local report worker ended without a result".into()),
-                    |result| result.map_err(|error| error.to_string()),
-                );
-                cache.complete(kind, generation, result);
-            });
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            // Tokio waits for running spawn_blocking tasks during shutdown.
+            // A detached, bounded scan lets Ctrl+C finish even when a native
+            // transcript is slow to read. SQLite transactions remain atomic.
+            let worker = std::thread::Builder::new()
+                .name("caut-local-report".into())
+                .spawn(move || {
+                    // Readers cannot release this permit by cancelling HTTP
+                    // requests; the actual scan owns it until completion.
+                    let result = build(providers).map(hyper::body::Bytes::from);
+                    drop(permit);
+                    let _ = sender.send(result);
+                });
+            match worker {
+                Ok(_worker) => {
+                    tokio::spawn(async move {
+                        let result = receiver.await.map_or_else(
+                            |_| Err("Local report worker ended without a result".into()),
+                            |result| result.map_err(|error| error.to_string()),
+                        );
+                        cache.complete(kind, generation, result);
+                    });
+                }
+                Err(error) => self.complete(
+                    kind,
+                    generation,
+                    Err(format!("Cannot start local report worker: {error}")),
+                ),
+            }
         }
         view
     }
@@ -327,6 +343,45 @@ async fn build_report(kind: Kind, providers: &[Provider]) -> Result<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn runtime_shutdown_does_not_wait_for_an_unfinished_local_scan() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let cache = Arc::new(LocalReports::default());
+            runtime.block_on(async {
+                assert!(
+                    cache
+                        .lookup_or_start(
+                            Kind::Cost,
+                            &[Provider::Claude],
+                            Instant::now(),
+                            move |_| {
+                                started_tx.send(()).unwrap();
+                                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                                Ok("{}".into())
+                            }
+                        )
+                        .is_none()
+                );
+                tokio::task::yield_now().await;
+            });
+            drop(runtime);
+            stopped_tx.send(()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let stopped = stopped_rx.recv_timeout(Duration::from_secs(3));
+        // Always release the scan before asserting, including on a regression.
+        release_tx.send(()).unwrap();
+        owner.join().unwrap();
+        stopped.expect("runtime shutdown must not wait for an active local scan");
+    }
 
     async fn completion(cache: &LocalReports, kind: Kind) -> Arc<Report> {
         let mut updates = cache.updates.subscribe();

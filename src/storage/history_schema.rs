@@ -46,6 +46,10 @@ const HISTORY_MIGRATIONS: &[Migration] = &[
         version: 9,
         sql: include_str!("../../migrations/009_session_usage_archive.sql"),
     },
+    Migration {
+        version: 10,
+        sql: include_str!("../../migrations/010_session_archive_revision_tokens.sql"),
+    },
 ];
 
 /// Default retention window for usage history.
@@ -275,7 +279,7 @@ mod tests {
         let mut conn = open_in_memory();
         let version = run_migrations(&mut conn).expect("run migrations");
 
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
 
         let table_exists: i32 = conn
             .query_row(
@@ -302,15 +306,77 @@ mod tests {
         let version_first = run_migrations(&mut conn).expect("first run");
         let version_second = run_migrations(&mut conn).expect("second run");
 
-        assert_eq!(version_first, 9);
-        assert_eq!(version_second, 9);
+        assert_eq!(version_first, 10);
+        assert_eq!(version_second, 10);
 
         let count: i32 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .expect("count migrations");
-        assert_eq!(count, 9);
+        assert_eq!(count, 10);
+    }
+
+    #[test]
+    fn revision_token_migration_preserves_scopes_and_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            run_migration_plan(&mut conn, &HISTORY_MIGRATIONS[..9]).unwrap(),
+            9
+        );
+        for (scope, sequence) in [("first", 7), ("second", 3)] {
+            conn.execute(
+                "INSERT INTO session_usage_scopes(scope_key,provider,roots_json,revision,issues_json,issue_sources_json)
+                 VALUES (?1,'claude','[]',?2,'[]','[]')",
+                rusqlite::params![scope, sequence],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_usage_archive(scope_key,session_id,document_version,usage_json)
+                 VALUES (?1,'session',1,'{\"preserved\":true}')",
+                [scope],
+            )
+            .unwrap();
+        }
+        assert!(
+            crate::storage::session_history::revision(
+                &path,
+                crate::core::provider::Provider::Claude,
+                &[],
+            )
+            .is_err(),
+            "a version-nine scope has no usable cache identity until migration"
+        );
+        assert_eq!(run_migrations(&mut conn).unwrap(), 10);
+        let read = |connection: &Connection| -> Vec<(String, i64, String, String)> {
+            connection
+                .prepare(
+                    "SELECT s.scope_key,s.revision,s.revision_token,a.usage_json
+                     FROM session_usage_scopes s JOIN session_usage_archive a USING(scope_key)
+                     ORDER BY s.scope_key",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let saved = read(&conn);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].1, 7);
+        assert_eq!(saved[1].1, 3);
+        assert_ne!(saved[0].2, saved[1].2);
+        for (_, _, token, document) in &saved {
+            assert_eq!(token.len(), 32);
+            assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert_eq!(document, "{\"preserved\":true}");
+        }
+        assert_eq!(run_migrations(&mut conn).unwrap(), 10);
+        assert_eq!(read(&conn), saved, "reopening must not reissue tokens");
     }
 
     #[test]
@@ -331,8 +397,8 @@ mod tests {
             )
             .unwrap();
         let id = connection.last_insert_rowid();
-        assert_eq!(run_migrations(&mut connection).unwrap(), 9);
-        assert_eq!(run_migrations(&mut connection).unwrap(), 9);
+        assert_eq!(run_migrations(&mut connection).unwrap(), 10);
+        assert_eq!(run_migrations(&mut connection).unwrap(), 10);
         let preserved: String = connection
             .query_row(
                 "SELECT usage_json FROM usage_snapshots WHERE id = ?1",
@@ -446,12 +512,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 0);
-        assert_eq!(run_migrations(&mut conn).unwrap(), 9);
+        assert_eq!(run_migrations(&mut conn).unwrap(), 10);
     }
 
     #[test]
     fn future_and_gapped_migration_ledgers_are_refused_without_writes() {
-        for invalid_version in [-1_i64, 0, 10, i64::MAX] {
+        for invalid_version in [-1_i64, 0, 11, i64::MAX] {
             let mut conn = open_in_memory();
             run_migrations(&mut conn).unwrap();
             conn.execute(
@@ -468,7 +534,7 @@ mod tests {
                     row.get(0)
                 })
                 .unwrap();
-            assert_eq!(count, 10);
+            assert_eq!(count, 11);
         }
         for missing_version in [1, 3, 5] {
             let mut conn = open_in_memory();
@@ -519,7 +585,7 @@ mod tests {
             .collect();
         barrier.wait();
         for worker in workers {
-            assert_eq!(worker.join().unwrap().unwrap(), 9);
+            assert_eq!(worker.join().unwrap().unwrap(), 10);
         }
         let conn = Connection::open(path).unwrap();
         let preserved: String = conn
@@ -533,7 +599,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(versions, 9);
+        assert_eq!(versions, 10);
     }
 
     #[test]

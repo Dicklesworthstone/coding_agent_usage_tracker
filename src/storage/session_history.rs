@@ -26,11 +26,18 @@ const DOCUMENT_VERSION: i64 = 1;
 const ANONYMOUS_NOTICE: &str = "Some live responses lack stable billing identities and cannot be retained after their native logs disappear";
 const RETENTION_NOTICE: &str = "Some observed responses were excluded by the configured history policy; historical totals may be incomplete";
 
+/// Identify a committed scope state even across restored or forked databases.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveRevision {
+    pub sequence: i64,
+    pub token: String,
+}
+
 pub struct RetainedSessions {
     pub sessions: Vec<SessionUsage>,
     pub issues: Vec<String>,
     /// Revision of exactly the archive snapshot used for this report.
-    pub revision: i64,
+    pub revision: ArchiveRevision,
     /// Identified receipts recovered from storage but absent from live logs.
     pub retained_responses: usize,
 }
@@ -140,6 +147,7 @@ fn open(path: &Path) -> Result<Connection> {
 /// Reconcile keyed live receipts atomically with the selected source archive.
 /// Anonymous records are useful live evidence, but cannot be deduplicated
 /// safely against a later scan and are deliberately not persisted.
+#[allow(clippy::too_many_lines)] // Keep the merged evidence and its revision in one transaction.
 pub fn reconcile(
     path: &Path,
     provider: Provider,
@@ -173,7 +181,7 @@ pub fn reconcile(
         return Ok(RetainedSessions {
             sessions: merge_session_usages(live),
             issues: live_issues.to_vec(),
-            revision: 0,
+            revision: ArchiveRevision::default(),
             retained_responses: 0,
         });
     }
@@ -239,13 +247,13 @@ pub fn reconcile(
     }
     let revision = transaction
         .query_row(
-            "SELECT revision FROM session_usage_scopes WHERE scope_key=?1",
+            "SELECT revision, revision_token FROM session_usage_scopes WHERE scope_key=?1",
             [&scope.key],
-            |row| row.get(0),
+            read_revision,
         )
         .optional()
         .map_err(storage_error)?
-        .unwrap_or(0);
+        .unwrap_or_default();
     transaction.commit().map_err(storage_error)?;
     Ok(RetainedSessions {
         sessions,
@@ -495,10 +503,11 @@ fn persist_scope(
 ) -> Result<()> {
     connection
         .execute(
-            "INSERT INTO session_usage_scopes(scope_key,provider,roots_json,revision,issues_json,issue_sources_json)
-             VALUES (?1,?2,?3,1,?4,?5)
+            "INSERT INTO session_usage_scopes(scope_key,provider,roots_json,revision,issues_json,issue_sources_json,revision_token)
+             VALUES (?1,?2,?3,1,?4,?5,lower(hex(randomblob(16))))
              ON CONFLICT(scope_key) DO UPDATE SET revision=revision+1,
-             issues_json=excluded.issues_json, issue_sources_json=excluded.issue_sources_json",
+             issues_json=excluded.issues_json, issue_sources_json=excluded.issue_sources_json,
+             revision_token=excluded.revision_token",
             params![scope.key, provider.cli_name(), scope.roots_json, serde_json::to_string(issues)?, serde_json::to_string(issue_sources)?],
         )
         .map_err(storage_error)?;
@@ -532,9 +541,9 @@ fn persist_scope(
 }
 
 /// Read cache invalidation state without creating or migrating a database.
-pub fn revision(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<i64> {
+pub fn revision(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<ArchiveRevision> {
     if !path.try_exists()? {
-        return Ok(0);
+        return Ok(ArchiveRevision::default());
     }
     let scope = SourceScope::new(provider, roots)?;
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -549,17 +558,24 @@ pub fn revision(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<i6
         )
         .map_err(storage_error)?;
     if !exists {
-        return Ok(0);
+        return Ok(ArchiveRevision::default());
     }
     connection
         .query_row(
-            "SELECT revision FROM session_usage_scopes WHERE scope_key=?1 AND provider=?2 AND roots_json=?3",
+            "SELECT revision, revision_token FROM session_usage_scopes WHERE scope_key=?1 AND provider=?2 AND roots_json=?3",
             params![scope.key, provider.cli_name(), scope.roots_json],
-            |row| row.get(0),
+            read_revision,
         )
         .optional()
-        .map(|revision| revision.unwrap_or(0))
+        .map(Option::unwrap_or_default)
         .map_err(storage_error)
+}
+
+fn read_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveRevision> {
+    Ok(ArchiveRevision {
+        sequence: row.get(0)?,
+        token: row.get(1)?,
+    })
 }
 
 /// Count receipts that an age policy would expire. Unknown timestamps cannot
@@ -664,7 +680,8 @@ fn prune(
         issues.insert(RETENTION_NOTICE.into());
         connection
             .execute(
-                "UPDATE session_usage_scopes SET revision=revision+1, issues_json=?2 WHERE scope_key=?1",
+                "UPDATE session_usage_scopes SET revision=revision+1,
+                 revision_token=lower(hex(randomblob(16))), issues_json=?2 WHERE scope_key=?1",
                 params![scope, serde_json::to_string(&issues)?],
             )
             .map_err(storage_error)?;
@@ -747,9 +764,16 @@ mod tests {
         let first = reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).unwrap();
         assert_eq!(count(&first), 1);
         assert_eq!(first.retained_responses, 0);
-        assert_eq!(first.revision, 1);
+        assert_eq!(first.revision.sequence, 1);
         let initial_revision = revision(&path, Provider::Claude, &roots).unwrap();
-        assert_eq!(initial_revision, 1);
+        assert_eq!(initial_revision, first.revision);
+        assert_eq!(initial_revision.token.len(), 32);
+        assert!(
+            initial_revision
+                .token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        );
         for _ in 0..3 {
             let repeat = reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).unwrap();
             assert_eq!(repeat.sessions[0].input_tokens, 100);
@@ -772,6 +796,55 @@ mod tests {
             revision(&path, Provider::Claude, &roots).unwrap(),
             initial_revision
         );
+    }
+
+    #[test]
+    fn copied_archives_get_distinct_tokens_when_their_history_diverges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let fork = dir.path().join("fork.sqlite");
+        let roots = [dir.path().join("source")];
+        let first = reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![session("same", vec![response(Some("claude:same"), 100, 0)])],
+            &[],
+        )
+        .unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        std::fs::copy(&path, &fork).unwrap();
+        assert_eq!(
+            revision(&fork, Provider::Claude, &roots).unwrap(),
+            first.revision
+        );
+
+        let original = reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![session("same", vec![response(Some("claude:same"), 200, 0)])],
+            &[],
+        )
+        .unwrap();
+        let diverged = reconcile(
+            &fork,
+            Provider::Claude,
+            &roots,
+            vec![session("same", vec![response(Some("claude:same"), 300, 0)])],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(original.revision.sequence, 2);
+        assert_eq!(diverged.revision.sequence, 2);
+        assert_ne!(original.revision.token, first.revision.token);
+        assert_ne!(diverged.revision.token, first.revision.token);
+        assert_ne!(original.revision.token, diverged.revision.token);
+        assert_eq!(original.sessions[0].input_tokens, 200);
+        assert_eq!(diverged.sessions[0].input_tokens, 300);
     }
 
     #[test]
@@ -811,7 +884,10 @@ mod tests {
             output.sessions[0].responses[0].timestamp,
             response(None, 0, 0).timestamp
         );
-        assert!(revision(&path, Provider::Codex, &roots).unwrap() > before);
+        let after = revision(&path, Provider::Codex, &roots).unwrap();
+        assert!(after.sequence > before.sequence);
+        assert_ne!(after.token, before.token);
+        assert_eq!(after, output.revision);
         let retained = reconcile(&path, Provider::Codex, &roots, Vec::new(), &[]).unwrap();
         assert_eq!(count(&retained), 1);
         assert_eq!(retained.sessions[0].input_tokens, 150);
@@ -832,7 +908,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("not-created/history.sqlite");
         let roots = [dir.path().join("source")];
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 0);
+        assert_eq!(
+            revision(&path, Provider::Claude, &roots).unwrap(),
+            ArchiveRevision::default()
+        );
         let empty = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
         assert_eq!(count(&empty), 0);
         assert!(!path.parent().unwrap().exists());
@@ -884,11 +963,16 @@ mod tests {
         let output = reconcile(&path, Provider::Claude, &reversed, Vec::new(), &[]).unwrap();
         assert_eq!(count(&output), 1);
         let normalized = [a.join("."), roots[1].join(".")];
-        assert_eq!(revision(&path, Provider::Claude, &normalized).unwrap(), 1);
+        let saved = revision(&path, Provider::Claude, &roots).unwrap();
+        assert_eq!(saved.sequence, 1);
+        assert_eq!(
+            revision(&path, Provider::Claude, &normalized).unwrap(),
+            saved
+        );
         let with_trailing_separators = [roots[1].join(""), a.join(""), a.clone()];
         assert_eq!(
             revision(&path, Provider::Claude, &with_trailing_separators).unwrap(),
-            1
+            saved
         );
         for (provider, selected) in [
             (Provider::Claude, vec![a]),
@@ -896,7 +980,10 @@ mod tests {
         ] {
             let isolated = reconcile(&path, provider, &selected, Vec::new(), &[]).unwrap();
             assert_eq!(count(&isolated), 0);
-            assert_eq!(revision(&path, provider, &selected).unwrap(), 0);
+            assert_eq!(
+                revision(&path, provider, &selected).unwrap(),
+                ArchiveRevision::default()
+            );
         }
     }
 
@@ -942,7 +1029,10 @@ mod tests {
         .unwrap();
         assert_eq!(restored.issues, issues);
         assert_eq!(restored.retained_responses, 0);
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 1);
+        assert_eq!(
+            revision(&path, Provider::Claude, &roots).unwrap().sequence,
+            1
+        );
         let repaired = super::reconcile(
             &path,
             Provider::Claude,
@@ -954,7 +1044,10 @@ mod tests {
         )
         .unwrap();
         assert!(repaired.issues.is_empty());
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 2);
+        assert_eq!(
+            revision(&path, Provider::Claude, &roots).unwrap().sequence,
+            2
+        );
     }
 
     #[test]
@@ -979,7 +1072,7 @@ mod tests {
             &policy,
         )
         .unwrap();
-        assert_eq!(incomplete.revision, 1);
+        assert_eq!(incomplete.revision.sequence, 1);
         // The failed directory disappears. A clean parse of every discovered
         // file cannot establish that the undiscovered usage was ever recovered.
         for _ in 0..2 {
@@ -996,7 +1089,7 @@ mod tests {
             assert_eq!(count(&remaining), 1);
             assert_eq!(remaining.retained_responses, 0);
             assert_eq!(remaining.issues, vec![DISCOVERY_NOTICE]);
-            assert_eq!(remaining.revision, 2);
+            assert_eq!(remaining.revision.sequence, 2);
         }
     }
 
@@ -1022,7 +1115,7 @@ mod tests {
         assert!(path.exists());
         assert_eq!(count(&first), 0);
         assert_eq!(first.issues, issues);
-        assert_eq!(first.revision, 1);
+        assert_eq!(first.revision.sequence, 1);
 
         let missing = super::reconcile(
             &path,
@@ -1035,7 +1128,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(missing.issues, issues);
-        assert_eq!(missing.revision, 1);
+        assert_eq!(missing.revision, first.revision);
 
         let good_usage = session("good", vec![response(Some("claude:good"), 200, 0)]);
         let unrelated = super::reconcile(
@@ -1068,7 +1161,7 @@ mod tests {
         assert_eq!(count(&repaired), 2);
         assert!(repaired.issues.is_empty());
         assert_eq!(repaired.retained_responses, 0);
-        assert_eq!(repaired.revision, 3);
+        assert_eq!(repaired.revision.sequence, 3);
     }
 
     #[test]
@@ -1105,7 +1198,10 @@ mod tests {
         let output = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
         assert_eq!(count(&output), 2);
         assert_eq!(output.sessions[0].input_tokens, 200);
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 2);
+        assert_eq!(
+            revision(&path, Provider::Claude, &roots).unwrap().sequence,
+            2
+        );
     }
 
     #[test]
@@ -1114,13 +1210,16 @@ mod tests {
         let path = dir.path().join("history.sqlite");
         let roots = [dir.path().join("source")];
         let live = vec![session("s1", vec![response(Some("claude:m1"), 100, 0)])];
-        reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).unwrap();
+        let original = reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).unwrap();
         let connection = Connection::open(&path).unwrap();
         connection
             .execute("UPDATE session_usage_archive SET document_version=2", [])
             .unwrap();
         assert!(reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).is_err());
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 1);
+        assert_eq!(
+            revision(&path, Provider::Claude, &roots).unwrap(),
+            original.revision
+        );
         connection
             .execute(
                 "UPDATE session_usage_archive SET document_version=1, usage_json='{}'",
@@ -1142,12 +1241,15 @@ mod tests {
         let path = dir.path().join("history.sqlite");
         let roots = [dir.path().join("source")];
         let live = vec![session("s1", vec![response(Some("claude:m1"), 100, 0)])];
-        reconcile(&path, Provider::Claude, &roots, live, &[]).unwrap();
+        let original = reconcile(&path, Provider::Claude, &roots, live, &[]).unwrap();
         let connection = Connection::open(&path).unwrap();
         connection.execute_batch("CREATE TRIGGER reject_session_write BEFORE INSERT ON session_usage_archive BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;").unwrap();
         let append = vec![session("s2", vec![response(Some("claude:m2"), 200, 1)])];
         assert!(reconcile(&path, Provider::Claude, &roots, append, &[]).is_err());
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 1);
+        assert_eq!(
+            revision(&path, Provider::Claude, &roots).unwrap(),
+            original.revision
+        );
         let retained = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
         assert_eq!(count(&retained), 1);
         assert_eq!(retained.sessions[0].input_tokens, 100);
@@ -1172,18 +1274,23 @@ mod tests {
         let mut connection = Connection::open(&path).unwrap();
         let cutoff = response(None, 0, 1).timestamp.unwrap();
         assert_eq!(count_before(&connection, cutoff).unwrap(), 1);
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 1);
+        let original_revision = revision(&path, Provider::Claude, &roots).unwrap();
+        assert_eq!(original_revision.sequence, 1);
         let transaction = connection.transaction().unwrap();
         assert_eq!(prune_before(&transaction, cutoff).unwrap(), 1);
         transaction.commit().unwrap();
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 2);
+        let age_revision = revision(&path, Provider::Claude, &roots).unwrap();
+        assert_eq!(age_revision.sequence, 2);
+        assert_ne!(age_revision.token, original_revision.token);
         let retained = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
         assert_eq!(count(&retained), 2);
         assert_eq!(retained.sessions[0].input_tokens, 500);
         let transaction = connection.transaction().unwrap();
         assert_eq!(prune_oldest(&transaction, 1).unwrap(), 1);
         transaction.commit().unwrap();
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 3);
+        let size_revision = revision(&path, Provider::Claude, &roots).unwrap();
+        assert_eq!(size_revision.sequence, 3);
+        assert_ne!(size_revision.token, age_revision.token);
         let retained = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
         assert_eq!(count(&retained), 1);
         assert_eq!(
@@ -1193,10 +1300,15 @@ mod tests {
         let transaction = connection.transaction().unwrap();
         assert_eq!(prune_oldest(&transaction, 100).unwrap(), 1);
         transaction.commit().unwrap();
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 4);
+        let cleared_revision = revision(&path, Provider::Claude, &roots).unwrap();
+        assert_eq!(cleared_revision.sequence, 4);
+        assert_ne!(cleared_revision.token, size_revision.token);
         let empty = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
         assert_eq!(count(&empty), 0);
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 4);
+        assert_eq!(
+            revision(&path, Provider::Claude, &roots).unwrap(),
+            cleared_revision
+        );
     }
 
     #[test]
@@ -1228,7 +1340,10 @@ mod tests {
                 "retention does not hide existing live receipts"
             );
             assert!(result.issues.iter().any(|issue| issue == RETENTION_NOTICE));
-            assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 2);
+            assert_eq!(
+                revision(&path, Provider::Claude, &roots).unwrap().sequence,
+                2
+            );
         }
         let archived = super::reconcile(
             &path,
@@ -1243,7 +1358,10 @@ mod tests {
         assert_eq!(count(&archived), 1);
         assert_eq!(archived.sessions[0].input_tokens, 200);
         assert_eq!(archived.retained_responses, 1);
-        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 2);
+        assert_eq!(
+            revision(&path, Provider::Claude, &roots).unwrap().sequence,
+            2
+        );
     }
 
     #[test]
@@ -1279,7 +1397,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(count(&observed), if keep_recent { 2 } else { 1 });
                 assert_eq!(observed.retained_responses, 0);
-                assert_eq!(observed.revision, 1);
+                assert_eq!(observed.revision.sequence, 1);
                 assert!(
                     observed
                         .issues
@@ -1309,7 +1427,7 @@ mod tests {
             .unwrap();
             assert_eq!(count(&after_deletion), usize::from(keep_recent));
             assert_eq!(after_deletion.retained_responses, 0);
-            assert_eq!(after_deletion.revision, 1);
+            assert_eq!(after_deletion.revision.sequence, 1);
             assert!(
                 after_deletion
                     .issues
@@ -1371,7 +1489,7 @@ mod tests {
             .unwrap();
             assert_eq!(count(&retained), 3);
             assert_eq!(retained.retained_responses, 3);
-            assert_eq!(retained.revision, 3);
+            assert_eq!(retained.revision.sequence, 3);
             let dated = retained
                 .sessions
                 .iter()
