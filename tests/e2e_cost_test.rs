@@ -1413,6 +1413,131 @@ fn observed_codex_service_tiers_survive_archive_and_tierless_replays() {
     assert_unknown();
 }
 
+fn write_codex_tier_receipts(root: &Path) -> PathBuf {
+    let path = root.join("sessions/returned-tiers.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let mut records = Vec::new();
+    for (tier, model, input, cached, output) in [
+        ("default", "gpt-6.2-sol", 500, 0, 100),
+        ("priority", "gpt-6.2-sol-2026-12-01", 2_000, 1_000, 100),
+        ("flex", "gpt-6.2-sol", 1_000, 400, 100),
+    ] {
+        records.push(
+            serde_json::json!({
+                "type": "response.completed", "payload": {"response": {
+                    "object": "response", "id": format!("resp_{tier}"), "created_at": now,
+                    "model": model, "service_tier": tier, "usage": {
+                        "input_tokens": input, "output_tokens": output,
+                        "input_tokens_details": {"cached_tokens": cached}
+                    }
+                }}
+            })
+            .to_string(),
+        );
+    }
+    fs::write(&path, records.join("\n")).unwrap();
+    path
+}
+
+fn assert_codex_tier_coverage(root: &Path, expected: f64, unpriced: i64, source_complete: bool) {
+    let cost = isolated_local_json("cost", "codex", root);
+    let data = &cost["data"][0];
+    assert_eq!(data["last30DaysTokens"], 3_800);
+    assert_eq!(data["totals"]["unpricedTokens"], unpriced);
+    assert_json_cost(&data["last30DaysCostUsd"], expected);
+    if source_complete {
+        assert!(data["sourceIssues"].is_null());
+    } else {
+        assert!(
+            data["sourceIssues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|issue| { issue.as_str().unwrap().contains("retained in history") })
+        );
+    }
+    let models = data["daily"][0]["modelBreakdowns"].as_array().unwrap();
+    assert_eq!(
+        models.len(),
+        1,
+        "all tiers share one normalized model family"
+    );
+    assert_eq!(models[0]["totalTokens"], 3_800);
+    assert_json_cost(&models[0]["cost"], expected);
+    assert_eq!(models[0]["unpricedTokens"].as_i64().unwrap_or(0), unpriced);
+    let session = isolated_local_json_with("session", "codex", root, &["--list"]);
+    assert_eq!(session["coverageComplete"], source_complete);
+    let budget = isolated_local_json("budget", "codex", root);
+    let mut check = isolated_local_command("budget", "codex", root);
+    check.arg("--check");
+    if unpriced == 0 {
+        assert_json_cost(&session["totals"]["totalCostUsd"], expected);
+        assert_json_cost(&session["totals"]["fallbackCostUsd"], 0.0);
+    } else {
+        assert!(session["totals"]["fallbackCostUsd"].as_f64().unwrap() > 0.0);
+    }
+    if unpriced == 0 && source_complete {
+        assert_eq!(budget["health"], "ok");
+        assert_eq!(
+            budget["providers"][0]["budgets"][0]["coverageComplete"],
+            true
+        );
+        assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
+        check.assert().success();
+    } else {
+        assert_eq!(budget["health"], "unknown");
+        assert_incomplete_budget_cost(&budget, expected);
+        check.assert().failure();
+    }
+}
+
+#[test]
+fn applicable_tier_tariffs_reprice_retained_costs_sessions_and_budgets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let log = write_codex_tier_receipts(root);
+    write_retained_budget(root, "codex", 1.0);
+    assert_codex_tier_coverage(root, 0.002, 3_200, true);
+
+    let pricing = root.join("caut-config/pricing.toml");
+    let standard = "[models.'gpt-6.2-sol']\ninput_per_million=2\noutput_per_million=10\ncache_read_per_million=0.1\ncache_creation_per_million=2.5\n";
+    let priority = "[service_tiers.priority.models.'GPT-6.2-SOL']\ninput_per_million=4\noutput_per_million=20\ncache_read_per_million=0.2\ncache_creation_per_million=5\n";
+    let flex = "[service_tiers.flex.models.'gpt-6.2-sol']\ninput_per_million=1\noutput_per_million=5\ncache_read_per_million=0.05\ncache_creation_per_million=1.25\n";
+    fs::write(&pricing, standard).unwrap();
+    // A model-only override cannot certify mixed Standard/Priority/Flex spend.
+    assert_codex_tier_coverage(root, 0.002, 3_200, true);
+
+    // Both tiers need applicable tariffs before the budget can be complete.
+    fs::write(&pricing, format!("{standard}{priority}")).unwrap();
+    assert_codex_tier_coverage(root, 0.0082, 1_100, true);
+    fs::write(&pricing, format!("{standard}{priority}{flex}")).unwrap();
+    assert_codex_tier_coverage(root, 0.009_32, 0, true);
+    let complete = isolated_local_json("cost", "codex", root);
+    assert_eq!(
+        complete["data"],
+        isolated_local_json("cost", "codex", root)["data"],
+        "unchanged applicable rates may reuse a cached report"
+    );
+
+    // Retained receipts reprice without --refresh, but the missing native logs
+    // still prevent those known subtotals from certifying safe budget headroom.
+    let backup = root.join("native-logs.backup");
+    fs::rename(&log, &backup).unwrap();
+    assert_codex_tier_coverage(root, 0.009_32, 0, false);
+    let changed_priority = priority.replace("input_per_million=4", "input_per_million=6");
+    fs::write(&pricing, format!("{standard}{changed_priority}{flex}")).unwrap();
+    assert_codex_tier_coverage(root, 0.011_32, 0, false);
+    fs::write(&pricing, standard).unwrap();
+    assert_codex_tier_coverage(root, 0.002, 3_200, false);
+    fs::rename(&pricing, root.join("disabled-pricing.backup")).unwrap();
+    assert_codex_tier_coverage(root, 0.002, 3_200, false);
+    fs::rename(&backup, &log).unwrap();
+    assert_codex_tier_coverage(root, 0.002, 3_200, true);
+    fs::write(&pricing, format!("{standard}{priority}{flex}")).unwrap();
+    assert_codex_tier_coverage(root, 0.009_32, 0, true);
+}
+
 #[test]
 fn codex_native_response_records_reconcile_mixed_and_partial_archive_copies() {
     let temp = tempfile::TempDir::new().unwrap();
@@ -2327,7 +2452,8 @@ fn accounting_record(provider: &str, id: &str, usage: &serde_json::Value) -> ser
         serde_json::json!({
             "type": "response.completed", "timestamp": at,
             "payload": {"response": {
-                "id": id, "model": "gpt-4o", "usage": usage
+                "object": "response", "id": format!("resp_{id}"),
+                "model": "gpt-4o", "usage": usage
             }}
         })
     }
@@ -2460,6 +2586,55 @@ fn invalid_token_only_sources_cannot_establish_zero_usage() {
     }
 }
 
+#[test]
+fn repaired_token_counters_do_not_resolve_unidentified_codex_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = accounting_log(root, "codex");
+    write_retained_budget(root, "codex", 1.0);
+    let mut anonymous = accounting_record(
+        "codex",
+        "anonymous",
+        &serde_json::json!({"input_tokens": 1_000, "output_tokens": 100}),
+    );
+    let response = anonymous["payload"]["response"].as_object_mut().unwrap();
+    response.remove("object");
+    response.insert("id".into(), serde_json::json!("enclosing-event-id"));
+    let damaged = accounting_record(
+        "codex",
+        "damaged",
+        &serde_json::json!({"input_tokens": -1, "output_tokens": 100}),
+    );
+    fs::write(&path, format!("{anonymous}\n{damaged}\n")).unwrap();
+    let before = isolated_local_json("cost", "codex", root);
+    assert!(before["data"][0]["sourceIssues"].as_array().unwrap().len() > 1);
+
+    let repaired = accounting_record(
+        "codex",
+        "damaged",
+        &serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
+    );
+    fs::write(&path, format!("{anonymous}\n{repaired}\n")).unwrap();
+    let cost = isolated_local_json("cost", "codex", root);
+    let issues = cost["data"][0]["sourceIssues"].as_array().unwrap();
+    assert_eq!(
+        issues.len(),
+        1,
+        "the malformed-counter diagnostic should clear"
+    );
+    assert!(
+        issues[0]
+            .as_str()
+            .unwrap()
+            .contains("lack stable billing identities")
+    );
+    assert_eq!(cost["data"][0]["last30DaysTokens"], 1_100);
+    assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], 0.0035);
+    let budget = isolated_local_json("budget", "codex", root);
+    assert_eq!(budget["health"], "unknown");
+    assert_incomplete_budget_cost(&budget, 0.0035);
+}
+
 fn retained_usage_fixture(
     root: &Path,
     provider: &str,
@@ -2494,12 +2669,6 @@ fn retained_usage_fixture(
             if provider == "claude" { 0.0045 } else { 0.0035 },
         ),
     };
-    if provider == "codex" {
-        // Native Responses records carry a billing identity, not an arbitrary
-        // enclosing event ID. Anonymous live usage cannot prove durable identity.
-        record["payload"]["response"]["id"] = serde_json::json!(format!("resp_{id}"));
-        record["payload"]["response"]["object"] = serde_json::json!("response");
-    }
     record["content"] = serde_json::json!("private-transcript-never-retained");
     (path, record, model, cost)
 }

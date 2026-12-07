@@ -840,8 +840,9 @@ without estimating dollars. `caut session` can use fallback prices for unknown
 models and marks those estimates with low confidence.
 
 Built-in OpenAI prices estimate the Standard API tier. A returned API response
-that explicitly reports another or an unrecognized service tier remains
-unpriced, even with a generic model-price override. Native Codex token records
+that explicitly reports another service tier needs an applicable tier-specific
+custom tariff; a generic model-price override cannot price it. Unknown,
+conflicting, or `auto` returned tiers remain unpriced. Native Codex token records
 do not establish the billed tier; missing tier information retains the Standard
 estimate. Nonzero Codex cache-write counts also remain unpriced unless an
 applicable custom tariff is configured.
@@ -947,6 +948,50 @@ family definitions, missing required rates, misspelled fields, negative or
 nonfinite prices, and invalid thresholds are errors. A complete override also
 replaces any bundled long-prompt tier; omit `long_prompt` for one tariff at every
 prompt size. Models absent from the file retain their bundled prices.
+
+#### Returned API service tiers
+
+If your receipts report a concrete OpenAI service tier, configure its applicable
+rates separately. This example uses illustrative negotiated prices:
+
+```toml
+[service_tiers.priority.models."gpt-6.2-sol"]
+input_per_million = 4.0
+output_per_million = 20.0
+cache_read_per_million = 0.2
+cache_creation_per_million = 5.0
+
+[service_tiers.flex.models."gpt-6.2-sol"]
+input_per_million = 1.0
+output_per_million = 5.0
+cache_read_per_million = 0.05
+cache_creation_per_million = 1.25
+```
+
+Supported scope names are `priority`, `flex`, `scale`, `fast`, `ultrafast`, and
+`batch`. Each entry requires the same complete tariff as an exact model override
+and accepts its own optional `cache_creation_1h_per_million` and `long_prompt`
+subsection. Model aliases and dated snapshots normalize within each tier;
+duplicate aliases in one tier are an error. Tier entries use exact model families
+and do not accept pattern rules.
+
+An entry applies only when a returned API response records that concrete tier.
+Priority and Flex receipts for the same model can therefore use different rates
+while Standard receipts retain their usual prices. Missing tier information and
+returned `default` use the ordinary `[models]`, `[[model]]`, or bundled Standard
+tariff. A requested tier is not evidence of the tier that served a response.
+`auto`, unknown, or conflicting returned tiers cannot be priced by these entries;
+those scope names, along with `standard` and `default`, are rejected in the
+`service_tiers` configuration. Use ordinary model overrides for Standard prices.
+
+Tier rates apply to retained receipts as well as live logs. Adding only a Priority
+tariff leaves Flex usage unpriced; supplying every applicable tariff restores
+complete cost and budget totals when source coverage is also complete. If native
+logs have disappeared, retained receipts still reprice, but the missing-source
+warning and incomplete budget coverage remain. No tier inherits rates or
+long-prompt thresholds from another tier or from a generic model override. An
+explicit tier tariff also supplies the applicable cache-write prices when the
+receipt reports cache writes.
 
 Cost caches include the effective pricing, so adding, changing or removing an
 override recalculates costs on the next scan without `--refresh`. An invalid

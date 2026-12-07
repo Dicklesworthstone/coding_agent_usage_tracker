@@ -645,10 +645,12 @@ impl CostDailyEntry {
                 .as_ref()?
                 .iter()
                 .fold(0_i64, |sum, row| {
-                    let unpriced = row.unpriced_tokens.unwrap_or(if row.cost.is_none() {
-                        row.total_tokens
-                    } else {
-                        0
+                    let unpriced = row.unpriced_tokens.unwrap_or_else(|| {
+                        if row.cost.is_none() {
+                            row.total_tokens
+                        } else {
+                            0
+                        }
                     });
                     sum.saturating_add(unpriced)
                 }),

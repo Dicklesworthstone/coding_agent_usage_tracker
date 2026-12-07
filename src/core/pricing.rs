@@ -125,6 +125,8 @@ pub struct PricingTable {
     /// Exact family tariffs take precedence over broad pattern rules.
     exact_overrides: BTreeSet<String>,
     overrides: Vec<(Regex, ModelPricing)>,
+    /// Complete tariffs applicable only to a concrete returned API service tier.
+    service_tiers: BTreeMap<ConfigurableServiceTier, BTreeMap<String, CustomTariff>>,
     /// Identifies the exact user rates used to calculate a cached report.
     pub(crate) override_digest: Option<String>,
     /// When this pricing data became effective.
@@ -139,6 +141,55 @@ struct PricingFile {
     model: Vec<PricingRule>,
     #[serde(default)]
     models: BTreeMap<String, PricingOverride>,
+    #[serde(default)]
+    service_tiers: BTreeMap<ConfigurableServiceTier, ServiceTierOverrides>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceTierOverrides {
+    models: BTreeMap<String, PricingOverride>,
+}
+
+/// Only concrete observed tiers may select an applicable custom tariff. Keep
+/// this configuration type separate from receipt metadata: an unknown or
+/// conflicting observation must never become priceable through a catchall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ConfigurableServiceTier {
+    Flex,
+    Scale,
+    Priority,
+    Fast,
+    Ultrafast,
+    Batch,
+}
+
+impl ConfigurableServiceTier {
+    const fn from_observed(tier: OpenAiServiceTier) -> Option<Self> {
+        match tier {
+            OpenAiServiceTier::Flex => Some(Self::Flex),
+            OpenAiServiceTier::Scale => Some(Self::Scale),
+            OpenAiServiceTier::Priority => Some(Self::Priority),
+            OpenAiServiceTier::Fast => Some(Self::Fast),
+            OpenAiServiceTier::Ultrafast => Some(Self::Ultrafast),
+            OpenAiServiceTier::Batch => Some(Self::Batch),
+            OpenAiServiceTier::Standard | OpenAiServiceTier::Auto | OpenAiServiceTier::Other => {
+                None
+            }
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Flex => "flex",
+            Self::Scale => "scale",
+            Self::Priority => "priority",
+            Self::Fast => "fast",
+            Self::Ultrafast => "ultrafast",
+            Self::Batch => "batch",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -175,6 +226,83 @@ struct LongPromptOverride {
     cache_read_per_million: f64,
     cache_creation_per_million: f64,
     cache_creation_1h_per_million: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct CustomTariff {
+    ordinary: ModelPricing,
+    long_prompt: Option<(i64, ModelPricing)>,
+}
+
+impl CustomTariff {
+    fn from_override(model: &str, rates: PricingOverride) -> Result<Self> {
+        let ordinary = ModelPricing {
+            model: model.to_owned(),
+            input_per_million: rates.input_per_million,
+            output_per_million: rates.output_per_million,
+            cache_read_per_million: rates.cache_read_per_million,
+            cache_creation_per_million: rates.cache_creation_per_million,
+            cache_creation_1h_per_million: rates.cache_creation_1h_per_million,
+        };
+        validate_prices(&ordinary)?;
+        let long_prompt = if let Some(long) = rates.long_prompt {
+            if long.threshold_tokens <= 0 {
+                return Err(CautError::Config(format!(
+                    "Long-prompt threshold for {model} must be positive"
+                )));
+            }
+            let pricing = ModelPricing {
+                model: model.to_owned(),
+                input_per_million: long.input_per_million,
+                output_per_million: long.output_per_million,
+                cache_read_per_million: long.cache_read_per_million,
+                cache_creation_per_million: long.cache_creation_per_million,
+                cache_creation_1h_per_million: long.cache_creation_1h_per_million,
+            };
+            validate_prices(&pricing)?;
+            Some((long.threshold_tokens, pricing))
+        } else {
+            None
+        };
+        Ok(Self {
+            ordinary,
+            long_prompt,
+        })
+    }
+
+    fn for_prompt(&self, prompt_tokens: i64) -> &ModelPricing {
+        self.long_prompt
+            .as_ref()
+            .filter(|(threshold, _)| prompt_tokens > *threshold)
+            .map_or(&self.ordinary, |(_, pricing)| pricing)
+    }
+}
+
+fn normalize_overrides(
+    models: BTreeMap<String, PricingOverride>,
+) -> Result<BTreeMap<String, CustomTariff>> {
+    let mut normalized = BTreeMap::new();
+    let mut tariffs = BTreeMap::new();
+    for (name, rates) in models {
+        let model = canonical_model_id(&name);
+        if model.is_empty()
+            || model
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(CautError::Config(format!(
+                "Invalid pricing model name {name:?}"
+            )));
+        }
+        if let Some(previous) = normalized.insert(model.clone(), name.clone()) {
+            return Err(CautError::Config(format!(
+                "Duplicate pricing for model family {model}: {previous:?} and {name:?}"
+            )));
+        }
+        let tariff = CustomTariff::from_override(&model, rates)?;
+        tariffs.insert(model, tariff);
+    }
+    Ok(tariffs)
 }
 
 fn validate_prices(pricing: &ModelPricing) -> Result<()> {
@@ -365,6 +493,8 @@ impl PricingTable {
     /// lookups, so dated and provider-prefixed aliases share the overridden
     /// rates. An override replaces a built-in long-prompt tier too: without a
     /// `long_prompt` section, its ordinary rates apply to every prompt size.
+    /// `service_tiers.<tier>.models` supplies separate exact tariffs for concrete
+    /// returned API tiers without changing the model's Standard estimate.
     ///
     /// # Errors
     /// Returns an error for unknown fields, incomplete tariffs, duplicate model
@@ -373,58 +503,26 @@ impl PricingTable {
         let overrides: PricingFile = toml::from_str(source)
             .map_err(|error| CautError::Config(format!("Invalid pricing TOML: {error}")))?;
         let mut table = Self::current();
-        let mut normalized = BTreeMap::new();
-        for (name, rates) in overrides.models {
-            let model = canonical_model_id(&name);
-            if model.is_empty()
-                || model
-                    .chars()
-                    .any(|character| character.is_whitespace() || character.is_control())
-            {
-                return Err(CautError::Config(format!(
-                    "Invalid pricing model name {name:?}"
-                )));
-            }
-            if let Some(previous) = normalized.insert(model.clone(), name.clone()) {
-                return Err(CautError::Config(format!(
-                    "Duplicate pricing for model family {model}: {previous:?} and {name:?}"
-                )));
-            }
-            let pricing = ModelPricing {
-                model: model.clone(),
-                input_per_million: rates.input_per_million,
-                output_per_million: rates.output_per_million,
-                cache_read_per_million: rates.cache_read_per_million,
-                cache_creation_per_million: rates.cache_creation_per_million,
-                cache_creation_1h_per_million: rates.cache_creation_1h_per_million,
-            };
-            validate_prices(&pricing)?;
+        for (model, tariff) in normalize_overrides(overrides.models)? {
             // Exact built-in snapshot aliases must not mask a family override.
             table
                 .models
                 .retain(|name, _| canonical_model_id(name) != model);
-            table.models.insert(model.clone(), pricing);
+            table.models.insert(model.clone(), tariff.ordinary);
             table.exact_overrides.insert(model.clone());
             table.long_prompt.remove(&model);
-            if let Some(long) = rates.long_prompt {
-                if long.threshold_tokens <= 0 {
-                    return Err(CautError::Config(format!(
-                        "Long-prompt threshold for {model} must be positive"
-                    )));
-                }
-                let pricing = ModelPricing {
-                    model: model.clone(),
-                    input_per_million: long.input_per_million,
-                    output_per_million: long.output_per_million,
-                    cache_read_per_million: long.cache_read_per_million,
-                    cache_creation_per_million: long.cache_creation_per_million,
-                    cache_creation_1h_per_million: long.cache_creation_1h_per_million,
-                };
-                validate_prices(&pricing)?;
-                table
-                    .long_prompt
-                    .insert(model, (long.threshold_tokens, pricing));
+            if let Some(long) = tariff.long_prompt {
+                table.long_prompt.insert(model, long);
             }
+        }
+        for (tier, rates) in overrides.service_tiers {
+            let tariffs = normalize_overrides(rates.models).map_err(|error| {
+                CautError::Config(format!(
+                    "Invalid {} service-tier pricing: {error}",
+                    tier.name()
+                ))
+            })?;
+            table.service_tiers.insert(tier, tariffs);
         }
         for rule in overrides.model {
             let pattern = rule.pattern.trim();
@@ -486,6 +584,24 @@ impl PricingTable {
             hash.update(matcher.as_str().as_bytes());
             hash.update([0]);
             hash_prices(&mut hash, pricing);
+        }
+        hash.update(b"\0service_tier_overrides\0");
+        for (tier, models) in &self.service_tiers {
+            hash.update(tier.name().as_bytes());
+            hash.update([0]);
+            for (name, tariff) in models {
+                hash.update(name.as_bytes());
+                hash.update([0]);
+                hash_prices(&mut hash, &tariff.ordinary);
+                if let Some((threshold, pricing)) = &tariff.long_prompt {
+                    hash.update([1]);
+                    hash.update(threshold.to_le_bytes());
+                    hash_prices(&mut hash, pricing);
+                } else {
+                    hash.update([0]);
+                }
+            }
+            hash.update([0]);
         }
         hex::encode(hash.finalize())
     }
@@ -759,6 +875,7 @@ impl PricingTable {
             long_prompt,
             exact_overrides: BTreeSet::new(),
             overrides: Vec::new(),
+            service_tiers: BTreeMap::new(),
             override_digest: None,
             effective_date: BUILTIN_EFFECTIVE_DATE,
         }
@@ -856,12 +973,21 @@ impl PricingTable {
         tokens: &ResponseTokens,
     ) -> Option<TokenCostBreakdown> {
         // A generic model override cannot distinguish standard and priority
-        // responses of the same model. Never apply it to a known other tier.
-        if tokens
+        // responses of the same model. Only an exact applicable tier tariff may
+        // price other observed tiers; unresolved observations have no fallback.
+        if let Some(tier) = tokens
             .service_tier
-            .is_some_and(|tier| tier != OpenAiServiceTier::Standard)
+            .filter(|tier| *tier != OpenAiServiceTier::Standard)
         {
-            return None;
+            let tier = ConfigurableServiceTier::from_observed(tier)?;
+            let tariff = self
+                .service_tiers
+                .get(&tier)?
+                .get(&canonical_model_id(model))?;
+            return Some(response_breakdown(
+                tariff.for_prompt(tokens.prompt_tokens()),
+                tokens,
+            ));
         }
         if tokens.cache_write_5m > 0 || tokens.cache_write_1h > 0 {
             let id = canonical_model_id(model);
@@ -2028,6 +2154,200 @@ cache_creation_1h_per_million = 21
                 };
                 assert!(table.response_cost("gpt-6.2-sol", &observed).is_none());
             }
+        }
+    }
+
+    fn tier_rates(tier: &str, model: &str) -> String {
+        CUSTOM_RATES.replace(
+            "[models.\"claude-custom-model\"]",
+            &format!("[service_tiers.{tier}.models.\"{model}\"]"),
+        )
+    }
+
+    #[test]
+    fn tier_tariffs_apply_only_to_the_matching_observed_tier_and_model_family() {
+        let tokens = ResponseTokens {
+            input: 1_000_000,
+            output: 100_000,
+            cache_read: 200_000,
+            cache_write_5m: 50_000,
+            cache_write_1h: 10_000,
+            ..ResponseTokens::default()
+        };
+        let supported = [
+            ("flex", OpenAiServiceTier::Flex),
+            ("scale", OpenAiServiceTier::Scale),
+            ("priority", OpenAiServiceTier::Priority),
+            ("fast", OpenAiServiceTier::Fast),
+            ("ultrafast", OpenAiServiceTier::Ultrafast),
+            ("batch", OpenAiServiceTier::Batch),
+        ];
+        for (name, applicable) in supported {
+            let table =
+                PricingTable::with_overrides(&tier_rates(name, "GPT-5.6-2026-01-01")).unwrap();
+            for (_, observed) in supported {
+                let response = ResponseTokens {
+                    service_tier: Some(observed),
+                    ..tokens
+                };
+                for model in ["gpt-5.6", "gpt-5.6-sol", "GPT-5.6-SOL-2026-12-01"] {
+                    let cost = table.response_cost(model, &response);
+                    if observed == applicable {
+                        assert_float_eq!(cost.unwrap(), 2.72, 1e-12);
+                    } else {
+                        assert!(cost.is_none());
+                    }
+                }
+                assert!(table.response_cost("gpt-6.2-sol", &response).is_none());
+            }
+            for tier in [OpenAiServiceTier::Auto, OpenAiServiceTier::Other] {
+                assert!(
+                    table
+                        .response_cost(
+                            "gpt-5.6-sol",
+                            &ResponseTokens {
+                                service_tier: Some(tier),
+                                ..tokens
+                            }
+                        )
+                        .is_none()
+                );
+            }
+            for service_tier in [None, Some(OpenAiServiceTier::Standard)] {
+                let standard = ResponseTokens {
+                    input: 1_000,
+                    output: 100,
+                    service_tier,
+                    ..ResponseTokens::default()
+                };
+                assert_eq!(
+                    table.response_cost("gpt-5.6-sol", &standard),
+                    PricingTable::current().response_cost("gpt-5.6-sol", &standard)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tier_tariffs_use_their_own_long_prompt_boundaries_and_cache_write_rates() {
+        let source = format!(
+            r#"{}
+[service_tiers.priority.models."gpt-6.2-sol".long_prompt]
+threshold_tokens = 1000
+input_per_million = 6
+output_per_million = 12
+cache_read_per_million = 1.5
+cache_creation_per_million = 9
+cache_creation_1h_per_million = 21
+"#,
+            tier_rates("priority", "gpt-6.2-sol")
+        );
+        let table = PricingTable::with_overrides(&source).unwrap();
+        let mut tokens = ResponseTokens {
+            input: 500,
+            cache_read: 200,
+            cache_write_5m: 200,
+            cache_write_1h: 100,
+            output: 100,
+            service_tier: Some(OpenAiServiceTier::Priority),
+            ..ResponseTokens::default()
+        };
+        assert_float_eq!(
+            table.response_cost("gpt-6.2-sol", &tokens).unwrap(),
+            0.0028,
+            1e-12
+        );
+        tokens.input += 1;
+        assert_float_eq!(
+            table
+                .response_cost("gpt-6.2-sol-2026-12-01", &tokens)
+                .unwrap(),
+            0.008_406,
+            1e-12
+        );
+        // A tier tariff cannot supply the missing Standard cache-write price.
+        tokens.service_tier = None;
+        assert!(table.response_cost("gpt-6.2-sol", &tokens).is_none());
+        let changed_threshold =
+            PricingTable::with_overrides(&source.replace("= 1000", "= 1001")).unwrap();
+        let changed_long_rate =
+            PricingTable::with_overrides(&source.replace("= 12", "= 13")).unwrap();
+        assert_ne!(table.override_digest, changed_threshold.override_digest);
+        assert_ne!(table.override_digest, changed_long_rate.override_digest);
+    }
+
+    #[test]
+    fn tier_tariffs_reject_unresolved_scopes_invalid_rates_and_family_collisions() {
+        for tier in [
+            "auto", "other", "default", "standard", "Priority", "future", "*",
+        ] {
+            assert!(PricingTable::with_overrides(&tier_rates(tier, "gpt-6.2-sol")).is_err());
+        }
+        let source = tier_rates("priority", "gpt-5.6");
+        for invalid in [
+            source.replace("cache_read_per_million = 0.5\n", ""),
+            source.replace("input_per_million = 2.0", "input_per_million = -1"),
+            source.replace("input_per_million = 2.0", "input_per_million = nan"),
+            source.replace(
+                "cache_creation_1h_per_million = 7.0",
+                "cache_creation_1h_per_million = inf",
+            ),
+            source.replace("input_per_million", "input_per_milion"),
+            format!(
+                "{source}{}",
+                tier_rates("priority", "gpt-5.6-sol-2026-12-01")
+            ),
+            source.replace("gpt-5.6", "bad model"),
+            format!("{source}\n[service_tiers.priority.model]\npattern='.*'"),
+        ] {
+            assert!(PricingTable::with_overrides(&invalid).is_err(), "{invalid}");
+        }
+        let long = format!(
+            "{source}\n[service_tiers.priority.models.'gpt-5.6'.long_prompt]\nthreshold_tokens=0\ninput_per_million=2\noutput_per_million=4\ncache_read_per_million=0.5\ncache_creation_per_million=3\n"
+        );
+        assert!(PricingTable::with_overrides(&long).is_err());
+        assert!(
+            PricingTable::with_overrides(&long.replace("threshold_tokens=0", "threshold_tokens=1"))
+                .is_ok()
+        );
+        // Different concrete tiers may price the same normalized model family.
+        assert!(
+            PricingTable::with_overrides(&format!("{source}{}", tier_rates("flex", "gpt-5.6-sol")))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn tier_tariff_fingerprints_track_applicability_and_rates_without_spelling_noise() {
+        let source = tier_rates("priority", "gpt-5.6");
+        let table = PricingTable::with_overrides(&source).unwrap();
+        for equivalent in [
+            format!("# reviewed rates\n{source}"),
+            source.replace("gpt-5.6", "GPT-5.6-SOL-2026-12-01"),
+        ] {
+            assert_eq!(
+                table.override_digest,
+                PricingTable::with_overrides(&equivalent)
+                    .unwrap()
+                    .override_digest
+            );
+        }
+        for changed in [
+            String::new(),
+            source.replace("priority", "flex"),
+            source.replace("gpt-5.6", "gpt-6.2-sol"),
+            source.replace("input_per_million = 2.0", "input_per_million = 3.0"),
+            source.replace(
+                "cache_creation_1h_per_million = 7.0",
+                "cache_creation_1h_per_million = 8.0",
+            ),
+        ] {
+            assert_ne!(
+                table.override_digest,
+                PricingTable::with_overrides(&changed)
+                    .unwrap()
+                    .override_digest
+            );
         }
     }
 }

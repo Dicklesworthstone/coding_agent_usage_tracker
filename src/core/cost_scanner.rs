@@ -789,28 +789,25 @@ fn add_responses(
             .entry(canonical_model_id(&response.model))
             .or_default();
         model.tokens = model.tokens.saturating_add(tokens.total_tokens());
-        match pricing.response_cost(&response.model, &tokens) {
-            Some(cost) => {
-                day.cost_usd += cost;
-                day.priced_responses += 1;
-                *model.cost.get_or_insert(0.0) += cost;
-            }
-            None => {
-                model.unpriced_tokens = model.unpriced_tokens.saturating_add(tokens.total_tokens());
-                let unpriced = tokens
-                    .service_tier
-                    .filter(|tier| *tier != crate::core::pricing::OpenAiServiceTier::Standard)
-                    .map_or_else(
-                        || response.model.clone(),
-                        |tier| {
-                            format!(
-                                "{} (unsupported returned service tier: {tier:?})",
-                                response.model
-                            )
-                        },
-                    );
-                scan.unpriced_models.insert(unpriced);
-            }
+        if let Some(cost) = pricing.response_cost(&response.model, &tokens) {
+            day.cost_usd += cost;
+            day.priced_responses += 1;
+            *model.cost.get_or_insert(0.0) += cost;
+        } else {
+            model.unpriced_tokens = model.unpriced_tokens.saturating_add(tokens.total_tokens());
+            let unpriced = tokens
+                .service_tier
+                .filter(|tier| *tier != crate::core::pricing::OpenAiServiceTier::Standard)
+                .map_or_else(
+                    || response.model.clone(),
+                    |tier| {
+                        format!(
+                            "{} (no applicable tariff for returned service tier: {tier:?})",
+                            response.model
+                        )
+                    },
+                );
+            scan.unpriced_models.insert(unpriced);
         }
     }
 }
