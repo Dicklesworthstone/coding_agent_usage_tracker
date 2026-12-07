@@ -10,7 +10,7 @@ use crate::core::pricing::{PricingTable, canonical_model_id};
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
     SessionResponse, claude_config_dirs, codex_config_dir, collect_logs_for, gemini_config_dir,
-    scan_directories,
+    scan_directories, scan_directories_retained,
 };
 use crate::error::{CautError, Result};
 use crate::storage::{cache, paths::AppPaths};
@@ -32,7 +32,7 @@ fn reporting_days(now: DateTime<Utc>) -> RangeInclusive<NaiveDate> {
 
 /// Version of the on-disk envelope. The build revision also invalidates cached
 /// prices and parser results when a new binary is installed.
-const COST_CACHE_VERSION: u32 = 5;
+const COST_CACHE_VERSION: u32 = 6;
 const COST_CACHE_BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     ":",
@@ -81,10 +81,25 @@ struct CachedCostScan {
     version: u32,
     build: String,
     pricing_digest: Option<String>,
+    history_revision: Option<i64>,
+    history_context: Option<HistoryCacheContext>,
     day: NaiveDate,
     roots: Vec<PathBuf>,
     inputs: Vec<CostInputFile>,
     payload: CostPayload,
+}
+
+/// A revision is meaningful only within its archive and effective policy.
+/// Data and cache directories can be configured independently, and changing
+/// retention must not reuse a report that skipped the new pruning policy.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct HistoryCacheContext {
+    path: PathBuf,
+    detailed_retention_days: Option<i64>,
+    aggregate_retention_days: Option<i64>,
+    max_size_bytes: Option<u64>,
+    compaction_enabled: bool,
+    prune_interval_hours: i64,
 }
 
 /// Track all files that can affect the selected provider, including new logs,
@@ -229,6 +244,7 @@ struct SessionLogScan {
     /// Session log files found, inside the window or not.
     log_files: usize,
     source_issues: Vec<String>,
+    history_revision: Option<i64>,
     /// Usage per UTC date (`YYYY-MM-DD`).
     days: BTreeMap<String, DailyUsage>,
     /// Observed independently of the dated 30-day window.
@@ -255,6 +271,7 @@ struct ClaudeDailyActivity {
 pub struct CostScanner {
     paths: AppPaths,
     pricing: PricingTable,
+    retain_history: bool,
 }
 
 impl CostScanner {
@@ -264,6 +281,7 @@ impl CostScanner {
         Self {
             paths: AppPaths::new(),
             pricing: PricingTable::current(),
+            retain_history: false,
         }
     }
 
@@ -274,7 +292,11 @@ impl CostScanner {
     pub fn configured() -> Result<Self> {
         let paths = AppPaths::new();
         let pricing = PricingTable::configured()?;
-        Ok(Self { paths, pricing })
+        Ok(Self {
+            paths,
+            pricing,
+            retain_history: true,
+        })
     }
 
     /// Scan cost data for a provider. Unchanged inputs reuse a persistent cache;
@@ -318,14 +340,20 @@ impl CostScanner {
             })
             .collect();
         let inputs = cost_inputs(provider, &roots).ok();
+        let history_revision = self.history_revision(provider, &roots);
+        let history_context = self.history_cache_context();
         let cache_path = self.paths.cost_usage_cache(provider.cli_name());
         if !refresh
             && let Some(inputs) = &inputs
+            && let Ok(history_revision) = &history_revision
+            && let Ok(history_context) = &history_context
             && let Ok(file) = File::open(&cache_path)
             && let Ok(cached) = serde_json::from_reader::<_, CachedCostScan>(file)
             && cached.version == COST_CACHE_VERSION
             && cached.build == COST_CACHE_BUILD
             && cached.pricing_digest == self.pricing.override_digest
+            && cached.history_revision == *history_revision
+            && cached.history_context.as_ref() == history_context.as_ref()
             && cached.day == now.date_naive()
             && cached.roots == roots
             && cached.inputs == *inputs
@@ -336,19 +364,22 @@ impl CostScanner {
             return Ok(cached.payload);
         }
 
+        let mut observed_history_revision = None;
         let mut payload = match provider {
-            Provider::Claude => self.scan_claude_dirs(&roots, now)?,
+            Provider::Claude => {
+                self.scan_claude_dirs(&roots, now, &mut observed_history_revision)?
+            }
             Provider::Codex => {
                 let root = roots.first().ok_or_else(|| {
                     CautError::Config("Codex scan requires a source directory".to_string())
                 })?;
-                self.scan_codex_dir(root, now)?
+                self.scan_codex_dir(root, now, &mut observed_history_revision)?
             }
             Provider::Gemini => {
                 let root = roots.first().ok_or_else(|| {
                     CautError::Config("Gemini scan requires a source directory".to_string())
                 })?;
-                self.scan_gemini_dir(root, now)?
+                self.scan_gemini_dir(root, now, &mut observed_history_revision)?
             }
             _ => {
                 return Err(CautError::Config(format!(
@@ -378,10 +409,25 @@ impl CostScanner {
                     return Ok(payload);
                 }
             }
+            // Cache against the exact transaction that produced this report.
+            // A concurrent ingestion or prune must not be stamped onto a
+            // payload that never observed that revision's receipts.
+            let history_revision = match self.history_revision(provider, &roots) {
+                Ok(after) if after == observed_history_revision => after,
+                _ => return Ok(payload),
+            };
+            // Config may change while the sources are being read. Do not
+            // stamp a report with a policy that its scan did not observe.
+            let history_context = match (history_context, self.history_cache_context()) {
+                (Ok(before), Ok(after)) if before == after => after,
+                _ => return Ok(payload),
+            };
             let cached = CachedCostScan {
                 version: COST_CACHE_VERSION,
                 build: COST_CACHE_BUILD.to_string(),
                 pricing_digest: self.pricing.override_digest.clone(),
+                history_revision,
+                history_context,
                 day: now.date_naive(),
                 roots,
                 inputs,
@@ -394,6 +440,70 @@ impl CostScanner {
         Ok(payload)
     }
 
+    fn history_cache_context(&self) -> Result<Option<HistoryCacheContext>> {
+        if !self.retain_history {
+            return Ok(None);
+        }
+        let retention = crate::storage::Config::load_for_invocation()?
+            .storage
+            .retention_policy()?;
+        // Resolve relative data overrides without requiring an existing DB.
+        // Keep '..' components: collapsing through a symlink can join archives.
+        let path = std::path::absolute(self.paths.history_db_file())?
+            .components()
+            .collect();
+        Ok(Some(HistoryCacheContext {
+            path,
+            detailed_retention_days: retention.detailed_retention_days,
+            aggregate_retention_days: retention.aggregate_retention_days,
+            max_size_bytes: retention.max_size_bytes,
+            compaction_enabled: retention.compaction_enabled,
+            prune_interval_hours: retention.prune_interval_hours,
+        }))
+    }
+
+    fn history_revision(&self, provider: Provider, roots: &[PathBuf]) -> Result<Option<i64>> {
+        if !self.retain_history {
+            return Ok(None);
+        }
+        let subdirectories: &[&str] = match provider {
+            Provider::Claude => &["projects"],
+            Provider::Codex => &["sessions", "archived_sessions"],
+            Provider::Gemini => &["tmp"],
+            _ => &[],
+        };
+        let directories: Vec<_> = roots
+            .iter()
+            .flat_map(|root| {
+                subdirectories
+                    .iter()
+                    .map(move |directory| root.join(directory))
+            })
+            .collect();
+        crate::storage::session_history::revision(
+            &self.paths.history_db_file(),
+            provider,
+            &directories,
+        )
+        .map(Some)
+    }
+
+    fn scan_logs(
+        &self,
+        provider: Provider,
+        directories: &[PathBuf],
+        window: &RangeInclusive<NaiveDate>,
+    ) -> SessionLogScan {
+        let history_path = self.retain_history.then(|| self.paths.history_db_file());
+        scan_session_logs(
+            provider,
+            directories,
+            window,
+            &self.pricing,
+            history_path.as_deref(),
+        )
+    }
+
     /// Scan Claude usage under the given Claude Code config directories.
     ///
     /// Session logs (`<dir>/projects/**/*.jsonl`) are the primary source: each assistant
@@ -402,12 +512,18 @@ impl CostScanner {
     /// content block and resumed sessions repeat earlier entries. Without session logs,
     /// `stats-cache.json` gives per-day token totals but no cost. With neither, this is an
     /// error, so a missing source is not reported as zero usage.
-    fn scan_claude_dirs(&self, config_dirs: &[PathBuf], now: DateTime<Utc>) -> Result<CostPayload> {
+    fn scan_claude_dirs(
+        &self,
+        config_dirs: &[PathBuf],
+        now: DateTime<Utc>,
+        history_revision: &mut Option<i64>,
+    ) -> Result<CostPayload> {
         let window = reporting_days(now);
         let projects_dirs: Vec<PathBuf> =
             config_dirs.iter().map(|dir| dir.join("projects")).collect();
-        let scan = scan_session_logs(Provider::Claude, &projects_dirs, &window, &self.pricing);
-        if scan.log_files > 0 {
+        let scan = self.scan_logs(Provider::Claude, &projects_dirs, &window);
+        *history_revision = scan.history_revision;
+        if scan.log_files > 0 || !scan.days.is_empty() || scan.undated.is_some() {
             return Ok(payload_from_logs("claude", &scan, now));
         }
 
@@ -542,13 +658,19 @@ impl CostScanner {
     }
 
     /// Scan Codex's local session files, including archived sessions.
-    fn scan_codex_dir(&self, codex_dir: &Path, now: DateTime<Utc>) -> Result<CostPayload> {
+    fn scan_codex_dir(
+        &self,
+        codex_dir: &Path,
+        now: DateTime<Utc>,
+        history_revision: &mut Option<i64>,
+    ) -> Result<CostPayload> {
         let window = reporting_days(now);
         let directories = [
             codex_dir.join("sessions"),
             codex_dir.join("archived_sessions"),
         ];
-        let scan = scan_session_logs(Provider::Codex, &directories, &window, &self.pricing);
+        let scan = self.scan_logs(Provider::Codex, &directories, &window);
+        *history_revision = scan.history_revision;
         if scan.log_files == 0 && scan.source_issues.is_empty() {
             return Err(CautError::Config(format!(
                 "no Codex usage data found: no session logs under {} (sessions or archived_sessions)",
@@ -560,14 +682,15 @@ impl CostScanner {
 
     /// Scan native Gemini conversation files, including older JSON snapshots.
     /// The shared parser reconciles repeated messages before event-time billing.
-    fn scan_gemini_dir(&self, gemini_dir: &Path, now: DateTime<Utc>) -> Result<CostPayload> {
+    fn scan_gemini_dir(
+        &self,
+        gemini_dir: &Path,
+        now: DateTime<Utc>,
+        history_revision: &mut Option<i64>,
+    ) -> Result<CostPayload> {
         let window = reporting_days(now);
-        let scan = scan_session_logs(
-            Provider::Gemini,
-            &[gemini_dir.join("tmp")],
-            &window,
-            &self.pricing,
-        );
+        let scan = self.scan_logs(Provider::Gemini, &[gemini_dir.join("tmp")], &window);
+        *history_revision = scan.history_revision;
         if scan.log_files == 0 && scan.source_issues.is_empty() {
             return Err(CautError::Config(format!(
                 "no Gemini usage data found: no session JSON or JSONL logs under {} (tmp/*/chats)",
@@ -590,11 +713,16 @@ fn scan_session_logs(
     directories: &[PathBuf],
     window: &RangeInclusive<NaiveDate>,
     pricing: &PricingTable,
+    history_path: Option<&Path>,
 ) -> SessionLogScan {
-    let observed = scan_directories(provider, directories);
+    let observed = history_path.map_or_else(
+        || scan_directories(provider, directories),
+        |path| scan_directories_retained(provider, directories, path),
+    );
     let mut scan = SessionLogScan {
         log_files: observed.log_files,
         source_issues: observed.issues,
+        history_revision: observed.history_revision,
         ..SessionLogScan::default()
     };
     add_responses(observed.responses, window, pricing, &mut scan);
@@ -1059,7 +1187,7 @@ mod tests {
 
         let scanner = CostScanner::new();
         let payload = scanner
-            .scan_claude_dirs(&[config], claude_scan_now())
+            .scan_claude_dirs(&[config], claude_scan_now(), &mut None)
             .expect("session logs should be scanned");
 
         assert_eq!(payload.provider, "claude");
@@ -1141,7 +1269,7 @@ mod tests {
         );
 
         let payload = CostScanner::new()
-            .scan_claude_dirs(&[config], claude_scan_now())
+            .scan_claude_dirs(&[config], claude_scan_now(), &mut None)
             .expect("an existing but quiet log directory is a real zero");
         assert!(payload.daily.is_empty());
         assert_eq!(payload.session_tokens, Some(0));
@@ -1156,7 +1284,7 @@ mod tests {
         std::fs::create_dir_all(config.join("projects")).unwrap();
 
         let err = CostScanner::new()
-            .scan_claude_dirs(&[config], claude_scan_now())
+            .scan_claude_dirs(&[config], claude_scan_now(), &mut None)
             .expect_err("no session logs and no stats cache must be reported");
         let message = err.to_string();
         assert!(
@@ -1189,7 +1317,7 @@ mod tests {
         .unwrap();
 
         let payload = CostScanner::new()
-            .scan_claude_dirs(&[config], claude_scan_now())
+            .scan_claude_dirs(&[config], claude_scan_now(), &mut None)
             .expect("stats cache fallback");
 
         let dates: Vec<&str> = payload.daily.iter().map(|d| d.date.as_str()).collect();
@@ -1319,7 +1447,7 @@ mod tests {
         .unwrap();
 
         let payload = CostScanner::new()
-            .scan_codex_dir(dir.path(), claude_scan_now())
+            .scan_codex_dir(dir.path(), claude_scan_now(), &mut None)
             .unwrap();
         assert_eq!(payload.provider, "codex");
         assert_eq!(payload.daily.len(), 2);
@@ -1352,7 +1480,7 @@ mod tests {
         content.push_str("\n{malformed trailing record\n");
         std::fs::write(session, content).unwrap();
         let payload = CostScanner::new()
-            .scan_codex_dir(dir.path(), claude_scan_now())
+            .scan_codex_dir(dir.path(), claude_scan_now(), &mut None)
             .unwrap();
         assert_eq!(payload.last_30_days_tokens, Some(3_350));
         assert_cost(payload.last_30_days_cost_usd, 0.006_925);
@@ -1365,7 +1493,7 @@ mod tests {
         std::fs::create_dir_all(session.parent().unwrap()).unwrap();
         std::fs::write(session, CODEX_ROLLOUT.replace("2026-11-19", "2026-09-19")).unwrap();
         let payload = CostScanner::new()
-            .scan_codex_dir(dir.path(), claude_scan_now())
+            .scan_codex_dir(dir.path(), claude_scan_now(), &mut None)
             .unwrap();
         assert_eq!(payload.daily.len(), 1);
         assert_eq!(payload.last_30_days_tokens, Some(2_150));
@@ -1381,7 +1509,7 @@ mod tests {
         )
         .unwrap();
         let error = CostScanner::new()
-            .scan_codex_dir(dir.path(), claude_scan_now())
+            .scan_codex_dir(dir.path(), claude_scan_now(), &mut None)
             .unwrap_err();
         assert!(error.to_string().contains("no Codex usage data found"));
     }
@@ -1393,7 +1521,7 @@ mod tests {
         std::fs::create_dir_all(session.parent().unwrap()).unwrap();
         std::fs::write(session, CODEX_ROLLOUT.replace("gpt-4o", "unpriced-model")).unwrap();
         let payload = CostScanner::new()
-            .scan_codex_dir(dir.path(), claude_scan_now())
+            .scan_codex_dir(dir.path(), claude_scan_now(), &mut None)
             .unwrap();
         assert_eq!(payload.last_30_days_tokens, Some(3_350));
         assert_eq!(payload.last_30_days_cost_usd, None);
@@ -1435,7 +1563,7 @@ mod tests {
             vec![complete, partial],
         ] {
             let payload = CostScanner::new()
-                .scan_claude_dirs(&roots, claude_scan_now())
+                .scan_claude_dirs(&roots, claude_scan_now(), &mut None)
                 .unwrap();
             assert_eq!(payload.last_30_days_tokens, Some(1_100));
             assert_cost(payload.last_30_days_cost_usd, 0.0153);
@@ -1450,6 +1578,7 @@ mod tests {
                 data: root.join("caut-data"),
             },
             pricing: PricingTable::current(),
+            retain_history: false,
         }
     }
 
@@ -1464,6 +1593,163 @@ mod tests {
             0,
             (0, 0),
         )
+    }
+
+    struct HistoryConfigOverride(Option<std::ffi::OsString>);
+
+    impl HistoryConfigOverride {
+        #[allow(unsafe_code)]
+        fn set(path: &Path) -> Self {
+            let previous = std::env::var_os("CAUT_CONFIG");
+            // SAFETY: Callers hold the suite-wide environment lock.
+            unsafe { std::env::set_var("CAUT_CONFIG", path) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for HistoryConfigOverride {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // SAFETY: The override is dropped before its environment lock.
+            unsafe {
+                if let Some(previous) = &self.0 {
+                    std::env::set_var("CAUT_CONFIG", previous);
+                } else {
+                    std::env::remove_var("CAUT_CONFIG");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_cost_cache_isolates_data_directories_with_equal_revisions() {
+        let _env = crate::test_utils::lock_env();
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[storage]\nretention = 'unlimited'\n").unwrap();
+        let _config = HistoryConfigOverride::set(&config);
+        let now = claude_scan_now();
+        let roots = vec![dir.path().join("native")];
+        let source = roots[0].join("projects/p/session.jsonl");
+        let mut first = isolated_scanner(dir.path());
+        first.retain_history = true;
+        first.paths.data = dir.path().join("history-a");
+        let mut second = isolated_scanner(dir.path());
+        second.retain_history = true;
+        second.paths.data = dir.path().join("history-b");
+
+        write_lines(&source, &[cached_claude_line("m1", 1_000, now)]);
+        first
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        write_lines(&source, &[cached_claude_line("m1", 2_000, now)]);
+        second
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        std::fs::rename(&source, dir.path().join("removed-native.jsonl")).unwrap();
+        assert_eq!(
+            first.history_revision(Provider::Claude, &roots).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            second.history_revision(Provider::Claude, &roots).unwrap(),
+            Some(1)
+        );
+
+        let from_first = first
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::seconds(1))
+            .unwrap();
+        assert_eq!(from_first.last_30_days_tokens, Some(1_000));
+        // Both invocations have the same cache directory, native source
+        // manifest and archive revision; their retained receipts still differ.
+        let from_second = second
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::seconds(2))
+            .unwrap();
+        assert_eq!(from_second.last_30_days_tokens, Some(2_000));
+        assert_eq!(from_second.updated_at, now + Duration::seconds(2));
+
+        second.paths.data.push(".");
+        let same_archive = second
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::seconds(3))
+            .unwrap();
+        assert_eq!(same_archive.updated_at, from_second.updated_at);
+        assert_eq!(same_archive.last_30_days_tokens, Some(2_000));
+    }
+
+    #[test]
+    fn retained_cost_cache_applies_changed_retention_without_new_logs() {
+        let _env = crate::test_utils::lock_env();
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[storage]\nretention = 'unlimited'\n").unwrap();
+        let _config = HistoryConfigOverride::set(&config);
+        let now = Utc::now();
+        let roots = vec![dir.path().join("native")];
+        let source = roots[0].join("projects/p/session.jsonl");
+        write_lines(
+            &source,
+            &[
+                cached_claude_line("older", 2_000, now - Duration::days(2)),
+                cached_claude_line("recent", 1_000, now - Duration::hours(2)),
+            ],
+        );
+        let mut scanner = isolated_scanner(dir.path());
+        scanner.retain_history = true;
+        scanner
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        std::fs::rename(&source, dir.path().join("removed-native.jsonl")).unwrap();
+        let retained = scanner
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::seconds(1))
+            .unwrap();
+        assert_eq!(retained.last_30_days_tokens, Some(3_000));
+
+        std::fs::write(&config, "[storage]\nretention = 1\n").unwrap();
+        let expired = scanner
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::seconds(2))
+            .unwrap();
+        assert_eq!(expired.last_30_days_tokens, Some(1_000));
+        assert_eq!(expired.updated_at, now + Duration::seconds(2));
+        assert!(
+            expired
+                .source_issues
+                .iter()
+                .any(|issue| issue.contains("history policy"))
+        );
+    }
+
+    #[test]
+    fn retained_cost_cache_does_not_hide_invalid_retention_configuration() {
+        let _env = crate::test_utils::lock_env();
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[storage]\nretention = 'unlimited'\n").unwrap();
+        let _config = HistoryConfigOverride::set(&config);
+        let now = claude_scan_now();
+        let roots = vec![dir.path().join("native")];
+        write_lines(
+            &roots[0].join("projects/p/session.jsonl"),
+            &[cached_claude_line("m1", 1_000, now)],
+        );
+        let mut scanner = isolated_scanner(dir.path());
+        scanner.retain_history = true;
+        scanner
+            .scan_cached(Provider::Claude, &roots, false, now)
+            .unwrap();
+        let cache_path = scanner.paths.cost_usage_cache("claude");
+        let cached = std::fs::read(&cache_path).unwrap();
+        std::fs::write(&config, "[storage]\nretention = 0\n").unwrap();
+        let live = scanner
+            .scan_cached(Provider::Claude, &roots, false, now + Duration::seconds(1))
+            .unwrap();
+        assert_eq!(live.last_30_days_tokens, Some(1_000));
+        assert_eq!(live.updated_at, now + Duration::seconds(1));
+        assert!(
+            live.source_issues
+                .iter()
+                .any(|issue| issue.contains("retention"))
+        );
+        assert_eq!(std::fs::read(&cache_path).unwrap(), cached);
     }
 
     #[test]

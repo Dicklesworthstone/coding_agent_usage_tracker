@@ -145,6 +145,8 @@ impl RetentionPolicy {
 pub struct PruneResult {
     /// Number of detailed snapshots deleted.
     pub detailed_deleted: usize,
+    /// Number of retained session billing receipts deleted.
+    pub session_receipts_deleted: usize,
     /// Number of daily aggregates created.
     pub aggregates_created: usize,
     /// Number of old aggregates deleted.
@@ -882,21 +884,25 @@ impl HistoryStore {
 
         // Phase 1: Expire detailed data only when an age was configured.
         if let Some(days) = policy.detailed_retention_days {
-            let cutoff = Utc::now() - Duration::days(days);
+            let receipt_cutoff = Utc::now() - Duration::days(days);
             // A daily summary must never include observations that remain raw:
             // retain the boundary day in full until it can be compacted atomically.
             let cutoff = if policy.compaction_enabled {
-                start_of_day(cutoff.date_naive())
+                start_of_day(receipt_cutoff.date_naive())
             } else {
-                cutoff
+                receipt_cutoff
             };
             if policy.compaction_enabled {
                 result.aggregates_created = self.aggregate_old_snapshots(&cutoff, dry_run)?;
             }
             if dry_run {
                 result.detailed_deleted = self.count_old_snapshots(&cutoff)?;
+                result.session_receipts_deleted =
+                    super::session_history::count_before(&self.conn, receipt_cutoff)?;
             } else {
                 result.detailed_deleted = self.delete_old_snapshots(&cutoff)?;
+                result.session_receipts_deleted =
+                    super::session_history::prune_before(&self.conn, receipt_cutoff)?;
             }
         }
 
@@ -921,8 +927,10 @@ impl HistoryStore {
         {
             result.size_limit_triggered = true;
             if !dry_run {
-                let (detailed_deleted, aggregates_deleted) = self.enforce_size_limit(max_size)?;
+                let (detailed_deleted, receipts_deleted, aggregates_deleted) =
+                    self.enforce_size_limit(max_size)?;
                 result.detailed_deleted += detailed_deleted;
+                result.session_receipts_deleted += receipts_deleted;
                 result.aggregates_deleted += aggregates_deleted;
             }
         }
@@ -934,7 +942,9 @@ impl HistoryStore {
         }
 
         // Phase 4: Vacuum if significant data removed
-        let significant_change = result.detailed_deleted > 100 || result.aggregates_deleted > 10;
+        let significant_change = result.detailed_deleted > 100
+            || result.session_receipts_deleted > 100
+            || result.aggregates_deleted > 10;
         if !dry_run && (significant_change || result.size_limit_triggered) {
             self.conn
                 .execute_batch("VACUUM")
@@ -1196,8 +1206,9 @@ impl HistoryStore {
     }
 
     /// Enforce size limit by deleting oldest data.
-    fn enforce_size_limit(&self, max_bytes: u64) -> Result<(usize, usize)> {
+    fn enforce_size_limit(&self, max_bytes: u64) -> Result<(usize, usize, usize)> {
         let mut detailed_deleted = 0;
+        let mut receipts_deleted = 0;
         let mut aggregates_deleted = 0;
         // Delete oldest snapshots in batches until under limit
         loop {
@@ -1219,6 +1230,11 @@ impl HistoryStore {
             detailed_deleted += deleted;
 
             if deleted == 0 {
+                let receipts = super::session_history::prune_oldest(&self.conn, 100)?;
+                receipts_deleted += receipts;
+                if receipts > 0 {
+                    continue;
+                }
                 // No more snapshots, try aggregates
                 let agg_deleted = self
                     .conn
@@ -1237,7 +1253,7 @@ impl HistoryStore {
             }
         }
 
-        Ok((detailed_deleted, aggregates_deleted))
+        Ok((detailed_deleted, receipts_deleted, aggregates_deleted))
     }
 }
 

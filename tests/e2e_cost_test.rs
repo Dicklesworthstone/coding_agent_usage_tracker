@@ -728,6 +728,8 @@ fn isolated_local_command(command: &str, provider: &str, root: &Path) -> Command
         .env("CLAUDE_CONFIG_DIR", root)
         .env("GEMINI_CLI_HOME", root)
         .env_remove("SANDBOX")
+        .env_remove("CAUT_CONFIG")
+        .env_remove("CAUT_BUDGETS")
         .env("CAUT_CONFIG_DIR", root.join("caut-config"))
         .env("CAUT_CACHE_DIR", root.join("caut-cache"))
         .env("CAUT_DATA_DIR", root.join("caut-data"))
@@ -2262,4 +2264,247 @@ fn invalid_token_only_sources_cannot_establish_zero_usage() {
         assert!(cost["data"][0]["sourceIssues"].is_null());
         assert_eq!(cost["data"][0]["last30DaysTokens"], 0);
     }
+}
+
+fn retained_usage_fixture(
+    root: &Path,
+    provider: &str,
+    id: &str,
+) -> (PathBuf, serde_json::Value, &'static str, f64) {
+    let (path, mut record, model, cost) = match provider {
+        "gemini" => {
+            let (chats, _) = gemini_chat_directory(root);
+            (
+                chats.join("session.jsonl"),
+                serde_json::json!({
+                    "id": id, "type": "gemini", "timestamp": chrono::Utc::now(),
+                    "model": "gemini-2.5-flash",
+                    "tokens": {"input": 1_000, "output": 100, "cached": 0, "total": 1_100}
+                }),
+                "gemini-2.5-flash",
+                0.000_55,
+            )
+        }
+        _ => (
+            accounting_log(root, provider),
+            accounting_record(
+                provider,
+                id,
+                &serde_json::json!({"input_tokens": 1_000, "output_tokens": 100}),
+            ),
+            if provider == "claude" {
+                "claude-sonnet-4-6"
+            } else {
+                "gpt-4o"
+            },
+            if provider == "claude" { 0.0045 } else { 0.0035 },
+        ),
+    };
+    record["content"] = serde_json::json!("private-transcript-never-retained");
+    (path, record, model, cost)
+}
+
+fn write_retained_budget(root: &Path, provider: &str, limit: f64) {
+    let config = root.join("caut-config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("budgets.toml"),
+        format!("[settings]\ntimezone='utc'\n[{provider}]\ndaily_cost_usd={limit}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Follow one receipt through all readers, pruning and repricing.
+fn retained_receipts_survive_native_log_loss_and_agree_across_all_local_reports() {
+    for (provider, first_reader) in [
+        ("claude", "cost"),
+        ("codex", "session"),
+        ("gemini", "budget"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (path, first, model, expected) = retained_usage_fixture(root, provider, "first");
+        fs::write(&path, first.to_string()).unwrap();
+        write_retained_budget(root, provider, 0.0001);
+
+        // Each public reader must ingest before any cost scan can populate the archive.
+        isolated_local_json(first_reader, provider, root);
+        fs::rename(&path, root.join("saved-native-receipt.backup")).unwrap();
+        let initial = isolated_local_json("cost", provider, root);
+        assert_eq!(initial["data"][0]["last30DaysTokens"], 1_100);
+        assert_json_cost(&initial["data"][0]["last30DaysCostUsd"], expected);
+        assert_eq!(
+            isolated_local_json("cost", provider, root)["data"],
+            initial["data"],
+            "unchanged archives still permit cost-cache reuse"
+        );
+
+        let retained = isolated_local_json("cost", provider, root);
+        assert_eq!(retained["data"][0]["last30DaysTokens"], 1_100);
+        assert_json_cost(&retained["data"][0]["last30DaysCostUsd"], expected);
+        assert!(
+            retained["data"][0]["sourceIssues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|issue| issue.as_str().unwrap().contains("retained"))
+        );
+        let sessions = isolated_local_json_with("session", provider, root, &["--list"]);
+        assert_eq!(sessions["coverageComplete"], false);
+        assert_eq!(sessions["totals"]["totalInputTokens"], 1_000);
+        assert_json_cost(&sessions["totals"]["totalCostUsd"], expected);
+        let budget = isolated_local_json("budget", provider, root);
+        assert_eq!(budget["health"], "exceeded");
+        assert_eq!(
+            budget["providers"][0]["budgets"][0]["coverageComplete"],
+            false
+        );
+        assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
+
+        let (_, second, _, _) = retained_usage_fixture(root, provider, "second");
+        fs::write(&path, second.to_string()).unwrap();
+        fs::copy(&path, path.with_file_name("fork.jsonl")).unwrap();
+        let combined = isolated_local_json("cost", provider, root);
+        assert_eq!(combined["data"][0]["last30DaysTokens"], 2_200);
+        assert_json_cost(&combined["data"][0]["last30DaysCostUsd"], expected * 2.0);
+
+        // Stored tokens are repriced; historical dollar totals are never frozen.
+        fs::write(root.join("caut-config/pricing.toml"), format!(
+            "[models.\"{model}\"]\ninput_per_million=10\noutput_per_million=20\ncache_read_per_million=1\ncache_creation_per_million=2\n"
+        )).unwrap();
+        let repriced = isolated_local_json("cost", provider, root);
+        assert_json_cost(&repriced["data"][0]["last30DaysCostUsd"], 0.024);
+        let sessions = isolated_local_json_with("session", provider, root, &["--list"]);
+        assert_eq!(sessions["totals"]["totalInputTokens"], 2_000);
+        assert_eq!(sessions["totals"]["totalOutputTokens"], 200);
+        assert_json_cost(&sessions["totals"]["totalCostUsd"], 0.024);
+        let budget = isolated_local_json("budget", provider, root);
+        assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], 0.024);
+
+        let connection =
+            rusqlite::Connection::open(root.join("caut-data/usage-history.sqlite")).unwrap();
+        let documents: String = connection
+            .query_row(
+                "SELECT group_concat(usage_json) FROM session_usage_archive",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!documents.contains("private-transcript-never-retained"));
+        drop(connection);
+
+        // A different native source with the same caut DB has a separate archive.
+        let other_source = tempfile::tempdir().unwrap();
+        let variable = match provider {
+            "claude" => "CLAUDE_CONFIG_DIR",
+            "codex" => "CODEX_HOME",
+            _ => "GEMINI_CLI_HOME",
+        };
+        let output = isolated_local_command("session", provider, root)
+            .args(["--json", "--list"])
+            .env(variable, other_source.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let isolated: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(isolated["totals"]["sessionCount"], 0);
+        assert_eq!(isolated["sessions"], serde_json::json!([]));
+    }
+}
+
+#[test]
+fn archive_failure_preserves_live_subtotals_without_certifying_budget_safety() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (path, record, _, expected) = retained_usage_fixture(root, "claude", "first");
+    fs::write(path, record.to_string()).unwrap();
+    write_retained_budget(root, "claude", 1.0);
+    // A directory in place of the database produces a portable, real open error.
+    fs::create_dir_all(root.join("caut-data/usage-history.sqlite")).unwrap();
+
+    let cost = isolated_local_json("cost", "claude", root);
+    assert_eq!(cost["data"][0]["last30DaysTokens"], 1_100);
+    assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], expected);
+    assert!(
+        cost["data"][0]["sourceIssues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| {
+                issue
+                    .as_str()
+                    .unwrap()
+                    .contains("Cannot reconcile retained session history")
+            })
+    );
+    let sessions = isolated_local_json_with("session", "claude", root, &["--list"]);
+    assert_eq!(sessions["coverageComplete"], false);
+    assert_json_cost(&sessions["totals"]["totalCostUsd"], expected);
+    let budget = isolated_local_json("budget", "claude", root);
+    assert_eq!(budget["health"], "unknown");
+    assert_eq!(
+        budget["providers"][0]["budgets"][0]["coverageComplete"],
+        false
+    );
+    assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
+}
+
+#[test]
+fn history_prune_previews_and_removes_retained_receipts_and_invalidates_cost_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (path, mut old, _, expected) = retained_usage_fixture(root, "claude", "old");
+    old["timestamp"] = serde_json::json!(chrono::Utc::now() - chrono::Duration::days(3));
+    let (_, new, _, _) = retained_usage_fixture(root, "claude", "new");
+    fs::write(&path, format!("{old}\n{new}\n")).unwrap();
+    isolated_local_json("cost", "claude", root);
+    fs::rename(path, root.join("saved-native-receipts.backup")).unwrap();
+    assert_eq!(
+        isolated_local_json("cost", "claude", root)["data"][0]["last30DaysTokens"],
+        2_200
+    );
+
+    for dry_run in [true, false] {
+        let mut command = caut_cmd();
+        command
+            .args(["history", "prune", "--keep-days", "1", "--json"])
+            .env("CAUT_DATA_DIR", root.join("caut-data"))
+            .env_remove("CAUT_CONFIG")
+            .env("CAUT_CONFIG_DIR", root.join("caut-config"));
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["data"]["dryRun"], dry_run);
+        assert_eq!(report["data"]["sessionReceiptsDeleted"], 1);
+        let cost = isolated_local_json("cost", "claude", root);
+        let multiplier = if dry_run { 2 } else { 1 };
+        assert_eq!(cost["data"][0]["last30DaysTokens"], 1_100 * multiplier);
+        assert_json_cost(
+            &cost["data"][0]["last30DaysCostUsd"],
+            expected * f64::from(multiplier),
+        );
+    }
+    let sessions = isolated_local_json_with("session", "claude", root, &["--list"]);
+    assert_eq!(sessions["coverageComplete"], false);
+    let expected_time =
+        chrono::DateTime::parse_from_rfc3339(new["timestamp"].as_str().unwrap()).unwrap();
+    for field in ["started_at", "ended_at"] {
+        let actual_time =
+            chrono::DateTime::parse_from_rfc3339(sessions["sessions"][0][field].as_str().unwrap())
+                .unwrap();
+        assert_eq!(actual_time, expected_time);
+    }
+    assert_json_cost(&sessions["totals"]["totalCostUsd"], expected);
 }

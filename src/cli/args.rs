@@ -298,7 +298,7 @@ pub struct HistoryPruneArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Compact detailed snapshots older than this many days (overrides config)
+    /// Expire session receipts and compact detailed snapshots older than this many days
     #[arg(long, value_name = "DAYS")]
     pub keep_days: Option<i64>,
 

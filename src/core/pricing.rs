@@ -202,7 +202,7 @@ fn validate_prices(pricing: &ModelPricing) -> Result<()> {
 }
 
 /// Disjoint token counts of one billable response; output includes reasoning.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponseTokens {
     pub input: i64,
     pub output: i64,

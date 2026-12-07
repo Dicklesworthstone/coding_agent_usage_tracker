@@ -20,13 +20,15 @@ use crate::core::budgets::{
 };
 use crate::core::pricing::PricingTable;
 use crate::core::provider::Provider;
+#[cfg(test)]
+use crate::core::session_logs::scan_directories;
 use crate::core::session_logs::{
     CostObservations, SessionResponse, claude_config_dirs, codex_config_dir, gemini_config_dir,
-    scan_directories,
+    scan_directories_retained,
 };
 use crate::error::{CautError, Result};
 
-pub const BUDGET_NOTE: &str = "Costs are API-rate estimates from local Claude/Codex/Gemini response logs, \
+pub const BUDGET_NOTE: &str = "Costs are API-rate estimates from local Claude/Codex/Gemini response logs and retained usage receipts, \
     not subscription bills. Global limits are per-provider defaults; aggregate limits cover \
     the combined spend of their configured providers, regardless of report filters. Missing logs, \
     undated responses and unknown prices cannot prove that spending is within budget.";
@@ -659,7 +661,11 @@ fn read_provider_observations(provider: Provider) -> CostObservations {
     };
     match roots {
         Ok(roots) => {
-            let mut observed = scan_directories(provider, &roots);
+            let mut observed = scan_directories_retained(
+                provider,
+                &roots,
+                &crate::storage::AppPaths::new().history_db_file(),
+            );
             if observed.log_files == 0 {
                 observed
                     .issues

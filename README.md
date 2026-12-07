@@ -1067,9 +1067,25 @@ reports. Readable records survive malformed JSON or invalid UTF-8, and replayed
 records remain deduplicated across active files and archives. JSON exposes
 `coverageComplete: false` when discovery failures, damaged records or omitted
 undated responses may hide usage; `errors` describes the gaps. Human and Markdown
-reports label the amounts as observed subtotals. The daemon's `/sessions`
+reports label the amounts as observed subtotals. The daemon's `/session`
 response exposes the same coverage information. Repairing source files clears
 the diagnostics on the next scan.
+
+Cost, session and budget scans retain identified usage receipts in the history
+database before applying report dates. Previously observed usage remains available
+when Claude, Codex or Gemini rotates or removes its native logs. Replayed responses
+and archived copies are reconciled with the same billing identities, and every
+report applies the current pricing configuration to the retained token counts.
+The archive stores response IDs, model and token metadata, timestamps and project
+paths; it does not store prompts, response content, credentials or fixed dollar
+amounts. Each provider and set of native source directories has its own archive.
+
+Retained usage cannot establish that missing logs contained nothing else. Reports
+therefore flag missing sources as incomplete, while budgets can still prove a
+limit was exceeded by the known subtotal. Responses without stable billing IDs
+remain visible in live reports but cannot be retained safely. Database failures
+preserve live subtotals and expose a coverage warning. The archive begins with
+the first scan; it cannot recover logs removed before caut observed them.
 
 ### API providers: z.ai and Copilot
 
@@ -1770,8 +1786,15 @@ provider supplies no email or organization; the public account uses an observed
 UUID and keeps those identity fields empty. Observations without any usable
 identity or verified scope are omitted from `/accounts`. `/health`
 reports startup/degraded status, refresh times, error counts, and credential watch counts.
-`/cost` exposes local scans for the daemon's selected providers, including Gemini;
-`/session` reports local sessions across supported providers. `caut query` discovers the
+`/cost` and `/session` expose local reports for the daemon's selected providers,
+including Gemini. Transcript scanning and serialization run on bounded blocking
+workers; concurrent readers share a refresh. Reports are cached for the refresh
+interval (clamped to 1–60 seconds), and successful stale reports may be served
+for up to five minutes while a refresh runs. `Age`, `X-Caut-Report-Cache`,
+`X-Caut-Report-TTL-Seconds` and `X-Caut-Report-Refresh` describe freshness.
+A cold report that takes more than ten seconds returns `503` with `Retry-After: 1`;
+changing the selected providers invalidates both reports and retires old scans.
+`caut query` discovers the
 listener's port automatically, including ports assigned by `--port 0`. Use
 `caut query health --pid-file PATH` for a separate monitor or supply `--host`
 or `--port` for a direct connection.
@@ -2072,12 +2095,20 @@ enabled = false
 raw_retention_days = 90
 ```
 
-History is retained indefinitely by default. `caut history stats` reports the
+History, including observed local usage receipts, is retained indefinitely by
+default. `caut history stats` reports the
 effective policy, and `caut history prune --dry-run` previews cleanup. The same
 policy is applied to CLI, watch, dashboard, daemon and MCP collection. Compaction
 is opt-in and operates on complete UTC days; the current daily-summary schema
 cannot safely combine multiple accounts or late samples, so those cases preserve
 the raw records and report an error instead of discarding them.
+
+Explicit age or size limits also expire retained session receipts. `caut history
+prune --dry-run` includes the planned receipt count (`sessionReceiptsDeleted` in
+JSON). Quota snapshot compaction preserves daily quota summaries; expired token
+receipts are removed rather than converted into fixed-price cost summaries.
+Reports retain a coverage warning after receipts expire, so pruned history cannot
+silently become a complete zero-cost period. Current native logs remain readable.
 
 ### Restricting provider sources
 

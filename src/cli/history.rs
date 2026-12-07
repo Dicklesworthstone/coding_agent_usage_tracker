@@ -300,6 +300,7 @@ fn execute_prune(args: &HistoryPruneArgs, format: OutputFormat, pretty: bool) ->
                 "data": {
                     "dryRun": result.dry_run,
                     "detailedDeleted": result.detailed_deleted,
+                    "sessionReceiptsDeleted": result.session_receipts_deleted,
                     "aggregatesCreated": result.aggregates_created,
                     "aggregatesDeleted": result.aggregates_deleted,
                     "bytesFreed": result.bytes_freed,
@@ -338,6 +339,15 @@ fn execute_prune(args: &HistoryPruneArgs, format: OutputFormat, pretty: bool) ->
                     "deleted"
                 },
                 result.detailed_deleted
+            );
+            println!(
+                "| Session receipts {} | {} |",
+                if result.dry_run {
+                    "would be deleted"
+                } else {
+                    "deleted"
+                },
+                result.session_receipts_deleted
             );
             println!(
                 "| Daily aggregates {} | {} |",
@@ -391,6 +401,15 @@ fn execute_prune(args: &HistoryPruneArgs, format: OutputFormat, pretty: bool) ->
                     "deleted"
                 },
                 result.detailed_deleted
+            );
+            println!(
+                "Session receipts {}: {}",
+                if result.dry_run {
+                    "to delete"
+                } else {
+                    "deleted"
+                },
+                result.session_receipts_deleted
             );
             println!(
                 "Daily aggregates {}: {}",

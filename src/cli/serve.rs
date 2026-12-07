@@ -1506,6 +1506,7 @@ mod tests {
         let _pricing = CostEnvVar::set("CAUT_PRICING_PATH", "");
         let _config = CostEnvVar::set("CAUT_CONFIG_DIR", directory.path().join("config"));
         let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path().join("cache"));
+        let _data = CostEnvVar::set("CAUT_DATA_DIR", directory.path().join("data"));
         let _claude = CostEnvVar::set("CLAUDE_CONFIG_DIR", directory.path().join("claude"));
         let _codex = CostEnvVar::set("CODEX_HOME", directory.path().join("codex"));
         let chats = directory.path().join(".gemini/tmp/project/chats");

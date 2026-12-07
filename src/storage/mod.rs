@@ -8,6 +8,7 @@ pub mod history;
 pub mod history_schema;
 pub mod multi_account;
 pub mod paths;
+pub(crate) mod session_history;
 pub(crate) mod switches;
 pub mod token_accounts;
 

@@ -9,12 +9,16 @@ use crate::core::pricing::ResponseTokens;
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+pub(crate) const DISCOVERY_NOTICE: &str =
+    "Some native log sources could not be discovered; unobserved historical usage may be missing";
 
 /// Discovered session log file with metadata.
 #[derive(Debug, Clone)]
@@ -45,6 +49,7 @@ pub struct SessionLogFinder {
     claude_bases: Vec<PathBuf>,
     codex_base: PathBuf,
     gemini_base: Option<PathBuf>,
+    history_path: Option<PathBuf>,
 }
 
 impl SessionLogFinder {
@@ -57,6 +62,7 @@ impl SessionLogFinder {
             claude_bases: claude_config_dirs()?,
             codex_base: codex_config_dir()?,
             gemini_base: Some(gemini_config_dir()?),
+            history_path: Some(crate::storage::AppPaths::new().history_db_file()),
         })
     }
 
@@ -67,6 +73,7 @@ impl SessionLogFinder {
             claude_bases: vec![claude_base],
             codex_base,
             gemini_base: None,
+            history_path: None,
         }
     }
 
@@ -77,6 +84,7 @@ impl SessionLogFinder {
             claude_bases: vec![claude_base],
             codex_base,
             gemini_base: Some(gemini_base),
+            history_path: None,
         }
     }
 
@@ -116,6 +124,10 @@ impl SessionLogFinder {
                 .collect(),
             _ => return (Vec::new(), Vec::new()),
         };
+        if let Some(history_path) = &self.history_path {
+            let observed = scan_sessions_retained(provider, &directories, history_path);
+            return (observed.sessions, observed.issues);
+        }
         let mut sessions = Vec::new();
         let mut projects = BTreeMap::new();
         let coverage = scan_directory_sessions(provider, &directories, |path, parsed| {
@@ -199,7 +211,7 @@ impl SessionLogFinder {
 }
 
 /// Usage totals parsed from one logical session.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionUsage {
     pub session_id: String,
     pub project_path: Option<PathBuf>,
@@ -216,7 +228,7 @@ pub struct SessionUsage {
 }
 
 /// One billable response. Input excludes cached tokens; output includes reasoning.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionResponse {
     pub timestamp: Option<DateTime<Utc>>,
     pub model: String,
@@ -1492,6 +1504,7 @@ pub(super) struct CostObservations {
     pub responses: Vec<SessionResponse>,
     pub log_files: usize,
     pub issues: Vec<String>,
+    pub history_revision: Option<i64>,
 }
 
 pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> CostObservations {
@@ -1507,6 +1520,116 @@ pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> C
         responses: responses.into_records(),
         log_files: coverage.log_files,
         issues: coverage.issues,
+        history_revision: None,
+    }
+}
+
+/// Live and previously observed response metadata in the same source namespace.
+/// `log_files` counts only files that still exist, never retained documents.
+pub(crate) struct RetainedSessionScan {
+    pub sessions: Vec<SessionUsage>,
+    pub log_files: usize,
+    pub issues: Vec<String>,
+    pub history_revision: Option<i64>,
+}
+
+/// Retain identifiable billing receipts before applying any report's time
+/// filters. Reusing the parser's reconciliation rules keeps session reports,
+/// costs and calendar budgets consistent after native logs are pruned.
+pub(crate) fn scan_sessions_retained(
+    provider: Provider,
+    directories: &[PathBuf],
+    history_path: &Path,
+) -> RetainedSessionScan {
+    let mut sessions = Vec::new();
+    let coverage = scan_directory_sessions(provider, directories, |path, mut parsed| {
+        if provider == Provider::Claude {
+            for usage in &mut parsed {
+                if usage.project_path.is_none() {
+                    usage.project_path = extract_claude_project_path(path);
+                }
+            }
+        }
+        sessions.extend(parsed);
+    });
+    let mut observed = RetainedSessionScan {
+        sessions: merge_session_usages(sessions),
+        log_files: coverage.log_files,
+        issues: coverage.issues,
+        history_revision: None,
+    };
+    if coverage.discovery_incomplete {
+        // A later clean scan of known files cannot recover the unknown files
+        // behind an unreadable directory or a skipped link that disappeared.
+        observed.issues.push(DISCOVERY_NOTICE.into());
+    }
+    let retention = match crate::storage::Config::load_for_invocation()
+        .and_then(|config| config.storage.retention_policy())
+    {
+        Ok(policy) => policy,
+        Err(error) => {
+            observed.issues.push(format!(
+                "Cannot apply session history retention: {error}; showing live usage only"
+            ));
+            return observed;
+        }
+    };
+    match crate::storage::session_history::reconcile(
+        history_path,
+        provider,
+        directories,
+        observed.sessions.clone(),
+        &observed.issues,
+        &coverage.sources,
+        &retention,
+    ) {
+        Ok(retained) => {
+            observed.history_revision = Some(retained.revision);
+            observed.sessions = retained.sessions;
+            observed.issues = retained.issues;
+            if retained.retained_responses > 0 {
+                observed.issues.push(format!(
+                    "{} previously observed response(s) are retained in history but no longer present in local logs; totals include retained usage, and unobserved usage may be missing",
+                    retained.retained_responses
+                ));
+            }
+        }
+        Err(error) => observed.issues.push(format!(
+            "Cannot reconcile retained session history: {error}; showing live usage only, which may exclude earlier observations"
+        )),
+    }
+    if (retention.detailed_retention_days.is_some()
+        || retention.aggregate_retention_days.is_some()
+        || retention.max_size_bytes.is_some())
+        && history_path.exists()
+        && let Err(error) = crate::storage::HistoryStore::open(history_path)
+            .and_then(|store| store.maybe_prune(&retention))
+    {
+        observed
+            .issues
+            .push(format!("Cannot maintain retained session history: {error}"));
+    }
+    observed.issues.sort();
+    observed.issues.dedup();
+    observed
+}
+
+/// The cost and budget views flatten the same retained session observation.
+pub(crate) fn scan_directories_retained(
+    provider: Provider,
+    directories: &[PathBuf],
+    history_path: &Path,
+) -> CostObservations {
+    let observed = scan_sessions_retained(provider, directories, history_path);
+    CostObservations {
+        responses: observed
+            .sessions
+            .into_iter()
+            .flat_map(|session| session.responses)
+            .collect(),
+        log_files: observed.log_files,
+        issues: observed.issues,
+        history_revision: observed.history_revision,
     }
 }
 
@@ -1514,6 +1637,8 @@ pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> C
 struct ScanCoverage {
     log_files: usize,
     issues: Vec<String>,
+    sources: Vec<PathBuf>,
+    discovery_incomplete: bool,
 }
 
 /// Keep discovery and read diagnostics identical for costs, budgets and
@@ -1530,7 +1655,9 @@ fn scan_directory_sessions(
     for directory in directories {
         collect_logs_for(provider, directory, &mut paths, &mut observed.issues);
     }
+    observed.discovery_incomplete = !observed.issues.is_empty();
     observed.log_files = paths.len();
+    observed.sources = paths.iter().cloned().collect();
     for path in paths {
         let before = fs::metadata(&path)
             .ok()

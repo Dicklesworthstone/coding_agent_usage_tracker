@@ -1,0 +1,1385 @@
+//! Durable, source-isolated local usage receipts.
+//!
+//! Native logs can be rotated or pruned independently of caut. Keep their
+//! identified billing receipts and reconcile later observations with the same
+//! alias-aware accounting used by live scans. No transcript content, prices or
+//! current-login identity belongs in this archive.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::core::provider::Provider;
+use crate::core::session_logs::{
+    DISCOVERY_NOTICE, SessionResponse, SessionUsage, merge_session_usages,
+};
+use crate::error::{CautError, Result};
+use crate::storage::RetentionPolicy;
+use crate::storage::history_schema::run_migrations;
+
+const DOCUMENT_VERSION: i64 = 1;
+const ANONYMOUS_NOTICE: &str = "Some live responses lack stable billing identities and cannot be retained after their native logs disappear";
+const RETENTION_NOTICE: &str = "Some observed responses were excluded by the configured history policy; historical totals may be incomplete";
+
+pub(crate) struct RetainedSessions {
+    pub sessions: Vec<SessionUsage>,
+    pub issues: Vec<String>,
+    /// Revision of exactly the archive snapshot used for this report.
+    pub revision: i64,
+    /// Identified receipts recovered from storage but absent from live logs.
+    pub retained_responses: usize,
+}
+
+/// An intentionally narrow persisted document. Derived totals and unordered
+/// model sets are recalculated, making revisions stable and prices replaceable.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SessionDocument {
+    session_id: String,
+    project_path: Option<PathBuf>,
+    started_at: Option<DateTime<Utc>>,
+    ended_at: Option<DateTime<Utc>>,
+    message_count: i64,
+    responses: Vec<SessionResponse>,
+}
+
+impl SessionDocument {
+    fn from_usage(usage: SessionUsage) -> Self {
+        let mut responses = usage.responses;
+        for response in &mut responses {
+            response.dedup_aliases.sort();
+            response.dedup_aliases.dedup();
+        }
+        responses.sort_by(|left, right| left.dedup_key.cmp(&right.dedup_key));
+        Self {
+            session_id: usage.session_id,
+            project_path: usage.project_path,
+            started_at: usage.started_at,
+            ended_at: usage.ended_at,
+            message_count: usage.message_count,
+            responses,
+        }
+    }
+
+    fn into_usage(self) -> SessionUsage {
+        SessionUsage {
+            session_id: self.session_id,
+            project_path: self.project_path,
+            started_at: self.started_at,
+            ended_at: self.ended_at,
+            message_count: self.message_count,
+            responses: self.responses,
+            ..SessionUsage::default()
+        }
+    }
+}
+
+struct SourceScope {
+    key: String,
+    roots_json: String,
+}
+
+impl SourceScope {
+    fn new(provider: Provider, roots: &[PathBuf]) -> Result<Self> {
+        if !provider.supports_cost_scan() {
+            return Err(CautError::Config(format!(
+                "{} has no supported local session archive",
+                provider.cli_name()
+            )));
+        }
+        // Do not canonicalize: deleting a native source must not change which
+        // archive is found. `absolute` normalizes '.', but preserves '..' on
+        // Unix because collapsing it through a symlink could join two sources.
+        let roots: BTreeSet<_> = roots
+            .iter()
+            .map(|path| normalized_source_path(path))
+            .collect::<std::io::Result<_>>()?;
+        let roots_json = serde_json::to_string(&roots)?;
+        let mut hash = Sha256::new();
+        hash.update(b"caut-session-sources-v1\0");
+        hash.update(provider.cli_name().as_bytes());
+        hash.update(b"\0");
+        hash.update(roots_json.as_bytes());
+        Ok(Self {
+            key: hex::encode(hash.finalize()),
+            roots_json,
+        })
+    }
+}
+
+fn normalized_source_path(path: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(path).map(|absolute| absolute.components().collect())
+}
+
+fn storage_error(error: impl std::fmt::Display) -> CautError {
+    CautError::Other(anyhow::anyhow!("session usage archive: {error}"))
+}
+
+fn open(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut connection = Connection::open(path).map_err(storage_error)?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(storage_error)?;
+    connection
+        .query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(storage_error)?;
+    run_migrations(&mut connection)?;
+    Ok(connection)
+}
+
+/// Reconcile keyed live receipts atomically with the selected source archive.
+/// Anonymous records are useful live evidence, but cannot be deduplicated
+/// safely against a later scan and are deliberately not persisted.
+pub(crate) fn reconcile(
+    path: &Path,
+    provider: Provider,
+    roots: &[PathBuf],
+    live: Vec<SessionUsage>,
+    live_issues: &[String],
+    live_sources: &[PathBuf],
+    retention: &RetentionPolicy,
+) -> Result<RetainedSessions> {
+    retention.validate()?;
+    let cutoff = retention
+        .detailed_retention_days
+        .map(|days| Utc::now() - chrono::Duration::days(days));
+    let scope = SourceScope::new(provider, roots)?;
+    let has_identified = live.iter().any(|session| {
+        session
+            .responses
+            .iter()
+            .any(|response| response.dedup_key.is_some())
+    });
+    let has_anonymous = live.iter().any(|session| {
+        session
+            .responses
+            .iter()
+            .any(|response| response.dedup_key.is_none())
+    });
+    // Asking about an unused provider must not create application storage.
+    // A malformed-only source is different: retain its incomplete-coverage
+    // evidence even when it has not yielded an identifiable receipt yet.
+    if !has_identified && !has_anonymous && live_issues.is_empty() && !path.try_exists()? {
+        return Ok(RetainedSessions {
+            sessions: merge_session_usages(live),
+            issues: live_issues.to_vec(),
+            revision: 0,
+            retained_responses: 0,
+        });
+    }
+    let mut connection = open(path)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let saved = load_scope(&transaction, &scope, provider)?;
+    let old_documents = load_documents(&transaction, Some(&scope.key))?;
+    let live_keys: BTreeSet<_> = live
+        .iter()
+        .flat_map(|session| &session.responses)
+        .flat_map(response_keys)
+        .map(str::to_owned)
+        .collect();
+    let mut combined = old_documents
+        .values()
+        .map(|document| decode_document(document))
+        .collect::<Result<Vec<_>>>()?;
+    let mut expired = 0;
+    for session in &mut combined {
+        let before = session.responses.len();
+        session
+            .responses
+            .retain(|response| retained_by_age(response, cutoff));
+        let removed = before - session.responses.len();
+        if removed > 0 {
+            refresh_span(session);
+        }
+        expired += removed;
+    }
+    combined.retain(|session| !session.responses.is_empty());
+    combined.extend(live);
+    let sessions = merge_session_usages(combined);
+    // A first scan can already contain receipts too old to persist. Remember
+    // that lost coverage before their native files disappear; otherwise a
+    // remaining healthy transcript could falsely prove a complete subtotal.
+    expired += sessions
+        .iter()
+        .flat_map(|session| &session.responses)
+        .filter(|response| response.dedup_key.is_some() && !retained_by_age(response, cutoff))
+        .count();
+    let retained_responses = sessions
+        .iter()
+        .flat_map(|session| &session.responses)
+        .filter(|response| {
+            response.dedup_key.is_some()
+                && !response_keys(response).any(|key| live_keys.contains(key))
+        })
+        .count();
+    let (issues, issue_sources) = reconcile_coverage(
+        saved.as_ref(),
+        live_issues,
+        live_sources,
+        has_anonymous,
+        expired,
+    )?;
+    let archive = serialize_sessions(&scope.key, &sessions, cutoff)?;
+    if !archive.is_empty() || saved.is_some() || !issues.is_empty() {
+        let changed = old_documents != archive
+            || saved
+                .as_ref()
+                .is_none_or(|saved| saved.issues != issues || saved.issue_sources != issue_sources);
+        if changed {
+            persist_scope(
+                &transaction,
+                &scope,
+                provider,
+                &old_documents,
+                &archive,
+                &issues,
+                &issue_sources,
+            )?;
+        }
+    }
+    let revision = transaction
+        .query_row(
+            "SELECT revision FROM session_usage_scopes WHERE scope_key=?1",
+            [&scope.key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_error)?
+        .unwrap_or(0);
+    transaction.commit().map_err(storage_error)?;
+    Ok(RetainedSessions {
+        sessions,
+        issues,
+        revision,
+        retained_responses,
+    })
+}
+
+fn reconcile_coverage(
+    saved: Option<&SavedScope>,
+    live_issues: &[String],
+    live_sources: &[PathBuf],
+    has_anonymous: bool,
+    expired: usize,
+) -> Result<(Vec<String>, BTreeSet<PathBuf>)> {
+    let mut issues: BTreeSet<_> = live_issues.iter().cloned().collect();
+    let sources: BTreeSet<_> = live_sources
+        .iter()
+        .map(|path| normalized_source_path(path))
+        .collect::<std::io::Result<_>>()?;
+    let recovered = live_issues.is_empty()
+        && saved.is_some_and(|saved| {
+            !saved.issue_sources.is_empty()
+                && saved
+                    .issue_sources
+                    .iter()
+                    .all(|source| sources.contains(source))
+        });
+    let mut issue_sources = if live_issues.is_empty() {
+        BTreeSet::new()
+    } else {
+        sources
+    };
+    if let Some(saved) = saved {
+        // Reobserving known receipt IDs cannot recover a missing malformed-only
+        // transcript. A clean reparse must include every source that could have
+        // caused the previous scan's aggregated diagnostics.
+        issues.extend(
+            saved
+                .issues
+                .iter()
+                .filter(|issue| {
+                    !recovered
+                        || matches!(
+                            issue.as_str(),
+                            ANONYMOUS_NOTICE | RETENTION_NOTICE | DISCOVERY_NOTICE
+                        )
+                })
+                .cloned(),
+        );
+        if !recovered {
+            issue_sources.extend(saved.issue_sources.iter().cloned());
+        }
+    }
+    if has_anonymous {
+        issues.insert(ANONYMOUS_NOTICE.into());
+    }
+    if expired > 0 {
+        issues.insert(RETENTION_NOTICE.into());
+    }
+    Ok((issues.into_iter().collect(), issue_sources))
+}
+
+fn response_keys(response: &SessionResponse) -> impl Iterator<Item = &str> {
+    response
+        .dedup_key
+        .iter()
+        .chain(&response.dedup_aliases)
+        .map(String::as_str)
+}
+
+fn retained_by_age(response: &SessionResponse, cutoff: Option<DateTime<Utc>>) -> bool {
+    cutoff.is_none_or(|cutoff| response.timestamp.is_none_or(|time| time >= cutoff))
+}
+
+fn refresh_span(session: &mut SessionUsage) {
+    session.started_at = session
+        .responses
+        .iter()
+        .filter_map(|response| response.timestamp)
+        .min();
+    session.ended_at = session
+        .responses
+        .iter()
+        .filter_map(|response| response.timestamp)
+        .max();
+}
+
+struct SavedScope {
+    issues: Vec<String>,
+    issue_sources: BTreeSet<PathBuf>,
+}
+
+fn load_scope(
+    connection: &Connection,
+    scope: &SourceScope,
+    provider: Provider,
+) -> Result<Option<SavedScope>> {
+    let record: Option<(String, String, String, String)> = connection
+        .query_row(
+            "SELECT provider, roots_json, issues_json, issue_sources_json FROM session_usage_scopes WHERE scope_key=?1",
+            [&scope.key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    record
+        .map(
+            |(saved_provider, roots_json, issues_json, issue_sources_json)| {
+                if saved_provider != provider.cli_name() || roots_json != scope.roots_json {
+                    return Err(storage_error(
+                        "source identity does not match retained usage",
+                    ));
+                }
+                Ok(SavedScope {
+                    issues: serde_json::from_str(&issues_json).map_err(storage_error)?,
+                    issue_sources: serde_json::from_str(&issue_sources_json)
+                        .map_err(storage_error)?,
+                })
+            },
+        )
+        .transpose()
+}
+
+/// Canonical serialized documents by (scope, session), for stable comparison
+/// and transactional update of only records whose evidence actually changed.
+fn load_documents(
+    connection: &Connection,
+    scope: Option<&str>,
+) -> Result<BTreeMap<(String, String), String>> {
+    // Keep the provider/source lookup indexable instead of scanning receipts
+    // belonging to every other namespace through a nullable OR predicate.
+    let sql = if scope.is_some() {
+        "SELECT scope_key, session_id, document_version, usage_json
+         FROM session_usage_archive WHERE scope_key=?1 ORDER BY session_id"
+    } else {
+        "SELECT scope_key, session_id, document_version, usage_json
+         FROM session_usage_archive WHERE ?1 IS NULL ORDER BY scope_key, session_id"
+    };
+    let mut statement = connection.prepare(sql).map_err(storage_error)?;
+    let records = statement
+        .query_map([scope], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(storage_error)?;
+    let mut documents = BTreeMap::new();
+    for record in records {
+        let (scope, session_id, version, document) = record.map_err(storage_error)?;
+        if version != DOCUMENT_VERSION {
+            return Err(storage_error(format!(
+                "unsupported session document version {version}"
+            )));
+        }
+        let decoded = decode_document(&document)?;
+        if decoded.session_id != session_id {
+            return Err(storage_error(
+                "session identity does not match its document",
+            ));
+        }
+        documents.insert((scope, session_id), document);
+    }
+    Ok(documents)
+}
+
+fn decode_document(document: &str) -> Result<SessionUsage> {
+    let document: SessionDocument = serde_json::from_str(document).map_err(storage_error)?;
+    for response in &document.responses {
+        let tokens = response.tokens;
+        if response.dedup_key.as_ref().is_none_or(String::is_empty)
+            || [
+                tokens.input,
+                tokens.output,
+                tokens.cache_read,
+                tokens.cache_write_5m,
+                tokens.cache_write_1h,
+            ]
+            .into_iter()
+            .any(|tokens| tokens < 0)
+        {
+            return Err(storage_error("invalid retained response accounting"));
+        }
+    }
+    Ok(document.into_usage())
+}
+
+fn serialize_sessions(
+    scope: &str,
+    sessions: &[SessionUsage],
+    cutoff: Option<DateTime<Utc>>,
+) -> Result<BTreeMap<(String, String), String>> {
+    let mut documents = BTreeMap::new();
+    for usage in sessions {
+        let mut saved = usage.clone();
+        let original_count = saved.responses.len();
+        saved
+            .responses
+            .retain(|response| response.dedup_key.is_some() && retained_by_age(response, cutoff));
+        if saved.responses.is_empty() {
+            continue;
+        }
+        if original_count != saved.responses.len() {
+            refresh_span(&mut saved);
+        }
+        let document = SessionDocument::from_usage(saved);
+        documents.insert(
+            (scope.to_string(), document.session_id.clone()),
+            serde_json::to_string(&document).map_err(storage_error)?,
+        );
+    }
+    Ok(documents)
+}
+
+fn persist_scope(
+    connection: &Connection,
+    scope: &SourceScope,
+    provider: Provider,
+    old: &BTreeMap<(String, String), String>,
+    documents: &BTreeMap<(String, String), String>,
+    issues: &[String],
+    issue_sources: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    connection
+        .execute(
+            "INSERT INTO session_usage_scopes(scope_key,provider,roots_json,revision,issues_json,issue_sources_json)
+             VALUES (?1,?2,?3,1,?4,?5)
+             ON CONFLICT(scope_key) DO UPDATE SET revision=revision+1,
+             issues_json=excluded.issues_json, issue_sources_json=excluded.issue_sources_json",
+            params![scope.key, provider.cli_name(), scope.roots_json, serde_json::to_string(issues)?, serde_json::to_string(issue_sources)?],
+        )
+        .map_err(storage_error)?;
+    for ((_, session), document) in documents {
+        if old.get(&(scope.key.clone(), session.clone())) == Some(document) {
+            continue;
+        }
+        connection
+            .execute(
+                "INSERT INTO session_usage_archive(scope_key,session_id,document_version,usage_json)
+                 VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(scope_key,session_id) DO UPDATE SET
+                 document_version=excluded.document_version, usage_json=excluded.usage_json",
+                params![scope.key, session, DOCUMENT_VERSION, document],
+            )
+            .map_err(storage_error)?;
+    }
+    for (_, session) in old.keys() {
+        if !documents.contains_key(&(scope.key.clone(), session.clone())) {
+            // Alias bridges can move an existing receipt to its authoritative
+            // owning session. Remove only the now-redundant sanitized row.
+            connection
+                .execute(
+                    "DELETE FROM session_usage_archive WHERE scope_key=?1 AND session_id=?2",
+                    params![scope.key, session],
+                )
+                .map_err(storage_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Read cache invalidation state without creating or migrating a database.
+pub(crate) fn revision(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<i64> {
+    if !path.try_exists()? {
+        return Ok(0);
+    }
+    let scope = SourceScope::new(provider, roots)?;
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(storage_error)?;
+    connection
+        .busy_timeout(Duration::from_secs(1))
+        .map_err(storage_error)?;
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_usage_scopes')",
+            [], |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if !exists {
+        return Ok(0);
+    }
+    connection
+        .query_row(
+            "SELECT revision FROM session_usage_scopes WHERE scope_key=?1 AND provider=?2 AND roots_json=?3",
+            params![scope.key, provider.cli_name(), scope.roots_json],
+            |row| row.get(0),
+        )
+        .optional()
+        .map(|revision| revision.unwrap_or(0))
+        .map_err(storage_error)
+}
+
+/// Count receipts that an age policy would expire. Unknown timestamps cannot
+/// establish age and are retained unless the database size policy removes them.
+pub(crate) fn count_before(connection: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
+    let mut count = 0;
+    for document in load_documents(connection, None)?.into_values() {
+        count += decode_document(&document)?
+            .responses
+            .iter()
+            .filter(|response| response.timestamp.is_some_and(|time| time < cutoff))
+            .count();
+    }
+    Ok(count)
+}
+
+/// Expire receipts within the caller's retention transaction. Return receipt
+/// count, and advance every affected source revision for cost-cache invalidation.
+pub(crate) fn prune_before(connection: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
+    prune(connection, |response, _| {
+        response.timestamp.is_some_and(|time| time < cutoff)
+    })
+}
+
+/// Expire the oldest receipt batch for an explicit size limit. Undated receipts
+/// are eligible here; an age policy cannot otherwise reclaim their space.
+pub(crate) fn prune_oldest(connection: &Connection, limit: usize) -> Result<usize> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let mut times = Vec::new();
+    for ((scope, session), document) in load_documents(connection, None)? {
+        for response in decode_document(&document)?.responses {
+            times.push((
+                response.timestamp,
+                scope.clone(),
+                session.clone(),
+                response.dedup_key,
+            ));
+        }
+    }
+    times.sort();
+    let selected: BTreeSet<_> = times
+        .into_iter()
+        .take(limit)
+        .map(|(_, scope, session, key)| (scope, session, key))
+        .collect();
+    prune(connection, |response, (scope, session)| {
+        selected.contains(&(
+            scope.to_string(),
+            session.to_string(),
+            response.dedup_key.clone(),
+        ))
+    })
+}
+
+fn prune(
+    connection: &Connection,
+    mut remove: impl FnMut(&SessionResponse, (&str, &str)) -> bool,
+) -> Result<usize> {
+    let documents = load_documents(connection, None)?;
+    let mut changed = BTreeSet::new();
+    let mut removed = 0;
+    for ((scope, session), document) in documents {
+        let mut usage = decode_document(&document)?;
+        let before = usage.responses.len();
+        usage
+            .responses
+            .retain(|response| !remove(response, (&scope, &session)));
+        let count = before - usage.responses.len();
+        if count == 0 {
+            continue;
+        }
+        removed += count;
+        changed.insert(scope.clone());
+        if usage.responses.is_empty() {
+            connection
+                .execute(
+                    "DELETE FROM session_usage_archive WHERE scope_key=?1 AND session_id=?2",
+                    params![scope, session],
+                )
+                .map_err(storage_error)?;
+        } else {
+            refresh_span(&mut usage);
+            connection
+                .execute(
+                    "UPDATE session_usage_archive SET usage_json=?3 WHERE scope_key=?1 AND session_id=?2",
+                    params![scope, session, serde_json::to_string(&SessionDocument::from_usage(usage))?],
+                )
+                .map_err(storage_error)?;
+        }
+    }
+    for scope in changed {
+        let issues: String = connection
+            .query_row(
+                "SELECT issues_json FROM session_usage_scopes WHERE scope_key=?1",
+                [&scope],
+                |row| row.get(0),
+            )
+            .map_err(storage_error)?;
+        let mut issues: BTreeSet<String> = serde_json::from_str(&issues).map_err(storage_error)?;
+        issues.insert(RETENTION_NOTICE.into());
+        connection
+            .execute(
+                "UPDATE session_usage_scopes SET revision=revision+1, issues_json=?2 WHERE scope_key=?1",
+                params![scope, serde_json::to_string(&issues)?],
+            )
+            .map_err(storage_error)?;
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::pricing::ResponseTokens;
+
+    fn reconcile(
+        path: &Path,
+        provider: Provider,
+        roots: &[PathBuf],
+        live: Vec<SessionUsage>,
+        issues: &[String],
+    ) -> Result<RetainedSessions> {
+        super::reconcile(
+            path,
+            provider,
+            roots,
+            live,
+            issues,
+            roots,
+            &RetentionPolicy::default(),
+        )
+    }
+
+    fn response(id: Option<&str>, tokens: i64, minute: i64) -> SessionResponse {
+        SessionResponse {
+            timestamp: DateTime::from_timestamp(1_792_800_000 + minute * 60, 0),
+            model: "claude-sonnet-4".into(),
+            tokens: ResponseTokens {
+                input: tokens,
+                output: 10,
+                ..ResponseTokens::default()
+            },
+            dedup_key: id.map(str::to_string),
+            dedup_aliases: Vec::new(),
+        }
+    }
+
+    fn session(id: &str, responses: Vec<SessionResponse>) -> SessionUsage {
+        SessionUsage {
+            session_id: id.into(),
+            project_path: Some(PathBuf::from("/work/project")),
+            started_at: responses
+                .iter()
+                .filter_map(|response| response.timestamp)
+                .min(),
+            ended_at: responses
+                .iter()
+                .filter_map(|response| response.timestamp)
+                .max(),
+            message_count: 20,
+            responses,
+            ..SessionUsage::default()
+        }
+    }
+
+    fn count(output: &RetainedSessions) -> usize {
+        output
+            .sessions
+            .iter()
+            .map(|session| session.responses.len())
+            .sum()
+    }
+
+    #[test]
+    fn keyed_receipts_survive_disappearing_logs_and_repeated_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("claude/projects")];
+        let live = vec![session(
+            "original",
+            vec![response(Some("claude:m1"), 100, 0)],
+        )];
+        let first = reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).unwrap();
+        assert_eq!(count(&first), 1);
+        assert_eq!(first.retained_responses, 0);
+        assert_eq!(first.revision, 1);
+        let initial_revision = revision(&path, Provider::Claude, &roots).unwrap();
+        assert_eq!(initial_revision, 1);
+        for _ in 0..3 {
+            let repeat = reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).unwrap();
+            assert_eq!(repeat.sessions[0].input_tokens, 100);
+            assert_eq!(count(&repeat), 1);
+            assert_eq!(repeat.retained_responses, 0);
+            assert_eq!(
+                revision(&path, Provider::Claude, &roots).unwrap(),
+                initial_revision
+            );
+        }
+        let absent = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&absent), 1);
+        assert_eq!(absent.retained_responses, 1);
+        assert_eq!(absent.sessions[0].input_tokens, 100);
+        assert_eq!(
+            absent.sessions[0].project_path,
+            Some(PathBuf::from("/work/project"))
+        );
+        assert_eq!(
+            revision(&path, Provider::Claude, &roots).unwrap(),
+            initial_revision
+        );
+    }
+
+    #[test]
+    fn streaming_updates_and_alias_bridges_keep_one_authoritative_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("codex/sessions")];
+        let native = response(Some("codex:response:r1"), 10, 3);
+        let legacy = response(Some("codex:legacy:t1"), 100, 0);
+        reconcile(
+            &path,
+            Provider::Codex,
+            &roots,
+            vec![
+                session("native", vec![native]),
+                session("replayed", vec![legacy]),
+            ],
+            &[],
+        )
+        .unwrap();
+        let before = revision(&path, Provider::Codex, &roots).unwrap();
+        let mut bridge = response(Some("codex:response:r1"), 150, 5);
+        bridge.dedup_aliases.push("codex:legacy:t1".into());
+        let output = reconcile(
+            &path,
+            Provider::Codex,
+            &roots,
+            vec![session("native", vec![bridge])],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(count(&output), 1);
+        assert_eq!(output.retained_responses, 0);
+        assert_eq!(output.sessions[0].session_id, "native");
+        assert_eq!(output.sessions[0].input_tokens, 150);
+        assert_eq!(
+            output.sessions[0].responses[0].timestamp,
+            response(None, 0, 0).timestamp
+        );
+        assert!(revision(&path, Provider::Codex, &roots).unwrap() > before);
+        let retained = reconcile(&path, Provider::Codex, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&retained), 1);
+        assert_eq!(retained.sessions[0].input_tokens, 150);
+        let connection = Connection::open(&path).unwrap();
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM session_usage_archive", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            rows, 1,
+            "alias bridge removes the now-redundant owning session"
+        );
+    }
+
+    #[test]
+    fn anonymous_receipts_stay_live_only_and_empty_queries_create_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-created/history.sqlite");
+        let roots = [dir.path().join("source")];
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 0);
+        let empty = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&empty), 0);
+        assert!(!path.parent().unwrap().exists());
+        let anonymous = vec![session("unidentified", vec![response(None, 12, 0)])];
+        let output = reconcile(&path, Provider::Claude, &roots, anonymous, &[]).unwrap();
+        assert_eq!(count(&output), 1);
+        assert_eq!(output.issues, [ANONYMOUS_NOTICE]);
+        assert!(
+            path.exists(),
+            "anonymous coverage needs a durable incompleteness marker"
+        );
+        let absent = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&absent), 0);
+        assert_eq!(absent.issues, [ANONYMOUS_NOTICE]);
+
+        let live = vec![session(
+            "mixed",
+            vec![response(Some("claude:known"), 25, 0), response(None, 12, 1)],
+        )];
+        for _ in 0..3 {
+            let output = reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).unwrap();
+            assert_eq!(count(&output), 2);
+            assert_eq!(output.sessions[0].input_tokens, 37);
+        }
+        let archived = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&archived), 1);
+        assert_eq!(archived.sessions[0].input_tokens, 25);
+    }
+
+    #[test]
+    fn provider_and_source_roots_are_isolated_but_root_order_is_irrelevant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let a = dir.path().join("source-a");
+        let b = dir.path().join("source-b");
+        let roots = [a.clone(), b.clone()];
+        reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![session(
+                "shared-name",
+                vec![response(Some("shared-id"), 100, 0)],
+            )],
+            &[],
+        )
+        .unwrap();
+        let reversed = [b.clone(), a.clone(), b];
+        let output = reconcile(&path, Provider::Claude, &reversed, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&output), 1);
+        let normalized = [a.join("."), roots[1].join(".")];
+        assert_eq!(revision(&path, Provider::Claude, &normalized).unwrap(), 1);
+        let with_trailing_separators = [roots[1].join(""), a.join(""), a.clone()];
+        assert_eq!(
+            revision(&path, Provider::Claude, &with_trailing_separators).unwrap(),
+            1
+        );
+        for (provider, selected) in [
+            (Provider::Claude, vec![a]),
+            (Provider::Codex, roots.to_vec()),
+        ] {
+            let isolated = reconcile(&path, provider, &selected, Vec::new(), &[]).unwrap();
+            assert_eq!(count(&isolated), 0);
+            assert_eq!(revision(&path, provider, &selected).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn source_repairs_clear_diagnostics_but_missing_malformed_only_files_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("source")];
+        let sources = [roots[0].join("good.jsonl"), roots[0].join("bad.jsonl")];
+        let live = vec![session("s1", vec![response(Some("claude:m1"), 100, 0)])];
+        let issues = vec!["Native transcript contains a malformed usage record".into()];
+        let policy = RetentionPolicy::default();
+        super::reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            live.clone(),
+            &issues,
+            &sources,
+            &policy,
+        )
+        .unwrap();
+        let retained = super::reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            Vec::new(),
+            &[],
+            &[],
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(retained.issues, issues);
+        let restored = super::reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            live.clone(),
+            &[],
+            &sources[..1],
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(restored.issues, issues);
+        assert_eq!(restored.retained_responses, 0);
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 1);
+        let repaired = super::reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            live,
+            &[],
+            &sources,
+            &policy,
+        )
+        .unwrap();
+        assert!(repaired.issues.is_empty());
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 2);
+    }
+
+    #[test]
+    fn clean_known_files_cannot_recover_an_undiscovered_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("source")];
+        let good = roots[0].join("good.jsonl");
+        let live = vec![session("good", vec![response(Some("claude:good"), 200, 0)])];
+        let policy = RetentionPolicy::default();
+        let issues = vec![
+            "Cannot inspect unavailable directory".to_string(),
+            DISCOVERY_NOTICE.to_string(),
+        ];
+        let incomplete = super::reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            live.clone(),
+            &issues,
+            std::slice::from_ref(&good),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(incomplete.revision, 1);
+        // The failed directory disappears. A clean parse of every discovered
+        // file cannot establish that the undiscovered usage was ever recovered.
+        for _ in 0..2 {
+            let remaining = super::reconcile(
+                &path,
+                Provider::Claude,
+                &roots,
+                live.clone(),
+                &[],
+                std::slice::from_ref(&good),
+                &policy,
+            )
+            .unwrap();
+            assert_eq!(count(&remaining), 1);
+            assert_eq!(remaining.retained_responses, 0);
+            assert_eq!(remaining.issues, vec![DISCOVERY_NOTICE]);
+            assert_eq!(remaining.revision, 2);
+        }
+    }
+
+    #[test]
+    fn first_malformed_only_scan_preserves_coverage_until_its_source_is_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new/history.sqlite");
+        let roots = [dir.path().join("source")];
+        let bad = roots[0].join("bad.jsonl");
+        let good = roots[0].join("good.jsonl");
+        let policy = RetentionPolicy::default();
+        let issues = vec!["bad.jsonl contains a malformed usage record".to_string()];
+        let first = super::reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            Vec::new(),
+            &issues,
+            std::slice::from_ref(&bad),
+            &policy,
+        )
+        .unwrap();
+        assert!(path.exists());
+        assert_eq!(count(&first), 0);
+        assert_eq!(first.issues, issues);
+        assert_eq!(first.revision, 1);
+
+        let missing = super::reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            Vec::new(),
+            &[],
+            &[],
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(missing.issues, issues);
+        assert_eq!(missing.revision, 1);
+
+        let good_usage = session("good", vec![response(Some("claude:good"), 200, 0)]);
+        let unrelated = super::reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![good_usage.clone()],
+            &[],
+            std::slice::from_ref(&good),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(count(&unrelated), 1);
+        assert_eq!(unrelated.issues, issues);
+        assert_eq!(unrelated.retained_responses, 0);
+
+        let repaired = super::reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![
+                good_usage,
+                session("bad", vec![response(Some("claude:repaired"), 100, 1)]),
+            ],
+            &[],
+            &[good, bad],
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(count(&repaired), 2);
+        assert!(repaired.issues.is_empty());
+        assert_eq!(repaired.retained_responses, 0);
+        assert_eq!(repaired.revision, 3);
+    }
+
+    #[test]
+    fn concurrent_scans_merge_without_lost_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("source")];
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let workers: Vec<_> = (0..2)
+            .map(|index| {
+                let path = path.clone();
+                let roots = roots.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    reconcile(
+                        &path,
+                        Provider::Claude,
+                        &roots,
+                        vec![session(
+                            "same-session",
+                            vec![response(Some(&format!("claude:m{index}")), 100, index)],
+                        )],
+                        &[],
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        barrier.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let output = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&output), 2);
+        assert_eq!(output.sessions[0].input_tokens, 200);
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 2);
+    }
+
+    #[test]
+    fn incompatible_or_malformed_documents_are_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("source")];
+        let live = vec![session("s1", vec![response(Some("claude:m1"), 100, 0)])];
+        reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute("UPDATE session_usage_archive SET document_version=2", [])
+            .unwrap();
+        assert!(reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).is_err());
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 1);
+        connection
+            .execute(
+                "UPDATE session_usage_archive SET document_version=1, usage_json='{}'",
+                [],
+            )
+            .unwrap();
+        assert!(reconcile(&path, Provider::Claude, &roots, live, &[]).is_err());
+        let stored: String = connection
+            .query_row("SELECT usage_json FROM session_usage_archive", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, "{}");
+    }
+
+    #[test]
+    fn failed_archive_writes_roll_back_the_entire_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("source")];
+        let live = vec![session("s1", vec![response(Some("claude:m1"), 100, 0)])];
+        reconcile(&path, Provider::Claude, &roots, live, &[]).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch("CREATE TRIGGER reject_session_write BEFORE INSERT ON session_usage_archive BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;").unwrap();
+        let append = vec![session("s2", vec![response(Some("claude:m2"), 200, 1)])];
+        assert!(reconcile(&path, Provider::Claude, &roots, append, &[]).is_err());
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 1);
+        let retained = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&retained), 1);
+        assert_eq!(retained.sessions[0].input_tokens, 100);
+    }
+
+    #[test]
+    fn age_and_size_retention_remove_receipts_and_invalidate_report_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("source")];
+        let mut undated = response(Some("claude:undated"), 200, 0);
+        undated.timestamp = None;
+        let live = vec![session(
+            "s1",
+            vec![
+                response(Some("claude:old"), 100, 0),
+                response(Some("claude:new"), 300, 5),
+                undated,
+            ],
+        )];
+        reconcile(&path, Provider::Claude, &roots, live, &[]).unwrap();
+        let mut connection = Connection::open(&path).unwrap();
+        let cutoff = response(None, 0, 1).timestamp.unwrap();
+        assert_eq!(count_before(&connection, cutoff).unwrap(), 1);
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 1);
+        let transaction = connection.transaction().unwrap();
+        assert_eq!(prune_before(&transaction, cutoff).unwrap(), 1);
+        transaction.commit().unwrap();
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 2);
+        let retained = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&retained), 2);
+        assert_eq!(retained.sessions[0].input_tokens, 500);
+        let transaction = connection.transaction().unwrap();
+        assert_eq!(prune_oldest(&transaction, 1).unwrap(), 1);
+        transaction.commit().unwrap();
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 3);
+        let retained = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&retained), 1);
+        assert_eq!(
+            retained.sessions[0].responses[0].dedup_key.as_deref(),
+            Some("claude:new")
+        );
+        let transaction = connection.transaction().unwrap();
+        assert_eq!(prune_oldest(&transaction, 100).unwrap(), 1);
+        transaction.commit().unwrap();
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 4);
+        let empty = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&empty), 0);
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 4);
+    }
+
+    #[test]
+    fn ingest_retention_keeps_live_history_but_does_not_reimport_expired_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("source")];
+        let mut old = response(Some("claude:old"), 100, 0);
+        old.timestamp = Some(Utc::now() - chrono::Duration::days(10));
+        let mut current = response(Some("claude:current"), 200, 0);
+        current.timestamp = Some(Utc::now() - chrono::Duration::minutes(1));
+        let live = vec![session("s1", vec![old, current])];
+        reconcile(&path, Provider::Claude, &roots, live.clone(), &[]).unwrap();
+        let policy = RetentionPolicy::default().with_detailed_days(1);
+        for _ in 0..2 {
+            let result = super::reconcile(
+                &path,
+                Provider::Claude,
+                &roots,
+                live.clone(),
+                &[],
+                &roots,
+                &policy,
+            )
+            .unwrap();
+            assert_eq!(
+                count(&result),
+                2,
+                "retention does not hide existing live receipts"
+            );
+            assert!(result.issues.iter().any(|issue| issue == RETENTION_NOTICE));
+            assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 2);
+        }
+        let archived = super::reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            Vec::new(),
+            &[],
+            &[],
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(count(&archived), 1);
+        assert_eq!(archived.sessions[0].input_tokens, 200);
+        assert_eq!(archived.retained_responses, 1);
+        assert_eq!(revision(&path, Provider::Claude, &roots).unwrap(), 2);
+    }
+
+    #[test]
+    fn initial_age_exclusion_retains_coverage_after_old_native_log_disappears() {
+        for keep_recent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("history.sqlite");
+            let roots = [dir.path().join("source")];
+            let old_source = roots[0].join("old.jsonl");
+            let recent_source = roots[0].join("recent.jsonl");
+            let mut old = response(Some("claude:old"), 100, 0);
+            old.timestamp = Some(Utc::now() - chrono::Duration::days(10));
+            let mut recent = response(Some("claude:recent"), 200, 0);
+            recent.timestamp = Some(Utc::now());
+            let recent = session("recent", vec![recent]);
+            let mut live = vec![session("old", vec![old])];
+            let mut sources = vec![old_source];
+            if keep_recent {
+                live.push(recent.clone());
+                sources.push(recent_source.clone());
+            }
+            let policy = RetentionPolicy::default().with_detailed_days(1);
+            for _ in 0..2 {
+                let observed = super::reconcile(
+                    &path,
+                    Provider::Claude,
+                    &roots,
+                    live.clone(),
+                    &[],
+                    &sources,
+                    &policy,
+                )
+                .unwrap();
+                assert_eq!(count(&observed), if keep_recent { 2 } else { 1 });
+                assert_eq!(observed.retained_responses, 0);
+                assert_eq!(observed.revision, 1);
+                assert!(
+                    observed
+                        .issues
+                        .iter()
+                        .any(|issue| issue == RETENTION_NOTICE)
+                );
+            }
+            let remaining = if keep_recent {
+                vec![recent]
+            } else {
+                Vec::new()
+            };
+            let remaining_sources = if keep_recent {
+                vec![recent_source]
+            } else {
+                Vec::new()
+            };
+            let after_deletion = super::reconcile(
+                &path,
+                Provider::Claude,
+                &roots,
+                remaining,
+                &[],
+                &remaining_sources,
+                &policy,
+            )
+            .unwrap();
+            assert_eq!(count(&after_deletion), usize::from(keep_recent));
+            assert_eq!(after_deletion.retained_responses, 0);
+            assert_eq!(after_deletion.revision, 1);
+            assert!(
+                after_deletion
+                    .issues
+                    .iter()
+                    .any(|issue| issue == RETENTION_NOTICE),
+                "absence of an age-excluded receipt must not look like complete history"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_expiry_limits_retained_session_span_to_remaining_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("source")];
+        let now = Utc::now();
+        let mut old = response(Some("claude:old"), 100, 0);
+        old.timestamp = Some(now - chrono::Duration::days(10));
+        let start = now - chrono::Duration::hours(5);
+        let end = now - chrono::Duration::hours(1);
+        let mut recent_start = response(Some("claude:start"), 200, 0);
+        recent_start.timestamp = Some(start);
+        let mut recent_end = response(Some("claude:end"), 300, 0);
+        recent_end.timestamp = Some(end);
+        let mut undated = response(Some("claude:undated"), 400, 0);
+        undated.timestamp = None;
+        reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![
+                session("dated", vec![old.clone(), recent_start, recent_end]),
+                session("undated", vec![undated]),
+            ],
+            &[],
+        )
+        .unwrap();
+        // Another expired receipt gives the undated session a former span.
+        old.dedup_key = Some("claude:another-old".into());
+        reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![session("undated", vec![old])],
+            &[],
+        )
+        .unwrap();
+        let policy = RetentionPolicy::default().with_detailed_days(1);
+        for _ in 0..2 {
+            let retained = super::reconcile(
+                &path,
+                Provider::Claude,
+                &roots,
+                Vec::new(),
+                &[],
+                &[],
+                &policy,
+            )
+            .unwrap();
+            assert_eq!(count(&retained), 3);
+            assert_eq!(retained.retained_responses, 3);
+            assert_eq!(retained.revision, 3);
+            let dated = retained
+                .sessions
+                .iter()
+                .find(|session| session.session_id == "dated")
+                .unwrap();
+            assert_eq!(dated.started_at, Some(start));
+            assert_eq!(dated.ended_at, Some(end));
+            assert_eq!(dated.input_tokens, 500);
+            let undated = retained
+                .sessions
+                .iter()
+                .find(|session| session.session_id == "undated")
+                .unwrap();
+            assert!(undated.started_at.is_none());
+            assert!(undated.ended_at.is_none());
+            assert_eq!(undated.input_tokens, 400);
+        }
+    }
+}
