@@ -268,7 +268,9 @@ struct QuotaSnapshot {
     #[serde(default)]
     unlimited: bool,
     has_quota: Option<bool>,
-    quota_reset_at: Option<String>,
+    // Business seats use numeric 0 for an unspecified reset; other responses
+    // contain timestamp strings or epochs. Unusable values fall back below.
+    quota_reset_at: Option<serde_json::Value>,
     reset_date: Option<String>,
 }
 
@@ -322,8 +324,8 @@ impl QuotaSnapshot {
         };
         let resets_at = self
             .quota_reset_at
-            .as_deref()
-            .and_then(common::parse_timestamp_str)
+            .as_ref()
+            .and_then(common::parse_timestamp)
             .or_else(|| {
                 self.reset_date
                     .as_deref()
@@ -480,6 +482,47 @@ mod tests {
                 },
                 "chat": {"entitlement": 0, "unlimited": true},
                 "completions": {"entitlement": -1, "unlimited": true}
+            }
+        })
+    }
+
+    // Sanitized Business-seat response from issue #14. The API's percentage
+    // is authoritative even when the credit counts imply a different value.
+    fn business_response() -> Value {
+        json!({
+            "access_type_sku": "copilot_for_business_seat_quota",
+            "copilot_plan": "business",
+            "token_based_billing": true,
+            "quota_reset_date": "2027-01-01",
+            "quota_reset_date_utc": "2027-01-01T00:00:00.000Z",
+            "quota_snapshots": {
+                "chat": {
+                    "overage_count": 0, "overage_permitted": false,
+                    "percent_remaining": 100.0, "quota_id": "chat",
+                    "quota_remaining": 0.0, "unlimited": true,
+                    "timestamp_utc": "2026-12-06T14:44:37.569Z", "has_quota": true,
+                    "quota_reset_at": 0, "token_based_billing": true,
+                    "credits_used": 0, "overage_entitlement": 0,
+                    "remaining": 0, "entitlement": 0
+                },
+                "completions": {
+                    "overage_count": 0, "overage_permitted": false,
+                    "percent_remaining": 100.0, "quota_id": "completions",
+                    "quota_remaining": 0.0, "unlimited": true,
+                    "timestamp_utc": "2026-12-06T14:44:37.569Z", "has_quota": true,
+                    "quota_reset_at": 0, "token_based_billing": true,
+                    "credits_used": 0, "overage_entitlement": 0,
+                    "remaining": 0, "entitlement": 0
+                },
+                "premium_interactions": {
+                    "overage_count": 0, "overage_permitted": true,
+                    "percent_remaining": 92.5, "quota_id": "premium_interactions",
+                    "quota_remaining": 11107.0, "unlimited": false,
+                    "timestamp_utc": "2026-12-06T14:44:37.569Z", "has_quota": true,
+                    "quota_reset_at": 0, "token_based_billing": true,
+                    "credits_used": 909, "overage_entitlement": 0,
+                    "remaining": 11107, "entitlement": 12000
+                }
             }
         })
     }
@@ -670,6 +713,96 @@ mod tests {
     }
 
     #[test]
+    fn quota_reset_at_accepts_text_and_numeric_timestamps() {
+        let expected = DateTime::parse_from_rfc3339("2027-01-03T02:03:04Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for reset_at in [
+            json!("2027-01-03T02:03:04Z"),
+            json!("2027-01-03T03:03:04+01:00"),
+            json!(expected.timestamp()),
+            json!(expected.timestamp_millis()),
+            json!(expected.timestamp().to_string()),
+            json!(expected.timestamp_millis().to_string()),
+        ] {
+            let snapshot = normalize(json!({
+                "quota_reset_date_utc": "2027-01-01T00:00:00Z",
+                "quota_snapshots": {
+                    "premium_interactions": {
+                        "percent_remaining": 92.5,
+                        "quota_reset_at": reset_at,
+                        "reset_date": "2027-01-02"
+                    }
+                }
+            }))
+            .unwrap();
+            let primary = snapshot.primary.unwrap();
+            assert_used(&primary, 7.5);
+            assert_eq!(primary.resets_at, Some(expected), "reset: {reset_at}");
+        }
+    }
+
+    #[test]
+    fn unusable_quota_reset_at_preserves_reset_fallbacks() {
+        for reset_at in [
+            None,
+            Some(json!(null)),
+            Some(json!(0)),
+            Some(json!(0.0)),
+            Some(json!(-1)),
+            Some(json!("0")),
+            Some(json!("")),
+            Some(json!("not-a-date")),
+            Some(json!(false)),
+            Some(json!([])),
+            Some(json!({})),
+            Some(json!(u64::MAX)),
+        ] {
+            let mut value = json!({
+                "quota_reset_date_utc": "2027-01-01T05:00:00Z",
+                "quota_reset_date": "2027-01-01",
+                "quota_snapshots": {
+                    "premium_interactions": {
+                        "percent_remaining": 92.5,
+                        "reset_date": "2027-01-02"
+                    }
+                }
+            });
+            if let Some(reset_at) = &reset_at {
+                value["quota_snapshots"]["premium_interactions"]["quota_reset_at"] =
+                    reset_at.clone();
+            }
+            for (field, expected) in [
+                (None, Some("2027-01-02T00:00:00Z")),
+                (Some("reset_date"), Some("2027-01-01T05:00:00Z")),
+                (Some("quota_reset_date_utc"), Some("2027-01-01T00:00:00Z")),
+                (Some("quota_reset_date"), None),
+            ] {
+                match field {
+                    Some("reset_date") => {
+                        value["quota_snapshots"]["premium_interactions"]["reset_date"] =
+                            json!("not-a-date");
+                    }
+                    Some(field) => value[field] = json!("not-a-date"),
+                    None => {}
+                }
+                let snapshot = normalize(value.clone()).unwrap();
+                let primary = snapshot.primary.unwrap();
+                assert_used(&primary, 7.5);
+                assert_eq!(
+                    primary.resets_at,
+                    expected.map(|text| {
+                        DateTime::parse_from_rfc3339(text)
+                            .unwrap()
+                            .with_timezone(&Utc)
+                    }),
+                    "reset: {reset_at:?}, invalidated field: {field:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn endpoint_preserves_configured_api_prefix_and_rejects_embedded_secrets() {
         let mut ctx = FetchContext::default();
         assert_eq!(
@@ -814,6 +947,45 @@ mod tests {
         assert_eq!(outcome.attempts[0].strategy_id, STRATEGY_API);
         let snapshot = outcome.result.unwrap();
         assert_used(snapshot.primary.as_ref().unwrap(), 25.0);
+    }
+
+    #[tokio::test]
+    async fn pipeline_parses_business_quota_with_zero_reset_timestamps() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/copilot_internal/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(business_response()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let outcome = crate::core::pipeline::fetch_provider_with_context(
+            Provider::Copilot,
+            SourceMode::Api,
+            &context(&server),
+        )
+        .await;
+        let snapshot = outcome.result.unwrap();
+        let primary = snapshot.primary.as_ref().unwrap();
+        assert_used(primary, 7.5);
+        assert_eq!(primary.window_minutes, None);
+        assert_eq!(
+            primary.resets_at,
+            Some(
+                DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
+        );
+        // Unlimited chat/completions must not become finite or exhausted quotas.
+        assert!(snapshot.secondary.is_none());
+        assert!(snapshot.tertiary.is_none());
+        assert_eq!(snapshot.scoped.len(), 1);
+        assert_eq!(
+            snapshot.scoped[0].kind.as_deref(),
+            Some("premium_interactions")
+        );
+        assert_eq!(snapshot.scoped[0].window, *primary);
+        assert_eq!(snapshot.identity.unwrap().plan(), Some("business"));
     }
 
     #[tokio::test]
