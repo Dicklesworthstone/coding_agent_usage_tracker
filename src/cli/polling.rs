@@ -555,7 +555,7 @@ impl PollingState {
     }
 }
 
-fn same_account(left: &ProviderPayload, right: &ProviderPayload) -> bool {
+pub(super) fn same_account(left: &ProviderPayload, right: &ProviderPayload) -> bool {
     left.provider == right.provider
         && match (&left.observation_scope, &right.observation_scope) {
             (Some(left), Some(right)) => left == right,
@@ -577,7 +577,7 @@ const fn rate_limited(error: &CautError) -> bool {
     )
 }
 
-fn mark_cached(payload: &mut ProviderPayload, message: &str, now: DateTime<Utc>) {
+pub(super) fn mark_cached(payload: &mut ProviderPayload, message: &str, now: DateTime<Utc>) {
     let observed = payload
         .cache
         .as_ref()
@@ -593,7 +593,7 @@ fn mark_cached(payload: &mut ProviderPayload, message: &str, now: DateTime<Utc>)
     age_observation(payload, now);
 }
 
-fn age_observation(payload: &mut ProviderPayload, now: DateTime<Utc>) {
+pub(super) fn age_observation(payload: &mut ProviderPayload, now: DateTime<Utc>) {
     let observed = payload
         .cache
         .as_ref()

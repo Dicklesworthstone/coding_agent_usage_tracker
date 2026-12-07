@@ -36,6 +36,7 @@ use tokio::time::{Duration, interval};
 
 use crate::cli::args::ServeArgs;
 use crate::cli::daemon::Registration;
+use crate::cli::polling::{mark_cached, same_account};
 use crate::cli::rotation::automatic::{self, AutomaticOutcome};
 use crate::cli::usage::{
     MonitoredScopes, MonitoredSelection, PendingUsageReport, UsageFetchReport,
@@ -45,11 +46,10 @@ use crate::cli::usage::{
 use crate::core::api_rate_limit::{ApiRateLimiter, RateLimitExceeded};
 use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
 use crate::core::credential_watcher::{CredentialWatcher, WatchEvent};
-use crate::core::models::{ProviderPayload, UsageCacheInfo};
+use crate::core::models::ProviderPayload;
 use crate::core::provider::Provider;
 use crate::core::quota_alerts::{AlertOrigin, QuotaAlerts};
 use crate::error::{CautError, Result};
-use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 use crate::storage::history::AccountUsageSummary;
 use crate::storage::multi_account::SnapshotTrigger;
 use crate::storage::{AppPaths, HistoryStore};
@@ -834,14 +834,43 @@ fn apply_fetch_report(
                         .insert(*provider, format!("{}: {error}", provider.cli_name()));
                 }
             }
-            // Merge partial refreshes. Failed/blocked providers retain their
-            // observations with cache provenance rather than disappearing.
-            state.payloads.retain(|old| {
-                !report
+            // Selection reconciliation already retires obsolete credentials
+            // and source policies. Within that generation, replace individual
+            // accounts rather than discarding every sibling of a live result.
+            state.payloads.retain_mut(|old| {
+                let has_peer = report
                     .results
                     .payloads
                     .iter()
-                    .any(|new| old.provider == new.provider)
+                    .any(|new| old.provider == new.provider);
+                if !has_peer {
+                    return true;
+                }
+                if old.observation_scope.is_none()
+                    || report
+                        .results
+                        .payloads
+                        .iter()
+                        .any(|new| same_account(old, new))
+                {
+                    return false;
+                }
+                // Only a failed batch justifies retaining a missing account.
+                // Labels alone never authorize merging a previous native login.
+                let failure = report
+                    .outcomes
+                    .iter()
+                    .filter(|outcome| outcome.provider.cli_name() == old.provider)
+                    .find_map(|outcome| outcome.error.as_ref());
+                let Some(error) = failure else {
+                    return false;
+                };
+                mark_cached(
+                    old,
+                    &format!("Incomplete account refresh: {error}"),
+                    wall_now,
+                );
+                true
             });
             state.payloads.extend(report.results.payloads);
             state.last_refresh = Some(wall_now);
@@ -914,20 +943,7 @@ fn update_polling_state(
             .and_then(|provider| errors.get(&provider))
             .or(refresh_error);
         if let Some(error) = error {
-            payload.forecasts = None;
-            let cached_at = payload
-                .cache
-                .as_ref()
-                .map_or(payload.usage.updated_at, |cache| cache.cached_at);
-            let age =
-                u64::try_from((wall_now - cached_at).num_seconds().max(0)).unwrap_or(u64::MAX);
-            payload.cache = Some(UsageCacheInfo {
-                cached_at,
-                age_seconds: age,
-                stale: cached_at > wall_now || age > DEFAULT_OFFLINE_TTL_SECS,
-                reason: "fallback".to_string(),
-                fetch_error: Some(error.clone()),
-            });
+            mark_cached(payload, error, wall_now);
         }
     }
     state.events.changed();
@@ -2357,6 +2373,196 @@ mod tests {
             }],
             vec![payload],
         )
+    }
+
+    fn scoped_observation(scope: &str, at: chrono::DateTime<chrono::Utc>) -> ProviderPayload {
+        let mut payload = observation(Provider::Zai, at);
+        // Equal display labels must not merge distinct credential scopes.
+        payload.observation_scope = Some(scope.to_string());
+        payload.selected_account_id = Some(scope.to_string());
+        payload
+    }
+
+    #[test]
+    fn partial_account_refresh_retains_failed_sibling_without_disk_cache() {
+        use crate::cli::usage::ProviderFetchResult;
+
+        let now = Instant::now();
+        let wall = chrono::Utc::now();
+        let observed = wall - chrono::Duration::hours(2);
+        let mut failed = scoped_observation("failed", observed);
+        failed.forecasts = crate::core::prediction::forecast_payload(&failed, None, &[], observed);
+        assert!(failed.forecasts.is_some());
+        let mut state = ServerState {
+            providers: vec![Provider::Zai, Provider::Claude],
+            payloads: vec![
+                scoped_observation("working", observed),
+                failed,
+                observation(Provider::Claude, wall),
+            ],
+            ..ServerState::default()
+        };
+        let mut circuits = HashMap::new();
+        let report = fetch_report(
+            vec![
+                ProviderFetchResult {
+                    provider: Provider::Zai,
+                    snapshot_id: Some(1),
+                    error: None,
+                },
+                ProviderFetchResult {
+                    provider: Provider::Zai,
+                    snapshot_id: None,
+                    error: Some(CautError::RateLimited {
+                        provider: "zai".into(),
+                        retry_after: Some(Duration::from_secs(240)),
+                        message: "retry later".into(),
+                    }),
+                },
+            ],
+            vec![scoped_observation("working", wall)],
+        );
+        apply_fetch_report(
+            &mut state,
+            &mut circuits,
+            &[Provider::Zai],
+            Ok(report),
+            now,
+            wall,
+        );
+
+        assert_eq!(state.payloads.len(), 3);
+        let retained = state
+            .payloads
+            .iter()
+            .find(|row| row.observation_scope.as_deref() == Some("failed"))
+            .unwrap();
+        assert_eq!(retained.usage.updated_at, observed);
+        assert!(retained.forecasts.is_none());
+        let cache = retained.cache.as_ref().unwrap();
+        assert_eq!(cache.cached_at, observed);
+        assert_eq!(cache.age_seconds, 7200);
+        assert!(cache.stale);
+        assert_eq!(cache.reason, "fallback");
+        assert!(
+            cache
+                .fetch_error
+                .as_deref()
+                .unwrap()
+                .contains("Incomplete account refresh")
+        );
+        for live in state
+            .payloads
+            .iter()
+            .filter(|row| row.observation_scope.as_deref() != Some("failed"))
+        {
+            assert_eq!(live.usage.updated_at, wall);
+            assert!(live.cache.is_none());
+        }
+        assert_eq!(state.errors.len(), 1);
+        assert_eq!(health_response(&state, now).status, "degraded");
+        assert!(!circuits.get_mut(&Provider::Zai).unwrap().try_acquire(now));
+    }
+
+    #[test]
+    fn account_recovery_replaces_fallback_once_and_drops_unreported_accounts() {
+        use crate::cli::usage::ProviderFetchResult;
+
+        let now = Instant::now();
+        let wall = chrono::Utc::now();
+        let observed = wall - chrono::Duration::minutes(2);
+        let mut failed = scoped_observation("recovered", observed);
+        mark_cached(&mut failed, "previous failure", wall);
+        let mut state = ServerState {
+            payloads: vec![failed, scoped_observation("no-longer-reported", observed)],
+            ..ServerState::default()
+        };
+        let mut circuits = HashMap::new();
+        for _ in 0..2 {
+            let report = fetch_report(
+                vec![ProviderFetchResult {
+                    provider: Provider::Zai,
+                    snapshot_id: Some(1),
+                    error: None,
+                }],
+                vec![scoped_observation("recovered", wall)],
+            );
+            apply_fetch_report(
+                &mut state,
+                &mut circuits,
+                &[Provider::Zai],
+                Ok(report),
+                now,
+                wall,
+            );
+            assert_eq!(state.payloads.len(), 1);
+            assert_eq!(
+                state.payloads[0].observation_scope.as_deref(),
+                Some("recovered")
+            );
+            assert_eq!(state.payloads[0].usage.updated_at, wall);
+            assert!(state.payloads[0].cache.is_none());
+            assert!(state.errors.is_empty());
+        }
+    }
+
+    #[test]
+    fn partial_refresh_never_retains_an_unverified_native_login_as_a_sibling() {
+        use crate::cli::usage::ProviderFetchResult;
+
+        let now = Instant::now();
+        let wall = chrono::Utc::now();
+        let mut state = ServerState {
+            payloads: vec![observation(Provider::Zai, wall)],
+            ..ServerState::default()
+        };
+        let mut circuits = HashMap::new();
+        let report = fetch_report(
+            vec![
+                ProviderFetchResult {
+                    provider: Provider::Zai,
+                    snapshot_id: Some(1),
+                    error: None,
+                },
+                ProviderFetchResult {
+                    provider: Provider::Zai,
+                    snapshot_id: None,
+                    error: Some(CautError::Timeout(30)),
+                },
+            ],
+            vec![scoped_observation("current", wall)],
+        );
+        apply_fetch_report(
+            &mut state,
+            &mut circuits,
+            &[Provider::Zai],
+            Ok(report),
+            now,
+            wall,
+        );
+        assert_eq!(state.payloads.len(), 1);
+        assert_eq!(
+            state.payloads[0].observation_scope.as_deref(),
+            Some("current")
+        );
+        assert!(state.payloads[0].cache.is_none());
+    }
+
+    #[test]
+    fn fallback_never_revives_an_observation_already_marked_stale() {
+        let wall = chrono::Utc::now();
+        let observed = wall + chrono::Duration::seconds(10);
+        let mut state = ServerState {
+            payloads: vec![observation(Provider::Zai, observed)],
+            provider_errors: HashMap::from([(Provider::Zai, "zai: unavailable".into())]),
+            ..ServerState::default()
+        };
+        for checked_at in [wall, observed + chrono::Duration::seconds(1)] {
+            update_polling_state(&mut state, &HashMap::new(), Instant::now(), checked_at);
+            let cache = state.payloads[0].cache.as_ref().unwrap();
+            assert_eq!(cache.cached_at, observed);
+            assert!(cache.stale);
+        }
     }
 
     async fn next_admitted_refresh(

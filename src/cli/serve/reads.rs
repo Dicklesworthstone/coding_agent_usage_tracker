@@ -9,9 +9,9 @@ use serde::Serialize;
 use tokio::sync::RwLock;
 
 use super::{ApiBody, ServerState, json_response};
-use crate::core::models::{RobotOutput, StatusPayload, UsageCacheInfo};
+use crate::cli::polling::age_observation;
+use crate::core::models::{RobotOutput, StatusPayload};
 use crate::core::provider::Provider;
-use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
 
 const MAX_QUERY_BYTES: usize = 4096;
 
@@ -191,27 +191,7 @@ fn usage(state: &ServerState, provider: Option<Provider>) -> Response<ApiBody> {
         .map(|mut payload| {
             // Reading the daemon cache does not renew observation freshness.
             // Recalculate age even when its next background tick is far away.
-            let observed = payload
-                .cache
-                .as_ref()
-                .map_or(payload.usage.updated_at, |cache| cache.cached_at);
-            let age = u64::try_from((now - observed).num_seconds().max(0)).unwrap_or(u64::MAX);
-            let outdated = observed > now || age > DEFAULT_OFFLINE_TTL_SECS;
-            if let Some(cache) = &mut payload.cache {
-                cache.age_seconds = age;
-                cache.stale = cache.stale || outdated;
-            } else if outdated {
-                payload.cache = Some(UsageCacheInfo {
-                    cached_at: observed,
-                    age_seconds: age,
-                    stale: outdated,
-                    reason: "offline".into(),
-                    fetch_error: None,
-                });
-            }
-            if payload.cache.is_some() {
-                payload.forecasts = None;
-            }
+            age_observation(&mut payload, now);
             payload
         })
         .collect();
@@ -312,6 +292,7 @@ mod tests {
 
     use crate::core::api_rate_limit::{ApiRateLimitConfig, ApiRateLimiter};
     use crate::core::models::StatusIndicator;
+    use crate::storage::cache::DEFAULT_OFFLINE_TTL_SECS;
     use crate::test_utils::{make_test_provider_payload, make_test_status_payload};
 
     async fn request(state: &Arc<RwLock<ServerState>>, path: &str) -> (StatusCode, Value) {
