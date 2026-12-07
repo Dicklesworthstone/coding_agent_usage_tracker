@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::SystemTime;
 
@@ -215,20 +215,81 @@ struct CachedClientFile {
 static CLIENT_FILE_CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedClientFile>>> = OnceLock::new();
 
 fn installed_oauth_client() -> Option<InstalledOAuthClient> {
-    let executable = fs::canonicalize(which::which("gemini").ok()?).ok()?;
+    let executable = which::which("gemini").ok()?;
     installed_client_from_executable(&executable)
 }
 
 fn installed_client_from_executable(executable: &Path) -> Option<InstalledOAuthClient> {
-    // Support the official bundled npm distribution and the package-based
-    // distribution. Do not recurse through arbitrary user directories or
-    // execute JavaScript to discover credentials.
-    let package_root = executable.ancestors().skip(1).take(6).find(|directory| {
-        fs::read_to_string(directory.join("package.json"))
-            .ok()
-            .and_then(|content| serde_json::from_str::<Value>(&content).ok())
-            .is_some_and(|package| package["name"] == "@google/gemini-cli")
-    })?;
+    let executable = fs::canonicalize(executable).ok()?;
+    // Unix npm links resolve directly to the package's declared executable.
+    for directory in executable.ancestors().skip(1).take(6) {
+        if let Some((package_root, entry)) = installed_cli_package(directory)
+            && entry == executable
+        {
+            return installed_client_in_package(&package_root, &entry);
+        }
+    }
+    // Windows npm launchers are regular files outside the package. Resolve
+    // only the two known npm layouts; never execute or parse a launcher.
+    let name = executable.file_name()?.to_str()?;
+    if !["gemini", "gemini.cmd", "gemini.ps1"]
+        .iter()
+        .any(|expected| name.eq_ignore_ascii_case(expected))
+    {
+        return None;
+    }
+    let directory = executable.parent()?;
+    let package_root = if directory.file_name().is_some_and(|name| name == ".bin")
+        && directory
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "node_modules")
+    {
+        directory.parent()?.join("@google/gemini-cli")
+    } else {
+        directory.join("node_modules/@google/gemini-cli")
+    };
+    let (package_root, entry) = installed_cli_package(&package_root)?;
+    installed_client_in_package(&package_root, &entry)
+}
+
+fn installed_cli_package(directory: &Path) -> Option<(PathBuf, PathBuf)> {
+    let manifest = directory.join("package.json");
+    if fs::metadata(&manifest).ok()?.len() > 1024 * 1024 {
+        return None;
+    }
+    let package: Value = serde_json::from_str(&fs::read_to_string(manifest).ok()?).ok()?;
+    if package["name"] != "@google/gemini-cli" {
+        return None;
+    }
+    let bin = package["bin"]
+        .as_str()
+        .or_else(|| package["bin"]["gemini"].as_str())?;
+    let relative = Path::new(bin);
+    // npm manifest paths use forward slashes. Reject Windows prefixes and
+    // traversal consistently on every host, including fixture-based tests.
+    if bin.is_empty()
+        || bin.contains('\\')
+        || bin.contains(':')
+        || !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let package_root = fs::canonicalize(directory).ok()?;
+    let entry = fs::canonicalize(package_root.join(relative)).ok()?;
+    // An in-package symlink must not redirect discovery to an unrelated file.
+    if !entry.starts_with(&package_root) || !entry.is_file() {
+        return None;
+    }
+    Some((package_root, entry))
+}
+
+fn installed_client_in_package(
+    package_root: &Path,
+    executable: &Path,
+) -> Option<InstalledOAuthClient> {
     let mut candidates = vec![
         executable.to_path_buf(),
         package_root.join("node_modules/@google/gemini-cli-core/dist/src/code_assist/oauth2.js"),
@@ -1047,7 +1108,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("bundle")).unwrap();
         fs::write(
             dir.path().join("package.json"),
-            r#"{"name":"@google/gemini-cli"}"#,
+            r#"{"name":"@google/gemini-cli","bin":{"gemini":"bundle/gemini.js"}}"#,
         )
         .unwrap();
         let executable = dir.path().join("bundle/gemini.js");
@@ -1072,7 +1133,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("dist")).unwrap();
         fs::write(
             dir.path().join("package.json"),
-            r#"{"name":"@google/gemini-cli"}"#,
+            r#"{"name":"@google/gemini-cli","bin":{"gemini":"dist/index.js"}}"#,
         )
         .unwrap();
         let executable = dir.path().join("dist/index.js");
@@ -1088,6 +1149,152 @@ mod tests {
         let client = installed_client_from_executable(&executable).unwrap();
         assert_eq!(client.id, "fixture-module-client");
         assert_eq!(client.secret, "fixture-module-secret");
+    }
+
+    fn write_npm_cli_package(prefix: &Path) -> PathBuf {
+        let package = prefix.join("node_modules/@google/gemini-cli");
+        fs::create_dir_all(package.join("bundle")).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@google/gemini-cli","bin":{"gemini":"bundle/gemini.js"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            package.join("bundle/gemini.js"),
+            "const OAUTH_CLIENT_ID = 'fixture-npm-client';\nconst OAUTH_CLIENT_SECRET = 'fixture-npm-secret';\n",
+        )
+        .unwrap();
+        package
+    }
+
+    #[test]
+    fn reads_declared_package_entry_for_global_and_local_npm_launchers() {
+        for relative in [
+            "gemini",
+            "gemini.cmd",
+            "gemini.ps1",
+            "node_modules/.bin/gemini",
+            "node_modules/.bin/gemini.cmd",
+            "node_modules/.bin/gemini.ps1",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_npm_cli_package(dir.path());
+            let launcher = dir.path().join(relative);
+            fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+            // Launcher text must never supply the client metadata.
+            fs::write(
+                &launcher,
+                "const OAUTH_CLIENT_ID = 'wrong-shim-client';\nconst OAUTH_CLIENT_SECRET = 'wrong-shim-secret';\n",
+            )
+            .unwrap();
+            let client = installed_client_from_executable(&launcher)
+                .unwrap_or_else(|| panic!("no client discovered for {relative}"));
+            assert_eq!(client.id, "fixture-npm-client", "{relative}");
+            assert_eq!(client.secret, "fixture-npm-secret", "{relative}");
+        }
+    }
+
+    #[test]
+    fn npm_launcher_supports_shorthand_bin_and_hoisted_core_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = write_npm_cli_package(dir.path());
+        let launcher = dir.path().join("gemini.cmd");
+        fs::write(&launcher, "not an executable script").unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@google/gemini-cli","bin":"bundle/gemini.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            package.join("bundle/gemini.js"),
+            "// module-based CLI entry point\n",
+        )
+        .unwrap();
+        let core = dir
+            .path()
+            .join("node_modules/@google/gemini-cli-core/dist/src/code_assist");
+        fs::create_dir_all(&core).unwrap();
+        fs::write(
+            core.join("oauth2.js"),
+            "const OAUTH_CLIENT_ID = 'hoisted-client';\nconst OAUTH_CLIENT_SECRET = 'hoisted-secret';\n",
+        )
+        .unwrap();
+        let client = installed_client_from_executable(&launcher).unwrap();
+        assert_eq!(client.id, "hoisted-client");
+        assert_eq!(client.secret, "hoisted-secret");
+    }
+
+    #[test]
+    fn npm_discovery_rejects_unverified_manifests_and_escaping_or_missing_bins() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = write_npm_cli_package(dir.path());
+        let launcher = dir.path().join("gemini.cmd");
+        fs::write(&launcher, "not an executable script").unwrap();
+        let manifest = package.join("package.json");
+        for bin in [
+            json!(null),
+            json!({}),
+            json!({"other": "bundle/gemini.js"}),
+            json!({"gemini": 42}),
+            json!({"gemini": ""}),
+            json!({"gemini": "."}),
+            json!({"gemini": "missing.js"}),
+            json!({"gemini": "../outside.js"}),
+            json!({"gemini": "bundle/../bundle/gemini.js"}),
+            json!({"gemini": "/outside.js"}),
+            json!({"gemini": "C:/outside.js"}),
+            json!({"gemini": r"..\outside.js"}),
+            json!({"gemini": r"\\server\share\outside.js"}),
+        ] {
+            fs::write(
+                &manifest,
+                json!({"name": "@google/gemini-cli", "bin": bin}).to_string(),
+            )
+            .unwrap();
+            assert!(
+                installed_client_from_executable(&launcher).is_none(),
+                "accepted invalid bin: {bin}"
+            );
+        }
+        for invalid in [
+            r#"{"name":"unrelated-package","bin":{"gemini":"bundle/gemini.js"}}"#,
+            r#"{"name":"@google/gemini-cli"}"#,
+            "{invalid JSON",
+        ] {
+            fs::write(&manifest, invalid).unwrap();
+            assert!(installed_client_from_executable(&launcher).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_symlinks_work_but_declared_bins_cannot_escape_the_package() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let package = write_npm_cli_package(dir.path());
+        let executable = dir.path().join("gemini");
+        symlink(package.join("bundle/gemini.js"), &executable).unwrap();
+        assert_eq!(
+            installed_client_from_executable(&executable).unwrap().id,
+            "fixture-npm-client"
+        );
+        let outside = dir.path().join("outside.js");
+        fs::write(
+            &outside,
+            "const OAUTH_CLIENT_ID = 'outside-client';\nconst OAUTH_CLIENT_SECRET = 'outside-secret';\n",
+        )
+        .unwrap();
+        symlink(&outside, package.join("linked.js")).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@google/gemini-cli","bin":{"gemini":"linked.js"}}"#,
+        )
+        .unwrap();
+        let launcher = dir.path().join("gemini.cmd");
+        fs::write(&launcher, "not an executable script").unwrap();
+        assert!(installed_client_from_executable(&launcher).is_none());
+        assert!(installed_client_from_executable(&executable).is_none());
     }
 
     #[test]
@@ -1442,6 +1649,65 @@ mod tests {
             snapshot.identity.unwrap().account_email.as_deref(),
             Some("person@example.com")
         );
+    }
+
+    #[tokio::test]
+    async fn expired_native_credentials_refresh_using_npm_launcher_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        write_npm_cli_package(dir.path());
+        let launcher = dir.path().join(if cfg!(windows) {
+            "gemini.cmd"
+        } else {
+            "gemini"
+        });
+        fs::write(&launcher, "this launcher must never be executed").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let original =
+            r#"{"access_token":"expired-token","refresh_token":"npm-refresh","expiry_date":1}"#;
+        let credential_file = dir.path().join(".gemini/oauth_creds.json");
+        fs::create_dir_all(credential_file.parent().unwrap()).unwrap();
+        fs::write(&credential_file, original).unwrap();
+        let creds = {
+            let _lock = crate::test_utils::lock_env();
+            let _env = isolate_env(dir.path());
+            let _path = EnvGuard::set("PATH", dir.path().to_str());
+            #[cfg(windows)]
+            let _extensions = EnvGuard::set("PATHEXT", Some(".COM;.EXE;.BAT;.CMD"));
+            assert!(auth_summary().unwrap().contains("refresh available"));
+            credentials_for(&FetchContext::default()).unwrap()
+        };
+        assert_eq!(creds.client_id.as_deref(), Some("fixture-npm-client"));
+        assert_eq!(creds.client_secret.as_deref(), Some("fixture-npm-secret"));
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(header("content-type", "application/x-www-form-urlencoded"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .and(body_string_contains("refresh_token=npm-refresh"))
+            .and(body_string_contains("client_id=fixture-npm-client"))
+            .and(body_string_contains("client_secret=fixture-npm-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "fresh-npm-token", "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_quota(&server, "fresh-npm-token").await;
+        let snapshot = fetch_with_credentials(
+            &test_client(),
+            &creds,
+            &server.uri(),
+            &format!("{}/token", server.uri()),
+        )
+        .await
+        .unwrap();
+        assert!(snapshot.has_quota());
+        assert_eq!(fs::read_to_string(credential_file).unwrap(), original);
     }
 
     #[tokio::test]
