@@ -1533,8 +1533,8 @@ provider's prompt with the new account's measured quota.
 #### Automatic saved-account rotation
 
 Continuous monitors can change caut's saved default when the active account
-crosses a configured threshold. Enable each provider explicitly and monitor its
-saved accounts with `--all-accounts`:
+crosses a configured threshold or measured history predicts imminent exhaustion.
+Enable each provider explicitly and monitor its saved accounts with `--all-accounts`:
 
 ```toml
 [auto_switch.providers.codex]
@@ -1543,6 +1543,8 @@ threshold_percent = 90
 minimum_remaining_percent = 20
 cooldown_seconds = 600
 max_switches_per_hour = 5
+# Optional: also rotate when measured exhaustion is within 30 minutes.
+forecast_minutes = 30
 ```
 
 ```bash
@@ -1560,6 +1562,22 @@ rate limits prevent an automatic switch. Offline, CLI/local-source and native
 login monitoring cannot authorize a saved-account change. Native CLI login files
 remain independent of caut's saved default.
 
+`forecast_minutes` accepts 1–1440 minutes and is disabled when omitted. Forecast
+rotation requires a measured trend from the exact saved account, a known future
+reset, and predicted exhaustion before that reset. It considers session, weekly,
+tertiary, named model limits and capped spending. Window-pace estimates, cached
+observations and incomplete or corrupt history cannot authorize a forecast switch.
+The replacement must have enough current headroom and measured forecasts for
+every reported constraint that establish it will last beyond the chosen horizon.
+
+Action forecasts use up to 512 complete observations from the previous six hours.
+A change of source or observed account identity breaks the historical series.
+The prediction retains its original observation time and absolute exhaustion time
+when rechecked. A newer committed observation invalidates a pending switch.
+Fixed-threshold rotation can still use fresh quota measurements
+without historical forecasts; when forecast checking is enabled, measured
+imminent exhaustion also disqualifies a replacement for a threshold switch.
+
 Before changing the selection, caut rechecks policy, credentials, the active
 account and quota validity under the token-file writer lock. Successful manual
 and automatic rotations count toward the persisted cooldown and hourly cap.
@@ -1574,8 +1592,11 @@ hourly caps accept 1–60 switches. Automatic selection is disabled by default.
 Kiro and Vertex AI are excluded because their quota scopes cannot establish
 safe saved-account rotation with the current observation identity contract.
 Monitor logs describe changes and blocking conditions; daemon `/health` includes
-an `autoSwitch` outcome per configured provider. This policy reacts to measured
-thresholds; it does not switch based on a predicted exhaustion time.
+an `autoSwitch` outcome per configured provider. Forecast switches record
+`trigger: "forecast"` and a `quota.forecast` object in `caut switch log --json`,
+including the triggering limit, observed utilization and velocity, observation
+time, predicted exhaustion, reset and configured horizon. Threshold crossings
+retain `trigger: "threshold"`.
 
 Claude's OAuth quota endpoint does not identify the account. Usage fetched with
 a selected token account, environment token or standalone caut keyring token

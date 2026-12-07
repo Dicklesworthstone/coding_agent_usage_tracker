@@ -159,6 +159,7 @@ impl LocalReports {
                     },
                 })
             });
+            drop(state);
             (view, work, changed)
         };
         if changed {
@@ -205,6 +206,7 @@ impl LocalReports {
                     }));
                 }
             }
+            drop(state);
         }
         self.updates.send_replace(());
     }

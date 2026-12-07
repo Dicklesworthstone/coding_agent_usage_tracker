@@ -26,7 +26,7 @@ const DOCUMENT_VERSION: i64 = 1;
 const ANONYMOUS_NOTICE: &str = "Some live responses lack stable billing identities and cannot be retained after their native logs disappear";
 const RETENTION_NOTICE: &str = "Some observed responses were excluded by the configured history policy; historical totals may be incomplete";
 
-pub(crate) struct RetainedSessions {
+pub struct RetainedSessions {
     pub sessions: Vec<SessionUsage>,
     pub issues: Vec<String>,
     /// Revision of exactly the archive snapshot used for this report.
@@ -140,7 +140,7 @@ fn open(path: &Path) -> Result<Connection> {
 /// Reconcile keyed live receipts atomically with the selected source archive.
 /// Anonymous records are useful live evidence, but cannot be deduplicated
 /// safely against a later scan and are deliberately not persisted.
-pub(crate) fn reconcile(
+pub fn reconcile(
     path: &Path,
     provider: Provider,
     roots: &[PathBuf],
@@ -193,19 +193,7 @@ pub(crate) fn reconcile(
         .values()
         .map(|document| decode_document(document))
         .collect::<Result<Vec<_>>>()?;
-    let mut expired = 0;
-    for session in &mut combined {
-        let before = session.responses.len();
-        session
-            .responses
-            .retain(|response| retained_by_age(response, cutoff));
-        let removed = before - session.responses.len();
-        if removed > 0 {
-            refresh_span(session);
-        }
-        expired += removed;
-    }
-    combined.retain(|session| !session.responses.is_empty());
+    let mut expired = prune_expired_responses(&mut combined, cutoff);
     combined.extend(live);
     let sessions = merge_session_usages(combined);
     // A first scan can already contain receipts too old to persist. Remember
@@ -265,6 +253,26 @@ pub(crate) fn reconcile(
         revision,
         retained_responses,
     })
+}
+
+fn prune_expired_responses(
+    sessions: &mut Vec<SessionUsage>,
+    cutoff: Option<DateTime<Utc>>,
+) -> usize {
+    let mut expired = 0;
+    for session in &mut *sessions {
+        let before = session.responses.len();
+        session
+            .responses
+            .retain(|response| retained_by_age(response, cutoff));
+        let removed = before - session.responses.len();
+        if removed > 0 {
+            refresh_span(session);
+        }
+        expired += removed;
+    }
+    sessions.retain(|session| !session.responses.is_empty());
+    expired
 }
 
 fn reconcile_coverage(
@@ -524,7 +532,7 @@ fn persist_scope(
 }
 
 /// Read cache invalidation state without creating or migrating a database.
-pub(crate) fn revision(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<i64> {
+pub fn revision(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<i64> {
     if !path.try_exists()? {
         return Ok(0);
     }
@@ -556,7 +564,7 @@ pub(crate) fn revision(path: &Path, provider: Provider, roots: &[PathBuf]) -> Re
 
 /// Count receipts that an age policy would expire. Unknown timestamps cannot
 /// establish age and are retained unless the database size policy removes them.
-pub(crate) fn count_before(connection: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
+pub fn count_before(connection: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
     let mut count = 0;
     for document in load_documents(connection, None)?.into_values() {
         count += decode_document(&document)?
@@ -570,7 +578,7 @@ pub(crate) fn count_before(connection: &Connection, cutoff: DateTime<Utc>) -> Re
 
 /// Expire receipts within the caller's retention transaction. Return receipt
 /// count, and advance every affected source revision for cost-cache invalidation.
-pub(crate) fn prune_before(connection: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
+pub fn prune_before(connection: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
     prune(connection, |response, _| {
         response.timestamp.is_some_and(|time| time < cutoff)
     })
@@ -578,7 +586,7 @@ pub(crate) fn prune_before(connection: &Connection, cutoff: DateTime<Utc>) -> Re
 
 /// Expire the oldest receipt batch for an explicit size limit. Undated receipts
 /// are eligible here; an age policy cannot otherwise reclaim their space.
-pub(crate) fn prune_oldest(connection: &Connection, limit: usize) -> Result<usize> {
+pub fn prune_oldest(connection: &Connection, limit: usize) -> Result<usize> {
     if limit == 0 {
         return Ok(0);
     }

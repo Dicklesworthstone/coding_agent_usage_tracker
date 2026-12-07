@@ -18,7 +18,7 @@ pub struct AuditAccount {
 
 /// Only these measured values may enter rotation details. No provider payload,
 /// token-store record, arbitrary metadata or raw error is persisted here.
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SwitchQuota {
     #[serde(rename = "minimumRemainingPercent")]
@@ -27,6 +27,37 @@ pub struct SwitchQuota {
     pub from_used: Option<f64>,
     #[serde(rename = "toRemainingPercent")]
     pub to_remaining: Option<f64>,
+    /// Exact measured window that authorized a forecast-triggered switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<SwitchForecast>,
+}
+
+/// The quota identity is separate from any provider-supplied display label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ForecastQuota {
+    Primary,
+    Secondary,
+    Tertiary,
+    Scoped,
+    ProviderCost,
+}
+
+/// Bounded forecast evidence only; credentials and raw responses are excluded.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwitchForecast {
+    pub quota: ForecastQuota,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub observed_at: DateTime<Utc>,
+    pub predicted_exhaustion_at: DateTime<Utc>,
+    pub resets_at: DateTime<Utc>,
+    pub horizon_minutes: u32,
+    pub velocity_percent_per_hour: f64,
+    pub used_percent: f64,
 }
 
 pub struct SwitchContext {

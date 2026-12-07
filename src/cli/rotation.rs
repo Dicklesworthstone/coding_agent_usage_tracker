@@ -317,6 +317,7 @@ pub(super) async fn execute(
                 .iter()
                 .find(|candidate| candidate.account == target)
                 .map(|candidate| candidate.remaining_percent),
+            forecast: None,
         };
         rotation.applied = activate(
             path,
@@ -459,6 +460,7 @@ mod tests {
             minimum_remaining: 20.0,
             from_used: Some(95.0),
             to_remaining: Some(70.0),
+            forecast: None,
         };
         assert!(
             activate(

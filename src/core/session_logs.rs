@@ -1615,7 +1615,7 @@ pub(crate) fn scan_sessions_retained(
 }
 
 /// The cost and budget views flatten the same retained session observation.
-pub(crate) fn scan_directories_retained(
+pub(super) fn scan_directories_retained(
     provider: Provider,
     directories: &[PathBuf],
     history_path: &Path,

@@ -455,13 +455,17 @@ pub struct AutoSwitchConfig {
     pub providers: std::collections::BTreeMap<String, AutoSwitchPolicy>,
 }
 
-/// A fresh current account must cross the threshold, and its replacement must
-/// have enough headroom to fall strictly below that threshold.
+/// A fresh current account must cross the threshold or an explicitly enabled
+/// measured forecast horizon. Its replacement must have verified headroom.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoSwitchPolicy {
     pub enabled: bool,
     pub threshold_percent: f64,
+    /// Act on measured depletion within this many minutes; absent by default.
+    /// A forecast-only replacement needs measured history for every quota.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forecast_minutes: Option<u32>,
     pub minimum_remaining_percent: f64,
     pub cooldown_seconds: u32,
     pub max_switches_per_hour: u32,
@@ -472,6 +476,7 @@ impl Default for AutoSwitchPolicy {
         Self {
             enabled: false,
             threshold_percent: 90.0,
+            forecast_minutes: None,
             minimum_remaining_percent: 20.0,
             cooldown_seconds: 600,
             max_switches_per_hour: 5,
@@ -514,6 +519,14 @@ impl AutoSwitchConfig {
             {
                 return Err(CautError::Config(format!(
                     "auto_switch.providers.{name} requires 1 <= cooldown_seconds <= 86400 and 1 <= max_switches_per_hour <= 60"
+                )));
+            }
+            if policy
+                .forecast_minutes
+                .is_some_and(|minutes| !(1..=1440).contains(&minutes))
+            {
+                return Err(CautError::Config(format!(
+                    "auto_switch.providers.{name}.forecast_minutes must be between 1 and 1440"
                 )));
             }
         }
@@ -1143,6 +1156,7 @@ pretty = true
         assert_eq!(saved.auto_switch, configured.auto_switch);
         let policy = saved.auto_switch.policy(Provider::Zai).unwrap();
         assert_eq!(policy.threshold_percent, 95.0);
+        assert_eq!(policy.forecast_minutes, None);
         assert_eq!(policy.minimum_remaining_percent, 30.0);
         assert_eq!(policy.cooldown_seconds, 1200);
         assert_eq!(policy.max_switches_per_hour, 2);
@@ -1162,6 +1176,8 @@ pretty = true
             "cooldown_seconds = 86401",
             "max_switches_per_hour = 0",
             "max_switches_per_hour = 61",
+            "forecast_minutes = 0",
+            "forecast_minutes = 1441",
         ] {
             let config: Config =
                 toml::from_str(&format!("[auto_switch.providers.zai]\n{invalid}")).unwrap();
@@ -1176,6 +1192,34 @@ pretty = true
         }
         assert!(toml::from_str::<Config>("[auto_switch.providers.zai]\nenabeld = true").is_err());
         assert!(toml::from_str::<Config>("[auto_switch]\nenabled = true").is_err());
+    }
+
+    #[test]
+    fn forecast_switching_is_opt_in_and_round_trips_its_bounded_horizon() {
+        for minutes in [1, 30, 1440] {
+            let configured: Config = toml::from_str(&format!(
+                "[auto_switch.providers.zai]\nenabled = true\nforecast_minutes = {minutes}"
+            ))
+            .unwrap();
+            configured.validate().unwrap();
+            let saved: Config = toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
+            assert_eq!(
+                saved
+                    .auto_switch
+                    .policy(Provider::Zai)
+                    .unwrap()
+                    .forecast_minutes,
+                Some(minutes)
+            );
+        }
+        for invalid in ["-1", "1.5", "'30'", "true"] {
+            assert!(
+                toml::from_str::<Config>(&format!(
+                    "[auto_switch.providers.zai]\nforecast_minutes = {invalid}"
+                ))
+                .is_err()
+            );
+        }
     }
 
     #[test]

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use caut::core::models::ProviderPayload;
 use caut::core::provider::Provider;
-use caut::storage::{HistoryStore, TokenAccount, TokenAccountStore};
+use caut::storage::{HistoryStore, SnapshotTrigger, TokenAccount, TokenAccountStore};
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use wiremock::matchers::{header, method, path};
@@ -18,27 +19,50 @@ struct Fixture {
     home: tempfile::TempDir,
     server: MockServer,
     usage: [Arc<AtomicUsize>; 2],
+    secondary: [Arc<AtomicUsize>; 2],
 }
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_forecast_windows(false).await
+    }
+
+    async fn with_forecast_windows(forecasts: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let server = MockServer::start().await;
         let usage = [
             Arc::new(AtomicUsize::new(95)),
             Arc::new(AtomicUsize::new(10)),
         ];
-        for (token, utilization) in ["private-first-token", "private-second-token"]
+        let secondary = [
+            Arc::new(AtomicUsize::new(10)),
+            Arc::new(AtomicUsize::new(10)),
+        ];
+        let reset = chrono::Utc::now() + chrono::Duration::hours(3);
+        for ((token, utilization), weekly) in ["private-first-token", "private-second-token"]
             .into_iter()
             .zip(&usage)
+            .zip(&secondary)
         {
             let utilization = Arc::clone(utilization);
+            let weekly = Arc::clone(weekly);
             Mock::given(method("GET"))
                 .and(path("/api/monitor/usage/quota/limit"))
                 .and(header("authorization", token))
                 .respond_with(move |_: &Request| {
+                    let mut limits = vec![json!({
+                        "type": "TOKENS_LIMIT", "percentage": utilization.load(Ordering::SeqCst),
+                    })];
+                    if forecasts {
+                        limits[0]["nextResetTime"] = json!(reset.timestamp_millis());
+                        limits.push(json!({
+                            "type": "TOKENS_LIMIT", "unit": 6, "number": 1,
+                            "percentage": weekly.load(Ordering::SeqCst),
+                            "nextResetTime": reset.timestamp_millis(),
+                        }));
+                    }
                     ResponseTemplate::new(200).set_body_json(json!({
-                        "limits": [{"type": "TOKENS_LIMIT", "percentage": utilization.load(Ordering::SeqCst)}]
+                        "limits": limits,
                     }))
                 })
                 .mount(&server)
@@ -59,22 +83,75 @@ impl Fixture {
             home,
             server,
             usage,
+            secondary,
         };
         fixture.configure(true);
         fixture
     }
 
     fn configure(&self, enabled: bool) {
+        self.configure_forecast(enabled, None);
+    }
+
+    fn configure_forecast(&self, enabled: bool, minutes: Option<u32>) {
+        let forecast = minutes.map_or_else(String::new, |minutes| {
+            format!("forecast_minutes = {minutes}\n")
+        });
         std::fs::write(
             self.home.path().join("config.toml"),
             format!(
                 "[api.rate_limit]\nenabled = false\n\n[providers.zai]\napi_base = {:?}\n\n\
              [auto_switch.providers.zai]\nenabled = {enabled}\nthreshold_percent = 90\n\
-             minimum_remaining_percent = 20\ncooldown_seconds = 600\nmax_switches_per_hour = 1\n",
+             minimum_remaining_percent = 20\ncooldown_seconds = 600\nmax_switches_per_hour = 1\n{forecast}",
                 self.server.uri(),
             ),
         )
         .unwrap();
+    }
+
+    /// Seed observed growth alongside stable replacement history through the
+    /// public persistence path. The daemon must still collect, verify,
+    /// forecast, switch and audit the real provider responses itself.
+    async fn seed_forecast_history(&self, secondary: bool, replacement_history: bool) {
+        let mut command = self.command();
+        command.args(["usage", "--provider", "zai", "--json"]);
+        if replacement_history {
+            command.arg("--all-accounts");
+        } else {
+            command.args(["--account", "first"]);
+        }
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let payloads: Vec<ProviderPayload> =
+            serde_json::from_value(response["data"].clone()).unwrap();
+        let accounts =
+            TokenAccountStore::load(&self.home.path().join("token-accounts.json")).unwrap();
+        let history = HistoryStore::open(&self.history_path()).unwrap();
+        for payload in payloads {
+            let account = accounts
+                .get_by_label(Provider::Zai, payload.account.as_deref().unwrap())
+                .unwrap();
+            for (age, increase) in [(120, 30.0), (60, 15.0)] {
+                let mut earlier = payload.clone();
+                earlier.usage.updated_at -= chrono::Duration::seconds(age);
+                if account.label == "first" {
+                    let window = if secondary {
+                        earlier.usage.secondary.as_mut()
+                    } else {
+                        earlier.usage.primary.as_mut()
+                    };
+                    window.unwrap().used_percent -= increase;
+                }
+                history
+                    .record_fetch(&earlier, SnapshotTrigger::Manual, Some(&account.id), None)
+                    .unwrap();
+            }
+        }
     }
 
     fn command(&self) -> Command {
@@ -94,6 +171,10 @@ impl Fixture {
     }
 
     fn daemon(&self) -> Child {
+        self.daemon_with_interval("1")
+    }
+
+    fn daemon_with_interval(&self, interval: &str) -> Child {
         self.command()
             .args([
                 "serve",
@@ -101,7 +182,7 @@ impl Fixture {
                 "zai",
                 "--all-accounts",
                 "--interval",
-                "1",
+                interval,
                 "--port",
                 "0",
                 "--pid-file",
@@ -391,4 +472,97 @@ async fn shared_watch_poller_rotates_and_records_the_watch_origin() {
         .unwrap();
     assert_eq!(origin, "watch");
     assert_eq!(fixture.audit_count(), 1);
+}
+
+#[tokio::test]
+async fn forecast_rotation_is_opt_in_and_audits_measured_exhaustion_before_the_threshold() {
+    let fixture = Fixture::with_forecast_windows(true).await;
+    fixture.usage[0].store(50, Ordering::SeqCst);
+    fixture.seed_forecast_history(false, true).await;
+
+    // The same measured trend does not authorize a forecast switch by default.
+    let daemon = fixture.daemon_with_interval("60");
+    fixture
+        .wait_health(|value| value["autoSwitch"][0]["status"] == "healthy")
+        .await;
+    assert_eq!(fixture.active(), "first");
+    assert_eq!(fixture.audit_count(), 0);
+    stop(daemon).await;
+
+    fixture.configure_forecast(true, Some(10));
+    let daemon = fixture.daemon_with_interval("60");
+    fixture
+        .wait_health(|value| value["autoSwitch"][0]["status"] == "switched")
+        .await;
+    assert_eq!(fixture.active(), "second");
+    assert_eq!(fixture.audit_count(), 1);
+    assert!(!stop(daemon).await.contains("private-"));
+
+    let output = fixture
+        .command()
+        .args(["switch", "log", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let audit: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let event = &audit["events"][0];
+    assert_eq!(event["status"], "succeeded");
+    assert_eq!(event["trigger"], "forecast");
+    assert_eq!(event["quota"]["fromUsedPercent"], 50.0);
+    let evidence = &event["quota"]["forecast"];
+    assert_eq!(evidence["quota"], "primary");
+    assert_eq!(evidence["horizonMinutes"], 10);
+    let exhausted =
+        chrono::DateTime::parse_from_rfc3339(evidence["predictedExhaustionAt"].as_str().unwrap())
+            .unwrap();
+    let observed =
+        chrono::DateTime::parse_from_rfc3339(evidence["observedAt"].as_str().unwrap()).unwrap();
+    let reset =
+        chrono::DateTime::parse_from_rfc3339(evidence["resetsAt"].as_str().unwrap()).unwrap();
+    assert!(observed < exhausted && exhausted < reset);
+    assert!(exhausted - observed < chrono::Duration::minutes(10));
+    assert!(!audit.to_string().contains("private-"));
+}
+
+#[tokio::test]
+async fn forecast_rotation_checks_the_secondary_allowance_and_requires_replacement_history() {
+    let fixture = Fixture::with_forecast_windows(true).await;
+    fixture.usage[0].store(10, Ordering::SeqCst);
+    fixture.secondary[0].store(50, Ordering::SeqCst);
+    fixture.configure_forecast(true, Some(10));
+    fixture.seed_forecast_history(true, false).await;
+
+    // A fresh spare account with no measured trend cannot justify a
+    // forecast-driven rotation, even though its percentage has ample headroom.
+    let daemon = fixture.daemon_with_interval("60");
+    fixture
+        .wait_health(|value| value["autoSwitch"][0]["status"] == "blocked")
+        .await;
+    assert_eq!(fixture.active(), "first");
+    assert_eq!(fixture.audit_count(), 0);
+    stop(daemon).await;
+
+    fixture.seed_forecast_history(true, true).await;
+    let daemon = fixture.daemon_with_interval("60");
+    fixture
+        .wait_health(|value| value["autoSwitch"][0]["status"] == "switched")
+        .await;
+    assert_eq!(fixture.active(), "second");
+    assert_eq!(fixture.audit_count(), 1);
+    stop(daemon).await;
+    let output = fixture
+        .command()
+        .args(["switch", "log", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let audit: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(audit["events"][0]["trigger"], "forecast");
+    assert_eq!(
+        audit["events"][0]["quota"]["forecast"]["quota"],
+        "secondary"
+    );
+    assert_eq!(audit["events"][0]["quota"]["forecast"]["usedPercent"], 50.0);
 }
