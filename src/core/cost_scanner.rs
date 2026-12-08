@@ -13,7 +13,7 @@ use crate::core::session_logs::{
     scan_directories, scan_directories_retained,
 };
 use crate::error::{CautError, Result};
-use crate::storage::session_history::ArchiveRevision;
+use crate::storage::session_history::{ArchiveRevision, ArchiveSnapshot};
 use crate::storage::{cache, paths::AppPaths};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ fn reporting_days(now: DateTime<Utc>) -> RangeInclusive<NaiveDate> {
 
 /// Version of the on-disk envelope. The build revision also invalidates cached
 /// prices and parser results when a new binary is installed.
-const COST_CACHE_VERSION: u32 = 8;
+const COST_CACHE_VERSION: u32 = 9;
 const COST_CACHE_BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     ":",
@@ -57,7 +57,15 @@ struct CostInputFile {
 
 impl CostInputFile {
     fn read(path: PathBuf) -> std::io::Result<Self> {
-        let metadata = path.metadata()?;
+        // Reject pipes and other special files before opening them: even a
+        // metadata probe must not wait for a stream writer that never arrives.
+        if !path.metadata()?.is_file() {
+            return Err(std::io::Error::other("cost source is not a regular file"));
+        }
+        let metadata = File::open(&path)?.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::other("cost source is not a regular file"));
+        }
         Ok(Self {
             path,
             len: metadata.len(),
@@ -83,6 +91,8 @@ struct CachedCostScan {
     build: String,
     pricing_digest: Option<String>,
     history_revision: Option<ArchiveRevision>,
+    history_digest: Option<String>,
+    history_inputs: Vec<CostInputFile>,
     history_context: Option<HistoryCacheContext>,
     day: NaiveDate,
     roots: Vec<PathBuf>,
@@ -246,7 +256,7 @@ struct SessionLogScan {
     /// Session log files found, inside the window or not.
     log_files: usize,
     source_issues: Vec<String>,
-    history_revision: Option<ArchiveRevision>,
+    history: Option<ArchiveSnapshot>,
     /// Usage per UTC date (`YYYY-MM-DD`).
     days: BTreeMap<String, DailyUsage>,
     /// Observed independently of the dated 30-day window.
@@ -342,15 +352,17 @@ impl CostScanner {
             })
             .collect();
         let inputs = cost_inputs(provider, &roots).ok();
+        let history_inputs = self.history_inputs();
         let history_revision = self.history_revision(provider, &roots);
         let history_context = self.history_cache_context();
         let cache_path = self.paths.cost_usage_cache(provider.cli_name());
         if !refresh
             && let Some(inputs) = &inputs
+            && let Ok(history_inputs) = &history_inputs
             && let Ok(history_revision) = &history_revision
             && let Ok(history_context) = &history_context
             && let Ok(file) = File::open(&cache_path)
-            && let Ok(cached) = serde_json::from_reader::<_, CachedCostScan>(file)
+            && let Ok(mut cached) = serde_json::from_reader::<_, CachedCostScan>(file)
             && cached.version == COST_CACHE_VERSION
             && cached.build == COST_CACHE_BUILD
             && cached.pricing_digest == self.pricing.override_digest
@@ -361,14 +373,14 @@ impl CostScanner {
             && cached.inputs == *inputs
             && cached.payload.provider == provider.cli_name()
             && cached.payload.updated_at <= now
+            && self.revalidate_cached_history(provider, &roots, &mut cached, history_inputs)
         {
             tracing::debug!(provider = provider.cli_name(), "Reusing local cost scan");
             return Ok(cached.payload);
         }
 
-        let mut observed_history_revision = None;
-        let mut payload =
-            self.scan_sources(provider, &roots, now, &mut observed_history_revision)?;
+        let mut observed_history = None;
+        let mut payload = self.scan_sources(provider, &roots, now, &mut observed_history)?;
 
         // A provider may append, replace, or archive a transcript while it is
         // being parsed. Return that observation, but never cache it against a
@@ -390,12 +402,12 @@ impl CostScanner {
                     return Ok(payload);
                 }
             }
-            // Cache against the exact transaction that produced this report.
-            // A concurrent ingestion or prune must not be stamped onto a
-            // payload that never observed that revision's receipts.
-            let history_revision = match self.history_revision(provider, &roots) {
-                Ok(after) if after == observed_history_revision => after,
-                _ => return Ok(payload),
+            // Verify the actual receipts as well as the revision. An external
+            // repair or corruption can leave the logical revision unchanged.
+            let Ok(Some(history_inputs)) =
+                self.verified_history_inputs(provider, &roots, observed_history.as_ref())
+            else {
+                return Ok(payload);
             };
             // Config may change while the sources are being read. Do not
             // stamp a report with a policy that its scan did not observe.
@@ -407,7 +419,11 @@ impl CostScanner {
                 version: COST_CACHE_VERSION,
                 build: COST_CACHE_BUILD.to_string(),
                 pricing_digest: self.pricing.override_digest.clone(),
-                history_revision,
+                history_digest: observed_history
+                    .as_ref()
+                    .map(|snapshot| snapshot.content_digest.clone()),
+                history_revision: observed_history.map(|snapshot| snapshot.revision),
+                history_inputs,
                 history_context,
                 day: now.date_naive(),
                 roots,
@@ -426,21 +442,21 @@ impl CostScanner {
         provider: Provider,
         roots: &[PathBuf],
         now: DateTime<Utc>,
-        history_revision: &mut Option<ArchiveRevision>,
+        history: &mut Option<ArchiveSnapshot>,
     ) -> Result<CostPayload> {
         match provider {
-            Provider::Claude => self.scan_claude_dirs(roots, now, history_revision),
+            Provider::Claude => self.scan_claude_dirs(roots, now, history),
             Provider::Codex => {
                 let root = roots.first().ok_or_else(|| {
                     CautError::Config("Codex scan requires a source directory".to_string())
                 })?;
-                self.scan_codex_dir(root, now, history_revision)
+                self.scan_codex_dir(root, now, history)
             }
             Provider::Gemini => {
                 let root = roots.first().ok_or_else(|| {
                     CautError::Config("Gemini scan requires a source directory".to_string())
                 })?;
-                self.scan_gemini_dir(root, now, history_revision)
+                self.scan_gemini_dir(root, now, history)
             }
             _ => Err(CautError::Config(format!(
                 "Provider {} does not support local cost scanning",
@@ -479,26 +495,99 @@ impl CostScanner {
         if !self.retain_history {
             return Ok(None);
         }
-        let subdirectories: &[&str] = match provider {
-            Provider::Claude => &["projects"],
-            Provider::Codex => &["sessions", "archived_sessions"],
-            Provider::Gemini => &["tmp"],
-            _ => &[],
-        };
-        let directories: Vec<_> = roots
-            .iter()
-            .flat_map(|root| {
-                subdirectories
-                    .iter()
-                    .map(move |directory| root.join(directory))
-            })
-            .collect();
         crate::storage::session_history::revision(
             &self.paths.history_db_file(),
             provider,
-            &directories,
+            &history_directories(provider, roots),
         )
         .map(Some)
+    }
+
+    /// Include sidecars so commits still in SQLite's WAL invalidate a cached
+    /// report even when the main database file has not changed.
+    fn history_inputs(&self) -> std::io::Result<Vec<CostInputFile>> {
+        if !self.retain_history {
+            return Ok(Vec::new());
+        }
+        let path: PathBuf = std::path::absolute(self.paths.history_db_file())?
+            .components()
+            .collect();
+        let mut inputs = Vec::new();
+        for suffix in ["", "-wal", "-journal"] {
+            let mut file = path.as_os_str().to_os_string();
+            file.push(suffix);
+            match CostInputFile::read(file.into()) {
+                Ok(input) => inputs.push(input),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(inputs)
+    }
+
+    /// Other reports and quota observations can change the shared database or
+    /// checkpoint its WAL without changing these receipts.
+    ///
+    /// Verify their exact content before reusing a payload after such metadata
+    /// changes, then save the new fingerprint so later quiet hits remain metadata-only.
+    fn revalidate_cached_history(
+        &self,
+        provider: Provider,
+        roots: &[PathBuf],
+        cached: &mut CachedCostScan,
+        inputs: &[CostInputFile],
+    ) -> bool {
+        if cached.history_inputs == inputs
+            && self.history_inputs().is_ok_and(|after| after == inputs)
+        {
+            return true;
+        }
+        let observed = cached
+            .history_revision
+            .clone()
+            .zip(cached.history_digest.clone())
+            .map(|(revision, content_digest)| ArchiveSnapshot {
+                revision,
+                content_digest,
+            });
+        let Ok(Some(inputs)) = self.verified_history_inputs(provider, roots, observed.as_ref())
+        else {
+            return false;
+        };
+        cached.history_inputs = inputs;
+        if let Err(error) = cache::write(&self.paths.cost_usage_cache(provider.cli_name()), cached)
+        {
+            tracing::warn!(provider = provider.cli_name(), %error, "Cannot refresh local cost cache metadata");
+        }
+        true
+    }
+
+    /// The fresh payload must match a coherent archive snapshot, and that
+    /// snapshot must not change while its metadata cache key is captured.
+    fn verified_history_inputs(
+        &self,
+        provider: Provider,
+        roots: &[PathBuf],
+        observed: Option<&ArchiveSnapshot>,
+    ) -> Result<Option<Vec<CostInputFile>>> {
+        // SQLite can create an empty WAL when a read-only connection first
+        // opens a checkpointed database. Establish those read sidecars before
+        // bracketing the snapshot, so our own probe does not disable caching.
+        self.history_revision(provider, roots)?;
+        let inputs = self.history_inputs()?;
+        let current = if self.retain_history {
+            Some(crate::storage::session_history::snapshot(
+                &self.paths.history_db_file(),
+                provider,
+                &history_directories(provider, roots),
+            )?)
+        } else {
+            None
+        };
+        if current.as_ref() != observed || self.history_inputs()? != inputs {
+            return Ok(None);
+        }
+        Ok(Some(inputs))
     }
 
     fn scan_logs(
@@ -529,13 +618,13 @@ impl CostScanner {
         &self,
         config_dirs: &[PathBuf],
         now: DateTime<Utc>,
-        history_revision: &mut Option<ArchiveRevision>,
+        history: &mut Option<ArchiveSnapshot>,
     ) -> Result<CostPayload> {
         let window = reporting_days(now);
         let projects_dirs: Vec<PathBuf> =
             config_dirs.iter().map(|dir| dir.join("projects")).collect();
         let scan = self.scan_logs(Provider::Claude, &projects_dirs, &window);
-        history_revision.clone_from(&scan.history_revision);
+        history.clone_from(&scan.history);
         if scan.log_files > 0 || !scan.days.is_empty() || scan.undated.is_some() {
             return Ok(payload_from_logs("claude", &scan, now));
         }
@@ -676,7 +765,7 @@ impl CostScanner {
         &self,
         codex_dir: &Path,
         now: DateTime<Utc>,
-        history_revision: &mut Option<ArchiveRevision>,
+        history: &mut Option<ArchiveSnapshot>,
     ) -> Result<CostPayload> {
         let window = reporting_days(now);
         let directories = [
@@ -684,7 +773,7 @@ impl CostScanner {
             codex_dir.join("archived_sessions"),
         ];
         let scan = self.scan_logs(Provider::Codex, &directories, &window);
-        history_revision.clone_from(&scan.history_revision);
+        history.clone_from(&scan.history);
         if scan.log_files == 0 && scan.source_issues.is_empty() {
             return Err(CautError::Config(format!(
                 "no Codex usage data found: no session logs under {} (sessions or archived_sessions)",
@@ -700,11 +789,11 @@ impl CostScanner {
         &self,
         gemini_dir: &Path,
         now: DateTime<Utc>,
-        history_revision: &mut Option<ArchiveRevision>,
+        history: &mut Option<ArchiveSnapshot>,
     ) -> Result<CostPayload> {
         let window = reporting_days(now);
         let scan = self.scan_logs(Provider::Gemini, &[gemini_dir.join("tmp")], &window);
-        history_revision.clone_from(&scan.history_revision);
+        history.clone_from(&scan.history);
         if scan.log_files == 0 && scan.source_issues.is_empty() {
             return Err(CautError::Config(format!(
                 "no Gemini usage data found: no session JSON or JSONL logs under {} (tmp/*/chats)",
@@ -719,6 +808,23 @@ impl Default for CostScanner {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn history_directories(provider: Provider, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let subdirectories: &[&str] = match provider {
+        Provider::Claude => &["projects"],
+        Provider::Codex => &["sessions", "archived_sessions"],
+        Provider::Gemini => &["tmp"],
+        _ => &[],
+    };
+    roots
+        .iter()
+        .flat_map(|root| {
+            subdirectories
+                .iter()
+                .map(move |directory| root.join(directory))
+        })
+        .collect()
 }
 
 /// Use the same discovery, parsing and deduplication as calendar budgets.
@@ -736,7 +842,7 @@ fn scan_session_logs(
     let mut scan = SessionLogScan {
         log_files: observed.log_files,
         source_issues: observed.issues,
-        history_revision: observed.history_revision,
+        history: observed.history,
         ..SessionLogScan::default()
     };
     add_responses(observed.responses, window, pricing, &mut scan);
@@ -1855,6 +1961,75 @@ mod tests {
             .unwrap();
         assert_eq!(unchanged.updated_at, restored.updated_at);
         assert_eq!(unchanged.last_30_days_tokens, Some(2_000));
+    }
+
+    #[test]
+    fn cost_cache_rejects_archive_changes_after_the_report_transaction() {
+        let _env = crate::test_utils::lock_env();
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[storage]\nretention = 'unlimited'\n").unwrap();
+        let _config = HistoryConfigOverride::set(&config);
+        let now = claude_scan_now();
+        let roots = vec![dir.path().join("native")];
+        write_lines(
+            &roots[0].join("projects/p/session.jsonl"),
+            &[cached_claude_line("m1", 1_000, now)],
+        );
+        let mut scanner = isolated_scanner(dir.path());
+        scanner.retain_history = true;
+        let mut observed = None;
+        let payload = scanner
+            .scan_sources(Provider::Claude, &roots, now, &mut observed)
+            .unwrap();
+        assert_eq!(payload.last_30_days_tokens, Some(1_000));
+        assert!(
+            scanner
+                .verified_history_inputs(Provider::Claude, &roots, observed.as_ref())
+                .unwrap()
+                .is_some()
+        );
+        let connection = rusqlite::Connection::open(scanner.paths.history_db_file()).unwrap();
+        let original: String = connection
+            .query_row("SELECT usage_json FROM session_usage_archive", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        // A later metadata stamp must not certify a previously healthy report
+        // against receipts it never read, even when the revision is unchanged.
+        connection
+            .execute("UPDATE session_usage_archive SET usage_json='{}'", [])
+            .unwrap();
+        assert_eq!(
+            scanner.history_revision(Provider::Claude, &roots).unwrap(),
+            observed.as_ref().map(|snapshot| snapshot.revision.clone())
+        );
+        assert!(
+            scanner
+                .verified_history_inputs(Provider::Claude, &roots, observed.as_ref())
+                .unwrap()
+                .is_none()
+        );
+        connection
+            .execute(
+                "UPDATE session_usage_archive SET usage_json=?1",
+                [&original],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE session_usage_scopes SET issues_json='[\"coverage repaired externally\"]'",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        assert!(
+            scanner
+                .verified_history_inputs(Provider::Claude, &roots, observed.as_ref())
+                .unwrap()
+                .is_none(),
+            "coverage evidence also belongs to the report's archive snapshot"
+        );
     }
 
     #[test]

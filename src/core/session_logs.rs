@@ -8,7 +8,7 @@ mod gemini;
 use crate::core::pricing::{OpenAiServiceTier, ResponseTokens};
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
-use crate::storage::session_history::ArchiveRevision;
+use crate::storage::session_history::{ArchiveRevision, ArchiveSnapshot};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1659,7 +1659,7 @@ pub(super) struct CostObservations {
     pub responses: Vec<SessionResponse>,
     pub log_files: usize,
     pub issues: Vec<String>,
-    pub history_revision: Option<ArchiveRevision>,
+    pub history: Option<ArchiveSnapshot>,
 }
 
 pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> CostObservations {
@@ -1675,7 +1675,7 @@ pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> C
         responses: responses.into_records(),
         log_files: coverage.log_files,
         issues: coverage.issues,
-        history_revision: None,
+        history: None,
     }
 }
 
@@ -1686,6 +1686,7 @@ pub(crate) struct RetainedSessionScan {
     pub log_files: usize,
     pub issues: Vec<String>,
     pub history_revision: Option<ArchiveRevision>,
+    history_digest: Option<String>,
 }
 
 /// Retain identifiable billing receipts before applying any report's time
@@ -1705,6 +1706,7 @@ pub(crate) fn scan_sessions_retained(
         log_files: coverage.log_files,
         issues: coverage.issues,
         history_revision: None,
+        history_digest: None,
     };
     if coverage.discovery_incomplete {
         // A later clean scan of known files cannot recover the unknown files
@@ -1733,6 +1735,7 @@ pub(crate) fn scan_sessions_retained(
     ) {
         Ok(retained) => {
             observed.history_revision = Some(retained.revision);
+            observed.history_digest = Some(retained.content_digest);
             observed.sessions = retained.sessions;
             observed.issues = retained.issues;
             if retained.retained_responses > 0 {
@@ -1777,7 +1780,12 @@ pub(super) fn scan_directories_retained(
             .collect(),
         log_files: observed.log_files,
         issues: observed.issues,
-        history_revision: observed.history_revision,
+        history: observed.history_revision.zip(observed.history_digest).map(
+            |(revision, content_digest)| ArchiveSnapshot {
+                revision,
+                content_digest,
+            },
+        ),
     }
 }
 

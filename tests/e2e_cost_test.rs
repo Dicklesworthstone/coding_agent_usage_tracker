@@ -2793,6 +2793,109 @@ fn retained_receipts_survive_native_log_loss_and_agree_across_all_local_reports(
 }
 
 #[test]
+fn cost_cache_rechecks_wal_receipts_after_corruption_and_repair() {
+    for provider in ["claude", "codex", "gemini"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (path, record, _, expected) = retained_usage_fixture(root, provider, "first");
+        fs::write(path, record.to_string()).unwrap();
+        let initial = isolated_local_json("cost", provider, root);
+        assert!(initial["data"][0]["sourceIssues"].is_null());
+        let database = root.join("caut-data/usage-history.sqlite");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        let (document, revision, token): (String, i64, String) = connection
+            .query_row(
+                "SELECT usage_json, revision, revision_token FROM session_usage_archive
+                 JOIN session_usage_scopes USING(scope_key)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        // Hold a connection open so the corruption is committed to the WAL
+        // without checkpointing it into the main database file.
+        let warm = isolated_local_json("cost", provider, root);
+        assert_eq!(
+            isolated_local_json("cost", provider, root)["data"],
+            warm["data"],
+            "a quiet open WAL still permits caching for {provider}"
+        );
+        let database_before = fs::read(&database).unwrap();
+        connection
+            .execute("UPDATE session_usage_archive SET usage_json='{}'", [])
+            .unwrap();
+        assert_eq!(fs::read(&database).unwrap(), database_before);
+        let unchanged_revision: (i64, String) = connection
+            .query_row(
+                "SELECT revision, revision_token FROM session_usage_scopes",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(unchanged_revision, (revision, token));
+        let damaged = isolated_local_json("cost", provider, root);
+        assert_eq!(damaged["data"][0]["last30DaysTokens"], 1_100);
+        assert_json_cost(&damaged["data"][0]["last30DaysCostUsd"], expected);
+        assert!(
+            damaged["data"][0]["sourceIssues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|issue| issue
+                    .as_str()
+                    .unwrap()
+                    .contains("Cannot reconcile retained session history")),
+            "cached healthy totals must not conceal archive corruption for {provider}"
+        );
+        connection
+            .execute(
+                "UPDATE session_usage_archive SET usage_json=?1",
+                [&document],
+            )
+            .unwrap();
+        drop(connection);
+        let repaired = isolated_local_json("cost", provider, root);
+        assert!(repaired["data"][0]["sourceIssues"].is_null());
+        assert_json_cost(&repaired["data"][0]["last30DaysCostUsd"], expected);
+        assert_eq!(
+            isolated_local_json("cost", provider, root)["data"],
+            repaired["data"],
+            "repair must restore normal cache reuse"
+        );
+    }
+}
+
+#[test]
+fn cost_cache_reprices_corrected_retained_receipts_without_revision_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (path, record, _, _) = retained_usage_fixture(root, "claude", "first");
+    fs::write(&path, record.to_string()).unwrap();
+    isolated_local_json("cost", "claude", root);
+    fs::rename(path, root.join("saved-native-receipt.backup")).unwrap();
+    let original = isolated_local_json("cost", "claude", root);
+    assert_eq!(original["data"][0]["last30DaysTokens"], 1_100);
+    let connection =
+        rusqlite::Connection::open(root.join("caut-data/usage-history.sqlite")).unwrap();
+    connection
+        .execute(
+            "UPDATE session_usage_archive SET usage_json=json_set(usage_json, '$.responses[0].tokens.input', 2000)",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    let corrected = isolated_local_json("cost", "claude", root);
+    assert_eq!(corrected["data"][0]["last30DaysTokens"], 2_100);
+    assert_json_cost(&corrected["data"][0]["last30DaysCostUsd"], 0.0075);
+    assert_eq!(
+        isolated_local_json("cost", "claude", root)["data"],
+        corrected["data"]
+    );
+}
+
+#[test]
 fn archive_failure_preserves_live_subtotals_without_certifying_budget_safety() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

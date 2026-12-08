@@ -33,11 +33,20 @@ pub struct ArchiveRevision {
     pub token: String,
 }
 
+/// Evidence of the exact stored receipts and coverage used by a report.
+/// A revision alone cannot detect a repair or corruption outside caut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSnapshot {
+    pub revision: ArchiveRevision,
+    pub content_digest: String,
+}
+
 pub struct RetainedSessions {
     pub sessions: Vec<SessionUsage>,
     pub issues: Vec<String>,
     /// Revision of exactly the archive snapshot used for this report.
     pub revision: ArchiveRevision,
+    pub content_digest: String,
     /// Identified receipts recovered from storage but absent from live logs.
     pub retained_responses: usize,
 }
@@ -179,6 +188,7 @@ pub fn reconcile(
             sessions: merge_session_usages(live),
             issues: live_issues.to_vec(),
             revision: ArchiveRevision::default(),
+            content_digest: hex::encode(snapshot_hasher(&scope, provider).finalize()),
             retained_responses: 0,
         });
     }
@@ -242,20 +252,13 @@ pub fn reconcile(
             )?;
         }
     }
-    let revision = transaction
-        .query_row(
-            "SELECT revision, revision_token FROM session_usage_scopes WHERE scope_key=?1",
-            [&scope.key],
-            read_revision,
-        )
-        .optional()
-        .map_err(storage_error)?
-        .unwrap_or_default();
+    let snapshot = read_snapshot(&transaction, &scope, provider)?;
     transaction.commit().map_err(storage_error)?;
     Ok(RetainedSessions {
         sessions,
         issues,
-        revision,
+        revision: snapshot.revision,
+        content_digest: snapshot.content_digest,
         retained_responses,
     })
 }
@@ -575,6 +578,96 @@ fn read_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveRevision> {
         sequence: row.get(0)?,
         token: row.get(1)?,
     })
+}
+
+fn hash_field(hash: &mut Sha256, value: &str) {
+    hash.update(value.len().to_le_bytes());
+    hash.update(value.as_bytes());
+}
+
+fn snapshot_hasher(scope: &SourceScope, provider: Provider) -> Sha256 {
+    let mut hash = Sha256::new();
+    hash.update(b"caut-session-snapshot-v1\0");
+    hash_field(&mut hash, provider.cli_name());
+    hash_field(&mut hash, &scope.key);
+    hash_field(&mut hash, &scope.roots_json);
+    hash
+}
+
+/// Hash raw documents without reparsing receipts. Called in a transaction so
+/// the scope revision, coverage and rows all describe the same database state.
+fn read_snapshot(
+    connection: &Connection,
+    scope: &SourceScope,
+    provider: Provider,
+) -> Result<ArchiveSnapshot> {
+    let mut hash = snapshot_hasher(scope, provider);
+    let revision = connection
+        .query_row(
+            "SELECT revision, revision_token, provider, roots_json, issues_json, issue_sources_json
+             FROM session_usage_scopes WHERE scope_key=?1",
+            [&scope.key],
+            |row| {
+                hash.update(b"scope\0");
+                let revision = read_revision(row)?;
+                hash.update(revision.sequence.to_le_bytes());
+                hash_field(&mut hash, &revision.token);
+                for column in 2..6 {
+                    hash_field(&mut hash, &row.get::<_, String>(column)?);
+                }
+                Ok(revision)
+            },
+        )
+        .optional()
+        .map_err(storage_error)?
+        .unwrap_or_default();
+    let mut statement = connection
+        .prepare(
+            "SELECT session_id, document_version, usage_json FROM session_usage_archive
+             WHERE scope_key=?1 ORDER BY session_id",
+        )
+        .map_err(storage_error)?;
+    let mut rows = statement.query([&scope.key]).map_err(storage_error)?;
+    while let Some(row) = rows.next().map_err(storage_error)? {
+        hash.update(b"document\0");
+        hash_field(&mut hash, &row.get::<_, String>(0).map_err(storage_error)?);
+        hash.update(row.get::<_, i64>(1).map_err(storage_error)?.to_le_bytes());
+        hash_field(&mut hash, &row.get::<_, String>(2).map_err(storage_error)?);
+    }
+    Ok(ArchiveSnapshot {
+        revision,
+        content_digest: hex::encode(hash.finalize()),
+    })
+}
+
+/// Verify a freshly computed report before caching it. Unchanged cache hits
+/// only inspect file metadata and the revision; they do not reread receipts.
+pub fn snapshot(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<ArchiveSnapshot> {
+    let scope = SourceScope::new(provider, roots)?;
+    let empty = || ArchiveSnapshot {
+        revision: ArchiveRevision::default(),
+        content_digest: hex::encode(snapshot_hasher(&scope, provider).finalize()),
+    };
+    if !path.try_exists()? {
+        return Ok(empty());
+    }
+    let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(storage_error)?;
+    connection
+        .busy_timeout(Duration::from_secs(1))
+        .map_err(storage_error)?;
+    let transaction = connection.transaction().map_err(storage_error)?;
+    let exists: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_usage_scopes')",
+            [], |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+    if exists {
+        read_snapshot(&transaction, &scope, provider)
+    } else {
+        Ok(empty())
+    }
 }
 
 /// Verify an existing archive is still writable before an unchanged-input
