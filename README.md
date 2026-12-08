@@ -1132,6 +1132,22 @@ retain known subtotals but cannot pass `--check`; known spending can still prove
 that a threshold or limit has already been crossed. Unknown model entries in
 aggregate results include the provider name.
 
+Cost windows also include a conditional spending forecast once priced responses
+span at least one hour within the current period and source coverage is complete.
+Human and Markdown reports show the average USD per hour, projected spending and
+overage at reset, and a future limit time when the same pace would reach the
+limit before reset. The JSON `forecast` object uses `method: "periodAverage"`
+and is available in provider and aggregate reports, including MCP and daemon
+budget results.
+
+The rate divides known spending by the full elapsed calendar period, including
+idle time. Projections use the actual remaining time, so daylight-saving changes
+and different month lengths are included. They assume the available receipts
+cover the period and future spending continues at that average. Incomplete
+sources, unknown prices, undated usage or insufficient observations leave
+`forecast` null. Forecasts do not change measured budget health, threshold alerts
+or `--check`; an already-reached limit has no future crossing estimate.
+
 Costs are API-rate estimates from local records, so subscription charges and
 invoices can differ. Alternate log locations honor `CLAUDE_CONFIG_DIR` and
 `CODEX_HOME`. Missing or unreadable logs, malformed or changing files, undated

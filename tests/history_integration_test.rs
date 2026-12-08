@@ -791,19 +791,21 @@ fn test_velocity_negative_window() {
 #[test]
 fn test_stats_computation() {
     let store = HistoryStore::open_in_memory().expect("open store");
-    let now = Utc::now();
+    let observed_at = "2026-11-01T12:00:00Z".parse().expect("fixture timestamp");
+    let period = StatsPeriod::Custom {
+        from: observed_at - Duration::hours(1),
+        to: observed_at + Duration::hours(1),
+    };
 
-    // Insert varied data
+    // Keep the arithmetic fixture inside its explicit range at every wall-clock
+    // time, including the first UTC hour when "one hour ago" is yesterday.
     for pct in [10.0, 30.0, 50.0, 70.0, 90.0] {
-        let time = now - Duration::hours(1);
         store
-            .record_snapshot(&make_snapshot(time, pct), &Provider::Claude)
+            .record_snapshot(&make_snapshot(observed_at, pct), &Provider::Claude)
             .expect("record");
     }
 
-    let stats = store
-        .get_stats(&Provider::Claude, &StatsPeriod::Today)
-        .expect("stats");
+    let stats = store.get_stats(&Provider::Claude, &period).expect("stats");
 
     assert_eq!(stats.sample_count, 5);
     assert!((stats.average_primary_pct - 50.0).abs() < f64::EPSILON);

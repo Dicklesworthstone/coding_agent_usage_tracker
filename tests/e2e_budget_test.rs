@@ -138,6 +138,16 @@ impl BudgetHome {
             let mut invalid = report.clone();
             invalid["providers"][0]["budgets"][0]["spentUsd"] = serde_json::json!("unknown");
             assert!(!schema.is_valid(&invalid));
+            if report["providers"][0]["budgets"][0]["forecast"].is_object() {
+                let mut invalid = report.clone();
+                invalid["providers"][0]["budgets"][0]["forecast"]["averageUsdPerHour"] =
+                    serde_json::json!("unknown");
+                assert!(!schema.is_valid(&invalid));
+                let mut invalid = report.clone();
+                invalid["providers"][0]["budgets"][0]["forecast"]["method"] =
+                    serde_json::json!("statisticalTrend");
+                assert!(!schema.is_valid(&invalid));
+            }
         }
         if report["providers"][0].get("quotaBudgets").is_some() {
             let mut invalid = report.clone();
@@ -262,6 +272,54 @@ impl BudgetHome {
         )).unwrap();
     }
 
+    fn write_forecast_inputs(&self) {
+        use chrono::{Duration, TimeZone, Timelike};
+
+        let now = Utc::now();
+        // Keep at least four hours on either side of the test's local day,
+        // including when CI runs near a UTC day or month boundary.
+        let zone = if (4..20).contains(&now.hour()) {
+            chrono_tz::UTC
+        } else {
+            chrono_tz::Pacific::Honolulu
+        };
+        let midnight = now
+            .with_timezone(&zone)
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let start = zone
+            .from_local_datetime(&midnight)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        fs::write(
+            self.config(),
+            format!("[settings]\ntimezone='{zone}'\n[claude]\ndaily_cost_usd=0.007\nalert_at_percent=[100]\n[aggregate]\nproviders=['claude']\ndaily_cost_usd=0.007\nalert_at_percent=[100]\n"),
+        ).unwrap();
+        fs::create_dir_all(self.log().parent().unwrap()).unwrap();
+        let records: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|hour| {
+                let id = format!("forecast-{hour}");
+                serde_json::json!({
+                    "type": "assistant", "sessionId": "forecast-session",
+                    "timestamp": (start + Duration::hours(hour)).to_rfc3339(),
+                    "requestId": id,
+                    "message": {"id": id, "model": "claude-sonnet-4-5",
+                        "usage": {"input_tokens": 1000, "output_tokens": 0}}
+                })
+                .to_string()
+            })
+            .collect();
+        // Replayed content must not double measured cost or forecast pace.
+        fs::write(
+            self.log(),
+            format!("{}\n{}\n{}\n", records[0], records[1], records[0]),
+        )
+        .unwrap();
+    }
+
     fn write_responses(&self, unknown: bool) {
         fs::create_dir_all(self.log().parent().unwrap()).unwrap();
         let today = Utc::now()
@@ -304,6 +362,97 @@ fn json(output: &Output) -> Value {
             String::from_utf8_lossy(&output.stderr)
         )
     })
+}
+
+fn assert_period_average_forecast(window: &Value, generated_at: &Value) {
+    let timestamp = |value: &Value| {
+        chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Utc)
+    };
+    assert_eq!(window["health"], "ok");
+    assert_eq!(window["coverageComplete"], true);
+    assert_eq!(window["pricedResponses"], 2);
+    let spent = window["spentUsd"].as_f64().unwrap();
+    assert!((spent - 0.006).abs() < 1e-12);
+    let at = timestamp(generated_at);
+    let start = timestamp(&window["startInclusive"]);
+    let reset = timestamp(&window["resetsAt"]);
+    let elapsed = (at - start).to_std().unwrap().as_secs_f64();
+    let total = (reset - start).to_std().unwrap().as_secs_f64();
+    let expected = spent * total / elapsed;
+    let forecast = &window["forecast"];
+    assert_eq!(forecast["method"], "periodAverage");
+    assert!(
+        (forecast["averageUsdPerHour"].as_f64().unwrap() - spent * 3600.0 / elapsed).abs() < 1e-12
+    );
+    assert!((forecast["projectedPeriodCostUsd"].as_f64().unwrap() - expected).abs() < 1e-12);
+    assert!(
+        (forecast["projectedOverLimitUsd"].as_f64().unwrap() - (expected - 0.007)).abs() < 1e-12
+    );
+    let crossing = timestamp(&forecast["estimatedLimitAt"]);
+    assert!(crossing > at && crossing < reset);
+    let seconds = forecast["secondsUntilLimit"].as_f64().unwrap();
+    assert!(((crossing - at).to_std().unwrap().as_secs_f64() - seconds).abs() < 1e-6);
+    assert!((seconds - elapsed * (0.007 - spent) / spent).abs() < 1e-6);
+    assert_eq!(
+        timestamp(&forecast["lastResponseAt"]) - timestamp(&forecast["firstResponseAt"]),
+        chrono::Duration::hours(1)
+    );
+}
+
+#[test]
+fn period_average_budget_forecasts_reach_cli_mcp_and_aggregate_without_failing_checks() {
+    let home = BudgetHome::new();
+    home.write_forecast_inputs();
+    let output = home.run(&["--provider", "claude", "--check", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli = json(&output);
+    assert_period_average_forecast(&cli["providers"][0]["budgets"][0], &cli["generatedAt"]);
+    assert_period_average_forecast(&cli["aggregate"]["budgets"][0], &cli["generatedAt"]);
+    for format in ["human", "md"] {
+        let output = home.run(&["--provider", "claude", "--format", format]);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Period-average forecast:"), "{text}");
+        assert!(text.contains("Projected over limit by reset:"), "{text}");
+        assert!(text.contains("Estimated limit:"), "{text}");
+        assert!(
+            text.contains("future spending continues at that average"),
+            "{text}"
+        );
+    }
+    let mcp = home.mcp_budget(Some("claude"), true);
+    assert_eq!(mcp["checkPasses"], true);
+    assert_period_average_forecast(&mcp["providers"][0]["budgets"][0], &mcp["generatedAt"]);
+    assert_period_average_forecast(&mcp["aggregate"]["budgets"][0], &mcp["generatedAt"]);
+
+    // Filtering out the member does not remove its aggregate forecast.
+    let filtered = home.run(&["--provider", "cursor", "--check", "--json"]);
+    assert!(filtered.status.success());
+    let filtered = json(&filtered);
+    assert_period_average_forecast(
+        &filtered["aggregate"]["budgets"][0],
+        &filtered["generatedAt"],
+    );
+
+    // A damaged source must retire an earlier healthy projection even though
+    // the archive preserves the known receipts and lower-bound dollar total.
+    let source = fs::read_to_string(home.log()).unwrap();
+    fs::write(home.log(), format!("{source}{{broken\n")).unwrap();
+    let output = home.run(&["--provider", "claude", "--check", "--json"]);
+    assert_eq!(output.status.code(), Some(3));
+    let partial = json(&output);
+    assert!(partial["providers"][0]["budgets"][0]["forecast"].is_null());
+    assert!(partial["aggregate"]["budgets"][0]["forecast"].is_null());
+    let mcp = home.mcp_budget(Some("claude"), true);
+    assert_eq!(mcp["checkPasses"], false);
+    assert!(mcp["providers"][0]["budgets"][0]["forecast"].is_null());
+    assert!(mcp["aggregate"]["budgets"][0]["forecast"].is_null());
 }
 
 #[test]
@@ -543,6 +692,28 @@ fn spawn_budget_monitor(home: &BudgetHome, discovery: &std::path::Path) -> tokio
         .kill_on_drop(true)
         .spawn()
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_budget_monitor_exposes_conditional_cost_forecasts() {
+    let home = BudgetHome::new();
+    home.write_forecast_inputs();
+    let discovery = home.root.path().join("forecast-monitor.json");
+    let mut daemon = spawn_budget_monitor(&home, &discovery);
+    let status =
+        wait_monitored_budget(&discovery, &mut daemon, |value| value["status"] == "ready").await;
+    assert_eq!(status["checkPasses"], true);
+    let report = &status["report"];
+    let claude = report["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["provider"] == "claude")
+        .unwrap();
+    assert_period_average_forecast(&claude["budgets"][0], &report["generatedAt"]);
+    assert_period_average_forecast(&report["aggregate"]["budgets"][0], &report["generatedAt"]);
+    daemon.start_kill().unwrap();
+    daemon.wait_with_output().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

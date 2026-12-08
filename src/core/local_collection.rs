@@ -827,7 +827,7 @@ mod tests {
             for _ in 0..3 {
                 let scan = self.collect();
                 assert!(scan.persisted);
-                assert!(scan.problems.is_empty());
+                assert_eq!(scan.problems, [] as [Problem; 0]);
             }
             assert_eq!(self.full_scans.get(), 2);
         }
@@ -892,7 +892,7 @@ mod tests {
             let scan = fixture.collect();
             assert!(scan.persisted);
             assert_eq!(scan.responses, 1);
-            assert!(scan.problems.is_empty());
+            assert_eq!(scan.problems, [] as [Problem; 0]);
         }
         assert_eq!(
             fixture.full_scans.get(),
@@ -912,7 +912,7 @@ mod tests {
         assert_eq!(replacement.metadata().unwrap().len(), original.len());
         fs::rename(&source, fixture.directory.path().join("original.jsonl")).unwrap();
         fs::rename(replacement, &source).unwrap();
-        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
         assert_eq!(fixture.full_scans.get(), 3);
         assert_eq!(fixture.archived_input(), 2_000);
         writeln!(
@@ -964,13 +964,13 @@ mod tests {
         )
         .unwrap();
         fs::copy(backup, &fixture.history).unwrap();
-        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
         assert_eq!(
             fixture.full_scans.get(),
             4,
             "restored storage must be reverified through collection"
         );
-        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
         assert_eq!(fixture.full_scans.get(), 4);
         assert_eq!(fixture.archived_input(), 1_000);
     }
@@ -1003,7 +1003,7 @@ mod tests {
         fs::copy(other, &fixture.history).unwrap();
         let scan = fixture.collect();
         assert!(scan.persisted);
-        assert!(scan.problems.is_empty());
+        assert_eq!(scan.problems, [] as [Problem; 0]);
         assert_eq!(fixture.full_scans.get(), 3);
         assert_eq!(fixture.archived_input(), 3_000);
     }
@@ -1019,10 +1019,10 @@ mod tests {
         }).to_string());
         fixture.warm();
         fixture.write("project/.project_root", "/work/alpha");
-        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
         assert_eq!(fixture.full_scans.get(), 3);
         fixture.write("project/.project_root", "/work/beta");
-        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
         assert_eq!(fixture.full_scans.get(), 4);
         let connection = rusqlite::Connection::open(&fixture.history).unwrap();
         let document: String = connection
@@ -1030,6 +1030,8 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
+        drop(connection);
+        drop(fixture);
         let document: serde_json::Value = serde_json::from_str(&document).unwrap();
         assert_eq!(document["responses"][0]["project"]["status"], "ambiguous");
     }
@@ -1081,7 +1083,7 @@ mod tests {
         assert!(invalid.problems.contains(&Problem::HistoryUnavailable));
         assert_eq!(fixture.full_scans.get(), 3);
         fs::write(&config, "[storage]\nretention = 'unlimited'\n").unwrap();
-        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
         assert_eq!(fixture.full_scans.get(), 4);
         let backup = fixture.directory.path().join("saved-history.sqlite");
         fs::rename(&fixture.history, &backup).unwrap();
@@ -1096,9 +1098,9 @@ mod tests {
         )
         .unwrap();
         fs::rename(backup, &fixture.history).unwrap();
-        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
         assert_eq!(fixture.full_scans.get(), 6);
-        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
         assert_eq!(fixture.full_scans.get(), 6);
     }
 
@@ -1117,7 +1119,7 @@ mod tests {
                 observed
             });
         assert_eq!(fixture.archived_input(), 1_000);
-        assert!(fixture.collect().problems.is_empty());
+        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
         assert_eq!(fixture.full_scans.get(), 2);
         assert_eq!(fixture.archived_input(), 2_000);
     }
@@ -1152,7 +1154,7 @@ mod tests {
             },
         );
         assert!(observed.persisted);
-        assert!(observed.problems.is_empty());
+        assert_eq!(observed.problems, [] as [Problem; 0]);
         assert_eq!(fixture.full_scans.get(), 3);
         for expected in [4, 5] {
             let failed = fixture.collect();

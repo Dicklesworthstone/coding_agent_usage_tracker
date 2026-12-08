@@ -55,7 +55,7 @@
       "type": "object",
       "required": [
         "period", "limitUsd", "limitSource", "knownCostUsd", "spentUsd", "remainingUsd",
-        "coverageComplete", "health"
+        "coverageComplete", "health", "forecast"
       ],
       "properties": {
         "period": { "enum": ["daily", "weekly", "monthly"] },
@@ -76,7 +76,35 @@
         "reachedThresholdPercent": { "type": ["integer", "null"] },
         "nextAlertPercent": { "type": ["integer", "null"] },
         "nextAlertCostUsd": { "$ref": "#/$defs/nullableNumber" },
-        "remainingToNextAlertUsd": { "$ref": "#/$defs/nullableNumber" }
+        "remainingToNextAlertUsd": { "$ref": "#/$defs/nullableNumber" },
+        "forecast": {
+          "description": "Conditional period-average extrapolation using actual elapsed and remaining calendar time, including DST. Assumes available receipts cover the whole period and future spending continues at its average. Null for incomplete coverage, unpriced or undated usage, or less than one hour between priced responses in the period. Estimates do not change measured health, alerts, or checkPasses.",
+          "anyOf": [{ "$ref": "#/$defs/costForecast" }, { "type": "null" }]
+        }
+      }
+    },
+    "costForecast": {
+      "type": "object",
+      "required": [
+        "method", "firstResponseAt", "lastResponseAt", "elapsedSeconds", "remainingSeconds",
+        "averageUsdPerHour", "projectedPeriodCostUsd", "projectedOverLimitUsd",
+        "secondsUntilLimit", "estimatedLimitAt"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "method": { "const": "periodAverage" },
+        "firstResponseAt": { "$ref": "#/$defs/timestamp" },
+        "lastResponseAt": { "$ref": "#/$defs/timestamp" },
+        "elapsedSeconds": { "type": "number", "minimum": 3600 },
+        "remainingSeconds": { "type": "number", "exclusiveMinimum": 0 },
+        "averageUsdPerHour": { "type": "number", "minimum": 0 },
+        "projectedPeriodCostUsd": { "type": "number", "minimum": 0 },
+        "projectedOverLimitUsd": { "type": "number", "minimum": 0 },
+        "secondsUntilLimit": {
+          "type": ["number", "null"], "exclusiveMinimum": 0,
+          "description": "Seconds until a projected future limit crossing strictly before reset; null if already reached or not reached before reset."
+        },
+        "estimatedLimitAt": { "$ref": "#/$defs/nullableTimestamp" }
       }
     },
     "quotaBudget": {

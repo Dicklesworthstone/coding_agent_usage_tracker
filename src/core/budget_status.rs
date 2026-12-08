@@ -31,7 +31,10 @@ use crate::error::{CautError, Result};
 pub const BUDGET_NOTE: &str = "Costs are API-rate estimates from local Claude/Codex/Gemini response logs and retained usage receipts, \
     not subscription bills. Global limits are per-provider defaults; aggregate limits cover \
     the combined spend of their configured providers, regardless of report filters. Missing logs, \
-    undated responses and unknown prices cannot prove that spending is within budget.";
+    undated responses and unknown prices cannot prove that spending is within budget. Forecasts \
+    extrapolate the period average after at least one hour between priced responses. They assume \
+    available receipts cover the whole period and future spending continues at that average; \
+    forecasts do not change measured budget health or checks.";
 
 pub const STARTER_BUDGET_CONFIG: &str = r#"# Cost budgets for locally recorded Claude, Codex and Gemini responses.
 # These are API-rate estimates, not subscription invoices.
@@ -420,6 +423,29 @@ pub struct CostBudgetStatus {
     pub next_alert_percent: Option<u8>,
     pub next_alert_cost_usd: Option<f64>,
     pub remaining_to_next_alert_usd: Option<f64>,
+    pub forecast: Option<CostBudgetForecast>,
+}
+
+/// A conditional extrapolation of measured spending, not a statistical trend.
+///
+/// The denominator is the actual elapsed calendar period, including idle time.
+/// No projection is available without complete pricing and source coverage or
+/// at least one hour between the first and last priced responses in the period.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostBudgetForecast {
+    pub method: &'static str,
+    pub first_response_at: DateTime<Utc>,
+    pub last_response_at: DateTime<Utc>,
+    pub elapsed_seconds: f64,
+    pub remaining_seconds: f64,
+    pub average_usd_per_hour: f64,
+    pub projected_period_cost_usd: f64,
+    pub projected_over_limit_usd: f64,
+    /// A future crossing within this period; absent if the limit is already
+    /// reached or the average does not reach it before the exclusive reset.
+    pub seconds_until_limit: Option<f64>,
+    pub estimated_limit_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -874,6 +900,7 @@ fn evaluate_window<'a>(
     let mut priced = 0;
     let mut unpriced = 0;
     let mut models = BTreeSet::new();
+    let mut observed_span = None;
     for (provider, response) in responses {
         let Some(timestamp) = response.timestamp else {
             continue;
@@ -885,6 +912,9 @@ fn evaluate_window<'a>(
             Some(cost) if cost.is_finite() && cost >= 0.0 => {
                 known += cost;
                 priced += 1;
+                let span = observed_span.get_or_insert((timestamp, timestamp));
+                span.0 = span.0.min(timestamp);
+                span.1 = span.1.max(timestamp);
             }
             _ => {
                 unpriced += 1;
@@ -930,6 +960,9 @@ fn evaluate_window<'a>(
         .min();
     let next_alert_cost = next_alert_percent.map(|percent| limit * (f64::from(percent) / 100.0));
     CostBudgetStatus {
+        forecast: complete
+            .then(|| period_average_forecast(&window, known, limit, observed_span, now))
+            .flatten(),
         window,
         limit_usd: limit,
         limit_source: source,
@@ -951,6 +984,61 @@ fn evaluate_window<'a>(
             .flatten()
             .map(|amount| (amount - known).max(0.0)),
     }
+}
+
+fn period_average_forecast(
+    window: &BudgetPeriod,
+    spent: f64,
+    limit: f64,
+    observed_span: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    now: DateTime<Utc>,
+) -> Option<CostBudgetForecast> {
+    let (first_response_at, last_response_at) = observed_span?;
+    if last_response_at - first_response_at < Duration::hours(1) {
+        return None;
+    }
+    let elapsed_seconds = (now - window.start_inclusive.with_timezone(&Utc))
+        .to_std()
+        .ok()?
+        .as_secs_f64();
+    let remaining_seconds = (window.resets_at.with_timezone(&Utc) - now)
+        .to_std()
+        .ok()?
+        .as_secs_f64();
+    if elapsed_seconds < 3600.0 || remaining_seconds <= 0.0 {
+        return None;
+    }
+    // Calculate with actual durations, not nominal 24-hour days or 30-day
+    // months. A local day may span 23 or 25 hours across an offset transition.
+    let average_usd_per_hour = spent * (3600.0 / elapsed_seconds);
+    let projected_period_cost_usd = spent * (1.0 + remaining_seconds / elapsed_seconds);
+    if !average_usd_per_hour.is_finite() || !projected_period_cost_usd.is_finite() {
+        return None;
+    }
+    let crossing = if spent > 0.0 && spent < limit && projected_period_cost_usd > limit {
+        let seconds = elapsed_seconds * ((limit - spent) / spent);
+        std::time::Duration::try_from_secs_f64(seconds)
+            .ok()
+            .filter(|duration| !duration.is_zero())
+            .and_then(|duration| Duration::from_std(duration).ok())
+            .and_then(|duration| now.checked_add_signed(duration))
+            .filter(|at| *at < window.resets_at.with_timezone(&Utc))
+            .map(|at| (seconds, at))
+    } else {
+        None
+    };
+    Some(CostBudgetForecast {
+        method: "periodAverage",
+        first_response_at,
+        last_response_at,
+        elapsed_seconds,
+        remaining_seconds,
+        average_usd_per_hour,
+        projected_period_cost_usd,
+        projected_over_limit_usd: (projected_period_cost_usd - limit).max(0.0),
+        seconds_until_limit: crossing.map(|(seconds, _)| seconds),
+        estimated_limit_at: crossing.map(|(_, at)| at),
+    })
 }
 
 fn combine_health(values: impl IntoIterator<Item = BudgetHealth>) -> BudgetHealth {
@@ -1098,6 +1186,9 @@ mod tests {
                 .iter()
                 .all(|budget| budget.coverage_complete)
         );
+        let daily_forecast = complete.budgets[0].forecast.as_ref().unwrap();
+        assert!((daily_forecast.projected_period_cost_usd - 0.05).abs() < 1e-12);
+        assert!(daily_forecast.estimated_limit_at.is_none());
 
         for provider in [Provider::Claude, Provider::Codex] {
             observations
@@ -1118,6 +1209,12 @@ mod tests {
                 .budgets
                 .iter()
                 .all(|budget| budget.spent_usd.is_none())
+        );
+        assert!(
+            partial
+                .budgets
+                .iter()
+                .all(|budget| budget.forecast.is_none())
         );
         assert_eq!(
             partial.budgets[0].unpriced_models,
@@ -1331,6 +1428,245 @@ monthly_cost_usd = 40.0
             assert!(status.coverage_complete);
         }
         assert!(report(provider).check_passes());
+    }
+
+    #[test]
+    fn cost_forecast_projects_period_average_without_changing_measured_health() {
+        let budget = resolved("[claude]\ndaily_cost_usd=3\nalert_at_percent=[90]");
+        let observed = CostObservations {
+            log_files: 1,
+            responses: vec![
+                response(Some("2026-01-31T01:00:00Z"), "gpt-4o", 100_000),
+                response(Some("2026-01-31T02:00:00Z"), "gpt-4o", 100_000),
+            ],
+            ..CostObservations::default()
+        };
+        let provider = evaluate_provider(
+            &budget,
+            &settings(),
+            &observed,
+            &PricingTable::current(),
+            timestamp("2026-01-31T12:00:00Z"),
+        )
+        .unwrap();
+        let status = &provider.budgets[0];
+        assert_eq!(status.spent_usd, Some(2.0));
+        assert_eq!(status.health, BudgetHealth::Ok);
+        assert_eq!(status.reached_threshold_percent, None);
+        let forecast = status.forecast.as_ref().unwrap();
+        assert_eq!(forecast.method, "periodAverage");
+        assert_eq!(
+            forecast.first_response_at,
+            timestamp("2026-01-31T01:00:00Z")
+        );
+        assert_eq!(forecast.last_response_at, timestamp("2026-01-31T02:00:00Z"));
+        assert_eq!(forecast.elapsed_seconds, 43_200.0);
+        assert_eq!(forecast.remaining_seconds, 43_200.0);
+        assert!((forecast.average_usd_per_hour - 1.0 / 6.0).abs() < 1e-12);
+        assert_eq!(forecast.projected_period_cost_usd, 4.0);
+        assert_eq!(forecast.projected_over_limit_usd, 1.0);
+        assert_eq!(forecast.seconds_until_limit, Some(21_600.0));
+        assert_eq!(
+            forecast.estimated_limit_at,
+            Some(timestamp("2026-01-31T18:00:00Z"))
+        );
+        assert!(report(provider).check_passes());
+    }
+
+    #[test]
+    fn cost_forecast_uses_real_dst_and_month_durations() {
+        for (period, zone, at, elapsed_hours, total_hours) in [
+            (
+                CostPeriod::Daily,
+                "America/New_York",
+                "2026-03-08T17:00:00Z",
+                12.0,
+                23.0,
+            ),
+            (
+                CostPeriod::Daily,
+                "America/New_York",
+                "2026-11-01T16:00:00Z",
+                12.0,
+                25.0,
+            ),
+            (
+                CostPeriod::Weekly,
+                "America/New_York",
+                "2026-03-05T17:00:00Z",
+                84.0,
+                167.0,
+            ),
+            (
+                CostPeriod::Monthly,
+                "utc",
+                "2028-02-15T12:00:00Z",
+                348.0,
+                696.0,
+            ),
+        ] {
+            let config =
+                BudgetConfiguration::parse(&format!("[settings]\ntimezone='{zone}'")).unwrap();
+            let now = timestamp(at);
+            let window = BudgetPeriod::current(period, &config.settings, now).unwrap();
+            let start = window.start_inclusive.with_timezone(&Utc);
+            let first = response(Some(&start.to_rfc3339()), "gpt-4o", 100_000);
+            let last = response(
+                Some(&(start + Duration::hours(1)).to_rfc3339()),
+                "gpt-4o",
+                100_000,
+            );
+            let status = evaluate_window(
+                window,
+                10.0,
+                BudgetPriority::Global,
+                &[],
+                [(None, &first), (None, &last)],
+                &PricingTable::current(),
+                true,
+                now,
+            );
+            let forecast = status.forecast.as_ref().unwrap();
+            assert_eq!(forecast.elapsed_seconds, elapsed_hours * 3600.0, "{at}");
+            assert_eq!(
+                forecast.remaining_seconds,
+                (total_hours - elapsed_hours) * 3600.0,
+                "{at}"
+            );
+            assert!(
+                (forecast.projected_period_cost_usd - 2.0 * total_hours / elapsed_hours).abs()
+                    < 1e-12,
+                "{at}"
+            );
+            assert!(forecast.estimated_limit_at.is_none());
+        }
+    }
+
+    #[test]
+    fn cost_forecast_requires_a_full_hour_between_in_period_observations() {
+        let budget = resolved("[claude]\ndaily_cost_usd=3");
+        let now = timestamp("2026-01-31T12:00:00Z");
+        let evaluate = |dates: &[&str], now| {
+            evaluate_provider(
+                &budget,
+                &settings(),
+                &CostObservations {
+                    log_files: 1,
+                    responses: dates
+                        .iter()
+                        .map(|date| response(Some(date), "gpt-4o", 100_000))
+                        .collect(),
+                    ..CostObservations::default()
+                },
+                &PricingTable::current(),
+                now,
+            )
+            .unwrap()
+        };
+        for dates in [
+            vec![],
+            vec!["2026-01-31T01:00:00Z"],
+            vec!["2026-01-31T01:00:00Z", "2026-01-31T01:00:00Z"],
+            vec!["2026-01-31T01:00:00Z", "2026-01-31T01:59:59Z"],
+            vec!["2026-01-30T01:00:00Z", "2026-01-31T01:00:00Z"],
+            vec!["2026-01-31T01:00:00Z", "2026-01-31T12:00:00Z"],
+            vec!["2026-01-31T01:00:00Z", "2026-02-01T01:00:00Z"],
+        ] {
+            assert!(
+                evaluate(&dates, now).budgets[0].forecast.is_none(),
+                "{dates:?}"
+            );
+        }
+        let dates = ["2026-01-31T00:00:00Z", "2026-01-31T01:00:00Z"];
+        let at_last_response = timestamp("2026-01-31T01:00:00Z");
+        assert!(
+            evaluate(&dates, at_last_response).budgets[0]
+                .forecast
+                .is_none()
+        );
+        assert!(
+            evaluate(&dates, at_last_response + Duration::milliseconds(1)).budgets[0]
+                .forecast
+                .is_some()
+        );
+        assert!(
+            evaluate(&dates, timestamp("2026-02-01T00:00:00Z")).budgets[0]
+                .forecast
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cost_forecast_suppresses_incomplete_unpriced_and_undated_evidence() {
+        let budget = resolved("[claude]\ndaily_cost_usd=3");
+        let now = timestamp("2026-01-31T12:00:00Z");
+        let complete = CostObservations {
+            log_files: 1,
+            responses: vec![
+                response(Some("2026-01-31T01:00:00Z"), "gpt-4o", 100_000),
+                response(Some("2026-01-31T02:00:00Z"), "gpt-4o", 100_000),
+            ],
+            ..CostObservations::default()
+        };
+        let evaluate = |observed: &CostObservations| {
+            evaluate_provider(
+                &budget,
+                &settings(),
+                observed,
+                &PricingTable::current(),
+                now,
+            )
+            .unwrap()
+        };
+        assert!(evaluate(&complete).budgets[0].forecast.is_some());
+        for problem in ["source", "unpriced", "undated", "missing"] {
+            let mut observed = CostObservations {
+                log_files: complete.log_files,
+                responses: complete.responses.clone(),
+                ..CostObservations::default()
+            };
+            match problem {
+                "source" => observed.issues.push("A source could not be read".into()),
+                "unpriced" => {
+                    observed
+                        .responses
+                        .push(response(Some("2026-01-31T03:00:00Z"), "unknown", 1));
+                }
+                "undated" => observed.responses.push(response(None, "gpt-4o", 1)),
+                "missing" => observed.log_files = 0,
+                _ => unreachable!(),
+            }
+            let report = evaluate(&observed);
+            assert!(report.budgets[0].forecast.is_none(), "{problem}");
+            assert!(!report.budgets[0].coverage_complete, "{problem}");
+            assert_eq!(report.budgets[0].known_cost_usd, 2.0, "{problem}");
+        }
+    }
+
+    #[test]
+    fn cost_forecast_does_not_invent_future_crossings_or_nonfinite_amounts() {
+        let now = timestamp("2026-01-31T12:00:00Z");
+        let window = BudgetPeriod::current(CostPeriod::Daily, &settings(), now).unwrap();
+        let span = Some((
+            timestamp("2026-01-31T01:00:00Z"),
+            timestamp("2026-01-31T02:00:00Z"),
+        ));
+        // Zero spending, zero limits, already-reached limits, an exact reset
+        // crossing and a comfortably sufficient limit cannot predict a future
+        // crossing strictly inside the current period.
+        for (spent, limit, projected) in [
+            (0.0, 0.0, 0.0),
+            (2.0, 0.0, 4.0),
+            (2.0, 2.0, 4.0),
+            (2.0, 4.0, 4.0),
+            (2.0, 5.0, 4.0),
+        ] {
+            let forecast = period_average_forecast(&window, spent, limit, span, now).unwrap();
+            assert_eq!(forecast.projected_period_cost_usd, projected);
+            assert!(forecast.estimated_limit_at.is_none());
+            assert!(forecast.seconds_until_limit.is_none());
+        }
+        assert!(period_average_forecast(&window, f64::MAX, f64::MAX, span, now).is_none());
     }
 
     #[test]

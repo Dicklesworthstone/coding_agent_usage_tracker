@@ -1019,6 +1019,7 @@ mod tests {
             next_alert_percent: None,
             next_alert_cost_usd: None,
             remaining_to_next_alert_usd: None,
+            forecast: None,
         };
         BudgetReport {
             schema_version: "caut.v1",

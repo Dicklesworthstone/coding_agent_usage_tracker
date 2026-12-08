@@ -9,7 +9,8 @@ use chrono::Utc;
 
 use crate::cli::args::{BudgetAction, BudgetArgs, OutputFormat};
 use crate::core::budget_status::{
-    BudgetReport, CostBudgetStatus, QuotaBudgetStatus, STARTER_BUDGET_CONFIG, build_budget_report,
+    BudgetReport, CostBudgetForecast, CostBudgetStatus, QuotaBudgetStatus, STARTER_BUDGET_CONFIG,
+    build_budget_report,
 };
 use crate::core::provider::ProviderSelection;
 use crate::error::{CautError, Result};
@@ -267,6 +268,9 @@ fn render_window(output: &mut String, budget: &CostBudgetStatus, markdown: bool)
         budget.window.resets_at.to_rfc3339(),
         budget.limit_source
     );
+    if let Some(forecast) = &budget.forecast {
+        render_forecast(output, forecast);
+    }
     if let Some(threshold) = budget.reached_threshold_percent {
         let _ = writeln!(output, "  Highest alert reached: {threshold}%");
     }
@@ -284,6 +288,37 @@ fn render_window(output: &mut String, budget: &CostBudgetStatus, markdown: bool)
             "  Unpriced responses: {} ({})",
             budget.unpriced_responses,
             models.join(", ")
+        );
+    }
+}
+
+fn render_forecast(output: &mut String, forecast: &CostBudgetForecast) {
+    let _ = writeln!(
+        output,
+        "  Period-average forecast: USD {:.4}/hour; USD {:.4} at reset",
+        forecast.average_usd_per_hour, forecast.projected_period_cost_usd
+    );
+    if forecast.projected_over_limit_usd > 0.0 {
+        let _ = writeln!(
+            output,
+            "  Projected over limit by reset: USD {:.4}",
+            forecast.projected_over_limit_usd
+        );
+    }
+    if let (Some(seconds), Some(at)) = (forecast.seconds_until_limit, forecast.estimated_limit_at) {
+        let interval = if seconds >= 86_400.0 {
+            format!("{:.1} days", seconds / 86_400.0)
+        } else if seconds >= 3600.0 {
+            format!("{:.1} hours", seconds / 3600.0)
+        } else if seconds >= 60.0 {
+            format!("{:.1} minutes", seconds / 60.0)
+        } else {
+            format!("{seconds:.1} seconds")
+        };
+        let _ = writeln!(
+            output,
+            "  Estimated limit: {} (in {interval} at the same pace)",
+            at.to_rfc3339()
         );
     }
 }
