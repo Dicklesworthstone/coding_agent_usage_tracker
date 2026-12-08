@@ -33,12 +33,91 @@ pub struct ArchiveRevision {
     pub token: String,
 }
 
+impl ArchiveRevision {
+    /// A single home's revision stays byte-for-byte compatible with its old
+    /// archive. Multiple homes invalidate together without sharing receipts.
+    pub(crate) fn combine(revisions: &[Self]) -> Self {
+        if let [revision] = revisions {
+            return revision.clone();
+        }
+        if revisions.is_empty() {
+            return Self::default();
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"caut-selected-session-revisions-v1\0");
+        let mut sequence = 0_i64;
+        for revision in revisions {
+            sequence = sequence.saturating_add(revision.sequence);
+            hash.update(revision.sequence.to_le_bytes());
+            hash.update(revision.token.len().to_le_bytes());
+            hash.update(revision.token.as_bytes());
+        }
+        Self {
+            sequence,
+            token: hex::encode(hash.finalize()),
+        }
+    }
+}
+
 /// Evidence of the exact stored receipts and coverage used by a report.
 /// A revision alone cannot detect a repair or corruption outside caut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveSnapshot {
     pub revision: ArchiveRevision,
     pub content_digest: String,
+}
+
+impl ArchiveSnapshot {
+    /// Bind all selected home snapshots in the same stable order as their
+    /// combined revision. Each digest already binds its provider and roots.
+    pub(crate) fn combine(snapshots: &[Self]) -> Self {
+        if let [snapshot] = snapshots {
+            return snapshot.clone();
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"caut-selected-session-snapshots-v1\0");
+        for snapshot in snapshots {
+            hash_field(&mut hash, &snapshot.content_digest);
+        }
+        Self {
+            revision: ArchiveRevision::combine(
+                &snapshots
+                    .iter()
+                    .map(|snapshot| snapshot.revision.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            content_digest: hex::encode(hash.finalize()),
+        }
+    }
+}
+
+/// Codex homes own separate archives. Group only native directory shapes;
+/// explicit parser/test directories and other providers keep their old scope.
+pub fn source_groups(provider: Provider, roots: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+    if provider != Provider::Codex
+        || roots.is_empty()
+        || roots.iter().any(|root| {
+            !matches!(
+                root.file_name().and_then(|name| name.to_str()),
+                Some("sessions" | "archived_sessions")
+            )
+        })
+    {
+        return vec![roots.to_vec()];
+    }
+    let mut homes = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+    for root in roots {
+        if let Some(home) = root.parent() {
+            homes
+                .entry(home.to_path_buf())
+                .or_default()
+                .insert(root.clone());
+        }
+    }
+    homes
+        .into_values()
+        .map(|directories| directories.into_iter().collect())
+        .collect()
 }
 
 pub struct RetainedSessions {
@@ -544,6 +623,14 @@ fn persist_scope(
 
 /// Read cache invalidation state without creating or migrating a database.
 pub fn revision(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<ArchiveRevision> {
+    let groups = source_groups(provider, roots);
+    if groups.len() > 1 {
+        let revisions = groups
+            .iter()
+            .map(|group| revision(path, provider, group))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(ArchiveRevision::combine(&revisions));
+    }
     if !path.try_exists()? {
         return Ok(ArchiveRevision::default());
     }
@@ -642,11 +729,23 @@ fn read_snapshot(
 
 /// Verify a freshly computed report before caching it. Unchanged cache hits
 /// only inspect file metadata and the revision; they do not reread receipts.
+/// Multiple declared homes are read inside one transaction, so their combined
+/// content digest describes one consistent database snapshot.
 pub fn snapshot(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<ArchiveSnapshot> {
-    let scope = SourceScope::new(provider, roots)?;
-    let empty = || ArchiveSnapshot {
-        revision: ArchiveRevision::default(),
-        content_digest: hex::encode(snapshot_hasher(&scope, provider).finalize()),
+    let scopes = source_groups(provider, roots)
+        .iter()
+        .map(|group| SourceScope::new(provider, group))
+        .collect::<Result<Vec<_>>>()?;
+    let empty = || {
+        ArchiveSnapshot::combine(
+            &scopes
+                .iter()
+                .map(|scope| ArchiveSnapshot {
+                    revision: ArchiveRevision::default(),
+                    content_digest: hex::encode(snapshot_hasher(scope, provider).finalize()),
+                })
+                .collect::<Vec<_>>(),
+        )
     };
     if !path.try_exists()? {
         return Ok(empty());
@@ -664,7 +763,11 @@ pub fn snapshot(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<Ar
         )
         .map_err(storage_error)?;
     if exists {
-        read_snapshot(&transaction, &scope, provider)
+        let snapshots = scopes
+            .iter()
+            .map(|scope| read_snapshot(&transaction, scope, provider))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ArchiveSnapshot::combine(&snapshots))
     } else {
         Ok(empty())
     }
@@ -678,6 +781,14 @@ pub fn collection_revision(
     provider: Provider,
     roots: &[PathBuf],
 ) -> Result<ArchiveRevision> {
+    let groups = source_groups(provider, roots);
+    if groups.len() > 1 {
+        let revisions = groups
+            .iter()
+            .map(|group| collection_revision(path, provider, group))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(ArchiveRevision::combine(&revisions));
+    }
     if !path.try_exists()? {
         return Ok(ArchiveRevision::default());
     }

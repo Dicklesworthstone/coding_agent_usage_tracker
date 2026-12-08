@@ -23,8 +23,7 @@ use crate::core::provider::Provider;
 #[cfg(test)]
 use crate::core::session_logs::scan_directories;
 use crate::core::session_logs::{
-    CostObservations, SessionResponse, claude_config_dirs, codex_config_dir, gemini_config_dir,
-    scan_directories_retained,
+    CostObservations, SessionResponse, local_receipt_dirs, scan_directories_retained,
 };
 use crate::error::{CautError, Result};
 
@@ -677,26 +676,7 @@ fn collect_budget_observations(
 }
 
 fn read_provider_observations(provider: Provider) -> CostObservations {
-    let roots = match provider {
-        Provider::Claude => claude_config_dirs().map(|roots| {
-            roots
-                .into_iter()
-                .map(|root| root.join("projects"))
-                .collect::<Vec<_>>()
-        }),
-        Provider::Codex => codex_config_dir()
-            .map(|root| vec![root.join("sessions"), root.join("archived_sessions")]),
-        Provider::Gemini => gemini_config_dir().map(|root| vec![root.join("tmp")]),
-        _ => {
-            return CostObservations {
-                issues: vec![format!(
-                    "{} has no supported local cost source; budget consumption is unknown",
-                    provider.cli_name()
-                )],
-                ..CostObservations::default()
-            };
-        }
-    };
+    let roots = local_receipt_dirs(provider);
     match roots {
         Ok(roots) => {
             let mut observed = scan_directories_retained(

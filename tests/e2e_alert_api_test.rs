@@ -135,7 +135,9 @@ impl Fixture {
 }
 
 fn call(id: u32, arguments: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "caut_alerts", "arguments": arguments}})
+    let mut request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "caut_alerts"}});
+    request["params"]["arguments"] = arguments;
+    request
 }
 
 fn assert_schema(page: &Value) {

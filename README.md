@@ -1320,6 +1320,38 @@ The archive stores response IDs, model and token metadata, timestamps and projec
 paths; it does not store prompts, response content, credentials or fixed dollar
 amounts. Each provider and set of native source directories has its own archive.
 
+#### Collect receipts from additional Codex homes
+
+If separate Codex logins already use different home directories, include their
+local usage in the same cost, session, comparison report and dollar budgets:
+
+```toml
+# caut's config.toml
+[local_sources]
+codex_homes = ["/home/alex/.codex-work", "/mnt/agent-data/codex-personal"]
+```
+
+These are additional homes. The current `CODEX_HOME`, or `~/.codex` when that
+variable is unset, remains selected. Configure at most 32 extra homes using
+absolute paths for the current operating system; expand `~` and environment
+variables before putting a path in the file. Each home contributes its
+`sessions` and `archived_sessions` directories. Nearby homes are not discovered
+automatically.
+
+Directory aliases do not multiply usage, and copied responses with the same
+billing identity count once across selected homes. Each declared home retains
+its own archive: adding a home preserves the default home's previously retained
+receipts, removing a home excludes its retained usage, and selecting it again
+restores available retained receipts. Missing, unreadable or empty selected
+homes make combined coverage incomplete. Reports preserve known subtotals;
+dollar budgets cannot certify safe headroom from those subtotals.
+
+Live watch, direct dashboards and the daemon read the selected homes on each
+collection pass. Source changes invalidate collection and cost caches. These
+settings select local token and cost receipts; quota monitoring continues to use
+the normal provider account selection. A home directory is source provenance,
+not evidence that its receipts belong to a particular account.
+
 Retained usage cannot establish that missing logs contained nothing else. Reports
 therefore flag missing sources as incomplete, while budgets can still prove a
 limit was exceeded by the known subtotal. Responses without stable billing IDs

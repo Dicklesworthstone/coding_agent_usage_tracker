@@ -730,6 +730,7 @@ fn isolated_local_command(command: &str, provider: &str, root: &Path) -> Command
         .env_remove("SANDBOX")
         .env_remove("CAUT_CONFIG")
         .env_remove("CAUT_BUDGETS")
+        .env_remove("CAUT_PRICING_PATH")
         .env("CAUT_CONFIG_DIR", root.join("caut-config"))
         .env("CAUT_CACHE_DIR", root.join("caut-cache"))
         .env("CAUT_DATA_DIR", root.join("caut-data"))
@@ -2693,6 +2694,193 @@ fn assert_incomplete_budget_cost(report: &serde_json::Value, expected: f64) {
     }
 }
 
+fn write_codex_homes_config(root: &Path, homes: &[&Path]) {
+    let config = root.join("caut-config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        format!(
+            "[local_sources]\ncodex_homes={}\n",
+            serde_json::to_string(homes).unwrap()
+        ),
+    )
+    .unwrap();
+}
+
+fn assert_codex_home_totals(root: &Path, responses: u32, complete: bool) {
+    let expected = f64::from(responses) * 0.0035;
+    let cost = isolated_local_json("cost", "codex", root);
+    assert_eq!(cost["data"][0]["last30DaysTokens"], responses * 1_100);
+    assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], expected);
+    assert_eq!(cost["data"][0]["sourceIssues"].is_null(), complete);
+    let session = isolated_local_json_with("session", "codex", root, &["--list"]);
+    assert_eq!(session["totals"]["totalInputTokens"], responses * 1_000);
+    assert_eq!(session["totals"]["totalOutputTokens"], responses * 100);
+    assert_json_cost(&session["totals"]["totalCostUsd"], expected);
+    assert_eq!(session["coverageComplete"], complete);
+    let since = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    let report = isolated_local_json_with("report", "codex", root, &["--since", &since]);
+    let totals = &report["data"][0]["current"]["totals"];
+    assert_eq!(totals["totalTokens"], responses * 1_100);
+    assert_eq!(totals["coverageComplete"], complete);
+    assert_json_cost(&totals["knownCostUsd"], expected);
+    let budget = isolated_local_json("budget", "codex", root);
+    assert_eq!(budget["health"], if complete { "ok" } else { "unknown" });
+    if complete {
+        assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
+    } else {
+        assert_incomplete_budget_cost(&budget, expected);
+    }
+}
+
+#[test]
+fn codex_additional_homes_share_totals_and_deduplicate_copied_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let extra = root.join("work profile");
+    let (primary_path, first, _, _) = retained_usage_fixture(root, "codex", "personal");
+    fs::write(primary_path, first.to_string()).unwrap();
+    let (extra_path, second, _, _) = retained_usage_fixture(&extra, "codex", "work");
+    fs::write(extra_path, format!("{first}\n{second}\n")).unwrap();
+    write_retained_budget(root, "codex", 1.0);
+    // An existing native home is not selected merely because it exists nearby.
+    assert_codex_home_totals(root, 1, true);
+    write_codex_homes_config(root, &[&extra, &extra, root]);
+    assert_codex_home_totals(root, 2, true);
+    assert_codex_home_totals(root, 2, true);
+    write_codex_homes_config(root, &[]);
+    assert_codex_home_totals(root, 1, true);
+}
+
+#[test]
+fn codex_home_selection_preserves_each_archive_across_add_remove_and_rotation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let extra = root.join("work");
+    let (primary_path, first, _, _) = retained_usage_fixture(root, "codex", "personal");
+    fs::write(&primary_path, first.to_string()).unwrap();
+    write_retained_budget(root, "codex", 1.0);
+    assert_codex_home_totals(root, 1, true);
+    fs::rename(&primary_path, root.join("personal-receipt.backup")).unwrap();
+    let (extra_path, second, _, _) = retained_usage_fixture(&extra, "codex", "work");
+    fs::write(&extra_path, second.to_string()).unwrap();
+    write_codex_homes_config(root, &[&extra]);
+    // Adding a home must not strand the default home's existing retained scope.
+    assert_codex_home_totals(root, 2, false);
+    fs::rename(&extra_path, root.join("work-receipt.backup")).unwrap();
+    assert_codex_home_totals(root, 2, false);
+    write_codex_homes_config(root, &[]);
+    assert_codex_home_totals(root, 1, false);
+    write_codex_homes_config(root, &[&extra]);
+    assert_codex_home_totals(root, 2, false);
+}
+
+#[test]
+fn unavailable_codex_homes_preserve_subtotals_without_certifying_budget_headroom() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (path, record, _, _) = retained_usage_fixture(root, "codex", "personal");
+    fs::write(path, record.to_string()).unwrap();
+    write_retained_budget(root, "codex", 1.0);
+    let missing = root.join("missing-home");
+    let invalid = root.join("not-a-directory");
+    fs::write(&invalid, "private-content-must-not-be-read").unwrap();
+    for home in [&missing, &invalid] {
+        write_codex_homes_config(root, &[home]);
+        assert_codex_home_totals(root, 1, false);
+        let cost = isolated_local_json("cost", "codex", root);
+        let issues = cost["data"][0]["sourceIssues"].to_string();
+        assert!(issues.contains(home.file_name().unwrap().to_str().unwrap()));
+        assert!(!cost.to_string().contains("private-content"));
+        let check = isolated_local_command("budget", "codex", root)
+            .args(["--check", "--json"])
+            .output()
+            .unwrap();
+        assert!(!check.status.success());
+    }
+    write_codex_homes_config(root, &[]);
+    assert_codex_home_totals(root, 1, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_home_aliases_keep_one_live_receipt_and_independent_retained_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let extra = root.join("work");
+    let alias = root.join("work-alias");
+    let (path, first, _, _) = retained_usage_fixture(root, "codex", "personal");
+    fs::write(path, first.to_string()).unwrap();
+    let (extra_path, second, _, _) = retained_usage_fixture(&extra, "codex", "work");
+    let mut anonymous = second.clone();
+    anonymous["payload"]["response"]["id"] = serde_json::Value::Null;
+    fs::write(&extra_path, format!("{second}\n{anonymous}\n")).unwrap();
+    std::os::unix::fs::symlink(&extra, &alias).unwrap();
+    write_retained_budget(root, "codex", 1.0);
+    write_codex_homes_config(root, &[&extra, &alias]);
+    // Anonymous receipts are useful live but cannot be retained or billed twice
+    // merely because the same physical home has two selected path spellings.
+    assert_codex_home_totals(root, 3, false);
+    fs::rename(&alias, root.join("alias.backup")).unwrap();
+    assert_codex_home_totals(root, 3, false);
+    fs::rename(&extra_path, root.join("work-receipt.backup")).unwrap();
+    write_codex_homes_config(root, &[&extra]);
+    assert_codex_home_totals(root, 2, false);
+    fs::rename(root.join("alias.backup"), &alias).unwrap();
+    write_codex_homes_config(root, &[&alias]);
+    assert_codex_home_totals(root, 2, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_homes_sharing_a_session_directory_do_not_duplicate_anonymous_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let extra = root.join("work");
+    let shared = root.join("shared-sessions-home");
+    let (path, first, _, _) = retained_usage_fixture(root, "codex", "personal");
+    fs::write(path, first.to_string()).unwrap();
+    let (extra_path, second, _, _) = retained_usage_fixture(&extra, "codex", "work");
+    let mut anonymous = second.clone();
+    anonymous["payload"]["response"]["id"] = serde_json::Value::Null;
+    fs::write(&extra_path, format!("{second}\n{anonymous}\n")).unwrap();
+    fs::create_dir(&shared).unwrap();
+    std::os::unix::fs::symlink(extra.join("sessions"), shared.join("sessions")).unwrap();
+    write_retained_budget(root, "codex", 1.0);
+    write_codex_homes_config(root, &[&extra, &shared]);
+    assert_codex_home_totals(root, 3, false);
+    assert_codex_home_totals(root, 3, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_alias_selection_does_not_strand_repaired_source_coverage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let extra = root.join("work");
+    let alias = root.join("a-work-alias");
+    let (path, first, _, _) = retained_usage_fixture(root, "codex", "personal");
+    fs::write(path, first.to_string()).unwrap();
+    let (extra_path, second, _, _) = retained_usage_fixture(&extra, "codex", "work");
+    std::os::unix::fs::symlink(&extra, &alias).unwrap();
+    write_retained_budget(root, "codex", 1.0);
+    fs::write(&extra_path, format!("{second}\n{{damaged\n")).unwrap();
+    write_codex_homes_config(root, &[&alias, &extra]);
+    assert_codex_home_totals(root, 2, false);
+    // The remaining scope must recognize its own repaired sources after an
+    // earlier-sorting alias is deselected.
+    fs::write(&extra_path, second.to_string()).unwrap();
+    write_codex_homes_config(root, &[&extra]);
+    assert_codex_home_totals(root, 2, true);
+    // Adding the earlier alias must not substitute its spelling when repairing
+    // a diagnostic recorded by a previously standalone home either.
+    fs::write(&extra_path, format!("{second}\n{{damaged\n")).unwrap();
+    assert_codex_home_totals(root, 2, false);
+    fs::write(&extra_path, second.to_string()).unwrap();
+    write_codex_homes_config(root, &[&alias, &extra]);
+    assert_codex_home_totals(root, 2, true);
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // Follow one receipt through all readers, pruning and repricing.
 fn retained_receipts_survive_native_log_loss_and_agree_across_all_local_reports() {
@@ -2893,6 +3081,90 @@ fn cost_cache_reprices_corrected_retained_receipts_without_revision_change() {
         isolated_local_json("cost", "claude", root)["data"],
         corrected["data"]
     );
+}
+
+#[test]
+fn codex_multi_home_cache_verifies_each_selected_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let extra = root.join("work");
+    let (path, first, _, _) = retained_usage_fixture(root, "codex", "personal");
+    fs::write(path, first.to_string()).unwrap();
+    let (extra_path, second, _, _) = retained_usage_fixture(&extra, "codex", "work");
+    fs::write(extra_path, second.to_string()).unwrap();
+    write_codex_homes_config(root, &[&extra]);
+    let initial = isolated_local_json("cost", "codex", root);
+    assert_eq!(initial["data"][0]["last30DaysTokens"], 2_200);
+    assert_json_cost(&initial["data"][0]["last30DaysCostUsd"], 0.007);
+    assert!(initial["data"][0]["sourceIssues"].is_null());
+    assert_eq!(
+        isolated_local_json("cost", "codex", root)["data"],
+        initial["data"]
+    );
+    let database = root.join("caut-data/usage-history.sqlite");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .pragma_update(None, "wal_autocheckpoint", 0)
+        .unwrap();
+    let documents: Vec<(String, String, i64, String)> = connection
+        .prepare("SELECT scope_key,usage_json,revision,revision_token FROM session_usage_archive JOIN session_usage_scopes USING(scope_key) ORDER BY scope_key")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(documents.len(), 2);
+    for (scope, document, revision, token) in documents {
+        let warm = isolated_local_json("cost", "codex", root);
+        assert_eq!(
+            isolated_local_json("cost", "codex", root)["data"],
+            warm["data"]
+        );
+        let database_before = fs::read(&database).unwrap();
+        connection
+            .execute(
+                "UPDATE session_usage_archive SET usage_json='{}' WHERE scope_key=?1",
+                [&scope],
+            )
+            .unwrap();
+        assert_eq!(fs::read(&database).unwrap(), database_before);
+        let unchanged: (i64, String) = connection
+            .query_row(
+                "SELECT revision,revision_token FROM session_usage_scopes WHERE scope_key=?1",
+                [&scope],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(unchanged, (revision, token));
+        let damaged = isolated_local_json("cost", "codex", root);
+        assert_eq!(damaged["data"][0]["last30DaysTokens"], 2_200);
+        assert_json_cost(&damaged["data"][0]["last30DaysCostUsd"], 0.007);
+        assert!(
+            damaged["data"][0]["sourceIssues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|issue| {
+                    issue
+                        .as_str()
+                        .unwrap()
+                        .contains("Cannot reconcile retained session history")
+                }),
+            "neither selected archive may hide behind the other's healthy cache state"
+        );
+        connection
+            .execute(
+                "UPDATE session_usage_archive SET usage_json=?1 WHERE scope_key=?2",
+                [&document, &scope],
+            )
+            .unwrap();
+        let repaired = isolated_local_json("cost", "codex", root);
+        assert!(repaired["data"][0]["sourceIssues"].is_null());
+        assert_eq!(
+            isolated_local_json("cost", "codex", root)["data"],
+            repaired["data"]
+        );
+    }
 }
 
 #[test]

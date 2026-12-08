@@ -18,10 +18,11 @@ use tokio::task::JoinHandle;
 
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
-    RetainedSessionScan, claude_config_dirs, codex_config_dir, collect_logs_for, gemini_config_dir,
-    scan_sessions_retained,
+    RetainedSessionScan, collect_logs_for, local_receipt_dirs, scan_sessions_retained,
 };
-use crate::error::{CautError, Result};
+#[cfg(test)]
+use crate::error::CautError;
+use crate::error::Result;
 use crate::storage::session_history::{ArchiveRevision, collection_revision};
 use crate::storage::{AppPaths, Config};
 
@@ -502,20 +503,7 @@ impl Scan {
 }
 
 fn roots(provider: Provider) -> Result<Vec<PathBuf>> {
-    match provider {
-        Provider::Claude => claude_config_dirs().map(|roots| {
-            roots
-                .into_iter()
-                .map(|root| root.join("projects"))
-                .collect()
-        }),
-        Provider::Codex => codex_config_dir()
-            .map(|root| vec![root.join("sessions"), root.join("archived_sessions")]),
-        Provider::Gemini => gemini_config_dir().map(|root| vec![root.join("tmp")]),
-        _ => Err(CautError::Config(
-            "No supported local receipt source".into(),
-        )),
-    }
+    local_receipt_dirs(provider)
 }
 
 /// Keep only verified health counts in memory. A new process/parser always
@@ -827,7 +815,7 @@ mod tests {
             for _ in 0..3 {
                 let scan = self.collect();
                 assert!(scan.persisted);
-                assert_eq!(scan.problems, [] as [Problem; 0]);
+                assert_eq!(scan.problems, []);
             }
             assert_eq!(self.full_scans.get(), 2);
         }
@@ -884,6 +872,62 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn selected_codex_homes_invalidate_collection_and_keep_separate_archives() {
+        let mut fixture = CollectionFixture::new(Provider::Codex);
+        let primary = fixture.directory.path().join("personal");
+        let extra = fixture.directory.path().join("work");
+        let primary_roots = crate::core::session_logs::codex_session_dirs(&[primary]);
+        let receipt = |id| {
+            serde_json::json!({
+                "type": "response.completed", "timestamp": Utc::now(),
+                "response": {"object": "response", "id": id, "model": "gpt-4o",
+                    "usage": {"input_tokens": 1_000, "output_tokens": 100}}
+            })
+            .to_string()
+        };
+        fixture.roots.clone_from(&primary_roots);
+        fixture.write("personal.jsonl", &receipt("resp_personal"));
+        fixture.warm();
+        let original =
+            collection_revision(&fixture.history, Provider::Codex, &fixture.roots).unwrap();
+        fs::create_dir_all(extra.join("sessions")).unwrap();
+        let extra_log = extra.join("sessions/work.jsonl");
+        fs::write(&extra_log, receipt("resp_work")).unwrap();
+        fixture
+            .roots
+            .extend(crate::core::session_logs::codex_session_dirs(&[extra]));
+        let combined = fixture.collect();
+        assert_eq!(combined.responses, 2);
+        assert_eq!(combined.problems, []);
+        assert!(combined.persisted);
+        assert_ne!(
+            collection_revision(&fixture.history, Provider::Codex, &fixture.roots).unwrap(),
+            original
+        );
+        fixture.collect();
+        let verified_scans = fixture.full_scans.get();
+        assert_eq!(fixture.collect().responses, 2);
+        assert_eq!(fixture.full_scans.get(), verified_scans);
+        let all_roots = fixture.roots.clone();
+        fixture.roots = primary_roots;
+        assert_eq!(fixture.collect().responses, 1);
+        assert!(fixture.full_scans.get() > verified_scans);
+        assert_eq!(
+            collection_revision(&fixture.history, Provider::Codex, &fixture.roots).unwrap(),
+            original,
+            "selecting another home must not mutate the original archive scope"
+        );
+        fs::rename(extra_log, fixture.directory.path().join("work.backup")).unwrap();
+        fixture.roots = all_roots;
+        let rotated = fixture.collect();
+        drop(fixture);
+        assert_eq!(rotated.responses, 2);
+        assert!(rotated.persisted);
+        assert!(rotated.problems.contains(&Problem::IncompleteCoverage));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unchanged_collection_skips_receipt_reads_and_rechecks_replacement_damage_and_removal() {
         use std::io::Write;
         let fixture = CollectionFixture::new(Provider::Claude);
@@ -892,7 +936,7 @@ mod tests {
             let scan = fixture.collect();
             assert!(scan.persisted);
             assert_eq!(scan.responses, 1);
-            assert_eq!(scan.problems, [] as [Problem; 0]);
+            assert_eq!(scan.problems, []);
         }
         assert_eq!(
             fixture.full_scans.get(),
@@ -912,7 +956,7 @@ mod tests {
         assert_eq!(replacement.metadata().unwrap().len(), original.len());
         fs::rename(&source, fixture.directory.path().join("original.jsonl")).unwrap();
         fs::rename(replacement, &source).unwrap();
-        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
+        assert_eq!(fixture.collect().problems, []);
         assert_eq!(fixture.full_scans.get(), 3);
         assert_eq!(fixture.archived_input(), 2_000);
         writeln!(
@@ -964,13 +1008,13 @@ mod tests {
         )
         .unwrap();
         fs::copy(backup, &fixture.history).unwrap();
-        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
+        assert_eq!(fixture.collect().problems, []);
         assert_eq!(
             fixture.full_scans.get(),
             4,
             "restored storage must be reverified through collection"
         );
-        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
+        assert_eq!(fixture.collect().problems, []);
         assert_eq!(fixture.full_scans.get(), 4);
         assert_eq!(fixture.archived_input(), 1_000);
     }
@@ -1003,7 +1047,7 @@ mod tests {
         fs::copy(other, &fixture.history).unwrap();
         let scan = fixture.collect();
         assert!(scan.persisted);
-        assert_eq!(scan.problems, [] as [Problem; 0]);
+        assert_eq!(scan.problems, []);
         assert_eq!(fixture.full_scans.get(), 3);
         assert_eq!(fixture.archived_input(), 3_000);
     }
@@ -1019,10 +1063,10 @@ mod tests {
         }).to_string());
         fixture.warm();
         fixture.write("project/.project_root", "/work/alpha");
-        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
+        assert_eq!(fixture.collect().problems, []);
         assert_eq!(fixture.full_scans.get(), 3);
         fixture.write("project/.project_root", "/work/beta");
-        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
+        assert_eq!(fixture.collect().problems, []);
         assert_eq!(fixture.full_scans.get(), 4);
         let connection = rusqlite::Connection::open(&fixture.history).unwrap();
         let document: String = connection
@@ -1083,7 +1127,7 @@ mod tests {
         assert!(invalid.problems.contains(&Problem::HistoryUnavailable));
         assert_eq!(fixture.full_scans.get(), 3);
         fs::write(&config, "[storage]\nretention = 'unlimited'\n").unwrap();
-        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
+        assert_eq!(fixture.collect().problems, []);
         assert_eq!(fixture.full_scans.get(), 4);
         let backup = fixture.directory.path().join("saved-history.sqlite");
         fs::rename(&fixture.history, &backup).unwrap();
@@ -1098,9 +1142,9 @@ mod tests {
         )
         .unwrap();
         fs::rename(backup, &fixture.history).unwrap();
-        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
+        assert_eq!(fixture.collect().problems, []);
         assert_eq!(fixture.full_scans.get(), 6);
-        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
+        assert_eq!(fixture.collect().problems, []);
         assert_eq!(fixture.full_scans.get(), 6);
     }
 
@@ -1119,7 +1163,7 @@ mod tests {
                 observed
             });
         assert_eq!(fixture.archived_input(), 1_000);
-        assert_eq!(fixture.collect().problems, [] as [Problem; 0]);
+        assert_eq!(fixture.collect().problems, []);
         assert_eq!(fixture.full_scans.get(), 2);
         assert_eq!(fixture.archived_input(), 2_000);
     }
@@ -1154,7 +1198,7 @@ mod tests {
             },
         );
         assert!(observed.persisted);
-        assert_eq!(observed.problems, [] as [Problem; 0]);
+        assert_eq!(observed.problems, []);
         assert_eq!(fixture.full_scans.get(), 3);
         for expected in [4, 5] {
             let failed = fixture.collect();

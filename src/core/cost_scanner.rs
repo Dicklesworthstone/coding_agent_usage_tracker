@@ -9,8 +9,8 @@ use crate::core::models::{
 use crate::core::pricing::{PricingTable, canonical_model_id};
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
-    SessionResponse, claude_config_dirs, codex_config_dir, collect_logs_for, gemini_config_dir,
-    scan_directories, scan_directories_retained,
+    SessionResponse, claude_config_dirs, codex_config_dirs, codex_session_dirs, collect_logs_for,
+    gemini_config_dir, scan_directories, scan_directories_retained,
 };
 use crate::error::{CautError, Result};
 use crate::storage::session_history::{ArchiveRevision, ArchiveSnapshot};
@@ -321,7 +321,7 @@ impl CostScanner {
     pub async fn scan(&self, provider: Provider, refresh: bool) -> Result<CostPayload> {
         let roots = match provider {
             Provider::Claude => claude_config_dirs()?,
-            Provider::Codex => vec![codex_config_dir()?],
+            Provider::Codex => codex_config_dirs()?,
             Provider::Gemini => vec![gemini_config_dir()?],
             _ => {
                 return Err(CautError::Config(format!(
@@ -446,12 +446,7 @@ impl CostScanner {
     ) -> Result<CostPayload> {
         match provider {
             Provider::Claude => self.scan_claude_dirs(roots, now, history),
-            Provider::Codex => {
-                let root = roots.first().ok_or_else(|| {
-                    CautError::Config("Codex scan requires a source directory".to_string())
-                })?;
-                self.scan_codex_dir(root, now, history)
-            }
+            Provider::Codex => self.scan_codex_dirs(roots, now, history),
             Provider::Gemini => {
                 let root = roots.first().ok_or_else(|| {
                     CautError::Config("Gemini scan requires a source directory".to_string())
@@ -761,23 +756,24 @@ impl CostScanner {
     }
 
     /// Scan Codex's local session files, including archived sessions.
-    fn scan_codex_dir(
+    fn scan_codex_dirs(
         &self,
-        codex_dir: &Path,
+        codex_dirs: &[PathBuf],
         now: DateTime<Utc>,
         history: &mut Option<ArchiveSnapshot>,
     ) -> Result<CostPayload> {
         let window = reporting_days(now);
-        let directories = [
-            codex_dir.join("sessions"),
-            codex_dir.join("archived_sessions"),
-        ];
+        let directories = codex_session_dirs(codex_dirs);
         let scan = self.scan_logs(Provider::Codex, &directories, &window);
         history.clone_from(&scan.history);
         if scan.log_files == 0 && scan.source_issues.is_empty() {
             return Err(CautError::Config(format!(
-                "no Codex usage data found: no session logs under {} (sessions or archived_sessions)",
-                codex_dir.display()
+                "no Codex usage data found: no session logs under selected homes {} (sessions or archived_sessions)",
+                codex_dirs
+                    .iter()
+                    .map(|home| home.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         }
         Ok(payload_from_logs("codex", &scan, now))
@@ -1581,7 +1577,7 @@ mod tests {
         .unwrap();
 
         let payload = CostScanner::new()
-            .scan_codex_dir(dir.path(), claude_scan_now(), &mut None)
+            .scan_codex_dirs(&[dir.path().to_path_buf()], claude_scan_now(), &mut None)
             .unwrap();
         assert_eq!(payload.provider, "codex");
         assert_eq!(payload.daily.len(), 2);
@@ -1696,7 +1692,7 @@ mod tests {
         content.push_str("\n{malformed trailing record\n");
         std::fs::write(session, content).unwrap();
         let payload = CostScanner::new()
-            .scan_codex_dir(dir.path(), claude_scan_now(), &mut None)
+            .scan_codex_dirs(&[dir.path().to_path_buf()], claude_scan_now(), &mut None)
             .unwrap();
         assert_eq!(payload.last_30_days_tokens, Some(3_350));
         assert_cost(payload.last_30_days_cost_usd, 0.006_925);
@@ -1709,7 +1705,7 @@ mod tests {
         std::fs::create_dir_all(session.parent().unwrap()).unwrap();
         std::fs::write(session, CODEX_ROLLOUT.replace("2026-11-19", "2026-09-19")).unwrap();
         let payload = CostScanner::new()
-            .scan_codex_dir(dir.path(), claude_scan_now(), &mut None)
+            .scan_codex_dirs(&[dir.path().to_path_buf()], claude_scan_now(), &mut None)
             .unwrap();
         assert_eq!(payload.daily.len(), 1);
         assert_eq!(payload.last_30_days_tokens, Some(2_150));
@@ -1725,7 +1721,7 @@ mod tests {
         )
         .unwrap();
         let error = CostScanner::new()
-            .scan_codex_dir(dir.path(), claude_scan_now(), &mut None)
+            .scan_codex_dirs(&[dir.path().to_path_buf()], claude_scan_now(), &mut None)
             .unwrap_err();
         assert!(error.to_string().contains("no Codex usage data found"));
     }
@@ -1737,7 +1733,7 @@ mod tests {
         std::fs::create_dir_all(session.parent().unwrap()).unwrap();
         std::fs::write(session, CODEX_ROLLOUT.replace("gpt-4o", "unpriced-model")).unwrap();
         let payload = CostScanner::new()
-            .scan_codex_dir(dir.path(), claude_scan_now(), &mut None)
+            .scan_codex_dirs(&[dir.path().to_path_buf()], claude_scan_now(), &mut None)
             .unwrap();
         assert_eq!(payload.last_30_days_tokens, Some(3_350));
         assert_eq!(payload.last_30_days_cost_usd, None);

@@ -462,12 +462,39 @@ pub struct Config {
     pub display: DisplayConfig,
     /// History retention and optional compaction settings.
     pub storage: StorageConfig,
+    /// Additional native receipt sources, independent of account selection.
+    pub local_sources: LocalSourcesConfig,
     /// Opt-in quota and budget warnings for continuous monitoring.
     pub notifications: crate::core::quota_alerts::QuotaAlertConfig,
     /// Explicitly enabled rotation of caut's saved-token defaults.
     pub auto_switch: AutoSwitchConfig,
     /// HTTP monitor request limits.
     pub api: ApiConfig,
+}
+
+/// Explicit additional Codex homes whose native receipts belong in reports.
+/// The normal `CODEX_HOME` (or default home) is always included separately.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalSourcesConfig {
+    pub codex_homes: Vec<std::path::PathBuf>,
+}
+
+impl LocalSourcesConfig {
+    fn validate(&self) -> Result<()> {
+        if self.codex_homes.len() > 32 {
+            return Err(crate::error::CautError::Config(
+                "local_sources.codex_homes accepts at most 32 additional homes".into(),
+            ));
+        }
+        if self.codex_homes.iter().any(|home| !home.is_absolute()) {
+            return Err(crate::error::CautError::Config(
+                "local_sources.codex_homes requires absolute paths; expand ~ before configuring a home"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Preferences for human-readable usage display.
@@ -973,6 +1000,7 @@ impl Config {
         }
 
         self.storage.retention_policy()?;
+        self.local_sources.validate()?;
         self.notifications.validate()?;
         self.auto_switch.validate()?;
         self.api.rate_limit.validate()?;
@@ -1055,6 +1083,29 @@ mod tests {
         assert_eq!(config.general.timeout_seconds, 30);
         assert!(config.output.color);
         assert_ne!(config.providers.default_providers, [] as [String; 0]);
+    }
+
+    #[test]
+    fn additional_codex_homes_are_explicit_bounded_absolute_paths() {
+        assert_eq!(
+            Config::default().local_sources.codex_homes,
+            [] as [std::path::PathBuf; 0]
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("work profile");
+        let mut config = Config::default();
+        config.local_sources.codex_homes = vec![home.clone()];
+        config.validate().unwrap();
+        let encoded = toml::to_string(&config).unwrap();
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.local_sources.codex_homes, vec![home.clone()]);
+        for relative in ["", "work", "~/codex-work"] {
+            config.local_sources.codex_homes = vec![relative.into()];
+            assert!(config.validate().is_err(), "{relative}");
+        }
+        config.local_sources.codex_homes = vec![home; 33];
+        assert!(config.validate().is_err());
+        assert!(toml::from_str::<Config>("[local_sources]\ncodex_home=['/typo']").is_err());
     }
 
     #[test]

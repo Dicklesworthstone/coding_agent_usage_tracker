@@ -48,7 +48,7 @@ impl SessionLogPath {
 /// Session log discovery for supported providers.
 pub struct SessionLogFinder {
     claude_bases: Vec<PathBuf>,
-    codex_base: PathBuf,
+    codex_bases: Vec<PathBuf>,
     gemini_base: Option<PathBuf>,
     history_path: Option<PathBuf>,
 }
@@ -61,7 +61,7 @@ impl SessionLogFinder {
     pub fn new() -> Result<Self> {
         Ok(Self {
             claude_bases: claude_config_dirs()?,
-            codex_base: codex_config_dir()?,
+            codex_bases: codex_config_dirs()?,
             gemini_base: Some(gemini_config_dir()?),
             history_path: Some(crate::storage::AppPaths::new().history_db_file()),
         })
@@ -72,7 +72,7 @@ impl SessionLogFinder {
     pub fn with_paths(claude_base: PathBuf, codex_base: PathBuf) -> Self {
         Self {
             claude_bases: vec![claude_base],
-            codex_base,
+            codex_bases: vec![codex_base],
             gemini_base: None,
             history_path: None,
         }
@@ -83,7 +83,7 @@ impl SessionLogFinder {
     pub fn with_all_paths(claude_base: PathBuf, codex_base: PathBuf, gemini_base: PathBuf) -> Self {
         Self {
             claude_bases: vec![claude_base],
-            codex_base,
+            codex_bases: vec![codex_base],
             gemini_base: Some(gemini_base),
             history_path: None,
         }
@@ -114,10 +114,7 @@ impl SessionLogFinder {
                 .iter()
                 .map(|base| base.join("projects"))
                 .collect(),
-            Provider::Codex => ["sessions", "archived_sessions"]
-                .iter()
-                .map(|directory| self.codex_base.join(directory))
-                .collect(),
+            Provider::Codex => codex_session_dirs(&self.codex_bases),
             Provider::Gemini => self
                 .gemini_base
                 .iter()
@@ -161,8 +158,12 @@ impl SessionLogFinder {
         until: Option<DateTime<Utc>>,
     ) -> Vec<SessionLogPath> {
         let mut results = Vec::new();
-        for directory in ["sessions", "archived_sessions"] {
-            for path in collect_jsonl_files(&self.codex_base.join(directory)) {
+        let mut seen = BTreeSet::new();
+        for directory in codex_session_dirs(&self.codex_bases) {
+            for path in collect_jsonl_files(&directory) {
+                if !seen.insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+                    continue;
+                }
                 let log = SessionLogPath::new(Provider::Codex, path, None);
                 if within_range(log.modified_at, since, until) {
                     results.push(log);
@@ -1697,12 +1698,128 @@ pub(crate) fn scan_sessions_retained(
     directories: &[PathBuf],
     history_path: &Path,
 ) -> RetainedSessionScan {
+    let groups = crate::storage::session_history::source_groups(provider, directories);
+    if let [group] = groups.as_slice() {
+        let live = read_session_sources(provider, group, false);
+        return retain_session_sources(provider, group, history_path, live.sessions, live.coverage);
+    }
     let mut sessions = Vec::new();
-    let coverage = scan_directory_sessions(provider, directories, |_, parsed| {
+    let mut issues = Vec::new();
+    let mut source_files = BTreeSet::new();
+    let mut anonymous_sources = BTreeSet::new();
+    let mut snapshots = Vec::new();
+    for group in groups {
+        // Preserve each scope's declared source paths for damage recovery.
+        // Reusing another alias's coverage would leave repaired files unable
+        // to clear diagnostics previously recorded under a different spelling.
+        let live = read_session_sources(provider, &group, true);
+        for source in &live.coverage.sources {
+            source_files.insert(fs::canonicalize(source).unwrap_or_else(|_| source.clone()));
+        }
+        for (source, anonymous) in &live.anonymous {
+            if anonymous_sources.insert(source.clone()) {
+                sessions.extend(anonymous.iter().cloned());
+            }
+        }
+        let mut observed =
+            retain_session_sources(provider, &group, history_path, live.sessions, live.coverage);
+        if observed.log_files == 0 {
+            let home = group.first().and_then(|root| root.parent());
+            observed.issues.push(format!(
+                "No native Codex session logs found under selected home {}; coverage is incomplete",
+                home.unwrap_or_else(|| Path::new(".")).display()
+            ));
+        }
+        // Each archive sees its own full evidence, including anonymous rows.
+        // Their live contribution was selected once per physical file above;
+        // only stable identities can be merged across retained scopes below.
+        for session in &mut observed.sessions {
+            session
+                .responses
+                .retain(|response| response.dedup_key.is_some());
+            session.refresh_totals();
+        }
+        sessions.extend(observed.sessions);
+        issues.extend(observed.issues);
+        snapshots.push(observed.history_revision.zip(observed.history_digest).map(
+            |(revision, content_digest)| ArchiveSnapshot {
+                revision,
+                content_digest,
+            },
+        ));
+    }
+    issues.sort();
+    issues.dedup();
+    let history = snapshots
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .map(|snapshots| ArchiveSnapshot::combine(&snapshots));
+    RetainedSessionScan {
+        sessions: merge_session_usages(sessions),
+        log_files: source_files.len(),
+        issues,
+        history_revision: history.as_ref().map(|snapshot| snapshot.revision.clone()),
+        history_digest: history.map(|snapshot| snapshot.content_digest),
+    }
+}
+
+struct LiveSessionScan {
+    sessions: Vec<SessionUsage>,
+    coverage: ScanCoverage,
+    anonymous: Vec<(PathBuf, Vec<SessionUsage>)>,
+}
+
+fn read_session_sources(
+    provider: Provider,
+    directories: &[PathBuf],
+    track_anonymous_sources: bool,
+) -> LiveSessionScan {
+    let mut sessions = Vec::new();
+    let mut anonymous = Vec::new();
+    let coverage = scan_directory_sessions(provider, directories, |path, parsed| {
+        if track_anonymous_sources {
+            let unidentified: Vec<_> = parsed
+                .iter()
+                .filter(|session| {
+                    session
+                        .responses
+                        .iter()
+                        .any(|response| response.dedup_key.is_none())
+                })
+                .cloned()
+                .map(|mut session| {
+                    session
+                        .responses
+                        .retain(|response| response.dedup_key.is_none());
+                    session.refresh_totals();
+                    session
+                })
+                .collect();
+            if !unidentified.is_empty() {
+                anonymous.push((
+                    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+                    unidentified,
+                ));
+            }
+        }
         sessions.extend(parsed);
     });
-    let mut observed = RetainedSessionScan {
+    LiveSessionScan {
         sessions: merge_session_usages(sessions),
+        coverage,
+        anonymous,
+    }
+}
+
+fn retain_session_sources(
+    provider: Provider,
+    directories: &[PathBuf],
+    history_path: &Path,
+    sessions: Vec<SessionUsage>,
+    coverage: ScanCoverage,
+) -> RetainedSessionScan {
+    let mut observed = RetainedSessionScan {
+        sessions,
         log_files: coverage.log_files,
         issues: coverage.issues,
         history_revision: None,
@@ -1811,6 +1928,12 @@ fn scan_directory_sessions(
     for directory in directories {
         collect_logs_for(provider, directory, &mut paths, &mut observed.issues);
     }
+    if provider == Provider::Codex {
+        let mut identities = BTreeSet::new();
+        paths.retain(|path| {
+            identities.insert(fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
+        });
+    }
     observed.discovery_incomplete = !observed.issues.is_empty();
     observed.log_files = paths.len();
     observed.sources = paths.iter().cloned().collect();
@@ -1890,6 +2013,46 @@ pub(crate) fn codex_config_dir() -> Result<PathBuf> {
     dirs::home_dir()
         .map(|home| home.join(".codex"))
         .ok_or_else(|| CautError::Config("Cannot determine home directory".to_string()))
+}
+
+/// Selected receipt homes retain their declared paths for archive identity.
+/// Aliases are deduplicated when aggregating usage, but each selected home keeps
+/// its own retained scope so removing an alias cannot discard another home's past.
+pub(crate) fn codex_config_dirs() -> Result<Vec<PathBuf>> {
+    let config = crate::storage::Config::load_for_invocation()?;
+    let mut homes = vec![codex_config_dir()?];
+    homes.extend(config.local_sources.codex_homes);
+    homes
+        .into_iter()
+        .map(|home| std::path::absolute(home).map(|path| path.components().collect()))
+        .collect::<std::io::Result<BTreeSet<_>>>()
+        .map(|homes| homes.into_iter().collect())
+        .map_err(Into::into)
+}
+
+pub(crate) fn codex_session_dirs(homes: &[PathBuf]) -> Vec<PathBuf> {
+    homes
+        .iter()
+        .flat_map(|home| [home.join("sessions"), home.join("archived_sessions")])
+        .collect()
+}
+
+/// Shared provider receipt roots for live retention and dollar budgets.
+pub(crate) fn local_receipt_dirs(provider: Provider) -> Result<Vec<PathBuf>> {
+    match provider {
+        Provider::Claude => claude_config_dirs().map(|homes| {
+            homes
+                .into_iter()
+                .map(|home| home.join("projects"))
+                .collect()
+        }),
+        Provider::Codex => codex_config_dirs().map(|homes| codex_session_dirs(&homes)),
+        Provider::Gemini => gemini_config_dir().map(|home| vec![home.join("tmp")]),
+        _ => Err(CautError::Config(format!(
+            "{} has no supported local receipt source",
+            provider.cli_name()
+        ))),
+    }
 }
 
 /// Gemini CLI's runtime directory, honoring its home and Seatbelt overrides.
