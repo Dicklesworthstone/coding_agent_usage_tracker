@@ -40,6 +40,7 @@ impl HistoryStore {
     pub(crate) fn export_snapshots(
         &self,
         providers: &[Provider],
+        account: Option<&str>,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         limit: Option<usize>,
@@ -58,6 +59,15 @@ impl HistoryStore {
                 row.get(0)
             })
             .map_err(read_error)?;
+        let account_id = match (account, providers) {
+            (Some(selector), [provider]) => self.require_history_account(*provider, selector)?,
+            (Some(_), _) => {
+                return Err(CautError::Config(
+                    "An account export requires exactly one provider".into(),
+                ));
+            }
+            (None, _) => None,
+        };
         transaction
             .execute_batch(
                 "CREATE TEMP TABLE caut_export_selection (
@@ -69,7 +79,7 @@ impl HistoryStore {
             )
             .map_err(read_error)?;
         if limit != Some(0) {
-            index_selection(&transaction, providers)?;
+            index_selection(&transaction, providers, account, account_id.as_deref())?;
         }
         Ok(ExportSnapshots {
             transaction,
@@ -87,26 +97,37 @@ impl HistoryStore {
 /// date functions round sub-millisecond values; text order misorders offsets.
 /// Normalize each selected provider's small index record once, without ever
 /// loading its document until the SQL date/limit selection admits that row.
-fn index_selection(transaction: &Transaction<'_>, providers: &[Provider]) -> Result<()> {
+fn index_selection(
+    transaction: &Transaction<'_>,
+    providers: &[Provider],
+    account: Option<&str>,
+    account_id: Option<&str>,
+) -> Result<()> {
     let providers = serde_json::to_string(
         &providers
             .iter()
             .map(|provider| provider.cli_name())
             .collect::<Vec<_>>(),
     )?;
-    let mut source = transaction
-        .prepare(
-            "SELECT id, fetched_at FROM usage_snapshots
-         WHERE provider IN (SELECT value FROM json_each(?1))",
-        )
-        .map_err(read_error)?;
+    // Bind a registry ID whenever available. Legacy email matches apply only
+    // to unlinked rows. Apply this predicate before date parsing or row limits.
+    let (predicate, binding) = match (account_id, account) {
+        (Some(id), _) => (" AND account_id = ?2", Some(id)),
+        (None, Some(email)) => (" AND account_id IS NULL AND account_email = ?2", Some(email)),
+        (None, None) => ("", None),
+    };
+    let sql = format!("SELECT id, fetched_at FROM usage_snapshots
+         WHERE provider IN (SELECT value FROM json_each(?1)){predicate}");
+    let mut source = transaction.prepare(&sql).map_err(read_error)?;
     let mut insert = transaction
         .prepare(
             "INSERT INTO temp.caut_export_selection(fetched_seconds, fetched_nanos, snapshot_id)
          VALUES (?1, ?2, ?3)",
         )
         .map_err(read_error)?;
-    let mut rows = source.query([providers]).map_err(read_error)?;
+    let mut rows = source.query(rusqlite::params_from_iter(
+        std::iter::once(providers.as_str()).chain(binding)
+    )).map_err(read_error)?;
     while let Some(row) = rows.next().map_err(read_error)? {
         let id: i64 = row.get(0).map_err(read_error)?;
         let timestamp = parse_timestamp(&row.get::<_, String>(1).map_err(read_error)?)?;
@@ -255,7 +276,7 @@ mod tests {
             Some(0),
         ] {
             let actual = store
-                .export_snapshots(&[Provider::Claude, Provider::Codex], from, to, limit)
+                .export_snapshots(&[Provider::Claude, Provider::Codex], None, from, to, limit)
                 .unwrap()
                 .map(|entry| {
                     let entry = entry.unwrap();
@@ -295,13 +316,13 @@ mod tests {
             )
             .unwrap();
         let selected = store
-            .export_snapshots(&[Provider::Claude], at, at, Some(usize::from(PAGE_SIZE)))
+            .export_snapshots(&[Provider::Claude], None, at, at, Some(usize::from(PAGE_SIZE)))
             .unwrap()
             .collect::<Result<Vec<_>>>()
             .unwrap();
         assert_eq!(selected.len(), usize::from(PAGE_SIZE));
         let mut unlimited = store
-            .export_snapshots(&[Provider::Claude], at, at, None)
+            .export_snapshots(&[Provider::Claude], None, at, at, None)
             .unwrap();
         for _ in 0..PAGE_SIZE {
             assert!(unlimited.next().unwrap().is_ok());
@@ -311,7 +332,7 @@ mod tests {
         drop(unlimited);
         assert_eq!(
             store
-                .export_snapshots(&[Provider::Codex], at, at, Some(0))
+                .export_snapshots(&[Provider::Codex], None, at, at, Some(0))
                 .unwrap()
                 .count(),
             0
@@ -335,7 +356,7 @@ mod tests {
         }
         expected.reverse();
         let mut export = store
-            .export_snapshots(&[Provider::Claude], at, at, None)
+            .export_snapshots(&[Provider::Claude], None, at, at, None)
             .unwrap();
         // The snapshot is already pinned before its first document page.
         writer
@@ -366,7 +387,7 @@ mod tests {
         // Transaction rollback also removes its private temporary selection.
         assert_eq!(
             store
-                .export_snapshots(&[Provider::Claude], at, at, None)
+                .export_snapshots(&[Provider::Claude], None, at, at, None)
                 .unwrap()
                 .count(),
             0

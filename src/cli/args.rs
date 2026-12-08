@@ -295,6 +295,10 @@ pub struct HistoryShowArgs {
     #[arg(short, long, value_name = "PROVIDER")]
     pub provider: Option<String>,
 
+    /// Select one account by registry ID, exact email, or exact label
+    #[arg(long, requires = "provider", value_name = "ACCOUNT")]
+    pub account: Option<String>,
+
     /// Number of days to show (default: 7)
     #[arg(short, long, value_name = "DAYS", default_value = "7")]
     pub days: u32,
@@ -360,6 +364,10 @@ pub struct HistoryExportArgs {
     /// Filter by provider
     #[arg(short, long, value_name = "PROVIDER")]
     pub provider: Option<String>,
+
+    /// Export only this account's observations (registry ID, exact email, or exact label)
+    #[arg(long, requires = "provider", value_name = "ACCOUNT")]
+    pub account: Option<String>,
 
     /// Maximum number of rows to export
     #[arg(short, long, value_name = "N")]

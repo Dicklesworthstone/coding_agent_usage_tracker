@@ -531,17 +531,27 @@ impl HistoryStore {
     pub(crate) fn daily_history(
         &self,
         provider: Provider,
+        account: Option<&str>,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<DailyUsage>> {
-        self.daily_history_page(&DailyHistoryQuery {
+        // Resolve labels and legacy emails in the same database snapshot as
+        // the readings. An overlapping rename cannot retarget this chart.
+        let _transaction = self.conn.unchecked_transaction().map_err(|error| {
+            CautError::Other(anyhow::anyhow!("begin daily history read: {error}"))
+        })?;
+        let account_id = account
+            .map(|selector| self.require_history_account(provider, selector))
+            .transpose()?
+            .flatten();
+        self.read_daily_history(&DailyHistoryQuery {
             provider,
-            account: None,
+            account,
             from,
             to,
             after: None,
             limit: u32::MAX,
-        })
+        }, account_id.as_deref())
     }
 
     /// Read a bounded run of UTC daily summaries from both retention tiers.
@@ -549,16 +559,22 @@ impl HistoryStore {
         &self,
         query: &DailyHistoryQuery<'_>,
     ) -> Result<Vec<DailyUsage>> {
-        if query.from > query.to || query.limit == 0 {
-            return Err(CautError::Config(
-                "Invalid daily history page bounds".into(),
-            ));
-        }
         let account_id = query
             .account
             .map(|account| self.resolve_history_account(query.provider, account))
             .transpose()?
             .flatten();
+        self.read_daily_history(query, account_id.as_deref())
+    }
+
+    fn read_daily_history(
+        &self,
+        query: &DailyHistoryQuery<'_>,
+        account_id: Option<&str>,
+    ) -> Result<Vec<DailyUsage>> {
+        if query.from > query.to || query.limit == 0 {
+            return Err(CautError::Config("Invalid daily history page bounds".into()));
+        }
         let mut stmt = self
             .conn
             .prepare_cached(include_str!("history/daily.sql"))
@@ -668,6 +684,22 @@ impl HistoryStore {
         })
     }
 
+    /// Select one existing registry account or one unambiguous legacy email.
+    /// A legacy match has no registry ID and is filtered by its original email.
+    fn require_history_account(&self, provider: Provider, account: &str) -> Result<Option<String>> {
+        if account.trim().is_empty() {
+            return Err(CautError::Config("History account cannot be blank".into()));
+        }
+        match self.history_account_identity(provider, account)? {
+            HistoryAccountIdentity::Registered { account_id } => Ok(Some(account_id)),
+            HistoryAccountIdentity::Legacy { .. } => Ok(None),
+            HistoryAccountIdentity::Missing => Err(CautError::Config(format!(
+                "Unknown history account '{account}' for {}",
+                provider.cli_name()
+            ))),
+        }
+    }
+
     pub(crate) fn history_account_identity(
         &self,
         provider: Provider,
@@ -676,10 +708,15 @@ impl HistoryStore {
         let mut statement = self
             .conn
             .prepare_cached(
-                "SELECT id,
-                 CASE WHEN id = ?2 THEN 0 WHEN email = ?2 THEN 1 ELSE 2 END AS match_priority
-             FROM accounts
-             WHERE provider = ?1 AND (id = ?2 OR email = ?2 OR label = ?2)
+                "WITH candidates AS (
+                 SELECT id, email, label,
+                    CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.email') END AS observed_email
+                 FROM accounts WHERE provider = ?1
+             )
+             SELECT id, CASE WHEN id = ?2 THEN 0
+                    WHEN email = ?2 OR observed_email = ?2 THEN 1 ELSE 2 END AS match_priority
+             FROM candidates
+             WHERE id = ?2 OR email = ?2 OR observed_email = ?2 OR label = ?2
              ORDER BY match_priority
              LIMIT 2",
             )

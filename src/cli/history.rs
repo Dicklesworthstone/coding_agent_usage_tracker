@@ -84,6 +84,11 @@ fn execute_show(
 
     // Check if database exists
     if !history_path.exists() {
+        if args.account.is_some() {
+            return Err(CautError::Config(
+                "No history accounts have been observed".into(),
+            ));
+        }
         match format {
             OutputFormat::Json => {
                 let output = serde_json::json!({
@@ -121,32 +126,51 @@ fn execute_show(
     options.max_width = None;
     options.use_unicode = options.use_unicode && !args.ascii;
 
-    let mut any_data = false;
+    let mut history = Vec::new();
+    for provider in providers {
+        let days = get_daily_history(&store, provider, args.account.as_deref(), from, to)?;
+        if !days.is_empty() {
+            history.push((provider, days));
+        }
+    }
+    let heading = |provider: Provider| {
+        args.account.as_ref().map_or_else(
+            || provider.display_name().to_string(),
+            |account| {
+                format!(
+                    "{} ({})",
+                    provider.display_name(),
+                    crate::cli::accounts::display_text(account, format == OutputFormat::Md)
+                )
+            },
+        )
+    };
 
     // Handle JSON format
     if format == OutputFormat::Json {
         let mut provider_data = Vec::new();
 
-        for provider in &providers {
-            let days = get_daily_history(&store, *provider, from, to)?;
-            if !days.is_empty() {
-                let day_json: Vec<_> = days
-                    .iter()
-                    .map(|d| {
-                        serde_json::json!({
-                            "date": d.label,
-                            "avgUsagePct": d.avg_primary_pct,
-                            "totalCost": d.total_cost,
-                            "hitLimit": d.hit_limit
-                        })
+        for (provider, days) in &history {
+            let day_json: Vec<_> = days
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "date": d.label,
+                        "avgUsagePct": d.avg_primary_pct,
+                        "totalCost": d.total_cost,
+                        "hitLimit": d.hit_limit
                     })
-                    .collect();
+                })
+                .collect();
 
-                provider_data.push(serde_json::json!({
-                    "provider": provider.cli_name(),
-                    "days": day_json
-                }));
+            let mut data = serde_json::json!({
+                "provider": provider.cli_name(),
+                "days": day_json
+            });
+            if let Some(account) = &args.account {
+                data["account"] = serde_json::json!(account);
             }
+            provider_data.push(data);
         }
 
         let output = serde_json::json!({
@@ -175,45 +199,37 @@ fn execute_show(
             args.days
         );
 
-        for provider in &providers {
-            let days = get_daily_history(&store, *provider, from, to)?;
-            if !days.is_empty() {
-                any_data = true;
-                println!("## {}\n", provider.display_name());
-                println!("| Date | Usage % | Cost | Limit Hit |");
-                println!("|------|---------|------|-----------|");
-                for day in &days {
-                    let cost = day
-                        .total_cost
-                        .map_or_else(|| "-".to_string(), |c| format!("${c:.2}"));
-                    let limit = if day.hit_limit { "Yes" } else { "-" };
-                    let usage = day
-                        .avg_primary_pct
-                        .map_or_else(|| "-".to_string(), |pct| format!("{pct:.1}%"));
-                    println!("| {} | {} | {} | {} |", day.label, usage, cost, limit);
-                }
-                println!();
+        for (provider, days) in &history {
+            println!("## {}\n", heading(*provider));
+            println!("| Date | Usage % | Cost | Limit Hit |");
+            println!("|------|---------|------|-----------|");
+            for day in days {
+                let cost = day
+                    .total_cost
+                    .map_or_else(|| "-".to_string(), |c| format!("${c:.2}"));
+                let limit = if day.hit_limit { "Yes" } else { "-" };
+                let usage = day
+                    .avg_primary_pct
+                    .map_or_else(|| "-".to_string(), |pct| format!("{pct:.1}%"));
+                println!("| {} | {} | {} | {} |", day.label, usage, cost, limit);
             }
+            println!();
         }
 
-        if !any_data {
+        if history.is_empty() {
             println!("No usage data found for the specified period.");
         }
         return Ok(());
     }
 
     // Human format - use the render_observed_history_chart function
-    for provider in &providers {
-        let days = get_daily_history(&store, *provider, from, to)?;
-        if !days.is_empty() {
-            any_data = true;
-            let chart = render_observed_history_chart(provider.display_name(), &days, &options);
-            println!("{chart}");
-            println!();
-        }
+    for (provider, days) in &history {
+        let chart = render_observed_history_chart(&heading(*provider), days, &options);
+        println!("{chart}");
+        println!();
     }
 
-    if !any_data {
+    if history.is_empty() {
         println!("No usage data found for the specified period.");
         println!("Run `caut usage` to start collecting usage data.");
     }
@@ -225,11 +241,12 @@ fn execute_show(
 fn get_daily_history(
     store: &HistoryStore,
     provider: Provider,
+    account: Option<&str>,
     from: chrono::DateTime<Utc>,
     to: chrono::DateTime<Utc>,
 ) -> Result<Vec<HistoryDay<Option<f64>>>> {
     Ok(store
-        .daily_history(provider, from, to)?
+        .daily_history(provider, account, from, to)?
         .into_iter()
         .map(|day| HistoryDay {
             label: day.date.format("%a %m/%d").to_string(),
@@ -649,7 +666,7 @@ fn load_export_snapshots(
     limit: Option<usize>,
 ) -> Result<Vec<ExportSnapshot>> {
     store
-        .export_snapshots(providers, from, to, limit)?
+        .export_snapshots(providers, None, from, to, limit)?
         .collect()
 }
 
@@ -661,7 +678,8 @@ fn export_selected_history(
     args: &HistoryExportArgs,
     destination: Option<&Path>,
 ) -> Result<usize> {
-    let snapshots = store.export_snapshots(providers, from, to, args.limit)?;
+    let snapshots =
+        store.export_snapshots(providers, args.account.as_deref(), from, to, args.limit)?;
     let mut count = 0;
     let write = |writer: &mut dyn Write| {
         count = match args.format {
@@ -1211,6 +1229,7 @@ mod tests {
             since: None,
             until: None,
             provider: Some("claude".to_string()),
+            account: None,
             limit: None,
         };
         let from = observed_at() - Duration::hours(1);
