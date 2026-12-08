@@ -55,27 +55,45 @@ mod bounded_exports {
                 account_email: Some(email.to_string()),
                 ..Default::default()
             });
-            store.record_fetch(&payload, SnapshotTrigger::Periodic, Some(token), None).unwrap()
+            store
+                .record_fetch(&payload, SnapshotTrigger::Periodic, Some(token), None)
+                .unwrap()
         };
         let selected = observe("first", "Work", "first@example.test");
         observe("second", "Other", "shared@example.test");
         observe("third", "Other", "shared@example.test");
         let conn = rusqlite::Connection::open(&database).unwrap();
-        let account_id: String = conn.query_row(
-            "SELECT account_id FROM usage_snapshots WHERE id=?1", [selected], |row| row.get(0)
-        ).unwrap();
-        conn.execute("INSERT INTO usage_snapshots(provider,source,fetched_at,account_email)
-            VALUES ('claude','cli',?1,'legacy@example.test')", [at.to_rfc3339()]).unwrap();
+        let account_id: String = conn
+            .query_row(
+                "SELECT account_id FROM usage_snapshots WHERE id=?1",
+                [selected],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO usage_snapshots(provider,source,fetched_at,account_email)
+            VALUES ('claude','cli',?1,'legacy@example.test')",
+            [at.to_rfc3339()],
+        )
+        .unwrap();
         let legacy = conn.last_insert_rowid();
 
         for (selector, expected) in [
-            ("Work", selected), (&account_id, selected), ("first@example.test", selected),
-            ("legacy@example.test", legacy)
+            ("Work", selected),
+            (&account_id, selected),
+            ("first@example.test", selected),
+            ("legacy@example.test", legacy),
         ] {
             for format in ["json", "csv"] {
-                let output = command(root, format).args(["--account", selector, "--limit", "1"])
-                    .output().unwrap();
-                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                let output = command(root, format)
+                    .args(["--account", selector, "--limit", "1"])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
                 if format == "json" {
                     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
                     assert_eq!(json["summary"]["total_snapshots"], 1);
@@ -83,7 +101,12 @@ mod bounded_exports {
                 } else {
                     let csv = String::from_utf8(output.stdout).unwrap();
                     assert_eq!(csv.lines().count(), 2);
-                    assert!(csv.lines().nth(1).unwrap().starts_with(&format!("{expected},")));
+                    assert!(
+                        csv.lines()
+                            .nth(1)
+                            .unwrap()
+                            .starts_with(&format!("{expected},"))
+                    );
                 }
             }
         }
@@ -93,10 +116,15 @@ mod bounded_exports {
         for selector in ["Other", "shared@example.test", "missing", "  "] {
             let output = command(root, "json")
                 .args(["--account", selector, "--limit", "0", "--output"])
-                .arg(&destination).output().unwrap();
+                .arg(&destination)
+                .output()
+                .unwrap();
             assert!(!output.status.success(), "{selector}");
             assert!(output.stdout.is_empty());
-            assert_eq!(std::fs::read_to_string(&destination).unwrap(), "existing report");
+            assert_eq!(
+                std::fs::read_to_string(&destination).unwrap(),
+                "existing report"
+            );
         }
     }
 
@@ -811,9 +839,24 @@ fn daily_history_survives_compaction_and_combines_late_account_observations() {
         assert_eq!(days[1]["totalCost"], 8.0);
         let account = caut_cmd()
             .env("CAUT_DATA_DIR", path.parent().unwrap())
-            .args(["history", "show", "--provider", "codex", "--days", "15", "--account", "a", "--json"])
-            .output().unwrap();
-        assert!(account.status.success(), "{}", String::from_utf8_lossy(&account.stderr));
+            .args([
+                "history",
+                "show",
+                "--provider",
+                "codex",
+                "--days",
+                "15",
+                "--account",
+                "a",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            account.status.success(),
+            "{}",
+            String::from_utf8_lossy(&account.stderr)
+        );
         let account: serde_json::Value = serde_json::from_slice(&account.stdout).unwrap();
         let account = &account["data"]["providers"][0];
         assert_eq!(account["account"], "a");

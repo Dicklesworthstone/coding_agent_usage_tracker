@@ -704,7 +704,11 @@ impl McpServer {
                 "min_remaining" if value.is_number() => Some(value.to_string()),
                 _ => None,
             }
-            .ok_or_else(|| CautError::Config(format!("Unknown or invalid account analytics argument: {key}")))?;
+            .ok_or_else(|| {
+                CautError::Config(format!(
+                    "Unknown or invalid account analytics argument: {key}"
+                ))
+            })?;
             // A selector can contain spaces, equal signs or start with a hyphen.
             // Pass each option as one value to the existing CLI parser.
             options.push(format!("--{}={option}", key.replace('_', "-")));
@@ -716,8 +720,10 @@ impl McpServer {
             .map_err(|error| CautError::Config(error.to_string()))?;
         let path = self.history_path.clone();
         let now = Utc::now();
-        self.local_work.run(move || query_json(&path, &query, now))
-            .await.map_err(WorkError::into_tool_error)?
+        self.local_work
+            .run(move || query_json(&path, &query, now))
+            .await
+            .map_err(WorkError::into_tool_error)?
     }
 
     async fn history(&self, args: &Value) -> Result<Value> {
@@ -2718,7 +2724,12 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_local_work_keeps_ping_cancel_and_busy_responses_responsive() {
-        for tool in ["caut_history", "caut_report", "caut_alerts", "caut_account_analytics"] {
+        for tool in [
+            "caut_history",
+            "caut_report",
+            "caut_alerts",
+            "caut_account_analytics",
+        ] {
             assert_blocked_tool_is_cancellable(tool).await;
         }
     }

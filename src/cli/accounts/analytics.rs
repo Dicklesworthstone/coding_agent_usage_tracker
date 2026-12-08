@@ -982,7 +982,11 @@ fn query(path: &Path, args: &AnalyticsArgs, now: DateTime<Utc>) -> Result<Report
 }
 
 /// Serialize the same read-only fleet report used by the CLI for structured clients.
-pub(crate) fn query_json(path: &Path, args: &AnalyticsArgs, now: DateTime<Utc>) -> Result<serde_json::Value> {
+pub(crate) fn query_json(
+    path: &Path,
+    args: &AnalyticsArgs,
+    now: DateTime<Utc>,
+) -> Result<serde_json::Value> {
     Ok(serde_json::to_value(query(path, args, now)?)?)
 }
 

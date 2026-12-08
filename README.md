@@ -1783,6 +1783,20 @@ caut history export --provider claude --format json --output usage.json
 caut history export --format csv --limit 1000 --output usage.csv
 ```
 
+Use the same provider and account selector to chart one account and export its
+observations.
+
+```bash
+caut history show --provider claude --account Work --days 30
+caut history export --provider claude --account Work --format csv --output work.csv
+```
+
+Use an exact registry ID, email or label. If several accounts match, use
+the registry ID shown by `caut accounts list`. The chart includes daily
+summaries retained after compaction. Exports contain the detailed observations
+still available for the selected account, with the row limit applied after
+account selection.
+
 Use `--since` and `--until` with a date or RFC3339 timestamp to select a period.
 Exports keep the existing summary fields and include the full stored observation:
 JSON adds `usage` and `usage_complete`; CSV appends `usage_complete` and a quoted

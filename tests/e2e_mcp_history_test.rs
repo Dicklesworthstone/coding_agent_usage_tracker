@@ -106,7 +106,9 @@ fn stdio_account_analytics_compares_native_and_named_accounts_using_cli_evidence
         native.usage.updated_at = now - Duration::seconds(15);
         native.usage.primary = Some(RateWindow::new(30.0));
         native.usage.secondary = None;
-        store.record_fetch(&native, SnapshotTrigger::Periodic, None, None).unwrap();
+        store
+            .record_fetch(&native, SnapshotTrigger::Periodic, None, None)
+            .unwrap();
     }
     let before = std::fs::read(&path).unwrap();
     let since = (now - Duration::days(3)).to_rfc3339();
@@ -118,13 +120,21 @@ fn stdio_account_analytics_compares_native_and_named_accounts_using_cli_evidence
         analytics_request(3, &json!({"provider":"claude", "account":LABEL})),
     ];
     let replies = run_mcp(home, &requests);
-    let tool = response(&replies, 1)["tools"].as_array().unwrap().iter()
-        .find(|tool| tool["name"] == "caut_account_analytics").unwrap();
+    let tool = response(&replies, 1)["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "caut_account_analytics")
+        .unwrap();
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
     let result = response(&replies, 2);
     assert_eq!(result["isError"], false, "{result}");
     let report = &result["structuredContent"];
-    assert!(jsonschema::validator_for(&tool["outputSchema"]).unwrap().is_valid(report));
+    assert!(
+        jsonschema::validator_for(&tool["outputSchema"])
+            .unwrap()
+            .is_valid(report)
+    );
     assert_eq!(report["accounts"].as_array().unwrap().len(), 3);
     let candidates = report["recommendations"].as_array().unwrap();
     assert_eq!(candidates.len(), 1);
@@ -137,9 +147,24 @@ fn stdio_account_analytics_compares_native_and_named_accounts_using_cli_evidence
     assert_eq!(selected[0]["cohorts"][0]["observedConsumptionPoints"], 20.0);
 
     let cli = command(home)
-        .args(["accounts", "analytics", "--provider", "claude", "--since", &since,
-               "--until", &until, "--min-remaining", "60", "--json"])
-        .assert().success().get_output().stdout.clone();
+        .args([
+            "accounts",
+            "analytics",
+            "--provider",
+            "claude",
+            "--since",
+            &since,
+            "--until",
+            &until,
+            "--min-remaining",
+            "60",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
     let mut cli: Value = serde_json::from_slice(&cli).unwrap();
     let mut actual = report.clone();
     cli.as_object_mut().unwrap().remove("generatedAt");
@@ -151,15 +176,18 @@ fn stdio_account_analytics_compares_native_and_named_accounts_using_cli_evidence
 #[test]
 fn stdio_account_analytics_validates_filters_and_leaves_empty_history_untouched() {
     let temp = tempfile::tempdir().unwrap();
-    let replies = run_mcp(temp.path(), &[
-        analytics_request(1, &json!({})),
-        analytics_request(2, &json!({"account":"absent"})),
-        analytics_request(3, &json!({"days":0})),
-        analytics_request(4, &json!({"scope":"model","window":"primary"})),
-        analytics_request(5, &json!({"min_remaining":"30"})),
-        analytics_request(6, &json!({"days":30,"since":"2025-01-01"})),
-        analytics_request(7, &json!({"unknown":true})),
-    ]);
+    let replies = run_mcp(
+        temp.path(),
+        &[
+            analytics_request(1, &json!({})),
+            analytics_request(2, &json!({"account":"absent"})),
+            analytics_request(3, &json!({"days":0})),
+            analytics_request(4, &json!({"scope":"model","window":"primary"})),
+            analytics_request(5, &json!({"min_remaining":"30"})),
+            analytics_request(6, &json!({"days":30,"since":"2025-01-01"})),
+            analytics_request(7, &json!({"unknown":true})),
+        ],
+    );
     let empty = response(&replies, 1);
     assert_eq!(empty["isError"], false);
     assert_eq!(empty["structuredContent"]["accounts"], json!([]));

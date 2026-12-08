@@ -544,14 +544,17 @@ impl HistoryStore {
             .map(|selector| self.require_history_account(provider, selector))
             .transpose()?
             .flatten();
-        self.read_daily_history(&DailyHistoryQuery {
-            provider,
-            account,
-            from,
-            to,
-            after: None,
-            limit: u32::MAX,
-        }, account_id.as_deref())
+        self.read_daily_history(
+            &DailyHistoryQuery {
+                provider,
+                account,
+                from,
+                to,
+                after: None,
+                limit: u32::MAX,
+            },
+            account_id.as_deref(),
+        )
     }
 
     /// Read a bounded run of UTC daily summaries from both retention tiers.
@@ -573,7 +576,9 @@ impl HistoryStore {
         account_id: Option<&str>,
     ) -> Result<Vec<DailyUsage>> {
         if query.from > query.to || query.limit == 0 {
-            return Err(CautError::Config("Invalid daily history page bounds".into()));
+            return Err(CautError::Config(
+                "Invalid daily history page bounds".into(),
+            ));
         }
         let mut stmt = self
             .conn

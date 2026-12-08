@@ -113,11 +113,16 @@ fn index_selection(
     // to unlinked rows. Apply this predicate before date parsing or row limits.
     let (predicate, binding) = match (account_id, account) {
         (Some(id), _) => (" AND account_id = ?2", Some(id)),
-        (None, Some(email)) => (" AND account_id IS NULL AND account_email = ?2", Some(email)),
+        (None, Some(email)) => (
+            " AND account_id IS NULL AND account_email = ?2",
+            Some(email),
+        ),
         (None, None) => ("", None),
     };
-    let sql = format!("SELECT id, fetched_at FROM usage_snapshots
-         WHERE provider IN (SELECT value FROM json_each(?1)){predicate}");
+    let sql = format!(
+        "SELECT id, fetched_at FROM usage_snapshots
+         WHERE provider IN (SELECT value FROM json_each(?1)){predicate}"
+    );
     let mut source = transaction.prepare(&sql).map_err(read_error)?;
     let mut insert = transaction
         .prepare(
@@ -125,9 +130,11 @@ fn index_selection(
          VALUES (?1, ?2, ?3)",
         )
         .map_err(read_error)?;
-    let mut rows = source.query(rusqlite::params_from_iter(
-        std::iter::once(providers.as_str()).chain(binding)
-    )).map_err(read_error)?;
+    let mut rows = source
+        .query(rusqlite::params_from_iter(
+            std::iter::once(providers.as_str()).chain(binding),
+        ))
+        .map_err(read_error)?;
     while let Some(row) = rows.next().map_err(read_error)? {
         let id: i64 = row.get(0).map_err(read_error)?;
         let timestamp = parse_timestamp(&row.get::<_, String>(1).map_err(read_error)?)?;
@@ -316,7 +323,13 @@ mod tests {
             )
             .unwrap();
         let selected = store
-            .export_snapshots(&[Provider::Claude], None, at, at, Some(usize::from(PAGE_SIZE)))
+            .export_snapshots(
+                &[Provider::Claude],
+                None,
+                at,
+                at,
+                Some(usize::from(PAGE_SIZE)),
+            )
             .unwrap()
             .collect::<Result<Vec<_>>>()
             .unwrap();
