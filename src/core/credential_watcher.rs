@@ -290,6 +290,33 @@ impl CredentialWatcher {
         Ok(Some(full_path))
     }
 
+    /// Follow the daemon's current provider selection while keeping the hash
+    /// baselines and directory registrations of providers that remain selected.
+    pub(crate) fn select_providers(&mut self, providers: &[Provider]) -> Result<()> {
+        let retired: Vec<PathBuf> = self
+            .watched
+            .lock()
+            .map_err(|e| CautError::Other(anyhow::anyhow!("lock watched state: {e}")))?
+            .iter()
+            .filter(|(_, file)| !providers.contains(&file.provider))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in retired {
+            self.unwatch_path(&path)?;
+        }
+        for &provider in providers {
+            if !self.is_watching(provider)
+                && let Err(error) = self.watch_provider(provider)
+            {
+                tracing::warn!(
+                    provider = provider.cli_name(),
+                    "Cannot watch credentials: {error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Watch a specific credential file path.
     ///
     /// If the file exists, its current content is hashed as the baseline.

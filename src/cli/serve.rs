@@ -629,14 +629,25 @@ async fn schedule_refreshes(
     state: &Arc<RwLock<ServerState>>,
     circuits: &mut HashMap<Provider, CircuitBreaker>,
     refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
+    watcher: Option<&mut CredentialWatcher>,
     changed_providers: Option<&HashMap<Provider, CredentialChange>>,
     manual_request: Option<&refresh::RefreshRequest>,
 ) {
     let mut changed_providers = changed_providers.cloned();
-    let selection = match monitored_selection(usage_args) {
+    let selection = monitored_selection(usage_args);
+    let watch_count = watcher.map_or(0, |watcher| {
+        update_credential_watches(
+            watcher,
+            selection.as_ref().map_or(&[], |s| s.providers.as_slice()),
+        )
+    });
+    // All awaits precede admission. Once a manual request passes its deadline
+    // check, no contended lock can delay starting it and sending its receipt.
+    let mut state = state.write().await;
+    state.credential_watches = watch_count;
+    let selection = match selection {
         Ok(selection) => selection,
         Err(error) => {
-            let mut state = state.write().await;
             reconcile_selection(
                 &mut state,
                 circuits,
@@ -652,7 +663,6 @@ async fn schedule_refreshes(
     };
     let providers = selection.providers.clone();
     if usage_args.all_accounts {
-        let mut state = state.write().await;
         let Some(changes) = reconcile_saved_accounts(&providers, &mut state, circuits, refreshes)
         else {
             return;
@@ -664,9 +674,6 @@ async fn schedule_refreshes(
     refreshes
         .pending_switches
         .retain(|provider| providers.contains(provider));
-    // All awaits precede admission. Once a manual request passes its deadline
-    // check, no contended lock can delay starting it and sending its receipt.
-    let mut state = state.write().await;
     let selection_known = !state.selection_scopes.is_empty() || state.refresh_error.is_some();
     let selection_changes = reconcile_selection(&mut state, circuits, refreshes, selection, None);
     state.refresh_error = None;
@@ -990,7 +997,9 @@ fn pending_credential_changes(
     all_accounts: bool,
 ) -> HashMap<Provider, CredentialChange> {
     let mut changes = watcher.map_or_else(HashMap::new, |watcher| {
-        credential_events(std::iter::from_fn(|| watcher.try_recv().ok()))
+        let mut changes = credential_events(std::iter::from_fn(|| watcher.try_recv().ok()));
+        changes.retain(|provider, _| watcher.is_watching(*provider));
+        changes
     });
     if all_accounts
         && !changes.is_empty()
@@ -1184,6 +1193,7 @@ async fn request_refresh(
         state,
         circuits,
         refreshes,
+        watcher,
         Some(&changes),
         Some(request),
     )
@@ -1287,6 +1297,7 @@ fn spawn_refresh_task(
                         &state,
                         &mut circuits,
                         &mut refreshes,
+                        watcher.as_mut(),
                         Some(&changed),
                         None,
                     )
@@ -1362,11 +1373,11 @@ fn spawn_refresh_task(
                         changed
                     };
                     if !changed.is_empty() {
-                        schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, Some(&changed), None).await;
+                        schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, watcher.as_mut(), Some(&changed), None).await;
                     }
                 }
                 _ = ticker.tick() => {
-                    schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, None, None).await;
+                    schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, watcher.as_mut(), None, None).await;
                 }
                 Some(request) = requests.recv() => {
                     // A timed-out or disconnected HTTP caller cannot leave
@@ -1543,14 +1554,7 @@ pub async fn execute(args: &ServeArgs) -> Result<()> {
 fn watch_credentials(providers: &[Provider]) -> Option<CredentialWatcher> {
     match CredentialWatcher::new() {
         Ok(mut watcher) => {
-            for &provider in providers {
-                if let Err(error) = watcher.watch_provider(provider) {
-                    tracing::warn!(
-                        provider = provider.cli_name(),
-                        "Cannot watch credentials: {error}"
-                    );
-                }
-            }
+            update_credential_watches(&mut watcher, providers);
             Some(watcher)
         }
         Err(error) => {
@@ -1558,6 +1562,13 @@ fn watch_credentials(providers: &[Provider]) -> Option<CredentialWatcher> {
             None
         }
     }
+}
+
+fn update_credential_watches(watcher: &mut CredentialWatcher, providers: &[Provider]) -> usize {
+    if let Err(error) = watcher.select_providers(providers) {
+        tracing::warn!("Cannot update credential watches: {error}");
+    }
+    watcher.watch_count()
 }
 
 async fn monitor_budget_status(
@@ -1868,6 +1879,7 @@ mod tests {
             &state,
             &mut circuits,
             &mut refreshes,
+            None,
             Some(&changes),
             Some(&request),
         )
@@ -2942,6 +2954,58 @@ mod tests {
         let completed = refreshes.pending.next().await.unwrap();
         refreshes.finish(completed).unwrap()();
         assert_eq!(writes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn reloading_monitored_providers_moves_native_switch_detection() {
+        let _lock = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let _config = CostEnvVar::set("CAUT_CONFIG", &config);
+        let _providers = CostEnvVar::set("CAUT_PROVIDERS", "codex,claude");
+        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path().join("cache"));
+        let _claude = CostEnvVar::set("CLAUDE_CONFIG_DIR", directory.path().join("claude"));
+        let _codex = CostEnvVar::set("CODEX_HOME", directory.path());
+        let auth = directory.path().join("auth.json");
+        std::fs::write(&auth, r#"{"tokens":{"account_id":"first"}}"#).unwrap();
+        let args = crate::cli::args::UsageArgs::parse_from(["usage", "--offline"]);
+        let state = Arc::new(RwLock::new(ServerState::default()));
+        let mut circuits = HashMap::new();
+        let mut refreshes = ProviderRefreshes::new();
+        let mut watcher = CredentialWatcher::new().unwrap();
+
+        for (disabled, enabled) in [
+            (Provider::Codex, Provider::Claude),
+            (Provider::Claude, Provider::Codex),
+        ] {
+            std::fs::write(
+                &config,
+                format!("[providers.{}]\nenabled = false\n", disabled.cli_name()),
+            )
+            .unwrap();
+            schedule_refreshes(
+                &args,
+                &state,
+                &mut circuits,
+                &mut refreshes,
+                Some(&mut watcher),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(state.read().await.credential_watches, 1);
+            assert!(watcher.is_watching(enabled));
+            assert!(!watcher.is_watching(disabled));
+        }
+
+        std::fs::write(auth, r#"{"tokens":{"account_id":"second"}}"#).unwrap();
+        assert!(matches!(
+            watcher.recv_timeout(Duration::from_secs(8)).unwrap(),
+            WatchEvent::AccountSwitch {
+                provider: Provider::Codex,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
