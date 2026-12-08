@@ -383,7 +383,7 @@ mod tests {
     use crate::core::provider::Provider;
     use crate::core::session_logs::{
         CostObservations, GeminiSessionParser, SessionLogFinder, merge_session_usages,
-        scan_directories,
+        scan_directories, scan_directories_retained,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -697,6 +697,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn selected_profiles_resolve_streaming_receipts_without_hiding_rotated_damage() {
+        let directory = TempDir::new().unwrap();
+        let history = directory.path().join("history.db");
+        let roots = ["personal", "work"].map(|name| directory.path().join(name).join("tmp"));
+        let chats = roots.each_ref().map(|root| root.join("project/chats"));
+        for path in &chats {
+            fs::create_dir_all(path).unwrap();
+        }
+        let mut complete = message("private-response", 100, 20);
+        complete["timestamp"] = json!(chrono::Utc::now());
+        let mut pending = complete.clone();
+        pending["tokens"] = Value::Null;
+        fs::write(chats[0].join("stream.jsonl"), journal(&[pending])).unwrap();
+        fs::write(chats[1].join("final.jsonl"), format!("{complete}\n")).unwrap();
+        let pending_issue = "1 usage record(s) have no recorded token usage; totals are incomplete";
+        for retain in [false, true] {
+            let scan = |roots: &[PathBuf]| {
+                if retain {
+                    scan_directories_retained(Provider::Gemini, roots, &history)
+                } else {
+                    scan_directories(Provider::Gemini, roots)
+                }
+            };
+            let first = scan(&roots[..1]);
+            assert_eq!(first.issues, [pending_issue]);
+            assert!(first.responses.is_empty());
+
+            let both = scan(&roots);
+            assert_eq!(both.issues, Vec::<String>::new());
+            assert_eq!(both.responses.len(), 1);
+            assert_eq!(both.responses[0].tokens.total_tokens(), 120);
+
+            let personal = scan(&roots[..1]);
+            assert_eq!(personal.issues, [pending_issue]);
+            assert!(personal.responses.is_empty());
+        }
+
+        // A damaged completed receipt with the very same ID is independent
+        // evidence of missing usage, even after its journal is rotated away.
+        let damaged_file = chats[0].join("damaged.jsonl");
+        complete["tokens"]["input"] = json!(-1);
+        fs::write(&damaged_file, journal(&[complete])).unwrap();
+        let hard_issue = "1 usage record(s) contain an invalid token count; totals are incomplete";
+        let damaged = scan_directories_retained(Provider::Gemini, &roots, &history);
+        assert_eq!(damaged.issues, [hard_issue]);
+        assert_eq!(damaged.responses.len(), 1);
+        fs::remove_file(damaged_file).unwrap();
+        let rotated = scan_directories_retained(Provider::Gemini, &roots, &history);
+        assert_eq!(rotated.issues, [hard_issue]);
+        assert_eq!(rotated.responses.len(), 1);
+
+        // After the completed journal rotates too, its validated retained
+        // receipt still resolves the placeholder. Independent warnings survive.
+        fs::remove_file(chats[1].join("final.jsonl")).unwrap();
+        let archived = scan_directories_retained(Provider::Gemini, &roots, &history);
+        assert_eq!(archived.responses.len(), 1);
+        assert!(archived.issues.iter().any(|issue| issue == hard_issue));
+        assert!(
+            archived
+                .issues
+                .iter()
+                .any(|issue| issue.contains("retained in history"))
+        );
+        assert!(!archived.issues.iter().any(|issue| issue == pending_issue));
     }
 
     #[test]

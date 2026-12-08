@@ -12,6 +12,7 @@ use crate::storage::session_history::{ArchiveRevision, ArchiveSnapshot};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -130,7 +131,7 @@ impl SessionLogFinder {
         let coverage = scan_directory_sessions(provider, &directories, |_, parsed| {
             sessions.extend(parsed);
         });
-        (merge_session_usages(sessions), coverage.issues)
+        (merge_session_usages(sessions), coverage.into_issues())
     }
 
     fn find_claude_sessions(
@@ -698,6 +699,18 @@ impl UsageDiagnostics {
         }
     }
 
+    /// Keep a pending response identifiable until every selected home's
+    /// archive has been read. Persist only its fingerprint and fixed reason.
+    fn archive_issues(mut self, confirmed: &mut HashSet<String>) -> Vec<String> {
+        confirmed.extend(self.valid.drain());
+        let pending = std::mem::take(&mut self.unresolved);
+        let mut issues = self.into_issues();
+        issues.extend(pending.into_iter().map(|(key, reason)| {
+            format!("{PENDING_USAGE_PREFIX}{} {reason}", usage_fingerprint(&key))
+        }));
+        issues
+    }
+
     fn into_issues(mut self) -> Vec<String> {
         for reason in self.unresolved.into_values() {
             let count = self.unidentified.entry(reason).or_default();
@@ -710,6 +723,65 @@ impl UsageDiagnostics {
             })
             .collect()
     }
+}
+
+// An entry in the archive's existing string-valued coverage ledger. Earlier
+// archives may contain unkeyed summary warnings; keep those conservative.
+const PENDING_USAGE_PREFIX: &str = "Pending native usage receipt v1 ";
+
+fn usage_fingerprint(key: &str) -> String {
+    hex::encode(Sha256::digest(key.as_bytes()))
+}
+
+/// Render scoped evidence only after deciding which homes belong in this
+/// report. Never write another home's confirmation into the source archive.
+fn resolve_pending_usage(issues: &mut Vec<String>, confirmed: &HashSet<String>) {
+    let mut pending = BTreeMap::new();
+    issues.retain(|issue| {
+        let Some((key, reason)) = issue
+            .strip_prefix(PENDING_USAGE_PREFIX)
+            .and_then(|entry| entry.split_once(' '))
+        else {
+            return true;
+        };
+        if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return true;
+        }
+        pending.insert(key.to_owned(), reason.to_owned());
+        false
+    });
+    for key in confirmed {
+        if pending.is_empty() {
+            return;
+        }
+        pending.remove(&usage_fingerprint(key));
+    }
+    let mut counts = BTreeMap::<String, usize>::new();
+    for reason in pending.into_values() {
+        *counts.entry(reason).or_default() += 1;
+    }
+    // Hard failures can have the same reason as a streaming placeholder.
+    // Count both when an unresolved placeholder remains, and always keep the
+    // hard failure when all placeholders have been confirmed.
+    issues.retain(|issue| {
+        let Some((count, reason)) = issue
+            .strip_suffix("; totals are incomplete")
+            .and_then(|text| text.split_once(" usage record(s) "))
+        else {
+            return true;
+        };
+        if let Some(total) = counts.get_mut(reason)
+            && let Ok(count) = count.parse::<usize>()
+        {
+            *total = total.saturating_add(count);
+            return false;
+        }
+        true
+    });
+    issues.extend(counts.into_iter().map(|(reason, count)| {
+        format!("{count} usage record(s) {reason}; totals are incomplete")
+    }));
+    issues.sort();
 }
 
 fn recoverable_usage_failure(provider: Provider, value: &Value, reason: &str) -> bool {
@@ -1677,7 +1749,7 @@ pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> C
     CostObservations {
         responses: responses.into_records(),
         log_files: coverage.log_files,
-        issues: coverage.issues,
+        issues: coverage.into_issues(),
         history: None,
     }
 }
@@ -1701,9 +1773,13 @@ pub(crate) fn scan_sessions_retained(
     history_path: &Path,
 ) -> RetainedSessionScan {
     let groups = crate::storage::session_history::source_groups(provider, directories);
+    let mut confirmed = HashSet::new();
     if let [group] = groups.as_slice() {
         let live = read_session_sources(provider, group, false);
-        return retain_session_sources(provider, group, history_path, live.sessions, live.coverage);
+        let mut observed =
+            retain_session_sources(provider, group, history_path, live, &mut confirmed);
+        resolve_pending_usage(&mut observed.issues, &confirmed);
+        return observed;
     }
     let mut sessions = Vec::new();
     let mut issues = Vec::new();
@@ -1724,7 +1800,7 @@ pub(crate) fn scan_sessions_retained(
             }
         }
         let mut observed =
-            retain_session_sources(provider, &group, history_path, live.sessions, live.coverage);
+            retain_session_sources(provider, &group, history_path, live, &mut confirmed);
         if observed.log_files == 0 {
             let home = group.first().and_then(|root| root.parent());
             observed.issues.push(format!(
@@ -1753,6 +1829,7 @@ pub(crate) fn scan_sessions_retained(
     }
     issues.sort();
     issues.dedup();
+    resolve_pending_usage(&mut issues, &confirmed);
     let history = snapshots
         .into_iter()
         .collect::<Option<Vec<_>>>()
@@ -1818,13 +1895,16 @@ fn retain_session_sources(
     provider: Provider,
     directories: &[PathBuf],
     history_path: &Path,
-    sessions: Vec<SessionUsage>,
-    coverage: ScanCoverage,
+    live: LiveSessionScan,
+    confirmed: &mut HashSet<String>,
 ) -> RetainedSessionScan {
+    let coverage = live.coverage;
+    let mut issues = coverage.issues;
+    issues.extend(coverage.usage_diagnostics.archive_issues(confirmed));
     let mut observed = RetainedSessionScan {
-        sessions,
+        sessions: live.sessions,
         log_files: coverage.log_files,
-        issues: coverage.issues,
+        issues,
         history_revision: None,
         history_digest: None,
     };
@@ -1854,6 +1934,18 @@ fn retain_session_sources(
         &retention,
     ) {
         Ok(retained) => {
+            // Gemini emits a response only after validating its complete
+            // native token object. Other providers can archive intermediate
+            // counters too; their stored receipts alone cannot certify finality.
+            if provider == Provider::Gemini && retained.retained_responses > 0 {
+                confirmed.extend(
+                    retained
+                        .sessions
+                        .iter()
+                        .flat_map(|session| &session.responses)
+                        .filter_map(|response| response.dedup_key.clone()),
+                );
+            }
             observed.history_revision = Some(retained.revision);
             observed.history_digest = Some(retained.content_digest);
             observed.sessions = retained.sessions;
@@ -1915,6 +2007,15 @@ struct ScanCoverage {
     issues: Vec<String>,
     sources: Vec<PathBuf>,
     discovery_incomplete: bool,
+    usage_diagnostics: UsageDiagnostics,
+}
+
+impl ScanCoverage {
+    fn into_issues(mut self) -> Vec<String> {
+        self.issues.extend(self.usage_diagnostics.into_issues());
+        self.issues.sort();
+        self.issues
+    }
 }
 
 /// Keep discovery and read diagnostics identical for costs, budgets and
@@ -1926,7 +2027,6 @@ fn scan_directory_sessions(
     mut consume: impl FnMut(&Path, Vec<SessionUsage>),
 ) -> ScanCoverage {
     let mut observed = ScanCoverage::default();
-    let mut usage_diagnostics = UsageDiagnostics::default();
     let mut paths = BTreeSet::new();
     for directory in directories {
         collect_logs_for(provider, directory, &mut paths, &mut observed.issues);
@@ -1959,7 +2059,7 @@ fn scan_directory_sessions(
                         .into_iter()
                         .map(|issue| format!("{}: {issue}", path.display())),
                 );
-                usage_diagnostics.merge(parsed.usage_diagnostics);
+                observed.usage_diagnostics.merge(parsed.usage_diagnostics);
                 consume(&path, parsed.sessions);
             }
             Err(error) => observed
@@ -1976,8 +2076,6 @@ fn scan_directory_sessions(
             ));
         }
     }
-    observed.issues.extend(usage_diagnostics.into_issues());
-    observed.issues.sort();
     observed
 }
 
