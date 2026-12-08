@@ -636,10 +636,12 @@ async fn schedule_refreshes(
     let mut changed_providers = changed_providers.cloned();
     let selection = monitored_selection(usage_args);
     let watch_count = watcher.map_or(0, |watcher| {
-        update_credential_watches(
-            watcher,
-            selection.as_ref().map_or(&[], |s| s.providers.as_slice()),
-        )
+        // A temporarily unreadable config does not establish a new provider
+        // selection. Preserve native login baselines while fetches are paused.
+        match &selection {
+            Ok(selection) => update_credential_watches(watcher, &selection.providers),
+            Err(_) => watcher.watch_count(),
+        }
     });
     // All awaits precede admission. Once a manual request passes its deadline
     // check, no contended lock can delay starting it and sending its receipt.
@@ -3006,6 +3008,101 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn switch_seen_while_configuration_is_invalid_survives_recovery() {
+        let _lock = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let _config = CostEnvVar::set("CAUT_CONFIG", &config);
+        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path().join("cache"));
+        let _codex = CostEnvVar::set("CODEX_HOME", directory.path());
+        let auth = directory.path().join("auth.json");
+        std::fs::write(&auth, r#"{"tokens":{"account_id":"first"}}"#).unwrap();
+        std::fs::write(&config, "").unwrap();
+        let args =
+            crate::cli::args::UsageArgs::parse_from(["usage", "--provider", "codex", "--offline"]);
+        let state = Arc::new(RwLock::new(ServerState::default()));
+        let mut circuits = HashMap::new();
+        let mut refreshes = ProviderRefreshes::new();
+        // Some installations start up monitoring only API-based providers.
+        let mut watcher = watch_credentials(&[Provider::Zai]).unwrap();
+        assert_eq!(watcher.watch_count(), 0);
+        let (request, _receiver) = manual_request(Provider::Codex);
+        assert_eq!(
+            request_refresh(
+                &request,
+                &args,
+                &state,
+                &mut circuits,
+                &mut refreshes,
+                Some(&mut watcher)
+            )
+            .await,
+            refresh::Admission::Scheduled
+        );
+
+        std::fs::write(&config, "[invalid TOML").unwrap();
+        assert_eq!(
+            request_refresh(
+                &request,
+                &args,
+                &state,
+                &mut circuits,
+                &mut refreshes,
+                Some(&mut watcher)
+            )
+            .await,
+            refresh::Admission::NotMonitored
+        );
+        assert!(refreshes.running.is_empty());
+        assert_eq!(state.read().await.credential_watches, 1);
+        std::fs::write(&auth, r#"{"tokens":{"account_id":"second"}}"#).unwrap();
+
+        let changes = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let changes = pending_credential_changes(Some(&watcher), false);
+                if !changes.is_empty() {
+                    break changes;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(changes[&Provider::Codex], CredentialChange::Switch);
+        {
+            let mut state = state.write().await;
+            invalidate_refreshes(&mut state, &mut circuits, &mut refreshes, &changes);
+        }
+        schedule_refreshes(
+            &args,
+            &state,
+            &mut circuits,
+            &mut refreshes,
+            Some(&mut watcher),
+            Some(&changes),
+            None,
+        )
+        .await;
+        assert!(refreshes.running.is_empty());
+        std::fs::write(config, "").unwrap();
+        schedule_refreshes(
+            &args,
+            &state,
+            &mut circuits,
+            &mut refreshes,
+            Some(&mut watcher),
+            None,
+            None,
+        )
+        .await;
+        assert!(refreshes.running.contains_key(&Provider::Codex));
+        assert_eq!(
+            refreshes.capture_trigger(Provider::Codex),
+            SnapshotTrigger::Switch
+        );
     }
 
     #[tokio::test]
