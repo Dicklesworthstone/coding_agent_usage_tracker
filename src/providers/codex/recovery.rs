@@ -130,12 +130,36 @@ fn user_id(claims: &Value) -> Option<String> {
         .or_else(|| non_empty(claims.pointer("/https:~1~1api.openai.com~1auth/user_id")))
 }
 
+// Older registries included both optional claims in a single digest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProfilePin {
+    #[default]
+    Legacy,
+    User,
+    Email,
+}
+
+impl ProfilePin {
+    fn fingerprint(self, identity: &NativePrincipal) -> Option<String> {
+        let workspace = &identity.workspace;
+        let fields = match self {
+            Self::Legacy => serde_json::json!([workspace, identity.user, identity.email]),
+            Self::User => serde_json::json!(["user", workspace, identity.user.as_ref()?]),
+            Self::Email => serde_json::json!(["email", workspace, identity.email.as_ref()?]),
+        };
+        Some(hex::encode(Sha256::digest(fields.to_string().as_bytes())))
+    }
+}
+
 /// A saved file-backed Codex login. Pin the workspace and user so a different
 /// login occupying the same home cannot inherit this account's history.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct CodexProfile {
     home: PathBuf,
     principal: String,
+    #[serde(default)]
+    pin: ProfilePin,
 }
 
 impl CodexProfile {
@@ -143,13 +167,24 @@ impl CodexProfile {
         let home = home.canonicalize().map_err(|_| {
             CautError::Config("--native-home must name an existing Codex home".into())
         })?;
-        let (principal, _) = Self::read(&home).ok_or_else(|| {
+        let linked = Self::read(&home).and_then(|(identity, _)| {
+            let pin = if identity.user.is_some() {
+                ProfilePin::User
+            } else {
+                ProfilePin::Email
+            };
+            Some(Self {
+                principal: pin.fingerprint(&identity)?,
+                home,
+                pin,
+            })
+        });
+        linked.ok_or_else(|| {
             CautError::Config("The selected home needs a file-backed Codex ChatGPT login with a workspace and user identity".into())
-        })?;
-        Ok(Self { home, principal })
+        })
     }
 
-    fn read(home: &Path) -> Option<(String, String)> {
+    fn read(home: &Path) -> Option<(NativePrincipal, String)> {
         if !home.is_absolute() || file_store_config(home).is_err() {
             return None;
         }
@@ -160,8 +195,6 @@ impl CodexProfile {
         }
         let credentials = parse_auth_json(&fs::read_to_string(path).ok()?)?;
         let identity = NativePrincipal::from_credentials(&credentials)?;
-        let principal = serde_json::json!([identity.workspace, identity.user, identity.email]);
-        let principal = hex::encode(Sha256::digest(principal.to_string().as_bytes()));
         // Only the fields needed for this quota read enter the in-memory
         // request. Refresh credentials and API keys stay in Codex's store.
         let selected = serde_json::json!({"tokens": {
@@ -169,12 +202,12 @@ impl CodexProfile {
             "id_token": credentials.id_token,
             "account_id": credentials.account_id,
         }});
-        Some((principal, selected.to_string()))
+        Some((identity, selected.to_string()))
     }
 
     pub(crate) fn credential(&self) -> Option<String> {
-        let (principal, credential) = Self::read(&self.home)?;
-        (principal == self.principal).then_some(credential)
+        let (identity, credential) = Self::read(&self.home)?;
+        (self.pin.fingerprint(&identity)? == self.principal).then_some(credential)
     }
 }
 

@@ -38,6 +38,45 @@ fn native_json() -> Value {
     })
 }
 
+#[test]
+fn linked_home_keeps_its_original_identity_across_optional_claim_changes() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("auth.json");
+    let mut doc = native_json();
+    let write = |doc: &Value| fs::write(&path, doc.to_string()).unwrap();
+    write(&doc);
+    let by_user = CodexProfile::link(home.path()).unwrap();
+    let legacy: CodexProfile = serde_json::from_value(json!({
+        "home": home.path(),
+        "principal": hex::encode(Sha256::digest(br#"["workspace","user","native@example.com"]"#)),
+    }))
+    .unwrap();
+    assert!(legacy.credential().is_some());
+
+    // The access token still proves the same user and workspace on renewal.
+    doc["tokens"]["id_token"] = Value::Null;
+    write(&doc);
+    assert!(by_user.credential().is_some());
+    assert!(legacy.credential().is_none());
+
+    doc["tokens"]["id_token"] = json!(jwt(&json!({"email": "native@example.com"})));
+    doc["tokens"]["access_token"] = json!("opaque-access-token");
+    write(&doc);
+    assert!(by_user.credential().is_none());
+    let by_email = CodexProfile::link(home.path()).unwrap();
+
+    doc["tokens"]["access_token"] = json!(access("workspace", "user", 4_102_444_800));
+    write(&doc);
+    assert!(by_email.credential().is_some());
+    doc["tokens"]["id_token"] = json!(jwt(&json!({"email": "new@example.com"})));
+    write(&doc);
+    assert!(by_user.credential().is_some());
+    assert!(by_email.credential().is_none());
+    doc["tokens"]["access_token"] = json!(access("workspace", "another-user", 4_102_444_800));
+    write(&doc);
+    assert!(by_user.credential().is_none());
+}
+
 fn account() -> NativeAuthRefresh {
     NativeAuthRefresh {
         account_email: Some("native@example.com".into()),

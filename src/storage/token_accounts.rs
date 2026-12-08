@@ -88,7 +88,10 @@ impl TokenAccount {
 
     fn resolve_profile(&mut self, provider: Provider) {
         if provider == Provider::Codex && self.token.is_empty() {
-            self.profile_credential = self.codex_profile.as_ref().and_then(crate::providers::codex::CodexProfile::credential);
+            self.profile_credential = self
+                .codex_profile
+                .as_ref()
+                .and_then(crate::providers::codex::CodexProfile::credential);
         }
     }
 
