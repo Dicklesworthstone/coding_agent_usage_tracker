@@ -472,26 +472,30 @@ pub struct Config {
     pub api: ApiConfig,
 }
 
-/// Explicit additional Codex homes whose native receipts belong in reports.
-/// The normal `CODEX_HOME` (or default home) is always included separately.
+/// Additional native receipt directories included alongside the active profile.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalSourcesConfig {
     pub codex_homes: Vec<std::path::PathBuf>,
+    pub gemini_config_dirs: Vec<std::path::PathBuf>,
 }
 
 impl LocalSourcesConfig {
     fn validate(&self) -> Result<()> {
-        if self.codex_homes.len() > 32 {
-            return Err(crate::error::CautError::Config(
-                "local_sources.codex_homes accepts at most 32 additional homes".into(),
-            ));
-        }
-        if self.codex_homes.iter().any(|home| !home.is_absolute()) {
-            return Err(crate::error::CautError::Config(
-                "local_sources.codex_homes requires absolute paths; expand ~ before configuring a home"
-                    .into(),
-            ));
+        for (key, directories) in [
+            ("codex_homes", &self.codex_homes),
+            ("gemini_config_dirs", &self.gemini_config_dirs),
+        ] {
+            if directories.len() > 32 {
+                return Err(crate::error::CautError::Config(format!(
+                    "local_sources.{key} accepts at most 32 additional directories"
+                )));
+            }
+            if directories.iter().any(|dir| !dir.is_absolute()) {
+                return Err(crate::error::CautError::Config(format!(
+                    "local_sources.{key} requires absolute paths; expand ~ before configuring a directory"
+                )));
+            }
         }
         Ok(())
     }

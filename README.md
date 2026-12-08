@@ -1320,18 +1320,27 @@ The archive stores response IDs, model and token metadata, timestamps and projec
 paths; it does not store prompts, response content, credentials or fixed dollar
 amounts. Each provider and set of native source directories has its own archive.
 
-#### Collect receipts from additional Codex homes
+#### Collect receipts from additional Codex and Gemini profiles
 
-If separate Codex logins already use different home directories, include their
+If separate Codex or Gemini logins already use different directories, include their
 local usage in the same cost, session, comparison report and dollar budgets:
 
 ```toml
 # caut's config.toml
 [local_sources]
 codex_homes = ["/home/alex/.codex-work", "/mnt/agent-data/codex-personal"]
+gemini_config_dirs = ["/mnt/agent-data/work/.gemini"]
 ```
 
-These are additional homes. The current `CODEX_HOME`, or `~/.codex` when that
+Each Gemini entry names the runtime directory containing `tmp/<project>/chats`.
+The active Gemini CLI runtime is always included. Each selected directory
+retains its own archive, so removing a work profile from the list excludes
+its receipts from cost, session, report and budget totals. Selecting it again
+recovers its observed history even after native journals rotate. Overlapping
+message IDs across profiles count once. Each provider accepts up to 32 extra
+directories.
+
+The Codex entries are additional homes. The current `CODEX_HOME`, or `~/.codex` when that
 variable is unset, remains selected. Configure at most 32 extra homes using
 absolute paths for the current operating system; expand `~` and environment
 variables before putting a path in the file. Each home contributes its

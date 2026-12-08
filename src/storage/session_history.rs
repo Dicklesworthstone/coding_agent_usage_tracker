@@ -91,15 +91,15 @@ impl ArchiveSnapshot {
     }
 }
 
-/// Codex homes own separate archives. Group only native directory shapes;
+/// Codex and Gemini profiles own separate archives. Group only native directory shapes;
 /// explicit parser/test directories and other providers keep their old scope.
 pub fn source_groups(provider: Provider, roots: &[PathBuf]) -> Vec<Vec<PathBuf>> {
-    if provider != Provider::Codex
-        || roots.is_empty()
-        || roots.iter().any(|root| {
-            !matches!(
-                root.file_name().and_then(|name| name.to_str()),
-                Some("sessions" | "archived_sessions")
+    if roots.is_empty()
+        || !roots.iter().all(|root| {
+            matches!(
+                (provider, root.file_name().and_then(|name| name.to_str())),
+                (Provider::Codex, Some("sessions" | "archived_sessions"))
+                    | (Provider::Gemini, Some("tmp"))
             )
         })
     {

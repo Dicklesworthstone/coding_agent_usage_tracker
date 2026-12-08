@@ -49,7 +49,7 @@ impl SessionLogPath {
 pub struct SessionLogFinder {
     claude_bases: Vec<PathBuf>,
     codex_bases: Vec<PathBuf>,
-    gemini_base: Option<PathBuf>,
+    gemini_bases: Vec<PathBuf>,
     history_path: Option<PathBuf>,
 }
 
@@ -62,7 +62,7 @@ impl SessionLogFinder {
         Ok(Self {
             claude_bases: claude_config_dirs()?,
             codex_bases: codex_config_dirs()?,
-            gemini_base: Some(gemini_config_dir()?),
+            gemini_bases: gemini_config_dirs()?,
             history_path: Some(crate::storage::AppPaths::new().history_db_file()),
         })
     }
@@ -73,7 +73,7 @@ impl SessionLogFinder {
         Self {
             claude_bases: vec![claude_base],
             codex_bases: vec![codex_base],
-            gemini_base: None,
+            gemini_bases: Vec::new(),
             history_path: None,
         }
     }
@@ -84,7 +84,7 @@ impl SessionLogFinder {
         Self {
             claude_bases: vec![claude_base],
             codex_bases: vec![codex_base],
-            gemini_base: Some(gemini_base),
+            gemini_bases: vec![gemini_base],
             history_path: None,
         }
     }
@@ -116,7 +116,7 @@ impl SessionLogFinder {
                 .collect(),
             Provider::Codex => codex_session_dirs(&self.codex_bases),
             Provider::Gemini => self
-                .gemini_base
+                .gemini_bases
                 .iter()
                 .map(|base| base.join("tmp"))
                 .collect(),
@@ -180,9 +180,11 @@ impl SessionLogFinder {
         until: Option<DateTime<Utc>>,
     ) -> Vec<SessionLogPath> {
         let mut paths = BTreeSet::new();
-        if let Some(base) = &self.gemini_base {
+        for base in &self.gemini_bases {
             gemini::collect_logs(&base.join("tmp"), &mut paths, &mut Vec::new());
         }
+        let mut seen = BTreeSet::new();
+        paths.retain(|path| seen.insert(fs::canonicalize(path).unwrap_or_else(|_| path.clone())));
         let mut results: Vec<_> = paths
             .into_iter()
             .map(|path| {
@@ -1726,7 +1728,8 @@ pub(crate) fn scan_sessions_retained(
         if observed.log_files == 0 {
             let home = group.first().and_then(|root| root.parent());
             observed.issues.push(format!(
-                "No native Codex session logs found under selected home {}; coverage is incomplete",
+                "No native {} session logs found under selected home {}; coverage is incomplete",
+                provider.display_name(),
                 home.unwrap_or_else(|| Path::new(".")).display()
             ));
         }
@@ -2020,10 +2023,12 @@ pub(crate) fn codex_config_dir() -> Result<PathBuf> {
 /// its own retained scope so removing an alias cannot discard another home's past.
 pub(crate) fn codex_config_dirs() -> Result<Vec<PathBuf>> {
     let config = crate::storage::Config::load_for_invocation()?;
-    let mut homes = vec![codex_config_dir()?];
-    homes.extend(config.local_sources.codex_homes);
-    homes
-        .into_iter()
+    selected_directories(codex_config_dir()?, config.local_sources.codex_homes)
+}
+
+fn selected_directories(active: PathBuf, additional: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    std::iter::once(active)
+        .chain(additional)
         .map(|home| std::path::absolute(home).map(|path| path.components().collect()))
         .collect::<std::io::Result<BTreeSet<_>>>()
         .map(|homes| homes.into_iter().collect())
@@ -2047,7 +2052,8 @@ pub(crate) fn local_receipt_dirs(provider: Provider) -> Result<Vec<PathBuf>> {
                 .collect()
         }),
         Provider::Codex => codex_config_dirs().map(|homes| codex_session_dirs(&homes)),
-        Provider::Gemini => gemini_config_dir().map(|home| vec![home.join("tmp")]),
+        Provider::Gemini => gemini_config_dirs()
+            .map(|homes| homes.into_iter().map(|home| home.join("tmp")).collect()),
         _ => Err(CautError::Config(format!(
             "{} has no supported local receipt source",
             provider.cli_name()
@@ -2056,14 +2062,18 @@ pub(crate) fn local_receipt_dirs(provider: Provider) -> Result<Vec<PathBuf>> {
 }
 
 /// Gemini CLI's runtime directory, honoring its home and Seatbelt overrides.
-pub(crate) fn gemini_config_dir() -> Result<PathBuf> {
+pub(crate) fn gemini_config_dirs() -> Result<Vec<PathBuf>> {
     let home = std::env::var_os("GEMINI_CLI_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
         .ok_or_else(|| CautError::Config("Cannot determine Gemini home directory".into()))?;
     let sandbox = std::env::var("SANDBOX").is_ok_and(|value| value == "sandbox-exec");
-    Ok(gemini::runtime_directory(&home, sandbox))
+    let config = crate::storage::Config::load_for_invocation()?;
+    selected_directories(
+        gemini::runtime_directory(&home, sandbox),
+        config.local_sources.gemini_config_dirs,
+    )
 }
 
 fn file_modified_at(path: &Path) -> Option<DateTime<Utc>> {

@@ -2708,29 +2708,65 @@ fn write_codex_homes_config(root: &Path, homes: &[&Path]) {
 }
 
 fn assert_codex_home_totals(root: &Path, responses: u32, complete: bool) {
-    let expected = f64::from(responses) * 0.0035;
-    let cost = isolated_local_json("cost", "codex", root);
+    assert_profile_totals(root, "codex", responses, 0.0035, complete);
+}
+
+fn assert_profile_totals(root: &Path, provider: &str, responses: u32, price: f64, complete: bool) {
+    let expected = f64::from(responses) * price;
+    let cost = isolated_local_json("cost", provider, root);
     assert_eq!(cost["data"][0]["last30DaysTokens"], responses * 1_100);
     assert_json_cost(&cost["data"][0]["last30DaysCostUsd"], expected);
     assert_eq!(cost["data"][0]["sourceIssues"].is_null(), complete);
-    let session = isolated_local_json_with("session", "codex", root, &["--list"]);
+    let session = isolated_local_json_with("session", provider, root, &["--list"]);
     assert_eq!(session["totals"]["totalInputTokens"], responses * 1_000);
     assert_eq!(session["totals"]["totalOutputTokens"], responses * 100);
     assert_json_cost(&session["totals"]["totalCostUsd"], expected);
     assert_eq!(session["coverageComplete"], complete);
     let since = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
-    let report = isolated_local_json_with("report", "codex", root, &["--since", &since]);
+    let report = isolated_local_json_with("report", provider, root, &["--since", &since]);
     let totals = &report["data"][0]["current"]["totals"];
     assert_eq!(totals["totalTokens"], responses * 1_100);
     assert_eq!(totals["coverageComplete"], complete);
     assert_json_cost(&totals["knownCostUsd"], expected);
-    let budget = isolated_local_json("budget", "codex", root);
+    let budget = isolated_local_json("budget", provider, root);
     assert_eq!(budget["health"], if complete { "ok" } else { "unknown" });
     if complete {
         assert_json_cost(&budget["providers"][0]["budgets"][0]["spentUsd"], expected);
     } else {
         assert_incomplete_budget_cost(&budget, expected);
     }
+}
+
+#[test]
+fn gemini_profiles_combine_live_and_retained_receipts_without_double_charging() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let extra = root.join("work profile");
+    let (active, first, _, price) = retained_usage_fixture(root, "gemini", "personal");
+    let (work, second, _, _) = retained_usage_fixture(&extra, "gemini", "work");
+    fs::write(active, first.to_string()).unwrap();
+    write_gemini_journal(&work, &[first, second]);
+    write_retained_budget(root, "gemini", 1.0);
+    let select = |dirs: &[&Path]| {
+        fs::write(
+            root.join("caut-config/config.toml"),
+            format!(
+                "[local_sources]\ngemini_config_dirs={}\n",
+                serde_json::to_string(dirs).unwrap()
+            ),
+        )
+        .unwrap();
+    };
+    let work_profile = extra.join(".gemini");
+    assert_profile_totals(root, "gemini", 1, price, true);
+    select(&[&work_profile, &work_profile]);
+    assert_profile_totals(root, "gemini", 2, price, true);
+    fs::rename(work, root.join("rotated-journal")).unwrap();
+    assert_profile_totals(root, "gemini", 2, price, false);
+    select(&[]);
+    assert_profile_totals(root, "gemini", 1, price, true);
+    select(&[&work_profile]);
+    assert_profile_totals(root, "gemini", 2, price, false);
 }
 
 #[test]

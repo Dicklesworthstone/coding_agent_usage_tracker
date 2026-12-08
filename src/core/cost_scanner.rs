@@ -10,7 +10,7 @@ use crate::core::pricing::{PricingTable, canonical_model_id};
 use crate::core::provider::Provider;
 use crate::core::session_logs::{
     SessionResponse, claude_config_dirs, codex_config_dirs, codex_session_dirs, collect_logs_for,
-    gemini_config_dir, scan_directories, scan_directories_retained,
+    gemini_config_dirs, scan_directories, scan_directories_retained,
 };
 use crate::error::{CautError, Result};
 use crate::storage::session_history::{ArchiveRevision, ArchiveSnapshot};
@@ -322,7 +322,7 @@ impl CostScanner {
         let roots = match provider {
             Provider::Claude => claude_config_dirs()?,
             Provider::Codex => codex_config_dirs()?,
-            Provider::Gemini => vec![gemini_config_dir()?],
+            Provider::Gemini => gemini_config_dirs()?,
             _ => {
                 return Err(CautError::Config(format!(
                     "Provider {} does not support local cost scanning",
@@ -447,12 +447,7 @@ impl CostScanner {
         match provider {
             Provider::Claude => self.scan_claude_dirs(roots, now, history),
             Provider::Codex => self.scan_codex_dirs(roots, now, history),
-            Provider::Gemini => {
-                let root = roots.first().ok_or_else(|| {
-                    CautError::Config("Gemini scan requires a source directory".to_string())
-                })?;
-                self.scan_gemini_dir(root, now, history)
-            }
+            Provider::Gemini => self.scan_gemini_dirs(roots, now, history),
             _ => Err(CautError::Config(format!(
                 "Provider {} does not support local cost scanning",
                 provider.cli_name()
@@ -781,19 +776,24 @@ impl CostScanner {
 
     /// Scan native Gemini conversation files, including older JSON snapshots.
     /// The shared parser reconciles repeated messages before event-time billing.
-    fn scan_gemini_dir(
+    fn scan_gemini_dirs(
         &self,
-        gemini_dir: &Path,
+        roots: &[PathBuf],
         now: DateTime<Utc>,
         history: &mut Option<ArchiveSnapshot>,
     ) -> Result<CostPayload> {
         let window = reporting_days(now);
-        let scan = self.scan_logs(Provider::Gemini, &[gemini_dir.join("tmp")], &window);
+        let directories = history_directories(Provider::Gemini, roots);
+        let scan = self.scan_logs(Provider::Gemini, &directories, &window);
         history.clone_from(&scan.history);
         if scan.log_files == 0 && scan.source_issues.is_empty() {
             return Err(CautError::Config(format!(
                 "no Gemini usage data found: no session JSON or JSONL logs under {} (tmp/*/chats)",
-                gemini_dir.display()
+                roots
+                    .iter()
+                    .map(|dir| dir.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         }
         Ok(payload_from_logs("gemini", &scan, now))
