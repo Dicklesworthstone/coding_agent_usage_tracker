@@ -778,9 +778,11 @@ fn resolve_pending_usage(issues: &mut Vec<String>, confirmed: &HashSet<String>) 
         }
         true
     });
-    issues.extend(counts.into_iter().map(|(reason, count)| {
-        format!("{count} usage record(s) {reason}; totals are incomplete")
-    }));
+    issues.extend(
+        counts.into_iter().map(|(reason, count)| {
+            format!("{count} usage record(s) {reason}; totals are incomplete")
+        }),
+    );
     issues.sort();
 }
 

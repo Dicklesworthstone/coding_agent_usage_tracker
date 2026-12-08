@@ -949,7 +949,7 @@ impl HistoryStore {
         {
             result.size_limit_triggered = true;
             let (detailed_deleted, receipts_deleted, aggregates_deleted) =
-                self.enforce_size_limit(max_size)?;
+                self.enforce_size_limit(&transaction, max_size)?;
             result.detailed_deleted += detailed_deleted;
             result.session_receipts_deleted += receipts_deleted;
             result.aggregates_deleted += aggregates_deleted;
@@ -1148,55 +1148,97 @@ impl HistoryStore {
         Ok(deleted)
     }
 
-    /// Enforce size limit by deleting oldest data.
-    fn enforce_size_limit(&self, max_bytes: u64) -> Result<(usize, usize, usize)> {
-        let mut detailed_deleted = 0;
+    /// Enforce the size cap in tier order, checking reclaimed pages after each batch.
+    fn enforce_size_limit(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        max_bytes: u64,
+    ) -> Result<(usize, usize, usize)> {
+        if self.get_live_db_size()? <= max_bytes {
+            return Ok((0, 0, 0));
+        }
+        let detailed_deleted = self.prune_oldest_snapshots(tx, max_bytes)?;
         let mut receipts_deleted = 0;
         let mut aggregates_deleted = 0;
-        // Delete oldest snapshots in batches until under limit
-        loop {
-            let current_size = self.get_live_db_size()?;
-            if current_size <= max_bytes {
-                break;
+        while self.get_live_db_size()? > max_bytes {
+            let receipts = super::session_history::prune_oldest(tx, 100)?;
+            receipts_deleted += receipts;
+            if receipts > 0 {
+                continue;
             }
-
-            // Delete oldest 100 snapshots
-            let deleted = self
-                .conn
+            let aggregates = tx
                 .execute(
-                    "DELETE FROM usage_snapshots WHERE id IN (\
-                    SELECT id FROM usage_snapshots ORDER BY fetched_at ASC, id ASC LIMIT 100\
-                )",
+                    "DELETE FROM daily_aggregates WHERE id IN (
+                        SELECT id FROM daily_aggregates ORDER BY date ASC, id ASC LIMIT 100
+                    )",
                     [],
                 )
-                .map_err(|e| CautError::Other(anyhow::anyhow!("delete batch: {e}")))?;
-            detailed_deleted += deleted;
+                .map_err(|e| CautError::Other(anyhow::anyhow!("delete aggregate batch: {e}")))?;
+            aggregates_deleted += aggregates;
+            if aggregates == 0 {
+                break;
+            }
+        }
+        Ok((detailed_deleted, receipts_deleted, aggregates_deleted))
+    }
 
-            if deleted == 0 {
-                let receipts = super::session_history::prune_oldest(&self.conn, 100)?;
-                receipts_deleted += receipts;
-                if receipts > 0 {
-                    continue;
+    fn prune_oldest_snapshots(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        max_bytes: u64,
+    ) -> Result<usize> {
+        let error = |e| CautError::Other(anyhow::anyhow!("prune snapshots by size: {e}"));
+        // Parse legacy offsets and fractional seconds once. The temporary primary
+        // key provides an ordered cursor without retaining all IDs in Rust memory.
+        tx.execute_batch(
+            "CREATE TEMP TABLE caut_snapshot_order (
+                seconds INTEGER NOT NULL, nanos INTEGER NOT NULL, id INTEGER NOT NULL,
+                PRIMARY KEY (seconds, nanos, id)
+             ) WITHOUT ROWID",
+        )
+        .map_err(error)?;
+        {
+            let mut source = tx
+                .prepare("SELECT id, fetched_at FROM usage_snapshots")
+                .map_err(error)?;
+            let mut rows = source.query([]).map_err(error)?;
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO temp.caut_snapshot_order(seconds, nanos, id) VALUES (?1, ?2, ?3)",
+                )
+                .map_err(error)?;
+            while let Some(row) = rows.next().map_err(error)? {
+                let (id, at) = snapshot_time(row)?;
+                insert
+                    .execute(params![at.timestamp(), at.timestamp_subsec_nanos(), id])
+                    .map_err(error)?;
+            }
+        }
+        let mut total = 0;
+        {
+            let mut ordered = tx
+                .prepare("SELECT id FROM temp.caut_snapshot_order ORDER BY seconds, nanos, id")
+                .map_err(error)?;
+            let mut ids = ordered
+                .query_map([], |row| row.get::<_, i64>(0))
+                .map_err(error)?;
+            let mut delete = tx
+                .prepare("DELETE FROM usage_snapshots WHERE id = ?1")
+                .map_err(error)?;
+            while self.get_live_db_size()? > max_bytes {
+                let mut batch = 0;
+                for id in ids.by_ref().take(100) {
+                    batch += delete.execute([id.map_err(error)?]).map_err(error)?;
                 }
-                // No more snapshots, try aggregates
-                let agg_deleted = self
-                    .conn
-                    .execute(
-                        "DELETE FROM daily_aggregates WHERE id IN (\
-                        SELECT id FROM daily_aggregates ORDER BY date ASC, id ASC LIMIT 100\
-                    )",
-                        [],
-                    )
-                    .map_err(|e| CautError::Other(anyhow::anyhow!("delete agg batch: {e}")))?;
-                aggregates_deleted += agg_deleted;
-
-                if agg_deleted == 0 {
-                    break; // Nothing left to delete
+                total += batch;
+                if batch < 100 {
+                    break;
                 }
             }
         }
-
-        Ok((detailed_deleted, receipts_deleted, aggregates_deleted))
+        tx.execute_batch("DROP TABLE temp.caut_snapshot_order")
+            .map_err(error)?;
+        Ok(total)
     }
 }
 
@@ -1406,16 +1448,20 @@ pub(super) fn expire_snapshots(
             .query(rusqlite::params_from_iter(bound))
             .map_err(error)?;
         let mut insert = tx
-            .prepare("INSERT INTO temp.caut_expired_snapshots(id, utc_day, utc_at) VALUES (?1, ?2, ?3)")
+            .prepare(
+                "INSERT INTO temp.caut_expired_snapshots(id, utc_day, utc_at) VALUES (?1, ?2, ?3)",
+            )
             .map_err(error)?;
         while let Some(row) = rows.next().map_err(error)? {
-            let at = parse_timestamp(&row.get::<_, String>(1).map_err(error)?)?;
+            let (id, at) = snapshot_time(row)?;
             if at < cutoff {
-                insert.execute(params![
-                    row.get::<_, i64>(0).map_err(error)?,
-                    compact.then(|| at.date_naive().to_string()),
-                    compact.then(|| at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
-                ]).map_err(error)?;
+                insert
+                    .execute(params![
+                        id,
+                        compact.then(|| at.date_naive().to_string()),
+                        compact.then(|| at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
+                    ])
+                    .map_err(error)?;
             }
         }
     }
@@ -1452,6 +1498,17 @@ pub(super) fn expire_snapshots(
     tx.execute_batch("DROP TABLE temp.caut_expired_snapshots")
         .map_err(error)?;
     Ok((summaries, deleted))
+}
+
+fn snapshot_time(row: &Row<'_>) -> Result<(i64, DateTime<Utc>)> {
+    let error = |e| CautError::Other(anyhow::anyhow!("read usage snapshot timestamp: {e}"));
+    let id: i64 = row.get(0).map_err(error)?;
+    let at = parse_timestamp(&row.get::<_, String>(1).map_err(error)?).map_err(|_| {
+        CautError::Other(anyhow::anyhow!(
+            "invalid fetched_at for usage snapshot {id}"
+        ))
+    })?;
+    Ok((id, at))
 }
 
 fn map_row(row: &Row<'_>) -> rusqlite::Result<StoredSnapshot> {
@@ -2140,22 +2197,36 @@ mod tests {
         for dry_run in [true, false] {
             let result = store.prune(&policy, dry_run).unwrap();
             assert_eq!((result.aggregates_created, result.detailed_deleted), (1, 2));
-            assert_eq!(store.count_rows("usage_snapshots").unwrap(), if dry_run { 4 } else { 2 });
+            assert_eq!(
+                store.count_rows("usage_snapshots").unwrap(),
+                if dry_run { 4 } else { 2 }
+            );
         }
-        let summary: (String, i64, String, String) = store.conn.query_row(
-            "SELECT date, sample_count, first_fetch, last_fetch FROM daily_aggregates",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).unwrap();
-        assert_eq!(summary, (
-            previous.to_string(), 2,
-            format!("{previous}T21:00:00.000000000Z"),
-            format!("{previous}T23:59:59.999999999Z"),
-        ));
-        let kept = store.conn.query_row(
-            "SELECT COUNT(*) FROM usage_snapshots WHERE fetched_at IN (?1,?2)",
-            params![equal, newer], |row| row.get::<_, i64>(0),
-        ).unwrap();
+        let summary: (String, i64, String, String) = store
+            .conn
+            .query_row(
+                "SELECT date, sample_count, first_fetch, last_fetch FROM daily_aggregates",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            summary,
+            (
+                previous.to_string(),
+                2,
+                format!("{previous}T21:00:00.000000000Z"),
+                format!("{previous}T23:59:59.999999999Z"),
+            )
+        );
+        let kept = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_snapshots WHERE fetched_at IN (?1,?2)",
+                params![equal, newer],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
         assert_eq!(kept, 2);
     }
 
@@ -2178,15 +2249,25 @@ mod tests {
         assert!(expire_snapshots(&tx, cutoff, false).is_err());
         tx.rollback().unwrap();
         assert_eq!(store.count_rows("usage_snapshots").unwrap(), 4);
-        store.conn.execute("DELETE FROM usage_snapshots WHERE fetched_at = '0000-invalid'", []).unwrap();
+        store
+            .conn
+            .execute(
+                "DELETE FROM usage_snapshots WHERE fetched_at = '0000-invalid'",
+                [],
+            )
+            .unwrap();
         let tx = store.conn.unchecked_transaction().unwrap();
         assert_eq!(expire_snapshots(&tx, cutoff, false).unwrap(), (0, 1));
         tx.commit().unwrap();
-        let retained = store.conn.query_row(
-            "SELECT COUNT(*) FROM usage_snapshots WHERE fetched_at IN (
+        let retained = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_snapshots WHERE fetched_at IN (
                 '2026-03-07T18:59:00.000000001-05:00','2026-03-07T23:59:00.000000002Z')",
-            [], |row| row.get::<_, i64>(0),
-        ).unwrap();
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
         assert_eq!(retained, 2);
     }
 
@@ -2377,6 +2458,52 @@ mod tests {
             })
             .expect("prune audit count");
         assert_eq!(recorded_deleted, 100);
+    }
+
+    #[test]
+    fn size_limit_orders_offset_instants_nanoseconds_and_equal_ids() {
+        let store = open_temp_store();
+        let insert = |raw: &str| {
+            store.conn.execute(
+                "INSERT INTO usage_snapshots(provider, source, fetched_at) VALUES ('codex', hex(zeroblob(8192)), ?1)",
+                [raw],
+            ).unwrap();
+        };
+        for _ in 0..98 {
+            insert("2026-03-07T00:00:00Z");
+        }
+        // The two boundary observations at 02:00Z tie. Only the lower ID fits
+        // into the first batch, even though the higher ID sorts earlier as text.
+        for raw in [
+            "2026-03-09T00:59:59.999999999+23:00",
+            "2026-03-08T23:00:00+21:00",
+            "2026-03-07T03:00:00-23:00",
+            "2026-03-07T03:00:00.000000001-23:00",
+            "2027-01-20T00:00:00Z",
+            "invalid-timestamp",
+        ] {
+            insert(raw);
+        }
+        let policy = RetentionPolicy::default().with_max_size(store.get_db_size().unwrap() * 3 / 4);
+        assert!(store.prune(&policy, false).is_err());
+        assert_eq!(store.count_rows("usage_snapshots").unwrap(), 104);
+        assert_eq!(store.count_rows("prune_history").unwrap(), 0);
+        store
+            .conn
+            .execute("DELETE FROM usage_snapshots WHERE id = 104", [])
+            .unwrap();
+        for dry_run in [true, false] {
+            assert_eq!(store.prune(&policy, dry_run).unwrap().detailed_deleted, 100);
+            assert_eq!(
+                store.count_rows("usage_snapshots").unwrap(),
+                if dry_run { 103 } else { 3 }
+            );
+        }
+        let first_id: i64 = store
+            .conn
+            .query_row("SELECT MIN(id) FROM usage_snapshots", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(first_id, 101);
     }
 
     #[test]
