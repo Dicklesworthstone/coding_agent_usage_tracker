@@ -955,7 +955,9 @@ impl PendingUsageReport {
                         &auth_checker,
                     );
                     let current_scope = cache_scope(request, source_mode);
-                    if current_scope != *scope {
+                    if current_scope != *scope
+                        || (request.ctx.codex_profile.is_some() && current_scope.is_none())
+                    {
                         errors.push(format!(
                         "{}: credentials changed during refresh; retry for the selected account",
                         request_name(request)
@@ -1302,11 +1304,6 @@ fn guard_observation_scope<'a>(
 /// than reusing another login's provider-wide observation.
 fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
     request.ctx.validate_account_token(request.provider).ok()?;
-    if let Some(profile) = &request.ctx.codex_profile
-        && profile.credential().as_deref() != request.ctx.account_token()
-    {
-        return None;
-    }
     if request.ctx.strategies.is_some() {
         crate::providers::fetch_plan(request.provider)
             .for_context(mode, &request.ctx)
@@ -1985,6 +1982,82 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn linked_profile_generation_must_match_before_fetch_cache_read_and_commit() {
+        let _lock = crate::test_utils::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let _cache = CursorEnvGuard::set("CAUT_CACHE_DIR", dir.path().to_str().unwrap());
+        let registry = dir.path().join("token-accounts.json");
+        let auth = dir.path().join("auth.json");
+        write_native_login_fixture(&auth, "first", "workspace");
+        TokenAccountStore::update(&registry, |store| {
+            store.add(
+                Provider::Codex,
+                TokenAccount::linked_codex("work", dir.path())?,
+            )
+        })
+        .unwrap();
+        let load = || {
+            let store = TokenAccountStore::load(&registry).unwrap();
+            store.get_active(Provider::Codex).unwrap().fetch_context()
+        };
+        let server = wiremock::MockServer::start().await;
+        let mut request = FetchRequest::new(Provider::Codex);
+        request.ctx = load();
+        request.ctx.api_base = Some(server.uri());
+        let mode = SourceMode::OAuth;
+        let scope = cache_scope(&request, mode).unwrap();
+        let history = dir.path().join("history.sqlite");
+        let mut first =
+            pending_codex_observation(HistoryStore::open(&history).unwrap(), scope.clone());
+        first.requests[0] = request.clone();
+        let first = first.commit();
+        assert_eq!(first.results.payloads.len(), 1);
+        let snapshot_id = first.outcomes[0].snapshot_id.unwrap();
+
+        // The selected store still holds A when Codex renews to B before request preparation.
+        write_native_login_fixture(&auth, "renewed", "workspace");
+        let missing = cache_scope(&request, mode);
+        assert!(missing.is_none());
+        let outcome =
+            crate::core::pipeline::fetch_provider_with_context(Provider::Codex, mode, &request.ctx)
+                .await;
+        assert!(matches!(outcome.result, Err(CautError::AuthInvalid { .. })));
+        assert!(outcome.attempts.is_empty());
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // A prepared offline read cannot reuse A's previously verified cache entry either.
+        let offline = cached_usage_results(
+            &OfflineCache::new(),
+            std::slice::from_ref(&request),
+            &[Some(scope.clone())],
+            mode,
+        );
+        assert!(offline.payloads.is_empty());
+        assert!(offline.errors[0].contains("linked Codex profile"));
+
+        // Even an already-completed success with two missing scope checks must be discarded.
+        let mut pending =
+            pending_codex_observation(HistoryStore::open(&history).unwrap(), scope.clone());
+        pending.requests[0] = request.clone();
+        pending.cache_scopes[0] = missing;
+        let rejected = pending.commit();
+        assert!(rejected.results.payloads.is_empty());
+        assert!(rejected.results.errors[0].contains("credentials changed"));
+        assert_eq!(
+            HistoryStore::open(&history)
+                .unwrap()
+                .get_latest_all()
+                .unwrap()[&Provider::Codex]
+                .id,
+            snapshot_id
+        );
+        request.ctx = load();
+        request.ctx.api_base = Some(server.uri());
+        let renewed_scope = cache_scope(&request, mode).unwrap();
+        assert_ne!(renewed_scope, scope);
     }
 
     #[tokio::test]

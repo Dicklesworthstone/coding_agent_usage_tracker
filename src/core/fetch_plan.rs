@@ -149,8 +149,10 @@ impl FetchContext {
     /// # Errors
     /// Returns an authentication error when a selected token is missing or empty.
     pub(crate) fn validate_account_token(&self, provider: Provider) -> Result<()> {
-        if self.codex_profile.is_some()
-            && (provider != Provider::Codex || self.account_token().is_none())
+        if let Some(profile) = &self.codex_profile
+            && (provider != Provider::Codex
+                || self.account_token().is_none()
+                || profile.credential().as_deref() != self.account_token())
         {
             return Err(CautError::AuthInvalid {
                 provider: provider.cli_name().to_string(),
