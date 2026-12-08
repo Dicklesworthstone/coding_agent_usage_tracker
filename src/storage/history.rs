@@ -871,19 +871,17 @@ impl HistoryStore {
         let initial_size = self.get_db_size()?;
         // Aggregation and deletion are atomic. A failed aggregation must never
         // leave raw observations deleted or a partially-created summary behind.
-        let transaction = if dry_run {
-            None
-        } else {
-            Some(
-                self.conn
-                    .unchecked_transaction()
-                    .map_err(|e| CautError::Other(anyhow::anyhow!("begin retention: {e}")))?,
-            )
-        };
+        // Run the preview inside the same transaction as a real prune. Its
+        // size decisions depend on the pages freed by all earlier phases.
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| CautError::Other(anyhow::anyhow!("begin retention: {e}")))?;
+        let now = Utc::now();
 
         // Phase 1: Expire detailed data only when an age was configured.
         if let Some(days) = policy.detailed_retention_days {
-            let receipt_cutoff = Utc::now() - Duration::days(days);
+            let receipt_cutoff = now - Duration::days(days);
             // A daily summary must never include observations that remain raw:
             // retain the boundary day in full until it can be compacted atomically.
             let cutoff = if policy.compaction_enabled {
@@ -892,49 +890,36 @@ impl HistoryStore {
                 receipt_cutoff
             };
             if policy.compaction_enabled {
-                result.aggregates_created = self.aggregate_old_snapshots(&cutoff, dry_run)?;
+                result.aggregates_created = self.aggregate_old_snapshots(&cutoff)?;
             }
-            if dry_run {
-                result.detailed_deleted = self.count_old_snapshots(&cutoff)?;
-                result.session_receipts_deleted =
-                    super::session_history::count_before(&self.conn, receipt_cutoff)?;
-            } else {
-                result.detailed_deleted = self.delete_old_snapshots(&cutoff)?;
-                result.session_receipts_deleted =
-                    super::session_history::prune_before(&self.conn, receipt_cutoff)?;
-            }
+            result.detailed_deleted = self.delete_old_snapshots(&cutoff)?;
+            result.session_receipts_deleted =
+                super::session_history::prune_before(&self.conn, receipt_cutoff)?;
         }
 
         // Phase 2: Unlimited aggregate retention never expires daily summaries.
         if let Some(days) = policy.aggregate_retention_days {
-            let agg_cutoff = Utc::now() - Duration::days(days);
-            if dry_run {
-                result.aggregates_deleted = self.count_old_aggregates(&agg_cutoff)?;
-            } else {
-                result.aggregates_deleted = self.delete_old_aggregates(&agg_cutoff)?;
-            }
+            let agg_cutoff = now - Duration::days(days);
+            result.aggregates_deleted = self.delete_old_aggregates(&agg_cutoff)?;
         }
 
         // Phase 3: Check size limit
-        let current_size = if dry_run {
-            initial_size
-        } else {
-            self.get_db_size()?
-        };
         if let Some(max_size) = policy.max_size_bytes
-            && current_size > max_size
+            && self.get_db_size()? > max_size
         {
             result.size_limit_triggered = true;
-            if !dry_run {
-                let (detailed_deleted, receipts_deleted, aggregates_deleted) =
-                    self.enforce_size_limit(max_size)?;
-                result.detailed_deleted += detailed_deleted;
-                result.session_receipts_deleted += receipts_deleted;
-                result.aggregates_deleted += aggregates_deleted;
-            }
+            let (detailed_deleted, receipts_deleted, aggregates_deleted) =
+                self.enforce_size_limit(max_size)?;
+            result.detailed_deleted += detailed_deleted;
+            result.session_receipts_deleted += receipts_deleted;
+            result.aggregates_deleted += aggregates_deleted;
         }
 
-        if let Some(transaction) = transaction {
+        if dry_run {
+            transaction.rollback().map_err(|e| {
+                CautError::Other(anyhow::anyhow!("roll back retention preview: {e}"))
+            })?;
+        } else {
             transaction
                 .commit()
                 .map_err(|e| CautError::Other(anyhow::anyhow!("commit retention: {e}")))?;
@@ -1111,27 +1096,12 @@ impl HistoryStore {
     }
 
     /// Aggregate old snapshots into daily summaries.
-    fn aggregate_old_snapshots(&self, cutoff: &DateTime<Utc>, dry_run: bool) -> Result<usize> {
+    fn aggregate_old_snapshots(&self, cutoff: &DateTime<Utc>) -> Result<usize> {
         // Keep registry accounts distinct, including accounts sharing a display
         // email. Older rows without IDs retain their exact email/org identity.
         // Append batches: their raw rows are deleted in this same transaction,
         // so a retry is idempotent and late observations cannot replace history.
-        const GROUPS: &str = " FROM usage_snapshots WHERE fetched_at < ?1
-            GROUP BY provider, date(fetched_at), account_id, account_email, account_org";
-        let cutoff = cutoff.to_rfc3339();
-        if dry_run {
-            let sql = format!("SELECT COUNT(*) FROM (SELECT 1{GROUPS})");
-            let count: i64 = self
-                .conn
-                .query_row(&sql, [cutoff], |row| row.get(0))
-                .map_err(|e| CautError::Other(anyhow::anyhow!("count daily summaries: {e}")))?;
-            return usize::try_from(count).map_err(|e| {
-                CautError::Other(anyhow::anyhow!("daily summary count out of range: {e}"))
-            });
-        }
-
-        let sql = format!(
-            "INSERT INTO daily_aggregates (
+        let sql = "INSERT INTO daily_aggregates (
                 provider, date, account_id, account_email, account_org,
                 primary_avg_used_pct, primary_max_used_pct, primary_min_used_pct, primary_samples,
                 secondary_avg_used_pct, secondary_max_used_pct, secondary_min_used_pct, secondary_samples,
@@ -1141,10 +1111,11 @@ impl HistoryStore {
                 AVG(primary_used_pct), MAX(primary_used_pct), MIN(primary_used_pct), COUNT(primary_used_pct),
                 AVG(secondary_used_pct), MAX(secondary_used_pct), MIN(secondary_used_pct), COUNT(secondary_used_pct),
                 AVG(tertiary_used_pct), MAX(tertiary_used_pct), MIN(tertiary_used_pct), COUNT(tertiary_used_pct),
-                MAX(cost_today_usd), COUNT(*), MIN(fetched_at), MAX(fetched_at){GROUPS}"
-        );
+                MAX(cost_today_usd), COUNT(*), MIN(fetched_at), MAX(fetched_at)
+             FROM usage_snapshots WHERE fetched_at < ?1
+             GROUP BY provider, date(fetched_at), account_id, account_email, account_org";
         self.conn
-            .execute(&sql, [cutoff])
+            .execute(sql, [cutoff.to_rfc3339()])
             .map_err(|e| CautError::Other(anyhow::anyhow!("write daily summaries: {e}")))
     }
 
@@ -1160,21 +1131,6 @@ impl HistoryStore {
         Ok(deleted)
     }
 
-    /// Count old snapshots that would be deleted.
-    fn count_old_snapshots(&self, cutoff: &DateTime<Utc>) -> Result<usize> {
-        let count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM usage_snapshots WHERE fetched_at < ?1",
-                [cutoff.to_rfc3339()],
-                |row| row.get(0),
-            )
-            .map_err(|e| CautError::Other(anyhow::anyhow!("count snapshots: {e}")))?;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        // COUNT(*) is non-negative and small
-        Ok(count as usize)
-    }
-
     /// Delete old aggregates.
     fn delete_old_aggregates(&self, cutoff: &DateTime<Utc>) -> Result<usize> {
         let cutoff_date = cutoff.format("%Y-%m-%d").to_string();
@@ -1186,22 +1142,6 @@ impl HistoryStore {
             )
             .map_err(|e| CautError::Other(anyhow::anyhow!("delete aggregates: {e}")))?;
         Ok(deleted)
-    }
-
-    /// Count old aggregates that would be deleted.
-    fn count_old_aggregates(&self, cutoff: &DateTime<Utc>) -> Result<usize> {
-        let cutoff_date = cutoff.format("%Y-%m-%d").to_string();
-        let count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM daily_aggregates WHERE date < ?1",
-                [cutoff_date],
-                |row| row.get(0),
-            )
-            .map_err(|e| CautError::Other(anyhow::anyhow!("count aggregates: {e}")))?;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        // COUNT(*) is non-negative and small
-        Ok(count as usize)
     }
 
     /// Enforce size limit by deleting oldest data.
@@ -2253,6 +2193,12 @@ mod tests {
         let max_size = initial_size * 3 / 4;
         let policy = RetentionPolicy::default().with_max_size(max_size);
 
+        let preview = store.prune(&policy, true).expect("preview size policy");
+        assert!(preview.size_limit_triggered);
+        assert_eq!(preview.detailed_deleted, 100);
+        assert_eq!(store.count_rows("usage_snapshots").unwrap(), 300);
+        assert_eq!(store.count_rows("prune_history").unwrap(), 0);
+
         let result = store.prune(&policy, false).expect("prune by size");
 
         assert!(result.size_limit_triggered);
@@ -2330,6 +2276,26 @@ mod tests {
         assert_eq!(result.aggregates_deleted, 100);
         assert_eq!(store.count_rows("daily_aggregates").expect("rows"), 200);
         assert!(store.get_db_size().expect("compacted size") <= max_size);
+    }
+
+    #[test]
+    fn preview_includes_newly_compacted_summaries_that_also_expire() {
+        let store = open_temp_store();
+        store
+            .record_snapshot(
+                &make_snapshot(Utc::now() - Duration::days(40), 70.0),
+                &Provider::Codex,
+            )
+            .unwrap();
+        let policy = RetentionPolicy::default()
+            .with_detailed_days(5)
+            .with_aggregate_days(30);
+        for preview in [true, false] {
+            let result = store.prune(&policy, preview).unwrap();
+            assert_eq!(result.aggregates_created, 1);
+            assert_eq!(result.aggregates_deleted, 1);
+            assert_eq!(result.detailed_deleted, 1);
+        }
     }
 
     #[test]

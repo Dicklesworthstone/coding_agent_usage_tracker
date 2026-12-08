@@ -810,20 +810,6 @@ pub fn collection_revision(
     Ok(revision)
 }
 
-/// Count receipts that an age policy would expire. Unknown timestamps cannot
-/// establish age and are retained unless the database size policy removes them.
-pub fn count_before(connection: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
-    let mut count = 0;
-    for document in load_documents(connection, None)?.into_values() {
-        count += decode_document(&document)?
-            .responses
-            .iter()
-            .filter(|response| response.timestamp.is_some_and(|time| time < cutoff))
-            .count();
-    }
-    Ok(count)
-}
-
 /// Expire receipts within the caller's retention transaction. Return receipt
 /// count, and advance every affected source revision for cost-cache invalidation.
 pub fn prune_before(connection: &Connection, cutoff: DateTime<Utc>) -> Result<usize> {
@@ -1639,9 +1625,17 @@ mod tests {
         reconcile(&path, Provider::Claude, &roots, live, &[]).unwrap();
         let mut connection = Connection::open(&path).unwrap();
         let cutoff = response(None, 0, 1).timestamp.unwrap();
-        assert_eq!(count_before(&connection, cutoff).unwrap(), 1);
         let original_revision = revision(&path, Provider::Claude, &roots).unwrap();
         assert_eq!(original_revision.sequence, 1);
+        let preview = crate::storage::HistoryStore::open(&path)
+            .unwrap()
+            .prune(&RetentionPolicy::default().with_max_size(1), true)
+            .unwrap();
+        assert_eq!(preview.session_receipts_deleted, 3);
+        assert_eq!(
+            revision(&path, Provider::Claude, &roots).unwrap(),
+            original_revision
+        );
         let transaction = connection.transaction().unwrap();
         assert_eq!(prune_before(&transaction, cutoff).unwrap(), 1);
         transaction.commit().unwrap();
