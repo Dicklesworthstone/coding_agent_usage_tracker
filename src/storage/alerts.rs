@@ -17,6 +17,9 @@ use crate::error::{CautError, Result};
 
 const DOCUMENT_VERSION: i64 = 1;
 
+// Insertion high-water mark, exclusive detection position, and requested size.
+type PageBounds = (i64, Option<(DateTime<Utc>, i64)>, u16);
+
 /// The two quota conditions recorded by the monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -141,6 +144,33 @@ impl<'a> AlertHistory<'a> {
         Ok(alerts)
     }
 
+    /// Read one bounded keyset page and a lookahead row from the caller's snapshot.
+    pub(crate) fn page(
+        &self,
+        filter: &AlertFilter,
+        max_id: i64,
+        before: Option<(DateTime<Utc>, i64)>,
+        limit: u16,
+    ) -> Result<Vec<RecordedAlert>> {
+        filter.validate()?;
+        if !(1..=1000).contains(&limit) || max_id < 0 {
+            return Err(CautError::Config("Invalid alert page bounds".into()));
+        }
+        let (sql, values) = query(filter, Some((max_id, before, limit)))?;
+        let mut statement = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| db_error("query alert page", e))?;
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(values))
+            .map_err(|e| db_error("read alert page", e))?;
+        let mut alerts = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| db_error("read alert row", e))? {
+            alerts.push(decode_row(row)?);
+        }
+        Ok(alerts)
+    }
+
     /// Stream matching alerts without loading the entire history into memory.
     /// Older databases with no alert table produce an empty result.
     ///
@@ -156,7 +186,7 @@ impl<'a> AlertHistory<'a> {
         if !self.is_available()? {
             return Ok(0);
         }
-        let (sql, values) = query(filter)?;
+        let (sql, values) = query(filter, None)?;
         let mut statement = self
             .conn
             .prepare(&sql)
@@ -235,7 +265,10 @@ impl<'a> AlertHistory<'a> {
     }
 }
 
-fn query(filter: &AlertFilter) -> Result<(String, Vec<rusqlite::types::Value>)> {
+fn query(
+    filter: &AlertFilter,
+    page: Option<PageBounds>,
+) -> Result<(String, Vec<rusqlite::types::Value>)> {
     use rusqlite::types::Value;
 
     let mut sql = "SELECT id, recorded_at_ms, origin, document_version, alert_json
@@ -266,8 +299,18 @@ fn query(filter: &AlertFilter) -> Result<(String, Vec<rusqlite::types::Value>)> 
         sql.push_str(" AND recorded_at_ms <= ?");
         values.push(Value::Integer(until.timestamp_millis()));
     }
+    if let Some((max_id, before, _)) = page {
+        sql.push_str(" AND id <= ?");
+        values.push(Value::Integer(max_id));
+        if let Some((at, id)) = before {
+            sql.push_str(" AND (recorded_at_ms, id) < (?, ?)");
+            values.push(Value::Integer(at.timestamp_millis()));
+            values.push(Value::Integer(id));
+        }
+    }
     sql.push_str(" ORDER BY recorded_at_ms DESC, id DESC");
-    if let Some(limit) = filter.limit {
+    let limit = page.map_or(filter.limit, |(_, _, limit)| Some(usize::from(limit) + 1));
+    if let Some(limit) = limit {
         sql.push_str(" LIMIT ?");
         values.push(Value::Integer(i64::try_from(limit).map_err(|_| {
             CautError::Config("Alert limit is too large".into())

@@ -3,6 +3,7 @@
 //! The server monitors installed provider logins, captures account-aware
 //! history on both a timer and credential changes, and exposes cached data.
 
+mod alerts;
 mod collection;
 mod events;
 pub(super) mod history;
@@ -303,7 +304,8 @@ async fn handle_request<B: Send>(
         (Method::GET, "/cost") => reports::response(reports::Kind::Cost, state).await,
         (Method::GET, "/session") => reports::response(reports::Kind::Session, state).await,
         (Method::GET, "/report") => reports::periodic_response(req.uri().query(), state).await,
-        (_, "/report") => {
+        (Method::GET, "/alerts") => alerts::response(req.uri().query()).await,
+        (_, "/report" | "/alerts") => {
             let mut response = json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
                 &serde_json::json!({ "error": "This endpoint accepts GET requests" }),
@@ -358,6 +360,7 @@ fn discovery_response() -> Response<ApiBody> {
                 { "path": "/cost", "method": "GET", "description": "Local cost scan" },
                 { "path": "/session", "method": "GET", "description": "Recent session costs" },
                 { "path": "/report", "method": "GET", "description": "Weekly, monthly or custom-period native usage comparison; provider, period, since, until and limit filters" },
+                { "path": "/alerts", "method": "GET", "description": "Read-only durable quota or budget detections; exact filters and bounded cursor pagination" },
                 { "path": "/health", "method": "GET", "description": "Server and monitoring health" }
             ],
             "versionedPrefix": "/api/v1",

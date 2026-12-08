@@ -2024,6 +2024,7 @@ routes use the same authentication and request limits.
 | GET | `/status` or `/status/{provider}` | Last observed provider service status; `null` when unknown |
 | GET | `/history` or `/history/{provider}` | Retained observations and daily summaries, with account and time filters |
 | GET | `/report` | Native usage and API cost comparisons for calendar or custom periods |
+| GET | `/alerts` | Durable quota or budget detections, with exact filters and cursor pagination |
 | POST | `/usage/{provider}/refresh` | Request a refresh through the daemon's polling scheduler |
 
 `/accounts`, `/budget`, `/cost`, `/session`, `/health`, and `/events` also accept
@@ -2102,6 +2103,57 @@ the continuation returns HTTP `409`; restart the query or select the account ID.
 Continue until `pagination.hasMore` is false. Every response labels the data as
 historical and includes its period; saved observations do not establish current
 provider usage.
+
+### Read saved alert detections
+
+`GET /alerts` and `/api/v1/alerts` expose the warnings saved by watch and daemon
+monitoring. The same query is available to agents through `caut_alerts`, including
+when no daemon is running. These readers do not fetch providers, run detectors,
+apply migrations, or send notifications.
+
+```bash
+caut query 'alerts?provider=claude&kind=threshold&limit=20'
+caut query 'alerts?family=budget&provider=codex&since=2025-11-01&until=2025-11-30'
+```
+
+| Parameter | Meaning |
+|-----------|---------|
+| `family` | `quota` (default) or `budget`; one family per request. |
+| `provider` | One provider. Budget queries also include aggregate budgets containing that provider. Omit to read detections across providers, including providers the current daemon does not monitor. |
+| `account` | Exact recorded account label, preserving case and punctuation. This is historical text, not a lookup of an account's current identity. URL-encode HTTP labels; pass literal labels to MCP. |
+| `kind` | Quota condition, such as `threshold` or `forecast`; unsupported values and use with `family=budget` are rejected. MCP discovery lists the conditions supported by the installed version. |
+| `since`, `until` | Inclusive **detection-time** bounds: UTC `YYYY-MM-DD` dates or RFC 3339 timestamps. A date includes its whole UTC day; today's end is capped at the captured request time. Omitted `until` means now; omitted `since` means seven days before that end. Future or reversed bounds are rejected. |
+| `limit` | Detections per page, from 1 to 1000; default 100. |
+| `cursor` | The preceding `pagination.nextCursor`. Keep family, provider, account, kind and date arguments unchanged; the page size may change. |
+
+The `caut.v1` response has `command: "alerts"`, an array of typed detections in
+`data`, and `meta.runtime: "daemon"` or `"mcp"`. Each row has a family-local `id`,
+`detectedAt`, and `origin` (`watch` or `daemon`). Quota rows retain their separate
+`observedAt` and condition evidence; budget rows retain `eventId`, health,
+provider membership and cost or quota details. Internal checkpoint identities
+are omitted. The output schema is
+[`schemas/alert-history-output.schema.json`](schemas/alert-history-output.schema.json).
+
+Pages are newest first, with IDs breaking timestamp ties. Quota detection time
+has millisecond precision; budget detection time preserves nanoseconds. The
+cursor fixes the first page's bounds, `asOf` and highest inserted ID, so later
+insertions cannot displace or repeat rows during continuation, even if their
+detection times are backdated. Each page reads one database snapshot; retention
+may remove older events between pages. HTTP and MCP accept each other's cursors
+with the same filters.
+
+An absent database returns `storageAvailable: false`; a database predating the
+selected alert family returns `tableAvailable: false`. Both return empty data
+without creating or upgrading storage. Unreadable storage and invalid saved
+documents produce redacted errors. HTTP reads use four bounded native workers;
+busy or timed-out reads return `503`, `Retry-After`, and a retryable error code.
+MCP shares its bounded local workers. Canceling a request does not free capacity
+while the underlying read is still running.
+
+These responses always have `live: false`. A saved detection describes the
+evidence when a monitor detected the condition. It does not establish current
+health or successful notification delivery, and an empty page cannot establish
+that no condition occurred while monitoring was stopped.
 
 To require authentication, put a bearer token in a private file and pass the
 same file to the server and client:
@@ -2255,6 +2307,7 @@ failures retain MCP's `isError` result format; worker failures also include
 | `caut_cost` | `{"provider":"both"}` | Scan local costs; select `claude`, `codex`, `gemini`, `both`, or `all` |
 | `caut_report` | `{"provider":"all","period":"month","limit":20}` | Compare adjacent periods using native receipts and retained history |
 | `caut_history` | `{"provider":"claude","account":"Work","days":30,"resolution":"daily"}` | Read saved account observations or daily summaries |
+| `caut_alerts` | `{"family":"quota","provider":"claude","kind":"threshold","limit":20}` | Read durable detections with filter-bound cursor pagination |
 | `caut_budget` | `{"provider":"claude"}` | Check calendar spending limits and each account’s daily or weekly quota thresholds |
 
 Call `caut_report` with `{}` for the last completed UTC week compared with its

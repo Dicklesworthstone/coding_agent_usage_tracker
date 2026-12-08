@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://caut.dev/schemas/alert-history-output.schema.json",
+  "title": "Saved caut alert detections",
+  "type": "object",
+  "required": ["schemaVersion", "command", "generatedAt", "data", "errors", "meta", "family", "dataSource", "live", "storageAvailable", "tableAvailable", "asOf", "since", "until", "provider", "account", "kind", "pagination", "note"],
+  "properties": {
+    "schemaVersion": { "const": "caut.v1" },
+    "command": { "const": "alerts" },
+    "generatedAt": { "type": "string", "format": "date-time" },
+    "data": { "type": "array", "maxItems": 1000, "items": { "type": "object" } },
+    "errors": { "type": "array", "items": { "type": "string" } },
+    "meta": {
+      "type": "object", "required": ["format", "runtime", "flags"],
+      "properties": {
+        "format": { "const": "json" },
+        "runtime": { "enum": ["mcp", "daemon"] },
+        "flags": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "family": { "enum": ["quota", "budget"] },
+    "dataSource": { "const": "history" },
+    "live": { "const": false },
+    "storageAvailable": { "type": "boolean" },
+    "tableAvailable": { "type": "boolean" },
+    "asOf": { "type": "string", "format": "date-time" },
+    "since": { "type": "string", "format": "date-time" },
+    "until": { "type": "string", "format": "date-time" },
+    "provider": { "type": ["string", "null"] },
+    "account": { "type": ["string", "null"] },
+    "kind": { "type": ["string", "null"] },
+    "pagination": {
+      "type": "object", "required": ["limit", "returned", "hasMore", "nextCursor"],
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "returned": { "type": "integer", "minimum": 0, "maximum": 1000 },
+        "hasMore": { "type": "boolean" },
+        "nextCursor": { "type": ["string", "null"] }
+      }
+    },
+    "note": { "type": "string" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "family": { "const": "quota" } } },
+      "then": { "properties": { "data": { "items": { "$ref": "#/$defs/QuotaDetection" } } } }
+    },
+    {
+      "if": { "properties": { "family": { "const": "budget" } } },
+      "then": { "properties": { "data": { "items": { "$ref": "#/$defs/BudgetDetection" } }, "kind": { "type": "null" } } }
+    }
+  ],
+  "$defs": {
+    "Detection": {
+      "type": "object", "required": ["id", "detectedAt", "origin"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 },
+        "detectedAt": { "type": "string", "format": "date-time" },
+        "origin": { "enum": ["watch", "daemon"] }
+      }
+    },
+    "QuotaDetection": {
+      "allOf": [{ "$ref": "#/$defs/Detection" }],
+      "required": ["provider", "source", "account", "quota", "observedAt", "usedPercent", "resetsAt", "condition"],
+      "properties": {
+        "provider": { "type": "string" },
+        "source": { "type": "string" },
+        "account": { "type": ["string", "null"] },
+        "quota": { "type": "string" },
+        "observedAt": { "type": "string", "format": "date-time" },
+        "usedPercent": { "type": "number", "minimum": 0 },
+        "resetsAt": { "type": ["string", "null"], "format": "date-time" },
+        "condition": {
+          "type": "object", "required": ["kind"],
+          "description": "Typed detector evidence. Additional conditions and fields may be added without changing this envelope.",
+          "properties": { "kind": { "type": "string", "minLength": 1 } },
+          "allOf": [
+            {
+              "if": { "properties": { "kind": { "const": "threshold" } } },
+              "then": { "required": ["percent"], "properties": { "percent": { "type": "integer", "minimum": 0, "maximum": 100 } } }
+            },
+            {
+              "if": { "properties": { "kind": { "const": "forecast" } } },
+              "then": { "required": ["withinMinutes", "seconds"], "properties": { "withinMinutes": { "type": "integer", "minimum": 1 }, "seconds": { "type": "number", "minimum": 0 } } }
+            }
+          ]
+        }
+      }
+    },
+    "BudgetDetection": {
+      "allOf": [{ "$ref": "#/$defs/Detection" }],
+      "required": ["eventId", "provider", "providers", "account", "health", "details"],
+      "properties": {
+        "eventId": { "type": "string", "minLength": 1 },
+        "provider": { "type": ["string", "null"] },
+        "providers": { "type": "array", "items": { "type": "string" } },
+        "account": { "type": ["string", "null"] },
+        "health": { "enum": ["warning", "exceeded", "unknown"] },
+        "details": { "type": "object", "required": ["kind", "period"], "properties": {
+          "kind": { "enum": ["cost", "quota"] },
+          "period": { "enum": ["daily", "weekly", "monthly"] }
+        } }
+      }
+    }
+  }
+}

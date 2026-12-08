@@ -1,5 +1,6 @@
 //! Core data models and provider infrastructure.
 
+pub(crate) mod alert_query;
 pub(crate) mod api_rate_limit;
 pub mod budget_alerts;
 pub mod budget_status;

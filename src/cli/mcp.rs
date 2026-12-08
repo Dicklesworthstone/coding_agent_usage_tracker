@@ -12,7 +12,7 @@
 //!
 //! Tools: `caut_usage_status`, `caut_recommend_account`,
 //! `caut_switch_account`, `caut_forecast`, `caut_cost`, `caut_budget`, `caut_history`,
-//! `caut_report`.
+//! `caut_report`, `caut_alerts`.
 //! Resources expose provider metadata and stored account observations.
 //! Subscriptions observe local persistence only; they never fetch provider APIs.
 
@@ -35,6 +35,7 @@ use self::local_work::{LocalWork, WorkError};
 use crate::cli::args::UsageArgs;
 use crate::cli::rotation::{self, DEFAULT_MIN_REMAINING, ranked_accounts};
 use crate::cli::usage::{UsageReadSelection, UsageResults, fetch_usage, usage_read_selections};
+use crate::core::alert_query::{self, AlertQuery};
 use crate::core::cost_scanner::CostScanner;
 use crate::core::models::{ProviderPayload, RateWindow, RobotOutput, UsageCacheInfo};
 use crate::core::prediction::{
@@ -563,6 +564,7 @@ impl McpServer {
             "caut_budget" => budget(&args, &self.local_work).await,
             "caut_history" => self.history(&args).await,
             "caut_report" => periodic_report(&args, &self.local_work).await,
+            "caut_alerts" => self.alerts(&args).await,
             _ => return Err((code::INVALID_PARAMS, format!("Unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -591,6 +593,20 @@ impl McpServer {
         }
         let results = fetch_usage(&usage_args).await?;
         Ok(usage_summary(&results, Utc::now()))
+    }
+
+    async fn alerts(&self, args: &Value) -> Result<Value> {
+        let query: AlertQuery = serde_json::from_value(args.clone())
+            .map_err(|error| CautError::Config(format!("Invalid alert arguments: {error}")))?;
+        let request = query.resolve(Utc::now())?;
+        let path = self.history_path.clone();
+        self.local_work
+            .run(move || {
+                let page = alert_query::read(&path, &request, "mcp")?;
+                serde_json::to_value(page).map_err(CautError::from)
+            })
+            .await
+            .map_err(WorkError::into_tool_error)?
     }
 
     async fn history(&self, args: &Value) -> Result<Value> {
@@ -1728,6 +1744,7 @@ fn tool_definitions() -> Value {
         },
         history_tool_definition(&providers),
         report_tool_definition(),
+        alerts_tool_definition(&providers),
         {
             "name": "caut_budget",
             "title": "Budget status",
@@ -1745,6 +1762,38 @@ fn tool_definitions() -> Value {
                 .expect("the embedded budget tool schema is valid JSON")
         }
     ])
+}
+
+fn alerts_tool_definition(providers: &[&str]) -> Value {
+    let kinds: Vec<_> = ["threshold", "forecast", "spike"]
+        .into_iter()
+        .filter(|kind| kind.parse::<crate::storage::alerts::AlertKind>().is_ok())
+        .collect();
+    json!({
+        "name": "caut_alerts",
+        "title": "Saved alert detections",
+        "description": "Read durable quota or budget detections without provider calls or database writes. Defaults to quota alerts from the last seven days. Detections describe historical evidence, not current health or notification delivery. A provider filter on budget alerts also includes aggregate budgets containing that provider.",
+        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+        "inputSchema": {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+                "family": { "type": "string", "enum": ["quota", "budget"], "default": "quota" },
+                "provider": { "type": "string", "enum": providers },
+                "account": { "type": "string", "minLength": 1, "maxLength": 1024,
+                    "description": "Exact recorded account label, case-sensitive; not a lookup of the account's present identity." },
+                "kind": { "type": "string", "enum": kinds, "description": "Quota alerts only." },
+                "since": { "type": "string", "minLength": 1,
+                    "description": "Inclusive detection-time start: UTC YYYY-MM-DD or RFC 3339 timestamp. Defaults to seven days before until." },
+                "until": { "type": "string", "minLength": 1,
+                    "description": "Inclusive detection-time end: UTC date or RFC 3339 timestamp. Defaults to now; today's end date is capped at now. Future bounds are rejected." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 },
+                "cursor": { "type": "string", "minLength": 1, "maxLength": 4096,
+                    "description": "Use pagination.nextCursor with unchanged family, provider, account, kind, since and until. Page size may change." }
+            }
+        },
+        "outputSchema": serde_json::from_str::<Value>(include_str!("../../schemas/alert-history-output.schema.json"))
+            .expect("the embedded alert history schema is valid JSON")
+    })
 }
 
 fn report_tool_definition() -> Value {
@@ -2905,12 +2954,59 @@ mod tests {
                 "caut_cost",
                 "caut_history",
                 "caut_report",
+                "caut_alerts",
                 "caut_budget"
             ]
         );
         for tool in tools {
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
+    }
+
+    #[tokio::test]
+    async fn alert_tool_validates_before_admitting_bounded_local_work() {
+        let (mut server, _dir) = server();
+        server.local_work = LocalWork::gated(
+            0,
+            Duration::from_secs(30),
+            Arc::new(|| panic!("invalid or busy alert queries must not read storage")),
+        );
+        for arguments in [
+            json!({"family": null}),
+            json!({"provider": null}),
+            json!({"account": null}),
+            json!({"kind": null}),
+            json!({"since": null}),
+            json!({"until": null}),
+            json!({"cursor": null}),
+            json!({"limit": null}),
+            json!({"limit": "1"}),
+            json!({"limit": 0}),
+            json!({"limit": 1001}),
+            json!({"family": "both"}),
+            json!({"provider": "both"}),
+            json!({"account": " "}),
+            json!({"kind": "other"}),
+            json!({"family": "budget", "kind": "threshold"}),
+            json!({"until": "2999-01-01"}),
+            json!({"since": "2025-01-02", "until": "2025-01-01"}),
+            json!({"cursor": "invalid"}),
+            json!({"path": "/other/history"}),
+        ] {
+            let result = server
+                .call_tool(&json!({"name": "caut_alerts", "arguments": arguments}))
+                .await
+                .unwrap();
+            assert_eq!(result["isError"], true, "{arguments}: {result}");
+            assert_eq!(result["structuredContent"]["errorCode"], Value::Null);
+        }
+        let busy = server
+            .call_tool(&json!({"name": "caut_alerts", "arguments": {}}))
+            .await
+            .unwrap();
+        assert_eq!(busy["structuredContent"]["errorCode"], "local_work_busy");
+        assert_eq!(busy["structuredContent"]["retryable"], true);
+        assert!(!server.history_path.exists());
     }
 
     #[tokio::test]

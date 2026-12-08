@@ -15,6 +15,9 @@ use crate::error::{CautError, Result};
 const DOCUMENT_VERSION: i64 = 1;
 const MAX_HISTORY_LIMIT: u32 = 1_000;
 
+// Insertion high-water mark, exclusive detection position, and requested size.
+type PageBounds = (i64, Option<(DateTime<Utc>, i64)>, u16);
+
 /// Inclusive detection-time bounds and exact account labels. A provider filter
 /// includes both that provider's own budgets and aggregate budgets containing it.
 #[derive(Debug, Clone)]
@@ -114,7 +117,28 @@ impl<'a> BudgetHistory<'a> {
         if !self.is_available()? {
             return Ok(Vec::new());
         }
-        let (sql, values) = query(filter);
+        self.read_query(query(filter, None))
+    }
+
+    /// Read one bounded keyset page and a lookahead row from the caller's snapshot.
+    pub(crate) fn page(
+        &self,
+        filter: &BudgetAlertFilter,
+        max_id: i64,
+        before: Option<(DateTime<Utc>, i64)>,
+        limit: u16,
+    ) -> Result<Vec<RecordedBudgetAlert>> {
+        filter.validate()?;
+        if !(1..=1000).contains(&limit) || max_id < 0 {
+            return Err(CautError::Config("Invalid budget alert page bounds".into()));
+        }
+        self.read_query(query(filter, Some((max_id, before, limit))))
+    }
+
+    fn read_query(
+        &self,
+        (sql, values): (String, Vec<rusqlite::types::Value>),
+    ) -> Result<Vec<RecordedBudgetAlert>> {
         let mut statement = self
             .conn
             .prepare(&sql)
@@ -221,7 +245,10 @@ fn insert_alert(
     Ok(())
 }
 
-fn query(filter: &BudgetAlertFilter) -> (String, Vec<rusqlite::types::Value>) {
+fn query(
+    filter: &BudgetAlertFilter,
+    page: Option<PageBounds>,
+) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
     let mut sql = "SELECT id, detected_at_s, detected_at_ns, origin, document_version,
                    event_id, provider, providers_json, account, health, alert_json
@@ -249,8 +276,21 @@ fn query(filter: &BudgetAlertFilter) -> (String, Vec<rusqlite::types::Value>) {
             values.push(Value::Integer(i64::from(bound.timestamp_subsec_nanos())));
         }
     }
+    if let Some((max_id, before, _)) = page {
+        sql.push_str(" AND id <= ?");
+        values.push(Value::Integer(max_id));
+        if let Some((at, id)) = before {
+            sql.push_str(" AND (detected_at_s, detected_at_ns, id) < (?, ?, ?)");
+            values.push(Value::Integer(at.timestamp()));
+            values.push(Value::Integer(i64::from(at.timestamp_subsec_nanos())));
+            values.push(Value::Integer(id));
+        }
+    }
     sql.push_str(" ORDER BY detected_at_s DESC, detected_at_ns DESC, id DESC LIMIT ?");
-    values.push(Value::Integer(i64::from(filter.limit)));
+    values.push(Value::Integer(page.map_or_else(
+        || i64::from(filter.limit),
+        |(_, _, limit)| i64::from(limit) + 1,
+    )));
     (sql, values)
 }
 
