@@ -2347,8 +2347,17 @@ failures retain MCP's `isError` result format; worker failures also include
 | `caut_cost` | `{"provider":"both"}` | Scan local costs; select `claude`, `codex`, `gemini`, `both`, or `all` |
 | `caut_report` | `{"provider":"all","period":"month","limit":20}` | Compare adjacent periods using native receipts and retained history |
 | `caut_history` | `{"provider":"claude","account":"Work","days":30,"resolution":"daily"}` | Read saved account observations or daily summaries |
+| `caut_account_analytics` | `{"provider":"claude","days":7,"min_remaining":30}` | Compare saved account utilization, rotation outcomes and candidates with enough observed headroom |
 | `caut_alerts` | `{"family":"quota","provider":"claude","kind":"threshold","limit":20}` | Read durable detections with filter-bound cursor pagination |
 | `caut_budget` | `{"provider":"claude"}` | Check calendar spending limits and each account’s daily or weekly quota thresholds |
+
+`caut_account_analytics` returns the same report as `caut accounts analytics --json`.
+It reads the local registry and history, including native logins. Select an account
+by exact registry ID, email or label. Passing `scope` selects an exact model
+quota, for example a Gemini model. Consumption is measured in percentage points
+between comparable observations. Candidate accounts require a fresh observation
+and live validation before switching. The report includes its scan limits and
+truncation flags.
 
 Call `caut_report` with `{}` for the last completed UTC week compared with its
 predecessor, using Claude and Codex. `provider: "all"` adds Gemini. Calendar

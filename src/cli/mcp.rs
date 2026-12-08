@@ -12,7 +12,7 @@
 //!
 //! Tools: `caut_usage_status`, `caut_recommend_account`,
 //! `caut_switch_account`, `caut_forecast`, `caut_cost`, `caut_budget`, `caut_history`,
-//! `caut_report`, `caut_alerts`.
+//! `caut_report`, `caut_alerts`, `caut_account_analytics`.
 //! Resources expose provider metadata and stored account observations.
 //! Subscriptions observe local persistence only; they never fetch provider APIs.
 
@@ -384,6 +384,7 @@ impl PendingCalls {
                         | "caut_history"
                         | "caut_report"
                         | "caut_alerts"
+                        | "caut_account_analytics"
                 )
             );
         let resource_request = matches!(method.as_str(), "resources/read" | "resources/subscribe");
@@ -639,6 +640,7 @@ impl McpServer {
             "caut_history" => self.history(&args).await,
             "caut_report" => periodic_report(&args, &self.local_work).await,
             "caut_alerts" => self.alerts(&args).await,
+            "caut_account_analytics" => self.account_analytics(&args).await,
             _ => return Err((code::INVALID_PARAMS, format!("Unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -681,6 +683,41 @@ impl McpServer {
             })
             .await
             .map_err(WorkError::into_tool_error)?
+    }
+
+    async fn account_analytics(&self, args: &Value) -> Result<Value> {
+        use crate::cli::accounts::analytics::{AnalyticsArgs, query_json};
+        use clap::{Args, FromArgMatches};
+
+        let fields = args.as_object().ok_or_else(|| {
+            CautError::Config("Account analytics arguments must be an object".into())
+        })?;
+        let mut options = vec!["caut_account_analytics".to_owned()];
+        for (key, value) in fields {
+            let option = match key.as_str() {
+                "provider" | "account" | "since" | "until" | "window" | "scope" => {
+                    value.as_str().map(str::to_owned)
+                }
+                "days" | "max_gap_minutes" | "dormant_days" => {
+                    value.as_u64().map(|number| number.to_string())
+                }
+                "min_remaining" if value.is_number() => Some(value.to_string()),
+                _ => None,
+            }
+            .ok_or_else(|| CautError::Config(format!("Unknown or invalid account analytics argument: {key}")))?;
+            // A selector can contain spaces, equal signs or start with a hyphen.
+            // Pass each option as one value to the existing CLI parser.
+            options.push(format!("--{}={option}", key.replace('_', "-")));
+        }
+        let matches = AnalyticsArgs::augment_args(clap::Command::new("caut_account_analytics"))
+            .try_get_matches_from(options)
+            .map_err(|error| CautError::Config(error.to_string()))?;
+        let query = AnalyticsArgs::from_arg_matches(&matches)
+            .map_err(|error| CautError::Config(error.to_string()))?;
+        let path = self.history_path.clone();
+        let now = Utc::now();
+        self.local_work.run(move || query_json(&path, &query, now))
+            .await.map_err(WorkError::into_tool_error)?
     }
 
     async fn history(&self, args: &Value) -> Result<Value> {
@@ -1819,6 +1856,7 @@ fn tool_definitions() -> Value {
         history_tool_definition(&providers),
         report_tool_definition(),
         alerts_tool_definition(&providers),
+        account_analytics_definition(&providers),
         {
             "name": "caut_budget",
             "title": "Budget status",
@@ -1836,6 +1874,47 @@ fn tool_definitions() -> Value {
                 .expect("the embedded budget tool schema is valid JSON")
         }
     ])
+}
+
+fn account_analytics_definition(providers: &[&str]) -> Value {
+    json!({
+        "name": "caut_account_analytics",
+        "title": "Account fleet analytics",
+        "description": "Analyze retained account utilization and rotation history without contacting providers. Reports per-account observations, consumption across comparable intervals, switch outcomes, and fresh candidates to verify before switching. Includes native provider logins and named token accounts.",
+        "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false },
+        "inputSchema": {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+                "provider": { "type": "string", "enum": providers },
+                "account": { "type": "string", "minLength": 1, "description": "Exact registry ID, email or label. Ambiguous labels need an exact ID." },
+                "days": { "type": "integer", "minimum": 1, "maximum": 3650, "default": 30 },
+                "since": { "type": "string", "minLength": 1, "description": "Inclusive UTC date or RFC 3339 timestamp; excludes days." },
+                "until": { "type": "string", "minLength": 1, "description": "Inclusive UTC date or exclusive RFC 3339 timestamp. Defaults to now." },
+                "window": { "type": "string", "enum": ["primary", "secondary", "tertiary"], "default": "primary" },
+                "scope": { "type": "string", "minLength": 1, "description": "Exact model quota label, in place of window. Use for changing model summaries such as Gemini." },
+                "max_gap_minutes": { "type": "integer", "minimum": 1, "maximum": 1440, "default": 60 },
+                "dormant_days": { "type": "integer", "minimum": 1, "maximum": 3650, "default": 7 },
+                "min_remaining": { "type": "number", "minimum": 0, "maximum": 100, "default": 20, "description": "Minimum headroom percentage in every observed quota to suggest a candidate." }
+            },
+            "allOf": [
+                { "not": { "required": ["days", "since"] } },
+                { "not": { "required": ["window", "scope"] } }
+            ]
+        },
+        "outputSchema": {
+            "type": "object",
+            "required": ["schemaVersion", "command", "accounts", "switches", "recommendations", "accountsTruncated", "since", "until"],
+            "properties": {
+                "schemaVersion": { "const": "caut.v1" },
+                "command": { "const": "accounts analytics" },
+                "accounts": { "type": "array", "items": { "type": "object" } },
+                "switches": { "type": "object" },
+                "recommendations": { "type": "array", "items": { "type": "object" } },
+                "accountsTruncated": { "type": "boolean" },
+                "since": { "type": "string" }, "until": { "type": "string" }
+            }
+        }
+    })
 }
 
 fn alerts_tool_definition(providers: &[&str]) -> Value {
@@ -2639,7 +2718,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_local_work_keeps_ping_cancel_and_busy_responses_responsive() {
-        for tool in ["caut_history", "caut_report", "caut_alerts"] {
+        for tool in ["caut_history", "caut_report", "caut_alerts", "caut_account_analytics"] {
             assert_blocked_tool_is_cancellable(tool).await;
         }
     }
@@ -3074,6 +3153,7 @@ mod tests {
                 "caut_history",
                 "caut_report",
                 "caut_alerts",
+                "caut_account_analytics",
                 "caut_budget"
             ]
         );

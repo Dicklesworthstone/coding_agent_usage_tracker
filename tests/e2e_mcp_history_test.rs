@@ -86,6 +86,90 @@ fn response(replies: &[Value], id: u32) -> &Value {
     &replies.iter().find(|value| value["id"] == id).unwrap()["result"]
 }
 
+fn analytics_request(id: u32, arguments: &Value) -> Value {
+    json!({"jsonrpc":"2.0", "id":id, "method":"tools/call",
+           "params":{"name":"caut_account_analytics", "arguments":arguments}})
+}
+
+#[test]
+fn stdio_account_analytics_compares_native_and_named_accounts_using_cli_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    seed_history(home);
+    let now = Utc::now();
+    let path = home.join("data/usage-history.sqlite");
+    {
+        let store = HistoryStore::open(&path).unwrap();
+        let mut native = make_test_provider_payload("claude", "oauth");
+        native.account = None;
+        native.usage.identity.as_mut().unwrap().account_email = Some("native@example.org".into());
+        native.usage.updated_at = now - Duration::seconds(15);
+        native.usage.primary = Some(RateWindow::new(30.0));
+        native.usage.secondary = None;
+        store.record_fetch(&native, SnapshotTrigger::Periodic, None, None).unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let since = (now - Duration::days(3)).to_rfc3339();
+    let until = now.to_rfc3339();
+    let args = json!({"provider":"claude", "since":since, "until":until, "min_remaining":60});
+    let requests = [
+        json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"}),
+        analytics_request(2, &args),
+        analytics_request(3, &json!({"provider":"claude", "account":LABEL})),
+    ];
+    let replies = run_mcp(home, &requests);
+    let tool = response(&replies, 1)["tools"].as_array().unwrap().iter()
+        .find(|tool| tool["name"] == "caut_account_analytics").unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    let result = response(&replies, 2);
+    assert_eq!(result["isError"], false, "{result}");
+    let report = &result["structuredContent"];
+    assert!(jsonschema::validator_for(&tool["outputSchema"]).unwrap().is_valid(report));
+    assert_eq!(report["accounts"].as_array().unwrap().len(), 3);
+    let candidates = report["recommendations"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["label"], "native@example.org");
+    assert_eq!(candidates[0]["tightestRemainingPercent"], 70.0);
+    assert_eq!(candidates[0]["requiresLiveValidation"], true);
+    let selected = &response(&replies, 3)["structuredContent"]["accounts"];
+    assert_eq!(selected.as_array().unwrap().len(), 1);
+    assert_eq!(selected[0]["label"], LABEL);
+    assert_eq!(selected[0]["cohorts"][0]["observedConsumptionPoints"], 20.0);
+
+    let cli = command(home)
+        .args(["accounts", "analytics", "--provider", "claude", "--since", &since,
+               "--until", &until, "--min-remaining", "60", "--json"])
+        .assert().success().get_output().stdout.clone();
+    let mut cli: Value = serde_json::from_slice(&cli).unwrap();
+    let mut actual = report.clone();
+    cli.as_object_mut().unwrap().remove("generatedAt");
+    actual.as_object_mut().unwrap().remove("generatedAt");
+    assert_eq!(actual, cli);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn stdio_account_analytics_validates_filters_and_leaves_empty_history_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let replies = run_mcp(temp.path(), &[
+        analytics_request(1, &json!({})),
+        analytics_request(2, &json!({"account":"absent"})),
+        analytics_request(3, &json!({"days":0})),
+        analytics_request(4, &json!({"scope":"model","window":"primary"})),
+        analytics_request(5, &json!({"min_remaining":"30"})),
+        analytics_request(6, &json!({"days":30,"since":"2025-01-01"})),
+        analytics_request(7, &json!({"unknown":true})),
+    ]);
+    let empty = response(&replies, 1);
+    assert_eq!(empty["isError"], false);
+    assert_eq!(empty["structuredContent"]["accounts"], json!([]));
+    assert_eq!(empty["structuredContent"]["recommendations"], json!([]));
+    for id in 2..=7 {
+        assert_eq!(response(&replies, id)["isError"], true, "id {id}");
+    }
+    assert!(!temp.path().join("data/usage-history.sqlite").exists());
+}
+
 #[test]
 fn standalone_server_negotiates_and_reads_saved_history_over_stdio() {
     let temp = tempfile::tempdir().unwrap();
