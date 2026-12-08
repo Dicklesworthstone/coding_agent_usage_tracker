@@ -215,15 +215,16 @@ pub fn cleanup_old_snapshots(conn: &Connection, retention_days: i64) -> Result<u
         ));
     }
 
-    let cutoff = Utc::now() - Duration::days(retention_days);
-    let cutoff_str = cutoff.to_rfc3339();
-
-    let deleted = conn
-        .execute(
-            "DELETE FROM usage_snapshots WHERE fetched_at < ?1",
-            [cutoff_str],
-        )
-        .map_err(|e| CautError::Other(anyhow::anyhow!("cleanup failed: {e}")))?;
+    let cutoff = Duration::try_days(retention_days)
+        .and_then(|age| Utc::now().checked_sub_signed(age))
+        .ok_or_else(|| CautError::Config("Retention cutoff is outside the timestamp range".into()))?;
+    let transaction = conn
+        .unchecked_transaction()
+        .map_err(|e| CautError::Other(anyhow::anyhow!("begin cleanup: {e}")))?;
+    let (_, deleted) = super::history::expire_snapshots(&transaction, cutoff, false)?;
+    transaction
+        .commit()
+        .map_err(|e| CautError::Other(anyhow::anyhow!("commit cleanup: {e}")))?;
 
     if deleted > 0 {
         conn.execute_batch("VACUUM")

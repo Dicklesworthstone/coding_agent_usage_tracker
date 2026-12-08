@@ -931,10 +931,8 @@ impl HistoryStore {
             } else {
                 receipt_cutoff
             };
-            if policy.compaction_enabled {
-                result.aggregates_created = self.aggregate_old_snapshots(&cutoff)?;
-            }
-            result.detailed_deleted = self.delete_old_snapshots(&cutoff)?;
+            (result.aggregates_created, result.detailed_deleted) =
+                expire_snapshots(&transaction, cutoff, policy.compaction_enabled)?;
             result.session_receipts_deleted =
                 super::session_history::prune_before(&self.conn, receipt_cutoff)?;
         }
@@ -1135,42 +1133,6 @@ impl HistoryStore {
             )
             .map_err(|e| CautError::Other(anyhow::anyhow!("record prune: {e}")))?;
         Ok(())
-    }
-
-    /// Aggregate old snapshots into daily summaries.
-    fn aggregate_old_snapshots(&self, cutoff: &DateTime<Utc>) -> Result<usize> {
-        // Keep registry accounts distinct, including accounts sharing a display
-        // email. Older rows without IDs retain their exact email/org identity.
-        // Append batches: their raw rows are deleted in this same transaction,
-        // so a retry is idempotent and late observations cannot replace history.
-        let sql = "INSERT INTO daily_aggregates (
-                provider, date, account_id, account_email, account_org,
-                primary_avg_used_pct, primary_max_used_pct, primary_min_used_pct, primary_samples,
-                secondary_avg_used_pct, secondary_max_used_pct, secondary_min_used_pct, secondary_samples,
-                tertiary_avg_used_pct, tertiary_max_used_pct, tertiary_min_used_pct, tertiary_samples,
-                total_cost_usd, sample_count, first_fetch, last_fetch
-             ) SELECT provider, date(fetched_at), account_id, account_email, account_org,
-                AVG(primary_used_pct), MAX(primary_used_pct), MIN(primary_used_pct), COUNT(primary_used_pct),
-                AVG(secondary_used_pct), MAX(secondary_used_pct), MIN(secondary_used_pct), COUNT(secondary_used_pct),
-                AVG(tertiary_used_pct), MAX(tertiary_used_pct), MIN(tertiary_used_pct), COUNT(tertiary_used_pct),
-                MAX(cost_today_usd), COUNT(*), MIN(fetched_at), MAX(fetched_at)
-             FROM usage_snapshots WHERE fetched_at < ?1
-             GROUP BY provider, date(fetched_at), account_id, account_email, account_org";
-        self.conn
-            .execute(sql, [cutoff.to_rfc3339()])
-            .map_err(|e| CautError::Other(anyhow::anyhow!("write daily summaries: {e}")))
-    }
-
-    /// Delete old snapshots (after aggregation).
-    fn delete_old_snapshots(&self, cutoff: &DateTime<Utc>) -> Result<usize> {
-        let deleted = self
-            .conn
-            .execute(
-                "DELETE FROM usage_snapshots WHERE fetched_at < ?1",
-                [cutoff.to_rfc3339()],
-            )
-            .map_err(|e| CautError::Other(anyhow::anyhow!("delete snapshots: {e}")))?;
-        Ok(deleted)
     }
 
     /// Delete old aggregates.
@@ -1409,6 +1371,87 @@ fn observed_account(
         .to_string(),
     );
     Some(account)
+}
+
+/// Select by exact instant once, then archive and delete those same IDs in the
+/// caller's transaction. Raw timestamp text may carry offsets and fractional
+/// seconds that `SQLite`'s date functions would round into the next UTC day.
+pub(super) fn expire_snapshots(
+    tx: &rusqlite::Transaction<'_>,
+    cutoff: DateTime<Utc>,
+    compact: bool,
+) -> Result<(usize, usize)> {
+    let error = |e| CautError::Other(anyhow::anyhow!("prune usage snapshots: {e}"));
+    tx.execute_batch(
+        "CREATE TEMP TABLE caut_expired_snapshots (
+            id INTEGER PRIMARY KEY, utc_day TEXT, utc_at TEXT
+         )",
+    )
+    .map_err(error)?;
+    {
+        // RFC 3339 uses a four-digit local year and offsets of less than a
+        // day. This broad index bound only discards definitely newer dates.
+        let bound = cutoff
+            .date_naive()
+            .checked_add_days(chrono::Days::new(2))
+            .filter(|day| (0..=9999).contains(&day.year()))
+            .map(|day| day.to_string());
+        let sql = if bound.is_some() {
+            "SELECT id, fetched_at FROM usage_snapshots WHERE fetched_at < ?1"
+        } else {
+            "SELECT id, fetched_at FROM usage_snapshots"
+        };
+        let mut source = tx.prepare(sql).map_err(error)?;
+        let mut rows = source
+            .query(rusqlite::params_from_iter(bound))
+            .map_err(error)?;
+        let mut insert = tx
+            .prepare("INSERT INTO temp.caut_expired_snapshots(id, utc_day, utc_at) VALUES (?1, ?2, ?3)")
+            .map_err(error)?;
+        while let Some(row) = rows.next().map_err(error)? {
+            let at = parse_timestamp(&row.get::<_, String>(1).map_err(error)?)?;
+            if at < cutoff {
+                insert.execute(params![
+                    row.get::<_, i64>(0).map_err(error)?,
+                    compact.then(|| at.date_naive().to_string()),
+                    compact.then(|| at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
+                ]).map_err(error)?;
+            }
+        }
+    }
+    // Fixed-width UTC timestamps sort chronologically within each UTC day.
+    // Append late samples to avoid replacing an earlier batch for the same day.
+    let summaries = if compact {
+        tx.execute(
+            "INSERT INTO daily_aggregates (
+                provider, date, account_id, account_email, account_org,
+                primary_avg_used_pct, primary_max_used_pct, primary_min_used_pct, primary_samples,
+                secondary_avg_used_pct, secondary_max_used_pct, secondary_min_used_pct, secondary_samples,
+                tertiary_avg_used_pct, tertiary_max_used_pct, tertiary_min_used_pct, tertiary_samples,
+                total_cost_usd, sample_count, first_fetch, last_fetch
+             ) SELECT provider, expired.utc_day, account_id, account_email, account_org,
+                AVG(primary_used_pct), MAX(primary_used_pct), MIN(primary_used_pct), COUNT(primary_used_pct),
+                AVG(secondary_used_pct), MAX(secondary_used_pct), MIN(secondary_used_pct), COUNT(secondary_used_pct),
+                AVG(tertiary_used_pct), MAX(tertiary_used_pct), MIN(tertiary_used_pct), COUNT(tertiary_used_pct),
+                MAX(cost_today_usd), COUNT(*), MIN(expired.utc_at), MAX(expired.utc_at)
+             FROM temp.caut_expired_snapshots AS expired
+             JOIN usage_snapshots AS s ON s.id = expired.id
+             GROUP BY provider, expired.utc_day, account_id, account_email, account_org",
+            [],
+        )
+        .map_err(error)?
+    } else {
+        0
+    };
+    let deleted = tx
+        .execute(
+            "DELETE FROM usage_snapshots WHERE id IN (SELECT id FROM temp.caut_expired_snapshots)",
+            [],
+        )
+        .map_err(error)?;
+    tx.execute_batch("DROP TABLE temp.caut_expired_snapshots")
+        .map_err(error)?;
+    Ok((summaries, deleted))
 }
 
 fn map_row(row: &Row<'_>) -> rusqlite::Result<StoredSnapshot> {
@@ -2073,6 +2116,78 @@ mod tests {
             )
             .expect("summarized observations");
         assert_eq!(summarized, 1);
+    }
+
+    #[test]
+    fn retention_compacts_the_utc_day_and_keeps_the_exact_cutoff() {
+        let store = open_temp_store();
+        let cutoff = start_of_day((Utc::now() - Duration::days(5)).date_naive());
+        let day = cutoff.date_naive();
+        let previous = (cutoff - Duration::days(1)).date_naive();
+        // The older instant sorts later as text. SQLite's timestamp parser also
+        // rounds the last nanosecond up to midnight.
+        let first = format!("{day}T02:00:00+05:00");
+        let last = format!("{previous}T21:59:59.999999999-02:00");
+        let equal = format!("{previous}T19:00:00-05:00");
+        let newer = format!("{previous}T19:00:00.000000001-05:00");
+        for raw in [&first, &last, &equal, &newer] {
+            store.conn.execute(
+                "INSERT INTO usage_snapshots(provider, source, fetched_at) VALUES ('codex','test',?1)",
+                [raw],
+            ).unwrap();
+        }
+        let policy = RetentionPolicy::default().with_detailed_days(5);
+        for dry_run in [true, false] {
+            let result = store.prune(&policy, dry_run).unwrap();
+            assert_eq!((result.aggregates_created, result.detailed_deleted), (1, 2));
+            assert_eq!(store.count_rows("usage_snapshots").unwrap(), if dry_run { 4 } else { 2 });
+        }
+        let summary: (String, i64, String, String) = store.conn.query_row(
+            "SELECT date, sample_count, first_fetch, last_fetch FROM daily_aggregates",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(summary, (
+            previous.to_string(), 2,
+            format!("{previous}T21:00:00.000000000Z"),
+            format!("{previous}T23:59:59.999999999Z"),
+        ));
+        let kept = store.conn.query_row(
+            "SELECT COUNT(*) FROM usage_snapshots WHERE fetched_at IN (?1,?2)",
+            params![equal, newer], |row| row.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(kept, 2);
+    }
+
+    #[test]
+    fn expiration_preserves_nanoseconds_and_rolls_back_on_invalid_candidate() {
+        let store = open_temp_store();
+        let cutoff = parse_timestamp("2026-03-07T23:59:00.000000001Z").unwrap();
+        for raw in [
+            "2026-03-08T23:58:00+23:59",
+            "2026-03-07T18:59:00.000000001-05:00",
+            "2026-03-07T23:59:00.000000002Z",
+            "0000-invalid",
+        ] {
+            store.conn.execute(
+                "INSERT INTO usage_snapshots(provider, source, fetched_at) VALUES ('codex','test',?1)",
+                [raw],
+            ).unwrap();
+        }
+        let tx = store.conn.unchecked_transaction().unwrap();
+        assert!(expire_snapshots(&tx, cutoff, false).is_err());
+        tx.rollback().unwrap();
+        assert_eq!(store.count_rows("usage_snapshots").unwrap(), 4);
+        store.conn.execute("DELETE FROM usage_snapshots WHERE fetched_at = '0000-invalid'", []).unwrap();
+        let tx = store.conn.unchecked_transaction().unwrap();
+        assert_eq!(expire_snapshots(&tx, cutoff, false).unwrap(), (0, 1));
+        tx.commit().unwrap();
+        let retained = store.conn.query_row(
+            "SELECT COUNT(*) FROM usage_snapshots WHERE fetched_at IN (
+                '2026-03-07T18:59:00.000000001-05:00','2026-03-07T23:59:00.000000002Z')",
+            [], |row| row.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(retained, 2);
     }
 
     #[test]
