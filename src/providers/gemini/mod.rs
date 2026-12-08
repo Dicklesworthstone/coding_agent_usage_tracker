@@ -157,7 +157,11 @@ pub(crate) fn credential_paths() -> Vec<PathBuf> {
 fn credentials_for(ctx: &FetchContext) -> Result<Credentials> {
     let mut credentials = load_credentials(ctx)?;
     resolve_client_metadata(&mut credentials);
-    if let Some(project) = common::env_secret(&["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"])
+    // Named accounts may bind their own Code Assist project. A process-wide
+    // project still configures the native login or an unscoped saved token.
+    if (ctx.account_token().is_none() || credentials.project().is_none())
+        && let Some(project) =
+            common::env_secret(&["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"])
     {
         credentials.project_id = Some(project);
     }
@@ -1128,6 +1132,50 @@ mod tests {
             load_credentials(&ctx),
             Err(CautError::AuthInvalid { .. })
         ));
+    }
+
+    #[test]
+    fn selected_account_project_wins_over_process_default() {
+        let _lock = crate::test_utils::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = isolate_env(dir.path());
+        let _project = EnvGuard::set("GOOGLE_CLOUD_PROJECT", Some("process-default"));
+        for (raw, expected) in [
+            (
+                r#"{"access_token":"token","project_id":"named","quota_project_id":"billing"}"#,
+                "named",
+            ),
+            (
+                r#"{"access_token":"token","quota_project_id":"billing"}"#,
+                "billing",
+            ),
+            ("token", "process-default"),
+        ] {
+            let ctx = FetchContext::with_account("selected", raw);
+            assert_eq!(
+                credentials_for(&ctx).unwrap().project().as_deref(),
+                Some(expected)
+            );
+            let first = credential_fingerprint(&ctx).unwrap();
+            let _other = EnvGuard::set("GOOGLE_CLOUD_PROJECT", Some("other-project"));
+            assert_eq!(
+                first == credential_fingerprint(&ctx).unwrap(),
+                expected != "process-default"
+            );
+        }
+        fs::create_dir_all(dir.path().join(".gemini")).unwrap();
+        fs::write(
+            credential_path().unwrap(),
+            r#"{"access_token":"local","quota_project_id":"billing"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            credentials_for(&FetchContext::default())
+                .unwrap()
+                .project()
+                .as_deref(),
+            Some("process-default")
+        );
     }
 
     #[test]
