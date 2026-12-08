@@ -311,6 +311,8 @@ impl PendingCalls {
                         | "caut_cost"
                         | "caut_budget"
                         | "caut_history"
+                        | "caut_report"
+                        | "caut_alerts"
                 )
             );
         let resource_request = matches!(
@@ -2565,22 +2567,24 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_local_work_keeps_ping_cancel_and_busy_responses_responsive() {
+        for tool in ["caut_history", "caut_report", "caut_alerts"] {
+            assert_blocked_tool_is_cancellable(tool).await;
+        }
+    }
+
+    async fn assert_blocked_tool_is_cancellable(tool: &str) {
         let (mut server, _dir) = server();
         let (release, running) = hold_local_worker(&mut server);
         let (mut client_write, server_read) = tokio::io::duplex(8192);
         let (server_write, client_read) = tokio::io::duplex(8192);
         let task = tokio::spawn(serve_transport(server, server_read, server_write));
         let mut responses = BufReader::new(client_read).lines();
-        client_write
-            .write_all(
-                concat!(
-                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",",
-                    "\"params\":{\"name\":\"caut_history\",\"arguments\":{}}}\n",
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
+        write_message(
+            &mut client_write,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool}}),
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(Duration::from_secs(5), running)
             .await
             .unwrap()

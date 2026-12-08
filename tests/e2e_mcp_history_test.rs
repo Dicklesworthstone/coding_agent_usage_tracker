@@ -87,6 +87,41 @@ fn response(replies: &[Value], id: u32) -> &Value {
 }
 
 #[test]
+fn standalone_server_negotiates_and_reads_saved_history_over_stdio() {
+    let temp = tempfile::tempdir().unwrap();
+    seed_history(temp.path());
+    let handshake = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1" } }
+    });
+    let query = history_request(2, &json!({"provider":"claude", "account": LABEL}));
+    let output = Command::new(env!("CARGO_BIN_EXE_caut-mcp"))
+        .env("CAUT_DATA_DIR", temp.path().join("data"))
+        .env("CAUT_CONFIG_DIR", temp.path().join("config"))
+        .timeout(std::time::Duration::from_secs(10))
+        .write_stdin(format!("{handshake}\n{query}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let replies: Vec<Value> = std::str::from_utf8(&output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(response(&replies, 1)["protocolVersion"], "2025-06-18");
+    let result = response(&replies, 2);
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["structuredContent"]["meta"]["runtime"], "mcp");
+    let rows = result["structuredContent"]["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["accountLabel"] == LABEL));
+}
+
+#[test]
 fn stdio_history_reads_exact_accounts_and_resumes_pages_across_processes() {
     let temp = tempfile::tempdir().unwrap();
     seed_history(temp.path());

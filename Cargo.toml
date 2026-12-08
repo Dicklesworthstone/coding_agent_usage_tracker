@@ -2,6 +2,7 @@
 name = "caut"
 version = "0.1.0"
 edition = "2024"
+default-run = "caut"
 rust-version = "1.89"
 description = "Coding Agent Usage Tracker - CLI for monitoring LLM provider usage"
 license = "MIT"
@@ -12,6 +13,10 @@ categories = ["command-line-utilities"]
 [[bin]]
 name = "caut"
 path = "src/main.rs"
+
+[[bin]]
+name = "caut-mcp"
+path = "src/bin/caut-mcp.rs"
 
 [dependencies]
 # CLI argument parsing

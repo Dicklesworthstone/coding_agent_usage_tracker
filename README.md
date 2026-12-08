@@ -2305,18 +2305,17 @@ so a successful refresh cannot make another provider's old quota appear fresh.
 
 ### `caut mcp`
 
-Connect an MCP client to caut as a subprocess:
+Both `caut mcp` and the standalone `caut-mcp` executable serve the same tools
+over stdio. Cargo installs both executables by default. To register the
+standalone server with Claude Code, run:
 
 ```bash
-caut mcp
-
-# Example registration in Claude Code
-claude mcp add caut -- caut mcp
+claude mcp add caut -- caut-mcp
 ```
 
 The transport is newline-delimited JSON-RPC over stdin/stdout, with logs on stderr.
-It runs independently of the HTTP server. Local cost, budget and history reports,
-stored-resource reads and subscription polling run outside the protocol loop, so
+It runs independently of the HTTP server. Local cost, budget, history, period
+report and alert queries, stored-resource reads and subscription polling run outside the protocol loop, so
 slow disks do not prevent pings, cancellation or subscription changes. Up to four
 local operations can run at once. A full worker pool returns a retryable busy
 error; a local operation has a 30-second response deadline. Cancelling or timing

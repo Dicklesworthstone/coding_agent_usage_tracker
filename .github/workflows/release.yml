@@ -68,7 +68,7 @@ jobs:
         run: |
           mkdir -p dist
           cd target/${{ matrix.target }}/release
-          tar -cJf ../../../dist/${{ matrix.asset }}.tar.xz ${{ matrix.artifact }}
+          tar -cJf ../../../dist/${{ matrix.asset }}.tar.xz ${{ matrix.artifact }} caut-mcp
           cd ../../../dist
           shasum -a 256 "${{ matrix.asset }}.tar.xz" > "${{ matrix.asset }}.tar.xz.sha256"
 
@@ -77,7 +77,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
-          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.artifact }}" -DestinationPath "dist/${{ matrix.asset }}.zip"
+          $release = "target/${{ matrix.target }}/release"
+          Compress-Archive -Path "$release/${{ matrix.artifact }}","$release/caut-mcp.exe" -DestinationPath "dist/${{ matrix.asset }}.zip"
           cd dist
           $hash = (Get-FileHash -Algorithm SHA256 "${{ matrix.asset }}.zip").Hash.ToLower()
           "$hash  ${{ matrix.asset }}.zip" | Out-File -Encoding ASCII "${{ matrix.asset }}.zip.sha256"
