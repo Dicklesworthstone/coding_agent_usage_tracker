@@ -62,11 +62,13 @@ impl SourceMode {
 /// The usage command builds one of these per provider (or per token account
 /// with `--all-accounts`) so a strategy can prefer an explicitly selected
 /// credential over whatever it would discover on its own.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct FetchContext {
     /// Credential from a selected token account: an API key, a cookie header,
     /// or an OAuth access token, depending on the provider.
     pub account_token: Option<String>,
+    /// Explicit registered Codex home, bound to its enrolled identity.
+    pub codex_profile: Option<crate::providers::codex::CodexProfile>,
     /// Label of the selected token account, echoed into the payload.
     pub account_label: Option<String>,
     /// Stable token-store identifier, used to attribute history even when
@@ -85,12 +87,25 @@ pub struct FetchContext {
     pub auth_recovery_disabled: bool,
 }
 
+impl std::fmt::Debug for FetchContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchContext")
+            .field("account_label", &self.account_label)
+            .field("account_id", &self.account_id)
+            .field("strategies", &self.strategies)
+            .field("deadline", &self.deadline)
+            .field("auth_recovery_disabled", &self.auth_recovery_disabled)
+            .finish_non_exhaustive()
+    }
+}
+
 impl FetchContext {
     /// Context carrying a token-account credential.
     #[must_use]
     pub fn with_account(label: impl Into<String>, token: impl Into<String>) -> Self {
         Self {
             account_token: Some(token.into()),
+            codex_profile: None,
             account_label: Some(label.into()),
             account_id: None,
             api_base: None,
@@ -134,6 +149,14 @@ impl FetchContext {
     /// # Errors
     /// Returns an authentication error when a selected token is missing or empty.
     pub(crate) fn validate_account_token(&self, provider: Provider) -> Result<()> {
+        if self.codex_profile.is_some()
+            && (provider != Provider::Codex || self.account_token().is_none())
+        {
+            return Err(CautError::AuthInvalid {
+                provider: provider.cli_name().to_string(),
+                reason: "the linked Codex profile is unavailable or its login identity changed; check its auth.json or link the new account".to_string(),
+            });
+        }
         let selected = self.account_token.is_some()
             || self.account_label.is_some()
             || self.account_id.is_some();
@@ -459,6 +482,14 @@ pub type FetchFn =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_context_omits_selected_credentials() {
+        let ctx = FetchContext::with_account("work", "sensitive-credential");
+        let debug = format!("{ctx:?}");
+        assert!(debug.contains("work"));
+        assert!(!debug.contains("sensitive-credential"));
+    }
 
     #[test]
     fn configured_strategy_names_preserve_fallback_order_and_deduplicate_aliases() {

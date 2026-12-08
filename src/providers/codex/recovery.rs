@@ -130,6 +130,54 @@ fn user_id(claims: &Value) -> Option<String> {
         .or_else(|| non_empty(claims.pointer("/https:~1~1api.openai.com~1auth/user_id")))
 }
 
+/// A saved file-backed Codex login. Pin the workspace and user so a different
+/// login occupying the same home cannot inherit this account's history.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct CodexProfile {
+    home: PathBuf,
+    principal: String,
+}
+
+impl CodexProfile {
+    pub(crate) fn link(home: &Path) -> Result<Self> {
+        let home = home.canonicalize().map_err(|_| {
+            CautError::Config("--native-home must name an existing Codex home".into())
+        })?;
+        let (principal, _) = Self::read(&home).ok_or_else(|| {
+            CautError::Config("The selected home needs a file-backed Codex ChatGPT login with a workspace and user identity".into())
+        })?;
+        Ok(Self { home, principal })
+    }
+
+    fn read(home: &Path) -> Option<(String, String)> {
+        if !home.is_absolute() || file_store_config(home).is_err() {
+            return None;
+        }
+        let path = home.join("auth.json");
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > 1_048_576 {
+            return None;
+        }
+        let credentials = parse_auth_json(&fs::read_to_string(path).ok()?)?;
+        let identity = NativePrincipal::from_credentials(&credentials)?;
+        let principal = serde_json::json!([identity.workspace, identity.user, identity.email]);
+        let principal = hex::encode(Sha256::digest(principal.to_string().as_bytes()));
+        // Only the fields needed for this quota read enter the in-memory
+        // request. Refresh credentials and API keys stay in Codex's store.
+        let selected = serde_json::json!({"tokens": {
+            "access_token": credentials.access_token,
+            "id_token": credentials.id_token,
+            "account_id": credentials.account_id,
+        }});
+        Some((principal, selected.to_string()))
+    }
+
+    pub(crate) fn credential(&self) -> Option<String> {
+        let (principal, credential) = Self::read(&self.home)?;
+        (principal == self.principal).then_some(credential)
+    }
+}
+
 struct NativeLogin {
     credentials: CodexCredentials,
     path: PathBuf,

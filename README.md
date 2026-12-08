@@ -1876,6 +1876,10 @@ caut token-accounts add --provider zai --label team --activate
 caut token-accounts list --provider zai
 caut token-accounts use --provider zai --label team
 
+# Follow the login in another Codex home, including tokens renewed by Codex
+caut token-accounts add --provider codex --label work --native-home ~/.codex-work
+caut usage --provider codex --account work --json
+
 # Select one account or query saved accounts across providers
 caut usage --provider zai --account team
 caut usage --provider zai --all-accounts --json
@@ -1894,6 +1898,14 @@ unless an account is explicitly selected. Claude's local source reads the
 reporting session's quota capture and rejects saved-account selectors.
 Activating an account changes caut's default; the provider's own CLI login
 remains independent.
+
+A linked Codex home must use Codex's file credential store. Registration records
+its directory and a fingerprint of the signed-in user and workspace. Each poll
+reads the current login from that home. Run Codex with that home's `CODEX_HOME`
+to renew an expired login. A changed user or workspace requires a new
+registration. Linked homes work with saved-account selection, watch and rotation.
+The account registry contains no copy of the linked tokens, and conversion to
+CodexBar reports an error for registries containing linked homes.
 
 Preview a quota-based rotation or apply it to caut's saved default:
 

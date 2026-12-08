@@ -168,8 +168,7 @@ fn provider_context(provider: Provider) -> crate::error::Result<FetchContext> {
     if provider.supports_token_accounts() {
         let store = TokenAccountStore::load(&AppPaths::new().token_accounts_file())?;
         if let Some(account) = store.get_active(provider) {
-            ctx = FetchContext::with_account(&account.label, &account.token)
-                .with_account_id(&account.id);
+            ctx = account.fetch_context();
         }
     }
     if let Some(settings) = config.providers.settings.get(provider.cli_name()) {

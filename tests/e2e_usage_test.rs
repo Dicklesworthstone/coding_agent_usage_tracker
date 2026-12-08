@@ -245,6 +245,88 @@ fn assert_no_cached_account(output: &std::process::Output) {
     assert_eq!(report["data"], serde_json::json!([]));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_codex_profile_follows_renewal_and_rejects_another_login() {
+    use base64::Engine as _;
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, path},
+    };
+
+    let (temp, server, ambient, config) = setup_offline_usage().await;
+    let home = temp.path().join("second-codex-home");
+    fs::create_dir(&home).unwrap();
+    let write_login = |token: &str, workspace: &str| {
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"email":"linked@example.com"}"#);
+        fs::write(
+            home.join("auth.json"),
+            serde_json::json!({"tokens": {
+                "access_token": token, "refresh_token": "private-refresh",
+                "id_token": format!("h.{claims}.s"), "account_id": workspace,
+            }})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_login("first-access", "linked-workspace");
+    caut_cmd()
+        .args([
+            "token-accounts",
+            "add",
+            "--provider",
+            "codex",
+            "--label",
+            "work",
+            "--native-home",
+        ])
+        .arg(&home)
+        .env("XDG_CONFIG_HOME", temp.path().join("config"))
+        .env("XDG_DATA_HOME", temp.path().join("data"))
+        .assert()
+        .success();
+    let registry = fs::read_to_string(temp.path().join("config/caut/token-accounts.json")).unwrap();
+    assert!(registry.contains("codexProfile"));
+    for sensitive in ["first-access", "private-refresh", "linked@example.com"] {
+        assert!(!registry.contains(sensitive));
+    }
+
+    let usage = |offline| {
+        offline_usage_command(&temp, &config, &ambient, offline)
+            .args(["--account", "work"])
+            .output()
+            .unwrap()
+    };
+    for (access, pct) in [("first-access", 16), ("renewed-access", 53)] {
+        write_login(access, "linked-workspace");
+        assert_no_cached_account(&usage(true));
+        Mock::given(path("/api/codex/usage"))
+            .and(header("authorization", format!("Bearer {access}")))
+            .and(header("chatgpt-account-id", "linked-workspace"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "rate_limit": {"primary_window": {"used_percent": pct, "limit_window_seconds": 18000}}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for offline in [false, true] {
+            let report = assert_successful_json(&usage(offline));
+            assert_eq!(report["data"][0]["account"], "work");
+            assert_eq!(
+                report["data"][0]["usage"]["primary"]["usedPercent"].as_f64(),
+                Some(f64::from(pct))
+            );
+        }
+    }
+    write_login("unrelated-secret", "different-workspace");
+    assert_no_cached_account(&usage(true));
+    let rejected = usage(false);
+    assert!(!rejected.status.success());
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("unrelated-secret"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
 /// Exercise the real command and persistence boundary: saved observations are
 /// visible during outages, but never become new history or prompt samples.
 #[cfg(target_os = "linux")]

@@ -163,8 +163,7 @@ fn build_requests(
                         .into_iter()
                         .map(|account| FetchRequest {
                             provider,
-                            ctx: FetchContext::with_account(&account.label, &account.token)
-                                .with_account_id(&account.id),
+                            ctx: account.fetch_context(),
                             timeout: None,
                         })
                         .collect()
@@ -189,8 +188,7 @@ fn build_requests(
         .into_iter()
         .map(|account| FetchRequest {
             provider: *provider,
-            ctx: FetchContext::with_account(&account.label, &account.token)
-                .with_account_id(&account.id),
+            ctx: account.fetch_context(),
             timeout: None,
         })
         .collect())
@@ -596,7 +594,11 @@ fn token_account_revision(store: &TokenAccountStore, provider: Provider) -> [u8;
     accounts.sort_unstable_by(|left, right| left.id.cmp(&right.id));
     let mut digest = Sha256::new();
     for account in accounts {
-        for value in [&account.id, &account.label, &account.token] {
+        for value in [
+            account.id.as_str(),
+            account.label.as_str(),
+            account.credential(),
+        ] {
             digest.update(value.len().to_le_bytes());
             digest.update(value.as_bytes());
         }
@@ -1300,6 +1302,11 @@ fn guard_observation_scope<'a>(
 /// than reusing another login's provider-wide observation.
 fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
     request.ctx.validate_account_token(request.provider).ok()?;
+    if let Some(profile) = &request.ctx.codex_profile
+        && profile.credential().as_deref() != request.ctx.account_token()
+    {
+        return None;
+    }
     if request.ctx.strategies.is_some() {
         crate::providers::fetch_plan(request.provider)
             .for_context(mode, &request.ctx)

@@ -180,7 +180,7 @@ fn read_active_cache(path: &Path, account_path: &Path) -> Result<Option<PromptCa
             }
             Some(store.as_ref()?.get_active(provider).map_or_else(
                 || local_account_key(provider),
-                |active| account_key(&active.id, &active.token),
+                |active| account_key(&active.id, active.credential()),
             ))
         });
         entry.account_key.as_ref().map_or_else(

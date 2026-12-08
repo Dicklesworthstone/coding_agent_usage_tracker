@@ -16,6 +16,7 @@
 mod recovery;
 mod rpc;
 
+pub use recovery::CodexProfile;
 pub(crate) use recovery::{native_file_source_available, native_managed_credentials_available};
 pub use rpc::{NativeAuthRefresh, refresh_native_auth};
 
@@ -101,6 +102,12 @@ pub fn fetch_plan() -> FetchPlan {
 /// # Errors
 /// Returns the strategy's error, or an error for an unknown strategy id.
 pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<ProviderFetch> {
+    if ctx.codex_profile.is_some() && strategy_id != "codex-oauth" {
+        return Err(common::fetch_failed(
+            Provider::Codex,
+            "a linked Codex home requires its own OAuth credential",
+        ));
+    }
     match strategy_id {
         "codex-oauth" => recovery::fetch_oauth(ctx).await,
         "codex-cli-rpc" => rpc::fetch_via_app_server().await,
@@ -238,6 +245,9 @@ fn is_cookie_credential(token: &str) -> bool {
 /// OAuth credentials for this fetch: a selected bearer-token account, else
 /// the local `auth.json`. Active token accounts are selected by the caller.
 fn oauth_credentials_for(ctx: &FetchContext) -> Option<CodexCredentials> {
+    if ctx.codex_profile.is_some() {
+        return parse_auth_json(ctx.account_token()?);
+    }
     if let Some(token) = ctx.account_token() {
         return (!is_cookie_credential(token)).then(|| CodexCredentials::from_access_token(token));
     }
@@ -246,6 +256,9 @@ fn oauth_credentials_for(ctx: &FetchContext) -> Option<CodexCredentials> {
 
 /// A `chatgpt.com` cookie header for the web strategy.
 fn cookie_header_for(ctx: &FetchContext) -> Option<String> {
+    if ctx.codex_profile.is_some() {
+        return None;
+    }
     if let Some(token) = ctx.account_token() {
         return is_cookie_credential(token).then(|| common::normalize_cookie_header(token));
     }
@@ -364,6 +377,9 @@ pub(crate) fn usage_endpoint(ctx: &FetchContext) -> String {
         .api_base
         .clone()
         .or_else(|| {
+            if ctx.codex_profile.is_some() {
+                return None;
+            }
             codex_home()
                 .and_then(|home| fs::read_to_string(home.join("config.toml")).ok())
                 .and_then(|config| parse_chatgpt_base_url(&config))

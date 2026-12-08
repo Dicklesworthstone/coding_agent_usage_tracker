@@ -303,7 +303,7 @@ pub(super) async fn execute(
             })?;
         let prompt = crate::cli::prompt::ProviderPromptData::from_observation(
             selected,
-            Some((&credential.id, &credential.token)),
+            Some((&credential.id, credential.credential())),
         );
         let quota = SwitchQuota {
             minimum_remaining: minimum,

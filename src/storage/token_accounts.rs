@@ -22,7 +22,7 @@ use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 
 /// A single token account.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenAccount {
     /// Unique ID (a UUID string).
@@ -31,6 +31,11 @@ pub struct TokenAccount {
     pub label: String,
     /// The actual token/cookie.
     pub token: String,
+    /// A linked profile stores a reference, never a copy of its credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_profile: Option<crate::providers::codex::CodexProfile>,
+    #[serde(skip)]
+    profile_credential: Option<String>,
     /// When this account was added.
     #[serde(deserialize_with = "deserialize_timestamp")]
     pub added_at: DateTime<Utc>,
@@ -46,6 +51,15 @@ pub struct TokenAccount {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl std::fmt::Debug for TokenAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenAccount")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TokenAccount {
     /// A new account with a fresh id, added now.
     #[must_use]
@@ -56,15 +70,50 @@ impl TokenAccount {
             id: generate_id(&label, &token),
             label,
             token,
+            codex_profile: None,
+            profile_credential: None,
             added_at: Utc::now(),
             last_used: None,
             extra: serde_json::Map::new(),
         }
     }
 
+    pub(crate) fn linked_codex(label: &str, home: &Path) -> Result<Self> {
+        let profile = crate::providers::codex::CodexProfile::link(home)?;
+        let mut account = Self::new(label, "");
+        account.codex_profile = Some(profile);
+        account.resolve_profile(Provider::Codex);
+        Ok(account)
+    }
+
+    fn resolve_profile(&mut self, provider: Provider) {
+        if provider == Provider::Codex && self.token.is_empty() {
+            self.profile_credential = self.codex_profile.as_ref().and_then(crate::providers::codex::CodexProfile::credential);
+        }
+    }
+
+    pub(crate) fn credential(&self) -> &str {
+        if self.codex_profile.is_some() {
+            self.profile_credential.as_deref().unwrap_or("")
+        } else {
+            &self.token
+        }
+    }
+
+    pub(crate) fn fetch_context(&self) -> crate::core::fetch_plan::FetchContext {
+        let mut ctx =
+            crate::core::fetch_plan::FetchContext::with_account(&self.label, self.credential())
+                .with_account_id(&self.id);
+        ctx.codex_profile.clone_from(&self.codex_profile);
+        ctx
+    }
+
     /// The token with all but its last four characters masked, for display.
     #[must_use]
     pub fn masked_token(&self) -> String {
+        if self.codex_profile.is_some() {
+            return "linked Codex home".to_owned();
+        }
         let chars: Vec<char> = self.token.trim().chars().collect();
         if chars.len() <= 8 {
             return "*".repeat(chars.len());
@@ -150,7 +199,7 @@ impl TokenAccountStore {
     /// # Errors
     /// Returns an error if the file exists but cannot be read or contains invalid JSON.
     pub fn load(path: &Path) -> Result<Self> {
-        let data = match std::fs::read_to_string(path) {
+        let mut data: TokenAccountsFile = match std::fs::read_to_string(path) {
             Ok(content) => serde_json::from_str(&content).map_err(|e| CautError::ConfigParse {
                 path: path.display().to_string(),
                 line: Some(e.line()),
@@ -161,6 +210,13 @@ impl TokenAccountStore {
             }
             Err(error) => return Err(error.into()),
         };
+        if let Some(codex) = data.providers.get_mut(Provider::Codex.cli_name()) {
+            for account in &mut codex.accounts {
+                if account.codex_profile.is_some() {
+                    account.resolve_profile(Provider::Codex);
+                }
+            }
+        }
         Ok(Self {
             data,
             path: Some(path.to_path_buf()),
@@ -286,7 +342,7 @@ impl TokenAccountStore {
         if account.label.trim().is_empty() {
             return Err(CautError::Config("Account label must not be empty".into()));
         }
-        if account.token.trim().is_empty() {
+        if account.credential().trim().is_empty() {
             return Err(CautError::Config("Account token must not be empty".into()));
         }
         if self.get_by_label(provider, &account.label).is_some() {
@@ -559,7 +615,13 @@ pub mod convert {
     /// # Errors
     /// Returns an error if the content is not valid JSON or does not match the expected schema.
     pub fn from_codexbar(content: &str) -> Result<TokenAccountsFile> {
-        Ok(serde_json::from_str(content)?)
+        let data: TokenAccountsFile = serde_json::from_str(content)?;
+        if has_linked_profiles(&data) {
+            return Err(crate::error::CautError::Config(
+                "Link a native Codex home explicitly with token-accounts add --native-home".into(),
+            ));
+        }
+        Ok(data)
     }
 
     /// Serialize in `CodexBar`'s format: timestamps as epoch seconds.
@@ -567,6 +629,11 @@ pub mod convert {
     /// # Errors
     /// Returns an error if serialization to JSON fails.
     pub fn to_codexbar(data: &TokenAccountsFile) -> Result<String> {
+        if has_linked_profiles(data) {
+            return Err(crate::error::CautError::Config(
+                "CodexBar cannot represent linked Codex homes; conversion would lose their credentials".into(),
+            ));
+        }
         let mut value = serde_json::to_value(data)?;
         if let Some(providers) = value.get_mut("providers").and_then(Value::as_object_mut) {
             for (name, provider) in providers.iter_mut() {
@@ -601,6 +668,13 @@ pub mod convert {
     /// Returns an error if serialization to JSON fails.
     pub fn to_caut(data: &TokenAccountsFile) -> Result<String> {
         Ok(serde_json::to_string_pretty(data)?)
+    }
+
+    fn has_linked_profiles(data: &TokenAccountsFile) -> bool {
+        data.providers
+            .values()
+            .flat_map(|provider| &provider.accounts)
+            .any(|account| account.codex_profile.is_some())
     }
 }
 

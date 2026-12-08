@@ -35,12 +35,23 @@ pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bo
             provider,
             label,
             token,
+            native_home,
             activate,
         } => {
             let provider = Provider::from_cli_name(&provider)?;
-            let token = match token {
-                Some(token) => token,
-                None => read_token_from_stdin()?,
+            let account = if let Some(home) = native_home {
+                if provider != Provider::Codex {
+                    return Err(CautError::Config(
+                        "--native-home requires --provider codex".into(),
+                    ));
+                }
+                TokenAccount::linked_codex(label.trim(), &home)?
+            } else {
+                let token = match token {
+                    Some(token) => token,
+                    None => read_token_from_stdin()?,
+                };
+                TokenAccount::new(label.trim(), token.trim())
             };
             AuditedSelection {
                 token_path: &path,
@@ -51,7 +62,7 @@ pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bo
             }
             .apply(
                 |store| {
-                    store.add(provider, TokenAccount::new(label.trim(), token.trim()))?;
+                    store.add(provider, account)?;
                     if activate {
                         store.set_active(provider, &label)?;
                     }
@@ -209,7 +220,12 @@ fn convert_accounts(from: &str, to: &str, caut_path: &Path) -> Result<()> {
             src_path.display()
         )));
     }
-    let data = convert::from_codexbar(&std::fs::read_to_string(&src_path)?)?;
+    let source = std::fs::read_to_string(&src_path)?;
+    let data = if to_codexbar {
+        serde_json::from_str(&source)?
+    } else {
+        convert::from_codexbar(&source)?
+    };
     let output = if to_codexbar {
         convert::to_codexbar(&data)?
     } else {
