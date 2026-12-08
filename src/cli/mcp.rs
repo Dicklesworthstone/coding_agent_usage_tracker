@@ -232,6 +232,77 @@ struct PendingBatch {
     remaining: usize,
 }
 
+/// Classify the envelope before reserving subscriptions, cancelling work, or
+/// dispatching a tool. MCP request IDs are strings or integers.
+enum Incoming {
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Cancel(Value),
+    Ignore,
+}
+
+fn invalid_request() -> Value {
+    error_response(
+        &Value::Null,
+        code::INVALID_REQUEST,
+        "Invalid JSON-RPC request",
+    )
+}
+
+impl Incoming {
+    fn parse(message: Value) -> std::result::Result<Self, Value> {
+        let Value::Object(mut fields) = message else {
+            return Err(invalid_request());
+        };
+        if fields.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err(invalid_request());
+        }
+        let id = fields.remove("id");
+        if id
+            .as_ref()
+            .is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+        {
+            return Err(invalid_request());
+        }
+        if fields.contains_key("result") || fields.contains_key("error") {
+            // We never issue server requests. Do not reply to client responses.
+            return if !fields.contains_key("method") && id.is_some() {
+                Ok(Self::Ignore)
+            } else {
+                Err(invalid_request())
+            };
+        }
+        let Some(Value::String(method)) = fields.remove("method") else {
+            return Err(invalid_request());
+        };
+        let params = fields.remove("params");
+        let Some(id) = id else {
+            if method == "notifications/cancelled"
+                && let Some(request_id) =
+                    params.and_then(|mut p| p.as_object_mut()?.remove("requestId"))
+            {
+                return Ok(Self::Cancel(request_id));
+            }
+            return Ok(Self::Ignore);
+        };
+        if params.as_ref().is_some_and(|params| !params.is_object()) {
+            return Err(error_response(
+                &id,
+                code::INVALID_PARAMS,
+                "MCP params must be an object",
+            ));
+        }
+        Ok(Self::Request {
+            id,
+            method,
+            params: params.unwrap_or(Value::Null),
+        })
+    }
+}
+
 impl PendingCalls {
     async fn receive(
         &mut self,
@@ -248,6 +319,9 @@ impl PendingCalls {
             Err(error) => return Some(error_response(&Value::Null, code::PARSE_ERROR, &error)),
         };
         if let Value::Array(messages) = message {
+            if messages.is_empty() {
+                return Some(invalid_request());
+            }
             let batch_id = self.next_batch;
             self.next_batch = self.next_batch.wrapping_add(1);
             let mut batch = PendingBatch::default();
@@ -278,32 +352,29 @@ impl PendingCalls {
         message: Value,
         batch: Option<u64>,
     ) -> Option<Value> {
-        if message.get("id").is_none()
-            && message["jsonrpc"] == "2.0"
-            && message["method"] == "notifications/cancelled"
-        {
-            if let Some(id) = message.pointer("/params/requestId")
-                && let Some(request) = self.requests.values_mut().find(|request| &request.id == id)
-            {
-                request.cancelled = true;
-                request.handle.abort();
+        let (id, method, params) = match Incoming::parse(message) {
+            Ok(Incoming::Request { id, method, params }) => (id, method, params),
+            Ok(Incoming::Ignore) => return None,
+            Ok(Incoming::Cancel(id)) => {
+                if let Some(request) = self.requests.values_mut().find(|request| request.id == id) {
+                    request.cancelled = true;
+                    request.handle.abort();
+                }
+                return None;
             }
-            return None;
-        }
-        let Some(id) = message.get("id") else {
-            return server.handle_message(message).await;
+            Err(error) => return Some(error),
         };
-        if self.requests.values().any(|request| request.id == *id) {
+        if self.requests.values().any(|request| request.id == id) {
             return Some(error_response(
                 &Value::Null,
                 code::INVALID_REQUEST,
                 "Request ID is already in use",
             ));
         }
-        let tool = message["method"] == "tools/call";
+        let tool = method == "tools/call";
         let concurrent_tool = tool
             && matches!(
-                message.pointer("/params/name").and_then(Value::as_str),
+                params.get("name").and_then(Value::as_str),
                 Some(
                     "caut_usage_status"
                         | "caut_recommend_account"
@@ -315,16 +386,13 @@ impl PendingCalls {
                         | "caut_alerts"
                 )
             );
-        let resource_request = matches!(
-            message["method"].as_str(),
-            Some("resources/read" | "resources/subscribe")
-        );
+        let resource_request = matches!(method.as_str(), "resources/read" | "resources/subscribe");
         if !concurrent_tool && !resource_request {
-            return server.handle_message(message).await;
+            return Some(server.dispatch(&id, &method, &params).await);
         }
         if self.tasks.len() >= MAX_TOOL_CALLS {
             return Some(error_response(
-                id,
+                &id,
                 code::SERVER_BUSY,
                 "Too many concurrent requests",
             ));
@@ -332,23 +400,23 @@ impl PendingCalls {
         // Reserve subscriptions while receiving messages, before spawning a
         // read. A subsequent unsubscribe must invalidate this exact request,
         // even if the worker has not had a chance to run yet.
-        let subscription = if message["method"] == "resources/subscribe" {
-            match server.prepare_subscription(&message["params"]) {
+        let subscription = if method == "resources/subscribe" {
+            match server.prepare_subscription(&params) {
                 Ok(Some(subscription)) => Some(subscription),
-                Ok(None) => return Some(protocol_response(id, Ok(json!({})))),
-                Err(error) => return Some(protocol_response(id, Err(error))),
+                Ok(None) => return Some(protocol_response(&id, Ok(json!({})))),
+                Err(error) => return Some(protocol_response(&id, Err(error))),
             }
         } else {
             None
         };
-        let id = id.clone();
+        let response_id = id.clone();
         let server = Arc::clone(server);
         let resource = subscription.as_ref().map(|read| read.resource.clone());
         let handle = self.tasks.spawn(async move {
             if let Some(resource) = resource {
                 CallResponse::Subscription(server.read_subscription(resource).await)
             } else {
-                CallResponse::Message(server.handle_message(message).await)
+                CallResponse::Message(Some(server.dispatch(&response_id, &method, &params).await))
             }
         });
         self.requests.insert(
@@ -484,6 +552,9 @@ impl McpServer {
     pub async fn handle_line(&self, line: &str) -> Option<Value> {
         match serde_json::from_str::<Value>(line) {
             Ok(Value::Array(batch)) => {
+                if batch.is_empty() {
+                    return Some(invalid_request());
+                }
                 let mut responses = Vec::new();
                 for message in batch {
                     if let Some(response) = self.handle_message(message).await {
@@ -503,24 +574,25 @@ impl McpServer {
 
     /// Handle one JSON-RPC message.
     pub async fn handle_message(&self, message: Value) -> Option<Value> {
-        let id = message.get("id").cloned();
-        let Some(method) = message.get("method").and_then(Value::as_str) else {
-            // A response from the client (we send no requests) or garbage.
-            return id.map(|id| error_response(&id, code::INVALID_REQUEST, "Missing method"));
-        };
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        // Notifications (no id) never get a reply.
-        let id = id?;
+        match Incoming::parse(message) {
+            Ok(Incoming::Request { id, method, params }) => {
+                Some(self.dispatch(&id, &method, &params).await)
+            }
+            Ok(Incoming::Ignore | Incoming::Cancel(_)) => None,
+            Err(error) => Some(error),
+        }
+    }
 
+    async fn dispatch(&self, id: &Value, method: &str, params: &Value) -> Value {
         let result = match method {
-            "initialize" => Ok(initialize_result(&params)),
+            "initialize" => Ok(initialize_result(params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-            "tools/call" => self.call_tool(&params).await,
+            "tools/call" => self.call_tool(params).await,
             "resources/list" => Ok(json!({ "resources": resource_definitions() })),
             "resources/templates/list" => Ok(json!({ "resourceTemplates": resource_templates() })),
-            "resources/read" => self.read_resource_async(&params).await,
-            "resources/subscribe" => match self.prepare_subscription(&params) {
+            "resources/read" => self.read_resource_async(params).await,
+            "resources/subscribe" => match self.prepare_subscription(params) {
                 Ok(Some(subscription)) => self
                     .read_subscription(subscription.resource.clone())
                     .await
@@ -528,14 +600,14 @@ impl McpServer {
                 Ok(None) => Ok(json!({})),
                 Err(error) => Err(error),
             },
-            "resources/unsubscribe" => self.unsubscribe_resource(&params),
+            "resources/unsubscribe" => self.unsubscribe_resource(params),
             "prompts/list" => Ok(json!({ "prompts": [] })),
             _ => Err((
                 code::METHOD_NOT_FOUND,
                 format!("Method not found: {method}"),
             )),
         };
-        Some(protocol_response(&id, result))
+        protocol_response(id, result)
     }
 
     /// `tools/call`: tool failures are results with `isError`, so the
@@ -2937,6 +3009,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(batch.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn malformed_envelopes_cannot_reserve_subscriptions_or_dispatch_tools() {
+        let (server, _dir) = server();
+        let server = Arc::new(server);
+        let mut calls = PendingCalls::default();
+        for message in [
+            json!([]),
+            json!(true),
+            json!({}),
+            json!({"id": 1, "method": "resources/subscribe", "params":{"uri":"caut://providers"}}),
+            json!({"jsonrpc":"1.0", "id":1, "method":"tools/call", "params":{"name":"caut_history"}}),
+            json!({"jsonrpc":"2.0", "id": null, "method":"ping"}),
+            json!({"jsonrpc":"2.0", "id": 1.5, "method":"ping"}),
+            json!({"jsonrpc":"2.0", "id": {}, "method":"ping"}),
+            json!({"jsonrpc":"2.0", "id": 1, "method":"ping", "result":{}}),
+        ] {
+            let line = message.to_string();
+            let direct = server.handle_line(&line).await.unwrap();
+            let transport = calls.receive(&server, Ok(line)).await.unwrap();
+            assert_eq!(direct, transport);
+            assert_eq!(transport["error"]["code"], code::INVALID_REQUEST);
+            assert_eq!(transport["id"], Value::Null);
+        }
+        assert!(calls.tasks.is_empty());
+        assert!(server.subscriptions.lock().unwrap().is_empty());
+
+        let batch = json!([
+            {"jsonrpc":"2.0", "id":9, "result":{}},
+            {"jsonrpc":"2.0", "id":10, "error":{"code":-32600,"message":"Invalid request"}},
+            {"jsonrpc":"2.0", "method":"notifications/initialized"},
+            {"jsonrpc":"2.0", "id":"bad-params", "method":"ping", "params":[]},
+            {"jsonrpc":"2.0", "id":-1, "method":"ping"}
+        ])
+        .to_string();
+        let replies = calls.receive(&server, Ok(batch)).await.unwrap();
+        let replies = replies.as_array().unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["id"], "bad-params");
+        assert_eq!(replies[0]["error"]["code"], code::INVALID_PARAMS);
+        assert_eq!(replies[1]["id"], -1);
+        assert_eq!(replies[1]["result"], json!({}));
     }
 
     #[tokio::test]
