@@ -1902,8 +1902,11 @@ remains independent.
 A linked Codex home must use Codex's file credential store. Registration records
 its directory and a fingerprint of the signed-in user and workspace. Each poll
 reads the current login from that home. Run Codex with that home's `CODEX_HOME`
-to renew an expired login. A changed user or workspace requires a new
-registration. Linked homes work with saved-account selection, watch and rotation.
+to renew an expired login. If you sign in as a different user or workspace in
+that directory, remove the old link and register the new login. Registering a
+home or a verified login a second time reports its existing label. This keeps a
+new link from duplicating that quota in `--all-accounts`. Linked homes work with saved-account
+selection, watch and rotation.
 The account registry contains no copy of the linked tokens, and conversion to
 CodexBar reports an error for registries containing linked homes.
 

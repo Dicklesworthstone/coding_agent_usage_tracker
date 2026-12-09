@@ -39,20 +39,7 @@ pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bo
             activate,
         } => {
             let provider = Provider::from_cli_name(&provider)?;
-            let account = if let Some(home) = native_home {
-                if provider != Provider::Codex {
-                    return Err(CautError::Config(
-                        "--native-home requires --provider codex".into(),
-                    ));
-                }
-                TokenAccount::linked_codex(label.trim(), &home)?
-            } else {
-                let token = match token {
-                    Some(token) => token,
-                    None => read_token_from_stdin()?,
-                };
-                TokenAccount::new(label.trim(), token.trim())
-            };
+            let account = new_account(provider, label.trim(), token, native_home.as_deref())?;
             AuditedSelection {
                 token_path: &path,
                 history_path: &history_path,
@@ -119,6 +106,27 @@ pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bo
         } => super::rotation::execute(&provider, min_remaining, apply, format, pretty, &path).await,
         TokenAccountsCommand::Convert { from, to } => convert_accounts(&from, &to, &path),
     }
+}
+
+fn new_account(
+    provider: Provider,
+    label: &str,
+    token: Option<String>,
+    native_home: Option<&Path>,
+) -> Result<TokenAccount> {
+    if let Some(home) = native_home {
+        if provider != Provider::Codex {
+            return Err(CautError::Config(
+                "--native-home requires --provider codex".into(),
+            ));
+        }
+        return TokenAccount::linked_codex(label, home);
+    }
+    let token = match token {
+        Some(token) => token,
+        None => read_token_from_stdin()?,
+    };
+    Ok(TokenAccount::new(label, token.trim()))
 }
 
 /// Read a credential from stdin (piped, or typed and ended with Enter).

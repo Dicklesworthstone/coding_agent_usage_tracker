@@ -205,9 +205,39 @@ impl CodexProfile {
         Some((identity, selected.to_string()))
     }
 
-    pub(crate) fn credential(&self) -> Option<String> {
+    fn verified_login(&self) -> Option<(NativePrincipal, String)> {
         let (identity, credential) = Self::read(&self.home)?;
-        (self.pin.fingerprint(&identity)? == self.principal).then_some(credential)
+        (self.pin.fingerprint(&identity)? == self.principal).then_some((identity, credential))
+    }
+
+    pub(crate) fn credential(&self) -> Option<String> {
+        self.verified_login().map(|(_, credential)| credential)
+    }
+
+    pub(crate) fn already_links(&self, candidate: &Self, candidate_credential: &str) -> bool {
+        if self.home == candidate.home
+            || self
+                .home
+                .canonicalize()
+                .is_ok_and(|home| home == candidate.home)
+        {
+            return true;
+        }
+        if self.pin == candidate.pin {
+            return self.principal == candidate.principal;
+        }
+        // Compare the pins in the same format. Prefer the durable user ID
+        // when a legacy or email-pinned login can now prove one.
+        if let Some((identity, _)) = self.verified_login()
+            && let Some(digest) = candidate.pin.fingerprint(&identity)
+        {
+            return digest == candidate.principal;
+        }
+        // An unavailable home still has a saved pin that the candidate may prove.
+        parse_auth_json(candidate_credential)
+            .and_then(|credentials| NativePrincipal::from_credentials(&credentials))
+            .and_then(|identity| self.pin.fingerprint(&identity))
+            .is_some_and(|digest| digest == self.principal)
     }
 }
 

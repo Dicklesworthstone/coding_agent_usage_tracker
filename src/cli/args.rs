@@ -945,7 +945,7 @@ pub enum TokenAccountsCommand {
         #[arg(long)]
         token: Option<String>,
 
-        /// Link a file-backed Codex home and follow its current ChatGPT credential.
+        /// Link a file-backed Codex home and follow its current `ChatGPT` credential.
         #[arg(long, conflicts_with = "token")]
         native_home: Option<std::path::PathBuf>,
 

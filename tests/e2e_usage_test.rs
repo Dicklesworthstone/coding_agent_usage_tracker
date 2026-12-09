@@ -246,6 +246,102 @@ fn assert_no_cached_account(output: &std::process::Output) {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn linked_registration_rejects_an_aliased_home_or_the_same_workspace_and_user() {
+    use base64::Engine as _;
+    use serde_json::json;
+    use sha2::Digest as _;
+    use std::path::Path;
+
+    let directory = TempDir::new().unwrap();
+    let registry = directory.path().join("config/caut/token-accounts.json");
+    let original = directory.path().join("original");
+    let second = directory.path().join("second");
+    let third = directory.path().join("third");
+    for home in [&original, &second, &third] {
+        fs::create_dir(home).unwrap();
+    }
+    let write = |home: &Path, workspace: &str, user: &str, email: &str| {
+        let claims = json!({"email": email, "https://api.openai.com/auth": {
+            "chatgpt_account_id": workspace, "chatgpt_user_id": user
+        }});
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let doc = json!({"tokens": {
+            "id_token": format!("h.{encoded}.s"), "access_token": "private-access",
+            "account_id": workspace,
+        }});
+        fs::write(home.join("auth.json"), doc.to_string()).unwrap();
+    };
+    let register = |label: &str, home: &Path| {
+        caut_cmd()
+            .args([
+                "token-accounts",
+                "add",
+                "--provider",
+                "codex",
+                "--label",
+                label,
+                "--native-home",
+            ])
+            .arg(home)
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .output()
+            .unwrap()
+    };
+    write(&original, "workspace", "user", "native@example.com");
+    assert!(register("saved", &original).status.success());
+    let assert_duplicate = |home: &Path| {
+        let unchanged = fs::read(&registry).unwrap();
+        let output = register("alias", home);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            error.contains("already linked under the label 'saved'"),
+            "{error}"
+        );
+        assert!(!error.contains("example.com"));
+        assert!(!error.contains("private-access"));
+        assert_eq!(fs::read(&registry).unwrap(), unchanged);
+    };
+
+    // A replacement login cannot register the same canonical directory twice.
+    write(&original, "different", "replacement", "native@example.com");
+    assert_duplicate(&second.join("../original"));
+    let alias = directory.path().join("symlink");
+    std::os::unix::fs::symlink(&original, &alias).unwrap();
+    assert_duplicate(&alias);
+    write(&second, "workspace", "user", "renamed@example.com");
+    assert_duplicate(&second);
+
+    // An older registry pinned both optional claims in a single digest.
+    write(&original, "workspace", "user", "native@example.com");
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    let profile = &mut stored["providers"]["codex"]["accounts"][0]["codexProfile"];
+    profile.as_object_mut().unwrap().remove("pin");
+    profile["principal"] = json!(hex::encode(sha2::Sha256::digest(
+        br#"["workspace","user","native@example.com"]"#
+    )));
+    fs::write(&registry, stored.to_string()).unwrap();
+    assert_duplicate(&second);
+
+    // Distinct users in a workspace and a user's other workspace keep separate accounts.
+    write(&second, "workspace", "other-user", "native@example.com");
+    assert!(register("teammate", &second).status.success());
+    write(&third, "other-workspace", "user", "native@example.com");
+    assert!(register("another-workspace", &third).status.success());
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    assert_eq!(
+        stored["providers"]["codex"]["accounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn linked_codex_profile_follows_renewal_and_rejects_another_login() {
     use base64::Engine as _;

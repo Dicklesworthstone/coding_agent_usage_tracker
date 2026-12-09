@@ -340,7 +340,8 @@ impl TokenAccountStore {
     /// The first account for a provider becomes active.
     ///
     /// # Errors
-    /// Returns an error for an empty label/token or a duplicate label.
+    /// Returns an error for an empty label/token, a duplicate label, or an
+    /// already registered native Codex home or login.
     pub fn add(&mut self, provider: Provider, account: TokenAccount) -> Result<()> {
         if account.label.trim().is_empty() {
             return Err(CautError::Config("Account label must not be empty".into()));
@@ -353,6 +354,21 @@ impl TokenAccountStore {
                 "A {} token account labeled '{}' already exists",
                 provider.display_name(),
                 account.label.trim()
+            )));
+        }
+        if provider == Provider::Codex
+            && let Some(candidate) = &account.codex_profile
+            && let Some(data) = self.get_provider(provider)
+            && let Some(existing) = data.accounts.iter().find(|saved| {
+                saved
+                    .codex_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.already_links(candidate, account.credential()))
+            })
+        {
+            return Err(CautError::Config(format!(
+                "The Codex home or login is already linked under the label '{}'",
+                existing.label
             )));
         }
         self.data
