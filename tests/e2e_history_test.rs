@@ -120,7 +120,7 @@ mod bounded_exports {
                 .output()
                 .unwrap();
             assert!(!output.status.success(), "{selector}");
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, [] as [u8; 0]);
             assert_eq!(
                 std::fs::read_to_string(&destination).unwrap(),
                 "existing report"

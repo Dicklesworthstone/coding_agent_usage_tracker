@@ -100,6 +100,7 @@ fn resolve_output(cli: &Cli) -> caut::Result<ResolvedOutput> {
                 | Commands::Query(_)
                 | Commands::Serve(_)
                 | Commands::Dashboard(_)
+                | Commands::Run(_)
                 | Commands::History(HistoryCommand::Export(_))
                 | Commands::Alerts(AlertsCommand::Export(_))
         )
@@ -184,6 +185,10 @@ async fn run(cli: Cli, output: ResolvedOutput) -> caut::Result<ExitCode> {
         Some(Commands::Switch(cmd)) => caut::cli::switch::execute(&cmd, format, pretty),
 
         Some(Commands::Auth(cmd)) => caut::cli::auth::execute(&cmd, format, pretty).await,
+
+        Some(Commands::Run(args)) => {
+            return caut::cli::run::execute(&args, format, pretty);
+        }
 
         Some(Commands::Accounts(cmd)) => caut::cli::accounts::execute(&cmd, format, pretty),
 

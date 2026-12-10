@@ -555,3 +555,363 @@ async fn empty_selected_credentials_fail_without_local_fallback_or_losing_valid_
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
+
+// A native launch fixture executes only this local shell script. It never
+// accesses an installed coding CLI, a real login, or a provider endpoint.
+const RUN_CODEX: &str = r#"#!/bin/sh
+printf '%s\n' started >> "$HOME/run-starts"
+printf '%s\0' "$@" > "$HOME/run-args"
+printf '%s' "$CODEX_HOME" > "$HOME/run-home"
+printf '%s\n' "${CODEX_API_KEY-unset}" "${CODEX_ACCESS_TOKEN-unset}" "${OPENAI_API_KEY-unset}" "${CODEX_EXEC_SERVER_URL-unset}" > "$HOME/run-env"
+printf '%s' 'native stdout'
+printf '%s' 'native stderr' >&2
+if [ "$RUN_SIGNAL" = 1 ]; then kill -TERM $$; fi
+/bin/cat
+exit "${RUN_EXIT:-0}"
+"#;
+
+struct RunFixture {
+    directory: TempDir,
+}
+
+impl RunFixture {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["bin", "config", "codex", "work", "personal"] {
+            std::fs::create_dir(directory.path().join(name)).unwrap();
+        }
+        std::fs::write(directory.path().join("monitor.toml"), "").unwrap();
+        let executable = directory.path().join("bin/codex");
+        std::fs::write(&executable, RUN_CODEX).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture = Self { directory };
+        // A usable ambient login must never become the fallback for a missing
+        // or unusable saved selection.
+        fixture.write_login("codex", "ambient", "ambient-user", "ambient-access");
+        fixture
+    }
+
+    fn root(&self) -> &Path {
+        self.directory.path()
+    }
+
+    fn command(&self) -> Command {
+        let mut command = isolated_account_command(self.root());
+        command
+            .env("CODEX_API_KEY", "ambient-api-secret")
+            .env("CODEX_ACCESS_TOKEN", "ambient-access-secret")
+            .env("OPENAI_API_KEY", "ambient-openai-secret")
+            .env("CODEX_EXEC_SERVER_URL", "http://ambient-server.invalid");
+        command
+    }
+
+    fn run_command(&self, arguments: &[&str]) -> Command {
+        let mut command = self.command();
+        command.args(["run", "--provider", "codex"]).args(arguments);
+        command
+    }
+
+    fn write_login(&self, directory: &str, workspace: &str, user: &str, access: &str) {
+        use base64::Engine as _;
+        let claims = json!({"email": "native@example.com", "https://api.openai.com/auth": {
+            "chatgpt_account_id": workspace, "chatgpt_user_id": user,
+        }});
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let document = json!({"auth_mode": "chatgpt", "tokens": {
+            "access_token": access,
+            "id_token": format!("header.{encoded}.signature"),
+            "refresh_token": "private-native-refresh-secret",
+            "account_id": workspace,
+        }});
+        std::fs::write(
+            self.root().join(directory).join("auth.json"),
+            document.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn link(&self, directory: &str, label: &str) {
+        let output = self
+            .command()
+            .args([
+                "token-accounts",
+                "add",
+                "--provider",
+                "codex",
+                "--label",
+                label,
+                "--native-home",
+            ])
+            .arg(self.root().join(directory))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn registry(&self) -> Vec<u8> {
+        std::fs::read(self.root().join("config/token-accounts.json")).unwrap()
+    }
+
+    fn assert_not_started(&self, output: &Output) {
+        assert!(!output.status.success());
+        assert!(!self.root().join("run-starts").exists());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        for secret in [
+            "private-native-refresh-secret",
+            "work-access",
+            "private-token",
+            "ambient-api-secret",
+        ] {
+            assert!(!diagnostic.contains(secret), "credential appeared in an error");
+        }
+    }
+}
+
+#[test]
+fn native_run_uses_selected_home_exact_arguments_stdio_and_exit_status() {
+    let fixture = RunFixture::new();
+    fixture.write_login("work", "work-space", "work-user", "work-access");
+    fixture.link("work", "Work");
+    let registry_before = fixture.registry();
+    let auth_before = std::fs::read(fixture.root().join("work/auth.json")).unwrap();
+    let injection_marker = fixture.root().join("unexpected-shell-execution");
+    let shell_text = format!("$(touch {})", injection_marker.display());
+    let mut child = fixture
+        .run_command(&[
+            "--account",
+            "work",
+            "--json",
+            "--",
+            "exec",
+            "--json",
+            "prompt with spaces",
+        ])
+        .arg(&shell_text)
+        .env("RUN_EXIT", "47")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\ninput\0bytes\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(47));
+    assert_eq!(output.stdout, b"native stdout\ninput\0bytes\n");
+    assert_eq!(output.stderr, b"native stderr");
+    assert!(!injection_marker.exists());
+    let arguments = std::fs::read(fixture.root().join("run-args")).unwrap();
+    let arguments: Vec<_> = arguments
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    let mut expected = vec![
+        "--no-daemon",
+        "-c",
+        "cli_auth_credentials_store=\"file\"",
+        "-c",
+        "forced_login_method=\"chatgpt\"",
+        "-c",
+        "model_provider=\"openai\"",
+        "-c",
+        "forced_chatgpt_workspace_id=\"work-space\"",
+        "exec",
+        "--json",
+        "prompt with spaces",
+    ];
+    expected.push(&shell_text);
+    assert_eq!(
+        arguments,
+        expected.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("run-home")).unwrap(),
+        fixture.root().join("work").display().to_string()
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("run-env")).unwrap(),
+        "unset\nunset\nunset\nunset\n"
+    );
+    assert_eq!(fixture.registry(), registry_before);
+    assert_eq!(
+        std::fs::read(fixture.root().join("work/auth.json")).unwrap(),
+        auth_before
+    );
+}
+
+#[test]
+fn native_run_preview_resolves_active_label_and_index_without_launching() {
+    let fixture = RunFixture::new();
+    fixture.write_login("work", "work-space", "work-user", "work-access");
+    fixture.write_login("personal", "personal-space", "personal-user", "personal-access");
+    fixture.link("work", "work");
+    fixture.link("personal", "personal");
+    let activated = fixture
+        .command()
+        .args([
+            "token-accounts",
+            "use",
+            "--provider",
+            "codex",
+            "--label",
+            "personal",
+        ])
+        .output()
+        .unwrap();
+    assert!(activated.status.success());
+    let registry_before = fixture.registry();
+    for (selection, expected_label, expected_home) in [
+        (vec![], "personal", "personal"),
+        (vec!["--account", "WORK"], "work", "work"),
+        (vec!["--account-index", "1"], "work", "work"),
+    ] {
+        let output = fixture
+            .run_command(&["--dry-run", "--json"])
+            .args(selection)
+            .args(["--", "exec", "private-prompt-do-not-render"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = account_output(&output);
+        let schema: Value =
+            serde_json::from_str(include_str!("../schemas/caut-v1.schema.json")).unwrap();
+        jsonschema::validator_for(&schema)
+            .unwrap()
+            .validate(&report)
+            .unwrap();
+        assert_eq!(report["schemaVersion"], "caut.v1");
+        assert_eq!(report["command"], "run");
+        assert_eq!(report["data"][0]["account"], expected_label);
+        assert_eq!(
+            report["data"][0]["nativeHome"],
+            fixture.root().join(expected_home).display().to_string()
+        );
+        assert_eq!(report["data"][0]["scope"], "process");
+        assert!(!report.to_string().contains("private-prompt"));
+        assert!(!report.to_string().contains("access"));
+        assert!(!report.to_string().contains("refresh"));
+        assert!(!report.to_string().contains("native@example.com"));
+        assert!(!fixture.root().join("run-starts").exists());
+    }
+    for format in ["human", "md"] {
+        let output = fixture
+            .run_command(&["--dry-run", "--format", format])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Codex launch preview"));
+    }
+    assert_eq!(fixture.registry(), registry_before);
+}
+
+#[test]
+fn native_run_fails_closed_for_missing_static_or_changed_linked_credentials() {
+    let fixture = RunFixture::new();
+    fixture.assert_not_started(&fixture.run_command(&[]).output().unwrap());
+    fixture.write_login("work", "work-space", "work-user", "work-access");
+    fixture.link("work", "work");
+    for selection in [
+        ["--account", "missing"],
+        ["--account-index", "99"],
+        ["--account", " "],
+    ] {
+        fixture.assert_not_started(&fixture.run_command(&selection).output().unwrap());
+    }
+    let added = fixture
+        .command()
+        .args([
+            "token-accounts",
+            "add",
+            "--provider",
+            "codex",
+            "--label",
+            "static",
+            "--token",
+            "private-token",
+        ])
+        .output()
+        .unwrap();
+    assert!(added.status.success());
+    fixture.assert_not_started(
+        &fixture.run_command(&["--account", "static"]).output().unwrap(),
+    );
+    let registry_before = fixture.registry();
+    for (workspace, user) in [("another-space", "work-user"), ("work-space", "another-user")] {
+        fixture.write_login("work", workspace, user, "work-access");
+        fixture.assert_not_started(
+            &fixture.run_command(&["--account", "work"]).output().unwrap(),
+        );
+    }
+    fixture.write_login("work", "work-space", "work-user", "renewed-access");
+    let renewed = fixture
+        .run_command(&["--account", "work", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(renewed.status.success());
+    std::fs::write(
+        fixture.root().join("work/config.toml"),
+        "cli_auth_credentials_store = 'keyring'\n",
+    )
+    .unwrap();
+    fixture.assert_not_started(
+        &fixture.run_command(&["--account", "work"]).output().unwrap(),
+    );
+    assert_eq!(fixture.registry(), registry_before);
+}
+
+#[test]
+fn native_run_rejects_account_overrides_before_starting_a_child() {
+    let fixture = RunFixture::new();
+    fixture.write_login("work", "work-space", "work-user", "work-access");
+    fixture.link("work", "work");
+    for arguments in [
+        vec!["-c", "forced_login_method=\"api\""],
+        vec!["exec", "--config=cli_auth_credentials_store=\"keyring\""],
+        vec!["--profile", "another"],
+        vec!["-hpcustom-profile"],
+        vec!["-Vcmodel_provider=api"],
+        vec!["exec", "--remote=http://private-route.invalid"],
+        vec!["--oss"],
+        vec!["login"],
+        vec!["logout"],
+        vec!["app-server"],
+        vec!["exec", "--cloud"],
+    ] {
+        fixture.assert_not_started(
+            &fixture.run_command(&["--"]).args(arguments).output().unwrap(),
+        );
+    }
+    let literal_prompt = fixture
+        .run_command(&["--", "exec", "--", "login"])
+        .output()
+        .unwrap();
+    assert!(literal_prompt.status.success());
+    assert_eq!(literal_prompt.stdout, b"native stdout");
+}
+
+#[test]
+fn native_run_preserves_native_signal_termination() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let fixture = RunFixture::new();
+    fixture.write_login("work", "work-space", "work-user", "work-access");
+    fixture.link("work", "work");
+    let output = fixture
+        .run_command(&["--", "exec", "test prompt"])
+        .env("RUN_SIGNAL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(15));
+}

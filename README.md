@@ -1866,6 +1866,45 @@ left to their credential owner. Concurrent requests within the same monitor
 share the renewal operation. Permission failures (`403`), rate limits (`429`),
 and network/server failures do not trigger token renewal.
 
+### `caut run`
+
+Run Codex using a saved, linked native home. The selected login applies to this
+invocation, including an interactive terminal session or a noninteractive task:
+
+```bash
+caut token-accounts add --provider codex --label work --native-home ~/.codex-work
+caut run --provider codex --account work --dry-run --json
+caut run --provider codex --account work
+caut run --provider codex --account work -- exec "Review the failing tests"
+
+# A quota-based rotation can choose the profile for the next invocation
+caut token-accounts rotate --provider codex --min-remaining 20 --apply
+caut run --provider codex -- exec "Continue the implementation"
+```
+
+Use `--account <label>`, `--account-index <1-based index>`, or omit both to use
+the saved active Codex account. The account must have been registered with
+`--native-home` and must still contain the enrolled user and workspace. A missing
+selection, copied static token, unavailable home, changed login, or unsupported
+credential store stops the launch. Token renewal for the same identity is allowed.
+
+The child receives the verified `CODEX_HOME`, Codex's file credential store,
+ChatGPT login mode, the enrolled workspace, and the OpenAI model provider.
+Ambient API/access-token overrides are removed. Execution uses Codex's
+`--no-daemon` option to keep the invocation attached to the selected home; the
+installed Codex must support that option. Arguments after `--` are passed directly
+to Codex, without a shell. Authentication commands, configuration/profile
+overrides, alternate providers, and remote/server routing are rejected because
+they could change the launch destination.
+
+Standard input, output, and error belong to Codex during execution. On Unix,
+Codex replaces caut, retaining terminal control, signals, and the native exit
+status. `--dry-run` verifies the selection and reports the account, native home,
+executable, and process scope; it omits prompts, arguments, and credentials.
+Output format flags describe the preview or caut errors; put Codex's own flags,
+such as `exec --json`, after `--`. Launching does not change caut's saved default
+or rewrite a provider login. Already-running coding sessions keep their accounts.
+
 ### `caut token-accounts`
 
 Save named credentials for providers that support token accounts.

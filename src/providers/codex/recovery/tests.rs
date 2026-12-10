@@ -77,6 +77,49 @@ fn linked_home_keeps_its_original_identity_across_optional_claim_changes() {
     assert!(by_user.credential().is_none());
 }
 
+#[test]
+fn linked_launch_rechecks_identity_store_and_home() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("linked");
+    fs::create_dir(&home).unwrap();
+    let auth_path = home.join("auth.json");
+    let document = native_json();
+    fs::write(&auth_path, document.to_string()).unwrap();
+    let profile = CodexProfile::link(&home).unwrap();
+    assert_eq!(
+        profile.verified_launch_home().unwrap(),
+        (home.canonicalize().unwrap(), "workspace".into()),
+    );
+
+    let mut changed = document.clone();
+    changed["tokens"]["access_token"] = json!(access("workspace", "another-user", 4_102_444_800));
+    fs::write(&auth_path, changed.to_string()).unwrap();
+    assert!(profile.verified_launch_home().is_err());
+    fs::write(&auth_path, document.to_string()).unwrap();
+
+    fs::write(
+        home.join("config.toml"),
+        "cli_auth_credentials_store = 'keyring'\n",
+    )
+    .unwrap();
+    assert!(profile.verified_launch_home().is_err());
+    fs::write(
+        home.join("config.toml"),
+        "cli_auth_credentials_store = 'file'\n",
+    )
+    .unwrap();
+    assert!(profile.verified_launch_home().is_ok());
+
+    let moved = directory.path().join("moved");
+    fs::rename(&home, &moved).unwrap();
+    assert!(profile.verified_launch_home().is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&moved, &home).unwrap();
+        assert!(profile.verified_launch_home().is_err());
+    }
+}
+
 fn account() -> NativeAuthRefresh {
     NativeAuthRefresh {
         account_email: Some("native@example.com".into()),

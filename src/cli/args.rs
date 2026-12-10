@@ -134,6 +134,9 @@ pub enum Commands {
     #[command(subcommand)]
     Auth(crate::cli::auth::AuthCommand),
 
+    /// Run Codex with a verified linked account's native home
+    Run(crate::cli::run::RunArgs),
+
     /// Inspect and manage accounts discovered in saved usage history
     #[command(subcommand)]
     Accounts(AccountsCommand),

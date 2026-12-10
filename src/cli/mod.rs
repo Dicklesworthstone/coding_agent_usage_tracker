@@ -16,6 +16,7 @@ pub mod prompt;
 pub mod query;
 pub mod report;
 mod rotation;
+pub mod run;
 pub mod serve;
 pub mod session;
 pub mod status;

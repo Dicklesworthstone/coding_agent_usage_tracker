@@ -17,7 +17,7 @@
     },
     "command": {
       "type": "string",
-      "enum": ["usage", "cost", "status", "config", "doctor", "auth", "history", "refresh", "report"],
+      "enum": ["usage", "run", "cost", "status", "config", "doctor", "auth", "history", "refresh", "report"],
       "description": "The command that generated this output"
     },
     "data": {
@@ -38,6 +38,9 @@
   "if": { "properties": { "command": { "const": "status" } } },
   "then": { "properties": { "data": { "items": { "$ref": "#/$defs/StatusRow" } } } },
   "else": {
+    "if": { "properties": { "command": { "const": "run" } } },
+    "then": { "properties": { "data": { "minItems": 1, "maxItems": 1, "items": { "$ref": "#/$defs/LaunchPlan" } } } },
+    "else": {
     "if": { "properties": { "command": { "const": "auth" } } },
     "then": { "properties": { "data": { "items": { "$ref": "#/$defs/AuthRefreshPayload" } } } },
     "else": {
@@ -72,8 +75,21 @@
         }
       }
     }
+    }
   },
   "$defs": {
+    "LaunchPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "account", "nativeHome", "executable", "scope"],
+      "properties": {
+        "provider": { "const": "codex" },
+        "account": { "type": "string", "minLength": 1 },
+        "nativeHome": { "type": "string", "minLength": 1 },
+        "executable": { "type": "string", "minLength": 1 },
+        "scope": { "const": "process" }
+      }
+    },
     "ReportCount": {
       "type": ["integer", "null"],
       "minimum": 0

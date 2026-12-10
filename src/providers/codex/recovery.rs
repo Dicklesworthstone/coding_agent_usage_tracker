@@ -214,6 +214,23 @@ impl CodexProfile {
         self.verified_login().map(|(_, credential)| credential)
     }
 
+    /// Resolve a launch destination only while it still contains the enrolled
+    /// workspace and user. No access or refresh token leaves this boundary.
+    pub(crate) fn verified_launch_home(&self) -> Result<(PathBuf, String)> {
+        let invalid = || CautError::AuthInvalid {
+            provider: Provider::Codex.cli_name().into(),
+            reason: "the linked Codex home is unavailable or its login identity changed; check its auth.json or link the new account".into(),
+        };
+        let home = self.home.canonicalize().map_err(|_| invalid())?;
+        // Linked homes are canonical when registered. Do not follow a new
+        // symlink at that saved destination into a different native store.
+        if home != self.home {
+            return Err(invalid());
+        }
+        let (identity, _) = self.verified_login().ok_or_else(invalid)?;
+        Ok((home, identity.workspace))
+    }
+
     pub(crate) fn already_links(&self, candidate: &Self, candidate_credential: &str) -> bool {
         if self.home == candidate.home
             || self
