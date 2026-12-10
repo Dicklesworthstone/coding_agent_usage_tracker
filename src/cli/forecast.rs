@@ -96,7 +96,10 @@ fn render_text(payloads: &[ProviderPayload], markdown: bool) -> String {
     let mut output = String::new();
     for payload in payloads {
         let provider = Provider::from_cli_name(&payload.provider).ok();
-        let title = provider.map_or(payload.provider.as_str(), Provider::display_name);
+        let title = match provider {
+            Some(provider) => provider.display_name(),
+            None => payload.provider.as_str(),
+        };
         let prefix = if markdown { "## " } else { "" };
         let account = payload
             .account
@@ -199,7 +202,6 @@ fn append_forecast(output: &mut String, label: &str, forecast: &UsageForecast, m
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::cli::{Cli, Commands};
     use clap::Parser;
 
