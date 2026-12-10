@@ -96,10 +96,9 @@ fn render_text(payloads: &[ProviderPayload], markdown: bool) -> String {
     let mut output = String::new();
     for payload in payloads {
         let provider = Provider::from_cli_name(&payload.provider).ok();
-        let title = match provider {
-            Some(provider) => provider.display_name(),
-            None => payload.provider.as_str(),
-        };
+        let title = provider.map_or(payload.provider.as_str(), |provider| {
+            provider.display_name()
+        });
         let prefix = if markdown { "## " } else { "" };
         let account = payload
             .account

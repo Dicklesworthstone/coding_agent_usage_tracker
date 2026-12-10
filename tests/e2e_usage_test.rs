@@ -1337,7 +1337,10 @@ async fn forecast_command_reports_observed_rate_ranges_and_suppresses_fallbacks(
     assert_eq!(fallback["command"], "forecast");
     assert_eq!(fallback["data"][0]["cache"]["reason"], "fallback");
     assert!(fallback["data"][0].get("forecasts").is_none());
-    assert!(!fallback["errors"].as_array().unwrap().is_empty());
+    assert_ne!(
+        fallback["errors"].as_array().unwrap().as_slice(),
+        [] as [serde_json::Value; 0],
+    );
 }
 
 /// Setup a test environment with a temporary directory.

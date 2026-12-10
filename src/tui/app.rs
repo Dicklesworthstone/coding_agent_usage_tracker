@@ -1211,7 +1211,8 @@ mod tests {
             fixture.tokens.clone(),
             fixture.history.clone(),
             move || {
-                if let Some(entered) = entered.lock().unwrap().take() {
+                let entered = entered.lock().unwrap().take();
+                if let Some(entered) = entered {
                     let _ = entered.send(());
                     wait.recv().unwrap();
                 }
