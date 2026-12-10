@@ -103,27 +103,32 @@ fn inspect_history(
             format!("Cannot inspect history: {error}"),
         )];
     }
-    let integrity =
-        match connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)) {
-            Ok(result) if result == "ok" => DiagnosticCheck::new(
+    // Full checking verifies index/table consistency and UNIQUE constraints;
+    // quick_check skips both: https://www.sqlite.org/pragma.html#pragma_quick_check.
+    // The worker deadline still interrupts this scan. (1) limits reported errors,
+    // not the number of rows inspected in a healthy database.
+    let integrity = match connection.query_row("PRAGMA integrity_check(1)", [], |row| {
+        row.get::<_, String>(0)
+    }) {
+        Ok(result) if result == "ok" => DiagnosticCheck::new(
+            "History integrity",
+            CheckStatus::Pass {
+                details: Some("SQLite integrity_check passed (read-only)".into()),
+            },
+        ),
+        Ok(_) => {
+            return vec![failed(
                 "History integrity",
-                CheckStatus::Pass {
-                    details: Some("SQLite quick_check passed (read-only)".into()),
-                },
-            ),
-            Ok(_) => {
-                return vec![failed(
-                    "History integrity",
-                    "SQLite found a damaged database structure",
-                )];
-            }
-            Err(error) => {
-                return vec![failed(
-                    "History integrity",
-                    format!("SQLite integrity check failed: {error}"),
-                )];
-            }
-        };
+                "SQLite found a damaged database structure",
+            )];
+        }
+        Err(error) => {
+            return vec![failed(
+                "History integrity",
+                format!("SQLite integrity check failed: {error}"),
+            )];
+        }
+    };
     let mut checks = vec![integrity];
     checks.extend(check_schema(&connection));
     checks
@@ -261,6 +266,42 @@ mod tests {
     }
 
     #[test]
+    fn inconsistent_index_entries_fail_without_modifying_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.sqlite");
+        drop(HistoryStore::open(&path).unwrap());
+        let connection = Connection::open(&path).unwrap();
+        // Corrupt only the index declaration, leaving its old entries intact.
+        // Reopening reloads that declaration and exposes a missing index entry.
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 INSERT INTO usage_snapshots (provider, fetched_at, source)
+                    VALUES ('claude', '2026-01-01T00:00:00Z', 'oauth');
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema
+                    SET sql = 'CREATE INDEX idx_snapshots_provider_time ON usage_snapshots(source, fetched_at DESC)'
+                    WHERE name = 'idx_snapshots_provider_time';
+                 PRAGMA writable_schema = OFF;",
+            )
+            .unwrap();
+        drop(connection);
+        let connection = Connection::open(&path).unwrap();
+        let quick: String = connection
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(quick, "ok");
+        drop(connection);
+        let before = std::fs::read(&path).unwrap();
+
+        let checks = inspect(&path);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "History integrity");
+        assert!(matches!(checks[0].status, CheckStatus::Fail { .. }));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
     fn corrupt_history_and_missing_schema_are_reported_without_repair() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("corrupt.sqlite");
@@ -295,6 +336,10 @@ mod tests {
         connection.execute_batch("PRAGMA foreign_keys = OFF; DROP INDEX idx_snapshots_account; INSERT INTO usage_snapshots (provider, fetched_at, source, account_id) VALUES ('claude', '2026-01-01T00:00:00Z', 'oauth', 'missing-account')").unwrap();
         drop(connection);
         let checks = inspect(&path);
+        // SQLite integrity_check does not enforce foreign keys; the separate
+        // account-link diagnostic must still catch the orphan below.
+        assert!(checks.iter().any(|check| check.name == "History integrity"
+            && matches!(check.status, CheckStatus::Pass { .. })));
         assert!(checks.iter().any(|check| check.name == "History indexes"
             && matches!(check.status, CheckStatus::Warning { .. })));
         assert!(checks.iter().any(|check| check.name == "History accounts"

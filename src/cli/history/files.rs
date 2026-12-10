@@ -136,8 +136,11 @@ pub(super) fn backup(database: &Path, output: &Path) -> Result<()> {
                 "Could not finalize a standalone history backup".into(),
             ));
         }
+        // Full index/table validation takes longer than quick_check on large
+        // archives, but catches inconsistent entries before publishing a backup.
+        // (1) stops after the first error, not after inspecting the first row.
         let check: String = copy
-            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
             .map_err(|e| CautError::Other(anyhow::anyhow!("verify copied history: {e}")))?;
         if check != "ok" {
             return Err(CautError::Config(format!(
@@ -154,6 +157,7 @@ pub(super) fn backup(database: &Path, output: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::HistoryStore;
 
     #[test]
     fn backup_includes_committed_wal_and_preserves_legacy_schema() {
@@ -199,6 +203,42 @@ mod tests {
             "delete"
         );
         assert!(backup(&db, &copy_path).is_err());
+    }
+
+    #[test]
+    fn backup_rejects_inconsistent_index_entries_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("history.sqlite");
+        let copy_path = dir.path().join("copy.sqlite");
+        drop(HistoryStore::open(&db).unwrap());
+        let live = Connection::open(&db).unwrap();
+        // Keep the old index data while declaring that it indexes another column.
+        live.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             INSERT INTO usage_snapshots (provider, fetched_at, source)
+                VALUES ('claude', '2026-01-01T00:00:00Z', 'oauth');
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema
+                SET sql = 'CREATE INDEX idx_snapshots_provider_time ON usage_snapshots(source, fetched_at DESC)'
+                WHERE name = 'idx_snapshots_provider_time';
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
+        drop(live);
+        let live = Connection::open(&db).unwrap();
+        let quick: String = live
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(quick, "ok");
+        drop(live);
+        let before = std::fs::read(&db).unwrap();
+
+        let error = backup(&db, &copy_path).unwrap_err().to_string();
+        assert!(error.contains("History backup failed SQLite verification"));
+        assert!(error.contains("idx_snapshots_provider_time"));
+        assert!(!copy_path.exists());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]

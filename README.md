@@ -1877,7 +1877,10 @@ caut history backup --output usage-history-backup.sqlite
 ```
 
 SQLite includes committed observations from the live write-ahead log. The command
-checks the copy before publishing it. JSON and CSV exports contain detailed
+performs a full SQLite integrity check on the copy before publishing it,
+including agreement between index entries and table rows. A failed check leaves
+the requested destination unpublished. Verification scans the complete copy and
+can take longer for large histories. JSON and CSV exports contain detailed
 observations only.
 
 ### `caut auth refresh`
@@ -2645,9 +2648,11 @@ caut doctor --local --json
 caut doctor --local --pid-file /path/to/monitor.json --api-token-file /path/to/api-token
 ```
 
-History checks open SQLite read-only, verify its structure and migration ledger,
-check expected tables, columns and indexes, and detect orphaned or cross-provider
-account links. Older valid schemas are reported as awaiting migration; doctor
+History checks open SQLite read-only, run a full integrity check including index
+contents, verify the migration ledger and expected tables, columns and indexes,
+and detect orphaned or cross-provider account links. The integrity scan uses the
+same diagnostic timeout as the other SQLite checks. Older valid schemas are
+reported as awaiting migration; doctor
 does not migrate, prune or repair them. Missing history and an optional monitor
 that has never been started are skipped. A stale discovery file, inaccessible
 health endpoint, failed monitor authentication, collection errors or stalled
