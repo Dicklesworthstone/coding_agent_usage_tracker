@@ -509,9 +509,29 @@ failed refreshes retain the observation age and omit forecasts.
 |-----|--------|
 | Arrow keys or `h` / `j` / `k` / `l` | Move between panels in the current grid |
 | Enter or Space | Expand the selected account; press again to return to the grid |
+| `s` | Preview the selected saved account as caut's default in a live direct dashboard |
+| `y` | Confirm the displayed account-selection preview |
+| `n` or Esc in a preview | Cancel without changing the saved default |
 | `r` or F5 | Refresh now |
 | `?` or F1 | Show help |
-| `q`, Esc or Ctrl+C | Quit |
+| `q` or Ctrl+C | Quit, except while a confirmed account change is being saved |
+| Esc outside a preview | Close the result dialog, or quit when no dialog is open |
+
+In a direct live dashboard, select a saved account and press `s` to preview the
+change, then `y` to confirm. The change sets the default for future caut
+invocations that use the saved selection. For a linked Codex home, the next
+`caut run --provider codex` uses that account. Existing provider sessions retain
+their login. Explicit `--account` selections continue to select that account.
+
+The preview stays bound to the same saved account while observations refresh.
+Confirmation rechecks its credentials, source configuration, and the previous
+default before saving, and records the outcome in `caut switch log` with origin
+`tui`. A changed credential or default requires a fresh preview. Cached, offline,
+daemon, and unregistered native observations cannot authorize this action.
+The dashboard continues updating while it saves the confirmed change. Wait for
+the result before starting another selection or quitting. If the terminal is
+too small to show the selected account, provider, and previous default,
+confirmation stays disabled until those details fit.
 
 The layout adapts to the terminal size and pages through accounts as selection
 moves. Refreshes preserve the selected provider and account when it remains
@@ -1923,6 +1943,10 @@ installed Codex must support that option. Arguments after `--` are passed direct
 to Codex, without a shell. Authentication commands, configuration/profile
 overrides, alternate providers, and remote/server routing are rejected because
 they could change the launch destination.
+
+Use separate short flags and values, such as `-m <model>`. To pass a literal
+prompt that resembles a reserved command or option, include Codex's own `--`,
+for example `caut run --provider codex -- exec -- "login"`.
 
 Standard input, output, and error belong to Codex during execution. On Unix,
 Codex replaces caut, retaining terminal control, signals, and the native exit

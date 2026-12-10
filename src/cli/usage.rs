@@ -411,7 +411,7 @@ pub(crate) fn usage_read_selections(args: &UsageArgs) -> Result<Vec<UsageReadSel
 /// Reconstruct each saved credential's exact private observation fingerprint
 /// without fetching or persisting anything. Automatic selection uses this with
 /// the token store held under its writer lock before accepting quota evidence.
-pub(super) fn saved_account_scopes(
+pub(crate) fn saved_account_scopes(
     args: &UsageArgs,
     config: &Config,
     store: TokenAccountStore,

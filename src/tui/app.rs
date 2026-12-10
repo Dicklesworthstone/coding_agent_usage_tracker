@@ -1,5 +1,6 @@
 //! Application state and main event loop for the TUI dashboard.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -7,17 +8,23 @@ use tokio::sync::mpsc;
 
 use crate::cli::args::UsageArgs;
 use crate::cli::polling::UsagePoller;
-use crate::cli::usage::{UsageResults, resolve_usage_providers};
+use crate::cli::switch::AuditedSelection;
+use crate::cli::usage::{UsageResults, resolve_usage_providers, saved_account_scopes};
 use crate::cli::watch::BudgetMonitor;
 use crate::core::local_collection::CollectionMonitor;
 use crate::core::models::ProviderPayload;
+use crate::core::provider::Provider;
 use crate::core::quota_alerts::{
     AlertOrigin, QuotaAlert, QuotaAlertConfig, QuotaAlertMonitor, QuotaAlerts,
 };
 use crate::error::{CautError, Result};
+use crate::render::safe_text;
+use crate::storage::config::Config;
+use crate::storage::switches::SwitchContext;
+use crate::storage::{AppPaths, TokenAccount, TokenAccountStore};
 
 use super::Tui;
-use super::dashboard::{Dashboard, grid_columns};
+use super::dashboard::{Dashboard, SelectionMode, grid_columns, selection_can_confirm};
 use super::event::{Event, EventHandler, KeyAction};
 use super::fleet::{AccountKey, DaemonSource, FleetSnapshot, FleetState};
 use super::history::{AccountHistory, HistoryState};
@@ -36,6 +43,234 @@ enum PanelView {
 enum RefreshMessage {
     Daemon(Result<FleetSnapshot>),
     History(AccountKey, Result<AccountHistory>),
+    Selection(String),
+}
+
+/// The exact saved credential and previous default accepted by a preview.
+/// Display labels alone never authorize selection of a registered account.
+struct DefaultSelection {
+    provider: Provider,
+    token_path: PathBuf,
+    args: UsageArgs,
+    observation_scope: String,
+    target: TokenAccount,
+    previous: Option<TokenAccount>,
+}
+
+impl DefaultSelection {
+    fn preview(
+        args: &UsageArgs,
+        payload: &ProviderPayload,
+        token_path: &Path,
+        config: &Config,
+    ) -> Result<Self> {
+        let provider = Provider::from_cli_name(&payload.provider)?;
+        if !provider.supports_token_accounts() || payload.cache.is_some() {
+            return Err(CautError::Config(
+                "Select a live observation of a saved account to change caut's default".into(),
+            ));
+        }
+        let observation_scope = payload
+            .observation_scope
+            .as_ref()
+            .filter(|scope| !scope.is_empty())
+            .ok_or_else(|| {
+                CautError::Config(
+                    "This observation is not bound to a verified saved account; refresh the selected account".into(),
+                )
+            })?;
+        let token_path = token_path.canonicalize()?;
+        let store = TokenAccountStore::load(&token_path)?;
+        let accounts = store
+            .get_provider(provider)
+            .map(|data| data.accounts.clone())
+            .unwrap_or_default();
+        let previous = store.get_active(provider).cloned();
+        // Reconstruct every saved ID with the same source/configuration as the
+        // displayed observation. Native observations have different scopes even
+        // when their email happens to equal a saved display label.
+        let mut args = args.clone();
+        args.provider = Some(provider.cli_name().to_string());
+        args.account = None;
+        args.account_index = None;
+        args.all_accounts = true;
+        let scopes = saved_account_scopes(&args, config, store)?;
+        let mut matches = accounts.iter().filter(|account| {
+            scopes.get(&(provider, account.id.clone())) == Some(observation_scope)
+        });
+        let target = matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .ok_or_else(|| {
+                CautError::Config(
+                    "The displayed account no longer matches exactly one saved credential; refresh before selecting it".into(),
+                )
+            })?;
+        Self::unique_account(&accounts, &target.id)?;
+        if payload.account.as_deref() != Some(target.label.as_str()) {
+            return Err(Self::changed());
+        }
+        if let Some(previous) = &previous {
+            Self::unique_account(&accounts, &previous.id)?;
+        }
+        Ok(Self {
+            provider,
+            token_path,
+            args,
+            observation_scope: observation_scope.clone(),
+            target: target.clone(),
+            previous,
+        })
+    }
+
+    fn changed() -> CautError {
+        CautError::Config(
+            "The saved account, current caut default, or source configuration changed. Refresh and open a new preview.".into(),
+        )
+    }
+
+    fn unique_account<'a>(accounts: &'a [TokenAccount], id: &str) -> Result<&'a TokenAccount> {
+        let mut matches = accounts.iter().filter(|account| account.id == id);
+        let account = matches
+            .next()
+            .filter(|_| !id.is_empty() && matches.next().is_none())
+            .ok_or_else(Self::changed)?;
+        let label = account.label.trim().to_lowercase();
+        if label.is_empty()
+            || accounts
+                .iter()
+                .filter(|other| other.label.trim().to_lowercase() == label)
+                .count()
+                != 1
+        {
+            return Err(Self::changed());
+        }
+        Ok(account)
+    }
+
+    fn validate_store(&self, store: &TokenAccountStore) -> Result<()> {
+        let accounts = &store
+            .get_provider(self.provider)
+            .ok_or_else(Self::changed)?
+            .accounts;
+        if Self::unique_account(accounts, &self.target.id)? != &self.target
+            || store.get_active(self.provider) != self.previous.as_ref()
+        {
+            return Err(Self::changed());
+        }
+        if let Some(previous) = &self.previous {
+            Self::unique_account(accounts, &previous.id)?;
+        }
+        Ok(())
+    }
+
+    fn validate_current(&self, token_path: &Path, config: &Config) -> Result<()> {
+        let store = TokenAccountStore::load(token_path)?;
+        self.validate_store(&store)?;
+        let scopes = saved_account_scopes(&self.args, config, store)?;
+        if scopes.get(&(self.provider, self.target.id.clone())) != Some(&self.observation_scope) {
+            return Err(Self::changed());
+        }
+        Ok(())
+    }
+
+    fn apply(
+        &self,
+        token_path: &Path,
+        history_path: &Path,
+        read_config: impl Fn() -> Result<Config>,
+    ) -> Result<bool> {
+        if token_path.canonicalize()? != self.token_path {
+            return Err(Self::changed());
+        }
+        // Use the preview's resolved store throughout the audited operation;
+        // a redirected symlink cannot retarget an already-confirmed selection.
+        let token_path = self.token_path.as_path();
+        if self.previous.as_ref() == Some(&self.target) {
+            // An already-selected account needs no write or audit event.
+            self.validate_current(token_path, &read_config()?)?;
+            return Ok(false);
+        }
+        AuditedSelection {
+            token_path,
+            history_path,
+            provider: self.provider,
+            requested_label: Some(&self.target.label),
+            context: SwitchContext::manual("tui", "set_active"),
+        }
+        .try_apply_guarded(
+            |store| {
+                self.validate_store(store)?;
+                self.validate_current(token_path, &read_config()?)
+            },
+            |store| store.set_active(self.provider, &self.target.label),
+            || self.validate_current(token_path, &read_config()?),
+            || {},
+        )?
+        .ok_or_else(|| {
+            CautError::Config(
+                "Another process is updating saved accounts. Open a new preview and try again."
+                    .into(),
+            )
+        })?;
+        Ok(true)
+    }
+
+    fn description(&self) -> String {
+        let previous = self
+            .previous
+            .as_ref()
+            .map_or("local discovery", |account| account.label.as_str());
+        let mut text = format!(
+            "Selected saved account: {}\nProvider: {}\nCurrent caut default: {}\n\nUse this saved account for future caut invocations that use the default selection.",
+            safe_text(&self.target.label, false),
+            self.provider.display_name(),
+            safe_text(previous, false),
+        );
+        if self.target.fetch_context().codex_profile.is_some() {
+            text.push_str("\nA new caut run --provider codex will use this linked login.");
+        }
+        text.push_str("\nExisting provider sessions keep their current login.");
+        text
+    }
+}
+
+enum SelectionDialog {
+    Preview(Box<DefaultSelection>),
+    Applying(String),
+    Notice(String),
+}
+
+impl SelectionDialog {
+    fn description(&self) -> String {
+        match self {
+            Self::Preview(selection) => selection.description(),
+            Self::Applying(message) | Self::Notice(message) => message.clone(),
+        }
+    }
+
+    const fn mode(&self) -> SelectionMode {
+        match self {
+            Self::Preview(_) => SelectionMode::Preview,
+            Self::Applying(_) => SelectionMode::Applying,
+            Self::Notice(_) => SelectionMode::Notice,
+        }
+    }
+}
+
+fn selection_outcome(selection: &DefaultSelection, result: Result<bool>) -> String {
+    match result {
+        Ok(changed) => format!(
+            "{} caut default {} {}.\nFuture caut invocations that use the default selection will use this account.\nExisting provider sessions keep their current login.",
+            selection.provider.display_name(),
+            if changed { "set to" } else { "is already" },
+            safe_text(&selection.target.label, false),
+        ),
+        Err(error) => format!(
+            "Could not confirm caut default: {}",
+            safe_text(&error.to_string(), false),
+        ),
+    }
 }
 
 /// Application state for the TUI dashboard.
@@ -82,6 +317,10 @@ pub struct App {
     quota_alert_error: Option<String>,
     /// Most recent detections, separate from transient fetch errors.
     recent_alerts: Vec<QuotaAlert>,
+    /// An immutable preview remains bound to its saved ID across refreshes.
+    selection_dialog: Option<SelectionDialog>,
+    /// Keyboard consent uses the same available area as the last rendered view.
+    last_draw_area: Option<ratatui::layout::Rect>,
 }
 
 impl App {
@@ -112,6 +351,8 @@ impl App {
             quota_alerts: None,
             quota_alert_error: None,
             recent_alerts: Vec::new(),
+            selection_dialog: None,
+            last_draw_area: None,
         }
     }
 
@@ -123,6 +364,8 @@ impl App {
         self.quota_alerts = None;
         self.quota_alert_error = None;
         self.recent_alerts.clear();
+        self.selection_dialog = None;
+        self.last_draw_area = None;
         self
     }
 
@@ -159,8 +402,13 @@ impl App {
             // Render the current state
             let errors = self.display_errors();
             let budget = self.budgets.as_ref().map(BudgetMonitor::status);
+            let selection_view = self
+                .selection_dialog
+                .as_ref()
+                .map(|dialog| (dialog.description(), dialog.mode()));
             terminal
                 .draw(|frame| {
+                    self.last_draw_area = Some(frame.area());
                     self.columns = if self.view == PanelView::Grid {
                         grid_columns(frame.area().width)
                             .min(self.payloads.len())
@@ -177,12 +425,16 @@ impl App {
                         self.show_help,
                     )
                     .with_details(self.view != PanelView::Grid)
-                    .with_alerts(&self.recent_alerts);
+                    .with_alerts(&self.recent_alerts)
+                    .with_default_selection(self.daemon.is_none() && !self.args.offline);
                     if let Some(budget) = &budget {
                         dashboard = dashboard.with_budget(budget);
                     }
                     if let Some(fleet) = &fleet {
                         dashboard = dashboard.with_fleet(fleet);
+                    }
+                    if let Some((text, mode)) = &selection_view {
+                        dashboard = dashboard.with_selection(text, *mode);
                     }
                     if self.view == PanelView::History
                         && let Some(history) = &self.history
@@ -215,6 +467,7 @@ impl App {
                             RefreshMessage::History(key, result) => {
                                 self.update_history(&key, result);
                             }
+                            RefreshMessage::Selection(message) => self.complete_selection(message),
                         }
                     }
 
@@ -287,6 +540,44 @@ impl App {
 
     /// Handle a key action.
     fn handle_action(&mut self, action: KeyAction, tx: mpsc::Sender<RefreshMessage>) {
+        if matches!(self.selection_dialog, Some(SelectionDialog::Applying(_))) {
+            // The audited write has started; cancelling a dialog cannot undo
+            // it. Keep rendering and receiving updates until its outcome arrives.
+            return;
+        }
+        if self.selection_dialog.is_some() {
+            let can_confirm = self.last_draw_area.is_some_and(|area| {
+                self.selection_dialog.as_ref().is_some_and(|dialog| {
+                    dialog.mode() == SelectionMode::Preview
+                        && selection_can_confirm(area, &dialog.description())
+                })
+            });
+            match action {
+                KeyAction::Quit => {
+                    self.selection_dialog = None;
+                    self.should_quit = true;
+                }
+                KeyAction::Confirm if can_confirm => {
+                    let paths = AppPaths::new();
+                    self.spawn_selection_at(
+                        tx,
+                        paths.token_accounts_file(),
+                        paths.history_db_file(),
+                        Config::load_for_invocation,
+                    );
+                }
+                KeyAction::Cancel | KeyAction::Escape => self.selection_dialog = None,
+                KeyAction::Select | KeyAction::Confirm
+                    if matches!(self.selection_dialog, Some(SelectionDialog::Notice(_))) =>
+                {
+                    self.selection_dialog = None;
+                }
+                _ => {}
+            }
+            // Navigation and refresh keypresses cannot retarget a pending
+            // preview. Background observations may continue updating the grid.
+            return;
+        }
         // If help is shown, any key dismisses it
         if self.show_help && action != KeyAction::None {
             self.show_help = false;
@@ -294,9 +585,10 @@ impl App {
         }
 
         match action {
-            KeyAction::Quit => {
+            KeyAction::Quit | KeyAction::Escape => {
                 self.should_quit = true;
             }
+            KeyAction::SwitchDefault => self.preview_selection(),
             KeyAction::Refresh => {
                 if let Some(history) = &mut self.history {
                     history.invalidate();
@@ -346,11 +638,95 @@ impl App {
                     };
                 }
             }
-            KeyAction::None => {}
+            KeyAction::Confirm | KeyAction::Cancel | KeyAction::None => {}
         }
         if !self.should_quit {
             self.spawn_history_fetch(tx);
         }
+    }
+
+    fn preview_selection(&mut self) {
+        let selection = (|| {
+            if self.daemon.is_some() || self.args.offline {
+                return Err(CautError::Config(
+                    "This view is read-only. Open a live direct TUI with saved accounts to change caut's default.".into(),
+                ));
+            }
+            let payload = self.payloads.get(self.selected).ok_or_else(|| {
+                CautError::Config("Select a saved account after live usage has loaded".into())
+            })?;
+            DefaultSelection::preview(
+                &self.args,
+                payload,
+                &AppPaths::new().token_accounts_file(),
+                &Config::load_for_invocation()?,
+            )
+        })();
+        self.selection_dialog = Some(match selection {
+            Ok(selection) => SelectionDialog::Preview(Box::new(selection)),
+            Err(error) => SelectionDialog::Notice(safe_text(&error.to_string(), false)),
+        });
+    }
+
+    fn spawn_selection_at(
+        &mut self,
+        tx: mpsc::Sender<RefreshMessage>,
+        token_path: PathBuf,
+        history_path: PathBuf,
+        read_config: impl Fn() -> Result<Config> + Send + 'static,
+    ) {
+        if !matches!(self.selection_dialog, Some(SelectionDialog::Preview(_))) {
+            return;
+        }
+        let Some(SelectionDialog::Preview(selection)) = self.selection_dialog.take() else {
+            return;
+        };
+        self.selection_dialog = Some(SelectionDialog::Applying(format!(
+            "Applying caut default: {} ({})\n\nThe confirmed change is in progress. Wait for its result before starting another selection.",
+            safe_text(&selection.target.label, false),
+            selection.provider.display_name(),
+        )));
+        tokio::spawn(async move {
+            // SQLite audit writes can wait for another writer. Keep terminal
+            // drawing and polling on the event loop while this operation runs.
+            let message = tokio::task::spawn_blocking(move || {
+                let result = selection.apply(&token_path, &history_path, read_config);
+                selection_outcome(&selection, result)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                "The selection task ended without a confirmed outcome. Inspect caut switch log and the saved default before retrying.".into()
+            });
+            let _ = tx.send(RefreshMessage::Selection(message)).await;
+        });
+    }
+
+    fn complete_selection(&mut self, message: String) {
+        if !matches!(self.selection_dialog, Some(SelectionDialog::Applying(_))) {
+            return;
+        }
+        self.selection_dialog = Some(SelectionDialog::Notice(message));
+        // Audit finalization can fail after a committed change. Re-read the
+        // current selection on every outcome, while keeping the result visible.
+        if let Some(poller) = &self.poller {
+            poller.refresh();
+        }
+    }
+
+    #[cfg(test)]
+    fn confirm_selection_at(
+        &mut self,
+        token_path: &Path,
+        history_path: &Path,
+        read_config: impl Fn() -> Result<Config>,
+    ) {
+        let Some(SelectionDialog::Preview(selection)) = self.selection_dialog.take() else {
+            return;
+        };
+        let result = selection.apply(token_path, history_path, read_config);
+        self.selection_dialog = Some(SelectionDialog::Notice(selection_outcome(
+            &selection, result,
+        )));
     }
 
     /// Move through actual grid rows, including an incomplete final row.
@@ -708,6 +1084,378 @@ mod tests {
         let mut payload = make_test_provider_payload_minimal(provider, "oauth");
         payload.account = Some(label.to_string());
         payload
+    }
+
+    struct SelectionFixture {
+        _dir: tempfile::TempDir,
+        tokens: PathBuf,
+        history: PathBuf,
+        args: UsageArgs,
+        payload: ProviderPayload,
+    }
+
+    impl SelectionFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let tokens = dir.path().join("accounts.json");
+            let history = dir.path().join("history.sqlite");
+            TokenAccountStore::update(&tokens, |store| {
+                for label in ["personal", "work", "team"] {
+                    store.add(
+                        Provider::Zai,
+                        TokenAccount::new(label, format!("private-{label}")),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let args = UsageArgs {
+                provider: Some("zai".into()),
+                source: Some("api".into()),
+                all_accounts: true,
+                ..UsageArgs::default()
+            };
+            let store = TokenAccountStore::load(&tokens).unwrap();
+            let id = store
+                .get_by_label(Provider::Zai, "work")
+                .unwrap()
+                .id
+                .clone();
+            let scopes = saved_account_scopes(&args, &Config::default(), store).unwrap();
+            let mut payload = account("zai", "work");
+            payload.source = "api".into();
+            payload.observation_scope = Some(scopes[&(Provider::Zai, id)].clone());
+            Self {
+                _dir: dir,
+                tokens,
+                history,
+                args,
+                payload,
+            }
+        }
+
+        fn preview(&self) -> DefaultSelection {
+            DefaultSelection::preview(&self.args, &self.payload, &self.tokens, &Config::default())
+                .unwrap()
+        }
+
+        fn app(&self) -> App {
+            let mut app = App::new(self.args.clone(), 30);
+            app.payloads = vec![self.payload.clone()];
+            app.selection_dialog = Some(SelectionDialog::Preview(Box::new(self.preview())));
+            app
+        }
+    }
+
+    #[test]
+    fn default_preview_and_cancellation_never_write_selection_or_audit() {
+        let _lock = crate::test_utils::lock_env();
+        let fixture = SelectionFixture::new();
+        let before = std::fs::read(&fixture.tokens).unwrap();
+        let mut app = fixture.app();
+        let (tx, _rx) = mpsc::channel(1);
+        assert_eq!(std::fs::read(&fixture.tokens).unwrap(), before);
+        assert!(!fixture.history.exists());
+
+        // The visible-mode guard also applies to keyboard confirmation.
+        assert!(app.last_draw_area.is_none());
+        app.last_draw_area = Some(ratatui::layout::Rect::new(0, 0, 20, 8));
+        app.handle_action(KeyAction::Confirm, tx.clone());
+        assert!(matches!(
+            app.selection_dialog,
+            Some(SelectionDialog::Preview(_))
+        ));
+
+        // Enter is ordinary navigation, not consent to change an account.
+        app.handle_action(KeyAction::Select, tx.clone());
+        assert!(matches!(
+            app.selection_dialog,
+            Some(SelectionDialog::Preview(_))
+        ));
+        app.handle_action(KeyAction::Down, tx.clone());
+        assert_eq!(app.selected, 0);
+        app.update_from_results(UsageResults {
+            payloads: vec![account("zai", "a different refreshed row")],
+            errors: Vec::new(),
+        });
+        let Some(SelectionDialog::Preview(preview)) = &app.selection_dialog else {
+            panic!("refresh must not replace confirmation state");
+        };
+        assert_eq!(preview.target.label, "work");
+        app.handle_action(KeyAction::Cancel, tx.clone());
+        assert!(app.selection_dialog.is_none());
+        assert!(!app.should_quit);
+        assert_eq!(std::fs::read(&fixture.tokens).unwrap(), before);
+        assert!(!fixture.history.exists());
+
+        app.selection_dialog = Some(SelectionDialog::Preview(Box::new(fixture.preview())));
+        app.handle_action(KeyAction::Escape, tx);
+        assert!(app.selection_dialog.is_none());
+        assert!(!app.should_quit);
+        assert_eq!(std::fs::read(&fixture.tokens).unwrap(), before);
+        assert!(!fixture.history.exists());
+    }
+
+    #[tokio::test]
+    async fn pending_default_selection_keeps_events_responsive_and_starts_only_once() {
+        let _lock = crate::test_utils::lock_env();
+        let fixture = SelectionFixture::new();
+        let mut app = fixture.app();
+        let before = std::fs::read(&fixture.tokens).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let entered = std::sync::Mutex::new(Some(entered));
+        let (release, wait) = std::sync::mpsc::channel();
+        app.spawn_selection_at(
+            tx.clone(),
+            fixture.tokens.clone(),
+            fixture.history.clone(),
+            move || {
+                if let Some(entered) = entered.lock().unwrap().take() {
+                    let _ = entered.send(());
+                    wait.recv().unwrap();
+                }
+                Ok(Config::default())
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            app.selection_dialog,
+            Some(SelectionDialog::Applying(_))
+        ));
+        for action in [
+            KeyAction::Confirm,
+            KeyAction::SwitchDefault,
+            KeyAction::Escape,
+            KeyAction::Cancel,
+            KeyAction::Quit,
+        ] {
+            app.handle_action(action, tx.clone());
+            assert!(matches!(
+                app.selection_dialog,
+                Some(SelectionDialog::Applying(_))
+            ));
+        }
+        assert!(!app.should_quit);
+        assert_eq!(std::fs::read(&fixture.tokens).unwrap(), before);
+        assert!(!fixture.history.exists());
+        app.update_from_results(UsageResults {
+            payloads: Vec::new(),
+            errors: Vec::new(),
+        });
+        assert!(matches!(
+            app.selection_dialog,
+            Some(SelectionDialog::Applying(_))
+        ));
+        release.send(()).unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let RefreshMessage::Selection(message) = message else {
+            panic!("expected selection completion");
+        };
+        app.complete_selection(message);
+        assert!(matches!(
+            app.selection_dialog,
+            Some(SelectionDialog::Notice(_))
+        ));
+        assert_eq!(
+            TokenAccountStore::load(&fixture.tokens)
+                .unwrap()
+                .get_active(Provider::Zai)
+                .unwrap()
+                .label,
+            "work"
+        );
+        assert!(rx.try_recv().is_err());
+        app.handle_action(KeyAction::Escape, tx);
+        assert!(app.selection_dialog.is_none());
+    }
+
+    #[test]
+    fn confirmed_default_is_persisted_with_exact_ids_and_tui_audit_origin() {
+        let _lock = crate::test_utils::lock_env();
+        let fixture = SelectionFixture::new();
+        let before = TokenAccountStore::load(&fixture.tokens).unwrap();
+        let previous = before.get_active(Provider::Zai).unwrap().id.clone();
+        let target = before
+            .get_by_label(Provider::Zai, "work")
+            .unwrap()
+            .id
+            .clone();
+        let mut app = fixture.app();
+        app.confirm_selection_at(&fixture.tokens, &fixture.history, || Ok(Config::default()));
+        let after = TokenAccountStore::load(&fixture.tokens).unwrap();
+        assert_eq!(after.get_active(Provider::Zai).unwrap().id, target);
+        assert_eq!(
+            before.get_provider(Provider::Zai).unwrap().accounts,
+            after.get_provider(Provider::Zai).unwrap().accounts,
+        );
+        let history = crate::storage::HistoryStore::open_read_only(&fixture.history)
+            .unwrap()
+            .unwrap();
+        let now = Utc::now();
+        let events = history
+            .switch_history()
+            .list(&crate::storage::switches::SwitchFilter {
+                provider: Some(Provider::Zai),
+                since: now - chrono::Duration::minutes(1),
+                until: now + chrono::Duration::minutes(1),
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].from_account.as_ref().unwrap().id, previous);
+        assert_eq!(events[0].to_account.as_ref().unwrap().id, target);
+        assert_eq!(events[0].scope, "caut_default");
+        assert_eq!(events[0].origin, "tui");
+        assert_eq!(events[0].operation, "set_active");
+        assert_eq!(events[0].status, "succeeded");
+        assert_eq!(events[0].trigger, "manual");
+        let Some(SelectionDialog::Notice(message)) = &app.selection_dialog else {
+            panic!("selection outcome must remain visible");
+        };
+        assert!(message.contains("caut default set to work"));
+        assert!(message.contains("Future caut invocations"));
+        assert!(!message.contains("private-work"));
+
+        // Confirming the same default does not create an extra audit event.
+        assert!(
+            !fixture
+                .preview()
+                .apply(&fixture.tokens, &fixture.history, || Ok(Config::default()))
+                .unwrap()
+        );
+        assert_eq!(
+            history
+                .switch_history()
+                .list(&crate::storage::switches::SwitchFilter {
+                    provider: Some(Provider::Zai),
+                    since: now - chrono::Duration::minutes(1),
+                    until: now + chrono::Duration::minutes(1),
+                    limit: 10,
+                })
+                .unwrap()
+                .len(),
+            1,
+        );
+    }
+
+    #[test]
+    fn default_confirmation_rejects_changed_identity_credentials_and_previous_default() {
+        let _lock = crate::test_utils::lock_env();
+        for change in [
+            "default",
+            "credential",
+            "replacement",
+            "duplicate-id",
+            "duplicate-label",
+        ] {
+            let fixture = SelectionFixture::new();
+            let mut app = fixture.app();
+            let mut data = TokenAccountStore::load(&fixture.tokens)
+                .unwrap()
+                .data()
+                .clone();
+            let provider = data.providers.get_mut("zai").unwrap();
+            match change {
+                "default" => provider.active_index = 2,
+                "credential" => provider.accounts[1].token = "replacement-private-token".into(),
+                "replacement" => provider.accounts[1] = TokenAccount::new("work", "private-work"),
+                "duplicate-id" => provider.accounts[2].id = provider.accounts[1].id.clone(),
+                "duplicate-label" => provider.accounts[2].label = " WORK ".into(),
+                _ => unreachable!(),
+            }
+            std::fs::write(&fixture.tokens, serde_json::to_vec(&data).unwrap()).unwrap();
+            let before = std::fs::read(&fixture.tokens).unwrap();
+            if change != "default" {
+                assert!(
+                    DefaultSelection::preview(
+                        &fixture.args,
+                        &fixture.payload,
+                        &fixture.tokens,
+                        &Config::default(),
+                    )
+                    .is_err(),
+                    "{change}",
+                );
+            }
+            app.confirm_selection_at(&fixture.tokens, &fixture.history, || Ok(Config::default()));
+            assert_eq!(std::fs::read(&fixture.tokens).unwrap(), before, "{change}");
+            assert!(!fixture.history.exists(), "{change}");
+            let Some(SelectionDialog::Notice(message)) = &app.selection_dialog else {
+                panic!("rejection must remain visible");
+            };
+            assert!(message.contains("changed"), "{change}: {message}");
+            assert!(!message.contains("private-token"));
+        }
+    }
+
+    #[test]
+    fn default_preview_requires_a_registered_scope_and_confirmation_rechecks_source_policy() {
+        let _lock = crate::test_utils::lock_env();
+        let fixture = SelectionFixture::new();
+        for scope in [None, Some("native-login-scope".to_string())] {
+            let mut payload = fixture.payload.clone();
+            payload.observation_scope = scope;
+            // The same visible label is never a substitute for the saved ID.
+            assert!(
+                DefaultSelection::preview(
+                    &fixture.args,
+                    &payload,
+                    &fixture.tokens,
+                    &Config::default(),
+                )
+                .is_err()
+            );
+        }
+        let mut wrong_label = fixture.payload.clone();
+        wrong_label.account = Some("personal".into());
+        assert!(
+            DefaultSelection::preview(
+                &fixture.args,
+                &wrong_label,
+                &fixture.tokens,
+                &Config::default(),
+            )
+            .is_err()
+        );
+        let before = std::fs::read(&fixture.tokens).unwrap();
+        let mut app = fixture.app();
+        app.confirm_selection_at(&fixture.tokens, &fixture.history, || {
+            let mut config = Config::default();
+            config
+                .providers
+                .settings
+                .entry("zai".into())
+                .or_default()
+                .api_base = Some("https://api.z.ai/api/paas/v4/".into());
+            Ok(config)
+        });
+        assert_eq!(std::fs::read(&fixture.tokens).unwrap(), before);
+        assert!(!fixture.history.exists());
+        let Some(SelectionDialog::Notice(message)) = &app.selection_dialog else {
+            panic!("policy change must remain visible");
+        };
+        assert!(message.contains("source configuration changed"));
+    }
+
+    #[test]
+    fn daemon_and_offline_views_cannot_open_a_mutating_selection_preview() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut offline_args = test_args();
+        offline_args.offline = true;
+        for mut app in [daemon_app(), App::new(offline_args, 30)] {
+            app.handle_action(KeyAction::SwitchDefault, tx.clone());
+            let Some(SelectionDialog::Notice(message)) = &app.selection_dialog else {
+                panic!("read-only mode must explain unavailable selection");
+            };
+            assert!(message.contains("read-only"));
+        }
     }
 
     #[test]

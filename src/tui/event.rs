@@ -60,6 +60,14 @@ impl EventHandler {
 pub enum KeyAction {
     /// Quit the application.
     Quit,
+    /// Cancel a dialog, or quit when no dialog is open.
+    Escape,
+    /// Preview the selected saved account as caut's default.
+    SwitchDefault,
+    /// Explicitly confirm a pending default-selection preview.
+    Confirm,
+    /// Cancel a pending default-selection preview.
+    Cancel,
     /// Refresh data immediately.
     Refresh,
     /// Navigate up.
@@ -94,8 +102,12 @@ impl KeyAction {
             return Self::None;
         }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => Self::Quit,
+            KeyCode::Char('q') => Self::Quit,
+            KeyCode::Esc => Self::Escape,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Self::Quit,
+            KeyCode::Char('s') => Self::SwitchDefault,
+            KeyCode::Char('y') if matches!(key.kind, KeyEventKind::Press) => Self::Confirm,
+            KeyCode::Char('n') => Self::Cancel,
             KeyCode::Char('r') | KeyCode::F(5) => Self::Refresh,
             KeyCode::Up | KeyCode::Char('k') => Self::Up,
             KeyCode::Down | KeyCode::Char('j') => Self::Down,
@@ -123,11 +135,23 @@ mod tests {
             (KeyCode::BackTab, KeyAction::PreviousProvider),
             (KeyCode::Char('o'), KeyAction::Sort),
             (KeyCode::Char('H'), KeyAction::History),
+            (KeyCode::Char('s'), KeyAction::SwitchDefault),
+            (KeyCode::Char('y'), KeyAction::Confirm),
+            (KeyCode::Char('n'), KeyAction::Cancel),
+            (KeyCode::Esc, KeyAction::Escape),
         ] {
             let mut event = KeyEvent::new(key, KeyModifiers::NONE);
             assert_eq!(KeyAction::from_key_event(event), action);
             event.kind = KeyEventKind::Release;
             assert_eq!(KeyAction::from_key_event(event), KeyAction::None);
         }
+    }
+
+    #[test]
+    fn default_confirmation_requires_a_new_key_press() {
+        let mut event = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(KeyAction::from_key_event(event), KeyAction::Confirm);
+        event.kind = KeyEventKind::Repeat;
+        assert_eq!(KeyAction::from_key_event(event), KeyAction::None);
     }
 }

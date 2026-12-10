@@ -17,6 +17,43 @@ use super::provider_panel::{ProviderPanel, account_label};
 
 const MIN_PANEL_HEIGHT: u16 = 14;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SelectionMode {
+    Preview,
+    Applying,
+    Notice,
+}
+
+fn selection_area(area: Rect, text: &str) -> Rect {
+    let required_width = text
+        .lines()
+        .take(3)
+        .map(|line| Line::from(line).width())
+        .max()
+        .unwrap_or(0);
+    let width = u16::try_from(required_width.saturating_add(2))
+        .unwrap_or(u16::MAX)
+        .max(76)
+        .min(area.width);
+    let height = area.height.min(17);
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+}
+
+/// Target, provider and previous default must all fit before consent is enabled.
+pub(super) fn selection_can_confirm(area: Rect, text: &str) -> bool {
+    let dialog = selection_area(area, text);
+    dialog.height >= 10
+        && text
+            .lines()
+            .take(3)
+            .all(|line| Line::from(line).width() <= usize::from(dialog.width.saturating_sub(2)))
+}
+
 /// Keep keyboard navigation and the rendered grid on the same column count.
 pub(super) const fn grid_columns(width: u16) -> usize {
     match width {
@@ -49,6 +86,10 @@ pub struct Dashboard<'a> {
     alerts: &'a [QuotaAlert],
     /// Current local budget check; absent for daemon viewers and offline mode.
     budget: Option<&'a MonitoredBudget>,
+    /// Only direct live views may preview a saved default selection.
+    allow_selection: bool,
+    /// Immutable default-selection preview or its visible outcome.
+    selection: Option<(&'a str, SelectionMode)>,
 }
 
 impl<'a> Dashboard<'a> {
@@ -72,6 +113,8 @@ impl<'a> Dashboard<'a> {
             history: None,
             alerts: &[],
             budget: None,
+            allow_selection: false,
+            selection: None,
         }
     }
 
@@ -99,6 +142,16 @@ impl<'a> Dashboard<'a> {
 
     pub(super) const fn with_budget(mut self, budget: &'a MonitoredBudget) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    pub(super) const fn with_default_selection(mut self, allowed: bool) -> Self {
+        self.allow_selection = allowed;
+        self
+    }
+
+    pub(super) const fn with_selection(mut self, text: &'a str, mode: SelectionMode) -> Self {
+        self.selection = Some((text, mode));
         self
     }
 
@@ -239,12 +292,17 @@ impl<'a> Dashboard<'a> {
         } else {
             ""
         };
+        let selection_action = if self.allow_selection {
+            "  s: caut default"
+        } else {
+            ""
+        };
         let footer = Line::from(vec![
             Span::raw(format!(" {selection} | ")),
             Span::styled(update_text, Style::default().fg(Color::DarkGray)),
             Span::raw(" | "),
             Span::styled(
-                format!("Enter: {action}{history_action}  r: refresh"),
+                format!("Enter: {action}{history_action}{selection_action}  r: refresh"),
                 Style::default().fg(Color::DarkGray),
             ),
         ]);
@@ -367,7 +425,6 @@ impl<'a> Dashboard<'a> {
     }
 
     /// Render the help overlay.
-    #[allow(clippy::unused_self)] // method for consistent API with other render methods
     fn render_help(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
         let mut help_text = vec![
             Line::from(""),
@@ -388,6 +445,17 @@ impl<'a> Dashboard<'a> {
             Line::from("    ?, F1         Toggle this help"),
             Line::from("    q, Esc        Quit"),
         ];
+        if self.allow_selection {
+            help_text.extend([
+                Line::from(""),
+                Line::from("  Saved account selection:"),
+                Line::from("    s             Preview selected account as caut default"),
+                Line::from("    y             Confirm the displayed preview"),
+                Line::from("    n, Esc        Cancel the preview without changing it"),
+                Line::from("  Applies to the next invocation using caut's default."),
+                Line::from("  Existing provider sessions keep their current login."),
+            ]);
+        }
         if self.fleet.is_some() {
             help_text.extend([
                 Line::from(""),
@@ -409,7 +477,12 @@ impl<'a> Dashboard<'a> {
         ]);
 
         // Center the help box
-        let help_width = if self.fleet.is_some() { 64 } else { 50 }.min(area.width);
+        let help_width = if self.fleet.is_some() || self.allow_selection {
+            64
+        } else {
+            50
+        }
+        .min(area.width);
         let help_height = u16::try_from(help_text.len())
             .unwrap_or(u16::MAX)
             .saturating_add(2)
@@ -427,6 +500,46 @@ impl<'a> Dashboard<'a> {
         Clear.render(help_area, buf);
         let paragraph = Paragraph::new(help_text).block(block);
         paragraph.render(help_area, buf);
+    }
+
+    fn render_selection(&self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        let Some((text, mode)) = self.selection else {
+            return;
+        };
+        let dialog = selection_area(area, text);
+        let can_confirm = selection_can_confirm(area, text);
+        let title = if mode == SelectionMode::Preview {
+            " Confirm caut default "
+        } else {
+            " Caut default selection "
+        };
+        let action = match mode {
+            SelectionMode::Preview if can_confirm => "[y] Confirm   [n / Esc] Cancel",
+            SelectionMode::Preview => "[n / Esc] Cancel",
+            SelectionMode::Applying => "Applying; wait for the result",
+            SelectionMode::Notice => "[Enter / Esc] Close",
+        };
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .style(Style::default().bg(Color::Black));
+        let inner = block.inner(dialog);
+        Clear.render(dialog, buf);
+        block.render(dialog, buf);
+        let sections = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).split(inner);
+        let text = if mode == SelectionMode::Preview && !can_confirm {
+            "Enlarge terminal to review this change."
+        } else {
+            text
+        };
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .render(sections[0], buf);
+        Paragraph::new(action)
+            .style(Style::default().fg(Color::Yellow))
+            .wrap(Wrap { trim: false })
+            .render(sections[1], buf);
     }
 }
 
@@ -492,6 +605,7 @@ impl Widget for Dashboard<'_> {
         if self.show_help {
             self.render_help(area, buf);
         }
+        self.render_selection(area, buf);
     }
 }
 
@@ -509,6 +623,116 @@ mod tests {
                 payload
             })
             .collect()
+    }
+
+    #[test]
+    fn saved_default_confirmation_and_help_describe_future_caut_invocations() {
+        let payloads = accounts(1);
+        let area = Rect::new(0, 0, 100, 32);
+        let mut buffer = Buffer::empty(area);
+        Dashboard::new(&payloads, &[], 0, None, false)
+            .with_default_selection(true)
+            .with_selection(
+                "Selected saved account: work\nProvider: Codex\nCurrent caut default: personal\nApplies to the next caut invocation.",
+                SelectionMode::Preview,
+            )
+            .render(area, &mut buffer);
+        let text: String = buffer
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(text.contains("Confirm caut default"));
+        assert!(text.contains("Selected saved account: work"));
+        assert!(text.contains("[y] Confirm"));
+        assert!(text.contains("[n / Esc] Cancel"));
+
+        let mut buffer = Buffer::empty(area);
+        Dashboard::new(&payloads, &[], 0, None, true)
+            .with_default_selection(true)
+            .render(area, &mut buffer);
+        let text: String = buffer
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(text.contains("Preview selected account as caut default"));
+        assert!(text.contains("next invocation using caut's default"));
+        assert!(text.contains("Existing provider sessions keep their current login"));
+    }
+
+    #[test]
+    fn clipped_previews_and_in_flight_writes_never_offer_confirmation_or_cancellation() {
+        let payloads = accounts(1);
+        let preview =
+            "Selected saved account: work\nProvider: Codex\nCurrent caut default: personal";
+        for (width, height, enabled) in [
+            (20, 8, false),
+            (80, 8, false),
+            (40, 14, true),
+            (80, 24, true),
+        ] {
+            let area = Rect::new(0, 0, width, height);
+            assert_eq!(selection_can_confirm(area, preview), enabled);
+            let mut buffer = Buffer::empty(area);
+            Dashboard::new(&payloads, &[], 0, None, false)
+                .with_selection(preview, SelectionMode::Preview)
+                .render(area, &mut buffer);
+            let text: String = buffer
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect();
+            assert_eq!(text.contains("[y] Confirm"), enabled);
+            if !enabled {
+                assert!(text.contains("Enlarge terminal"));
+            }
+        }
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        Dashboard::new(&payloads, &[], 0, None, false)
+            .with_selection(
+                "Applying the confirmed caut default.",
+                SelectionMode::Applying,
+            )
+            .render(area, &mut buffer);
+        let text: String = buffer
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(text.contains("Applying; wait for the result"));
+        assert!(!text.contains("[y] Confirm"));
+        assert!(!text.contains("[n / Esc] Cancel"));
+        assert!(!text.contains("[Enter / Esc] Close"));
+    }
+
+    #[test]
+    fn selection_results_and_tiny_dialogs_render_without_hidden_actions_or_panics() {
+        let payloads = accounts(1);
+        for width in [0, 1, 20, 80] {
+            for height in [0, 1, 8, 24] {
+                let area = Rect::new(0, 0, width, height);
+                let mut buffer = Buffer::empty(area);
+                Dashboard::new(&payloads, &[], 0, None, false)
+                    .with_selection(
+                        "Saved account changed; refresh and preview again.",
+                        SelectionMode::Notice,
+                    )
+                    .render(area, &mut buffer);
+                if width == 80 && height == 24 {
+                    let text: String = buffer
+                        .content()
+                        .iter()
+                        .map(ratatui::buffer::Cell::symbol)
+                        .collect();
+                    assert!(text.contains("Saved account changed"));
+                    assert!(text.contains("[Enter / Esc] Close"));
+                    assert!(!text.contains("[y] Confirm"));
+                    assert!(!text.contains("s: caut default"));
+                }
+            }
+        }
     }
 
     #[test]
