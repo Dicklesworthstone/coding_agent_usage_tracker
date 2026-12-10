@@ -17,7 +17,7 @@
     },
     "command": {
       "type": "string",
-      "enum": ["usage", "run", "cost", "status", "config", "doctor", "auth", "history", "refresh", "report"],
+      "enum": ["usage", "forecast", "run", "cost", "status", "config", "doctor", "auth", "history", "refresh", "report"],
       "description": "The command that generated this output"
     },
     "data": {
@@ -538,7 +538,23 @@
         },
         "velocityPercentPerHour": { "type": ["number", "null"], "minimum": 0 },
         "timeToLimitSeconds": { "type": ["number", "null"], "minimum": 0 },
-        "willLastToReset": { "type": ["boolean", "null"] }
+        "willLastToReset": { "type": ["boolean", "null"] },
+        "historicalRange": { "$ref": "#/$defs/HistoricalForecastRange" }
+      }
+    },
+    "HistoricalForecastRange": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Constant-rate scenarios from observed interval rates, not a calibrated confidence interval. A null time means an idle rate, a reset first, or no finite representable duration.",
+      "required": ["method", "sampleCount", "observedSpanSeconds", "velocityLowerPercentPerHour", "velocityUpperPercentPerHour", "timeToLimitLowerSeconds", "timeToLimitUpperSeconds"],
+      "properties": {
+        "method": { "const": "observedIntervalRange" },
+        "sampleCount": { "type": "integer", "minimum": 4 },
+        "observedSpanSeconds": { "type": "number", "exclusiveMinimum": 0 },
+        "velocityLowerPercentPerHour": { "type": "number", "minimum": 0 },
+        "velocityUpperPercentPerHour": { "type": "number", "minimum": 0 },
+        "timeToLimitLowerSeconds": { "type": ["number", "null"], "minimum": 0 },
+        "timeToLimitUpperSeconds": { "type": ["number", "null"], "minimum": 0 }
       }
     },
     "AdditionalForecastReason": {

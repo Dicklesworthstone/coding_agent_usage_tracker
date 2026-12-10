@@ -9,6 +9,7 @@ pub mod config;
 pub mod cost;
 pub mod daemon;
 pub mod doctor;
+pub mod forecast;
 pub mod history;
 pub mod mcp;
 pub(crate) mod polling;

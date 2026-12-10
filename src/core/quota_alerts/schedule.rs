@@ -779,6 +779,7 @@ mod tests {
                         velocity_percent_per_hour: Some(20.0),
                         time_to_limit_seconds: Some(minutes * 60.0),
                         will_last_to_reset: Some(false),
+                        historical_range: None,
                     }),
                     secondary_forecast: None,
                     tertiary_forecast: None,

@@ -1217,6 +1217,129 @@ async fn usage_forecasts_reach_json_human_and_markdown_with_exact_account_histor
     }
 }
 
+#[cfg(target_os = "linux")]
+fn seed_codex_range_history(temp: &TempDir, reset: chrono::DateTime<chrono::Utc>) {
+    use caut::core::models::{RateWindow, UsageSnapshot};
+    use caut::storage::token_accounts::TokenAccountStore;
+    use caut::storage::{HistoryStore, SnapshotTrigger};
+    use chrono::{Duration, Utc};
+
+    let tokens =
+        TokenAccountStore::load(&temp.path().join("config/caut/token-accounts.json")).unwrap();
+    let token = tokens.get_active(Provider::Codex).unwrap();
+    let store = HistoryStore::open(&temp.path().join("data/caut/usage-history.sqlite")).unwrap();
+    let now = Utc::now();
+    for (minutes, used_percent) in [(120, 10.0), (90, 20.0), (30, 50.0)] {
+        let mut previous = caut::test_utils::make_test_provider_payload_minimal("codex", "oauth");
+        previous.account = Some("work".to_string());
+        previous.usage = UsageSnapshot {
+            primary: Some(RateWindow {
+                used_percent,
+                window_minutes: Some(300),
+                resets_at: Some(reset),
+                reset_description: None,
+            }),
+            updated_at: now - Duration::minutes(minutes),
+            ..UsageSnapshot::empty()
+        };
+        store
+            .record_fetch(&previous, SnapshotTrigger::Manual, Some(&token.id), None)
+            .unwrap();
+    }
+}
+
+/// The focused command uses the same exact-account history and refuses to
+/// turn a saved fallback into a newly observed prediction.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forecast_command_reports_observed_rate_ranges_and_suppresses_fallbacks() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let (temp, server, codex_home, config_path) = setup_offline_usage().await;
+    let reset = seed_codex_forecast_accounts(&temp);
+    seed_codex_range_history(&temp, reset);
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .and(header("authorization", "Bearer selected-bearer-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(codex_forecast_fixture(reset)))
+        .mount(&server)
+        .await;
+
+    let run = |format| {
+        caut_cmd()
+            .args([
+                "forecast",
+                "--provider",
+                "codex",
+                "--source",
+                "oauth",
+                "--account",
+                "work",
+                "--format",
+                format,
+                "--timeout",
+                "2",
+                "--no-color",
+            ])
+            .env("CAUT_CONFIG", &config_path)
+            .env("CODEX_HOME", &codex_home)
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("XDG_CACHE_HOME", temp.path().join("cache"))
+            .env("XDG_DATA_HOME", temp.path().join("data"))
+            .output()
+            .unwrap()
+    };
+    let output = run("json");
+    let document = assert_successful_json(&output);
+    assert_eq!(document["command"], "forecast");
+    assert_eq!(document["data"][0]["account"], "work");
+    let forecast = &document["data"][0]["forecasts"]["primaryForecast"];
+    assert_eq!(forecast["method"], "recentHistory");
+    let range = &forecast["historicalRange"];
+    assert_eq!(range["method"], "observedIntervalRange");
+    assert_eq!(range["sampleCount"], 5);
+    assert!((19.0..21.0).contains(&range["velocityLowerPercentPerHour"].as_f64().unwrap()));
+    assert!((59.0..61.0).contains(&range["velocityUpperPercentPerHour"].as_f64().unwrap()));
+    assert!((1100.0..1300.0).contains(&range["timeToLimitLowerSeconds"].as_f64().unwrap()));
+    assert!((3500.0..3700.0).contains(&range["timeToLimitUpperSeconds"].as_f64().unwrap()));
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../schemas/caut-v1.schema.json")).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    validator.validate(&document).unwrap();
+    let mut invalid = document.clone();
+    invalid["data"][0]["forecasts"]["primaryForecast"]["historicalRange"]["sampleCount"] =
+        serde_json::json!(1);
+    assert!(!validator.is_valid(&invalid));
+
+    for format in ["human", "md"] {
+        let output = run(format);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Observed rate scenarios:"), "{text}");
+        assert!(text.contains("recent history"), "{text}");
+        assert!(text.contains("Codex Spark"), "{text}");
+        assert!(text.contains("Spend cap"), "{text}");
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let output = run("json");
+    assert!(!output.status.success());
+    let fallback: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(fallback["command"], "forecast");
+    assert_eq!(fallback["data"][0]["cache"]["reason"], "fallback");
+    assert!(fallback["data"][0].get("forecasts").is_none());
+    assert!(!fallback["errors"].as_array().unwrap().is_empty());
+}
+
 /// Setup a test environment with a temporary directory.
 fn setup_env() -> (Command, TempDir) {
     let temp_dir = TempDir::new().expect("failed to create temp dir");

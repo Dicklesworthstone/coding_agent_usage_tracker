@@ -219,7 +219,11 @@ impl CodexProfile {
     pub(crate) fn verified_launch_home(&self) -> Result<(PathBuf, String)> {
         let invalid = || CautError::AuthInvalid {
             provider: Provider::Codex.cli_name().into(),
-            reason: "the linked Codex home is unavailable or its login identity changed; check its auth.json or link the new account".into(),
+            reason: concat!(
+                "the linked Codex home is unavailable or its login identity changed; ",
+                "check its auth.json or link the new account",
+            )
+            .into(),
         };
         let home = self.home.canonicalize().map_err(|_| invalid())?;
         // Linked homes are canonical when registered. Do not follow a new

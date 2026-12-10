@@ -667,7 +667,10 @@ impl RunFixture {
             "private-token",
             "ambient-api-secret",
         ] {
-            assert!(!diagnostic.contains(secret), "credential appeared in an error");
+            assert!(
+                !diagnostic.contains(secret),
+                "credential appeared in an error"
+            );
         }
     }
 }
@@ -731,7 +734,10 @@ fn native_run_uses_selected_home_exact_arguments_stdio_and_exit_status() {
     expected.push(&shell_text);
     assert_eq!(
         arguments,
-        expected.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>()
+        expected
+            .iter()
+            .map(|arg| arg.as_bytes())
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         std::fs::read_to_string(fixture.root().join("run-home")).unwrap(),
@@ -752,7 +758,12 @@ fn native_run_uses_selected_home_exact_arguments_stdio_and_exit_status() {
 fn native_run_preview_resolves_active_label_and_index_without_launching() {
     let fixture = RunFixture::new();
     fixture.write_login("work", "work-space", "work-user", "work-access");
-    fixture.write_login("personal", "personal-space", "personal-user", "personal-access");
+    fixture.write_login(
+        "personal",
+        "personal-space",
+        "personal-user",
+        "personal-access",
+    );
     fixture.link("work", "work");
     fixture.link("personal", "personal");
     let activated = fixture
@@ -846,13 +857,22 @@ fn native_run_fails_closed_for_missing_static_or_changed_linked_credentials() {
         .unwrap();
     assert!(added.status.success());
     fixture.assert_not_started(
-        &fixture.run_command(&["--account", "static"]).output().unwrap(),
+        &fixture
+            .run_command(&["--account", "static"])
+            .output()
+            .unwrap(),
     );
     let registry_before = fixture.registry();
-    for (workspace, user) in [("another-space", "work-user"), ("work-space", "another-user")] {
+    for (workspace, user) in [
+        ("another-space", "work-user"),
+        ("work-space", "another-user"),
+    ] {
         fixture.write_login("work", workspace, user, "work-access");
         fixture.assert_not_started(
-            &fixture.run_command(&["--account", "work"]).output().unwrap(),
+            &fixture
+                .run_command(&["--account", "work"])
+                .output()
+                .unwrap(),
         );
     }
     fixture.write_login("work", "work-space", "work-user", "renewed-access");
@@ -867,7 +887,10 @@ fn native_run_fails_closed_for_missing_static_or_changed_linked_credentials() {
     )
     .unwrap();
     fixture.assert_not_started(
-        &fixture.run_command(&["--account", "work"]).output().unwrap(),
+        &fixture
+            .run_command(&["--account", "work"])
+            .output()
+            .unwrap(),
     );
     assert_eq!(fixture.registry(), registry_before);
 }
@@ -891,7 +914,11 @@ fn native_run_rejects_account_overrides_before_starting_a_child() {
         vec!["exec", "--cloud"],
     ] {
         fixture.assert_not_started(
-            &fixture.run_command(&["--"]).args(arguments).output().unwrap(),
+            &fixture
+                .run_command(&["--"])
+                .args(arguments)
+                .output()
+                .unwrap(),
         );
     }
     let literal_prompt = fixture

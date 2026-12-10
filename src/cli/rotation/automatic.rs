@@ -1058,6 +1058,7 @@ mod tests {
             velocity_percent_per_hour: Some(0.0),
             time_to_limit_seconds: None,
             will_last_to_reset: Some(true),
+            historical_range: None,
         }
     }
 
@@ -1068,6 +1069,7 @@ mod tests {
             velocity_percent_per_hour: Some((100.0 - used) / seconds * 3600.0),
             time_to_limit_seconds: Some(seconds),
             will_last_to_reset: Some(false),
+            historical_range: None,
         }
     }
 

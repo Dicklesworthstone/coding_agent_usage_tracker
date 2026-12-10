@@ -90,6 +90,9 @@ pub enum Commands {
         codexbar: bool,
     },
 
+    /// Forecast quota exhaustion from live usage and the selected account's history
+    Forecast(crate::cli::forecast::ForecastArgs),
+
     /// Capture a quota observation from Antigravity CLI's status line on stdin
     AntigravityStatusline,
 

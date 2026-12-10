@@ -379,6 +379,33 @@ Spending uses its counter's own observation timestamp and reported currency or
 credit units. Offline observations and failed-refresh fallbacks omit `forecasts`,
 so an old estimate is never presented as newly calculated live usage.
 
+With at least four distinct observations in a continuous history segment, a
+recent-history forecast also includes `historicalRange`. Its lower and upper
+rates are the slowest and fastest measured interval averages, expressed in
+percentage points per hour. The accompanying depletion times show what would
+happen if either rate persisted. A null time means an idle rate, a reset before
+depletion, or no finite representable duration. Duplicate timestamps do not add
+evidence; source, identity, allowance, and reset changes break the series.
+These are observed-rate scenarios. They are not calibrated confidence intervals,
+and future consumption can fall outside the observed range. Automatic rotation
+and alerts continue to use their existing point-forecast admission rules.
+
+For a focused report with the same account and source selection, use:
+
+```bash
+caut forecast --provider codex --account work
+caut forecast --provider claude --all-accounts --json --pretty
+caut forecast --provider both --format md
+```
+
+The command fetches current usage and reports session, weekly, monthly, named
+model, and spending-cap forecasts where supported. JSON uses the same provider
+payloads as `usage`, with `command: "forecast"`; this preserves each forecast's
+source observation and quota context. Failed requests retain partial output and
+return a nonzero status. A saved fallback retains its cache marker and receives
+no forecast. `--offline` and continuous monitoring flags are not accepted by
+this focused command; use `usage --watch` for ongoing monitoring.
+
 Gemini usage reads the Google sign-in created by `gemini`, including a relocated
 `GEMINI_CLI_HOME`, and refreshes expired OAuth credentials when a refresh token is
 available. It reports model-specific Code Assist quotas and supports named token

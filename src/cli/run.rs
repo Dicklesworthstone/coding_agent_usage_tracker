@@ -283,7 +283,15 @@ mod tests {
     fn arguments_require_a_supported_provider_and_unambiguous_selection() {
         use crate::cli::{Cli, Commands};
         let cli = Cli::try_parse_from([
-            "caut", "run", "--provider", "codex", "--account", "work", "--", "exec", "--json",
+            "caut",
+            "run",
+            "--provider",
+            "codex",
+            "--account",
+            "work",
+            "--",
+            "exec",
+            "--json",
         ])
         .unwrap();
         assert!(!cli.json);
@@ -340,8 +348,7 @@ mod tests {
         )
         .unwrap();
         validate_arguments(&["exec", "-m", "model-name"].map(OsString::from)).unwrap();
-        validate_arguments(&["exec", "--", "--config=literal prompt"].map(OsString::from))
-            .unwrap();
+        validate_arguments(&["exec", "--", "--config=literal prompt"].map(OsString::from)).unwrap();
         validate_arguments(&["exec", "--", "login"].map(OsString::from)).unwrap();
     }
 

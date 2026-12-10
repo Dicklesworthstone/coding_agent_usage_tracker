@@ -173,12 +173,15 @@ fn write_usage_forecasts(output: &mut String, payload: &ProviderPayload) {
         let _ = writeln!(output, "- forecast_as_of: {}", forecasts.forecast_as_of);
         if let Some(primary) = &forecasts.primary_forecast {
             let _ = writeln!(output, "- forecast_primary: {}", primary.summary());
+            write_historical_range(output, "primary", primary);
         }
         if let Some(secondary) = &forecasts.secondary_forecast {
             let _ = writeln!(output, "- forecast_secondary: {}", secondary.summary());
+            write_historical_range(output, "secondary", secondary);
         }
         if let Some(tertiary) = &forecasts.tertiary_forecast {
             let _ = writeln!(output, "- forecast_tertiary: {}", tertiary.summary());
+            write_historical_range(output, "tertiary", tertiary);
         }
         for scoped in &forecasts.scoped_forecasts {
             let label = scoped.scope.kind.as_ref().map_or_else(
@@ -190,14 +193,30 @@ fn write_usage_forecasts(output: &mut String, payload: &ProviderPayload) {
                 "- forecast_scoped[{label}]: {}",
                 scoped.forecast.summary()
             );
+            write_historical_range(output, &format!("scoped[{label}]"), &scoped.forecast);
         }
         if let Some(cost) = &forecasts.provider_cost_forecast {
             let _ = writeln!(output, "- forecast_spend_cap: {}", cost.forecast.summary());
             let _ = writeln!(output, "- forecast_spend_as_of: {}", cost.forecast_as_of);
+            write_historical_range(output, "spend_cap", &cost.forecast);
         }
         if let Some(error) = &forecasts.history_error {
             let _ = writeln!(output, "- forecast_history_error: {error}");
         }
+    }
+}
+
+fn write_historical_range(
+    output: &mut String,
+    label: &str,
+    forecast: &crate::core::prediction::UsageForecast,
+) {
+    if let Some(range) = &forecast.historical_range {
+        let _ = writeln!(
+            output,
+            "- forecast_{label}_historical_range: {}",
+            range.summary()
+        );
     }
 }
 

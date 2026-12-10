@@ -323,10 +323,14 @@ fn format_forecast_lines(
     } else {
         Style::new().color(Color::parse(color).unwrap())
     };
-    vec![
+    let mut lines = vec![
         vec![Segment::plain(format!("Forecast {label}:"))],
         vec![Segment::styled(format!("  {}", forecast.summary()), style)],
-    ]
+    ];
+    if let Some(range) = &forecast.historical_range {
+        lines.push(vec![Segment::plain(format!("  {}", range.summary()))]);
+    }
+    lines
 }
 
 /// Format rate window as styled segments with progress bar.
