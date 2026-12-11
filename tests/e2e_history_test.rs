@@ -4,6 +4,267 @@
 //! - history stats
 //! - history prune
 
+mod index_recovery {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use caut::storage::{HistoryStore, SnapshotTrigger};
+    use caut::test_utils::make_test_provider_payload;
+    use rusqlite::{Connection, types::Value};
+
+    type TableRows = BTreeMap<String, Vec<Vec<Value>>>;
+
+    fn table_rows(connection: &Connection) -> TableRows {
+        let names: Vec<String> = connection
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        names
+            .into_iter()
+            .map(|name| {
+                let mut query = connection
+                    .prepare(&format!(
+                        "SELECT * FROM \"{}\" NOT INDEXED ORDER BY rowid",
+                        name.replace('"', "\"\""),
+                    ))
+                    .unwrap();
+                let columns = query.column_count();
+                let rows = query
+                    .query_map([], |row| {
+                        (0..columns)
+                            .map(|column| row.get(column))
+                            .collect::<rusqlite::Result<Vec<Value>>>()
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                (name, rows)
+            })
+            .collect()
+    }
+
+    fn run(root: &Path, output: &Path, format: &str) -> std::process::Output {
+        super::caut_cmd()
+            .env("CAUT_DATA_DIR", root.join("history data"))
+            .env("CAUT_CONFIG_DIR", root.join("config"))
+            .env("CAUT_CACHE_DIR", root.join("cache"))
+            .env_remove("CAUT_CONFIG")
+            .env("NO_COLOR", "1")
+            .args([
+                "history", "repair", "--format", format, "--pretty", "--output",
+            ])
+            .arg(output)
+            .output()
+            .unwrap()
+    }
+
+    fn seed_damaged_history(database: &Path) {
+        let store = HistoryStore::open(database).unwrap();
+        store
+            .record_fetch(
+                &make_test_provider_payload("claude", "oauth"),
+                SnapshotTrigger::Periodic,
+                Some("saved-account-id"),
+                None,
+            )
+            .unwrap();
+        drop(store);
+        let connection = Connection::open(database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 INSERT INTO daily_aggregates(provider,date,total_cost_usd,sample_count)
+                    VALUES ('claude','2026-12-11',1.25,1);
+                 INSERT INTO token_account_switch_log(timestamp,provider,to_account_id,origin,operation,trigger_type,status,completed_at)
+                    VALUES ('2026-12-11T00:00:00Z','claude','saved-account-id','cli','use','manual','succeeded','2026-12-11T00:00:00Z');
+                 DROP INDEX idx_snapshots_fetched_at;
+                 PRAGMA writable_schema=ON;
+                 UPDATE sqlite_schema
+                    SET sql='CREATE INDEX idx_snapshots_provider_time ON usage_snapshots(source,fetched_at DESC)'
+                    WHERE name='idx_snapshots_provider_time';
+                 PRAGMA writable_schema=OFF;",
+            )
+            .unwrap();
+    }
+
+    fn assert_repaired_copy(path: &Path, expected: &TableRows) {
+        let repaired = Connection::open(path).unwrap();
+        assert_eq!(&table_rows(&repaired), expected);
+        assert_eq!(
+            repaired
+                .query_row("PRAGMA integrity_check", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            repaired
+                .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "delete"
+        );
+        assert_eq!(
+            repaired
+                .query_row(
+                    "SELECT name FROM pragma_index_info('idx_snapshots_provider_time') WHERE seqno=0",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "provider"
+        );
+        assert_eq!(
+            repaired
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE name='idx_snapshots_fetched_at'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn repairs_declared_and_missing_indexes_without_changing_recorded_history() {
+        let (_, directory) = super::setup_env();
+        let database = directory.path().join("history data/usage-history.sqlite");
+        seed_damaged_history(&database);
+        let before = std::fs::read(&database).unwrap();
+        let original = Connection::open(&database).unwrap();
+        let rows = table_rows(&original);
+        let version: i64 = original
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            original
+                .query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_ne!(
+            original
+                .query_row("PRAGMA integrity_check(1)", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap(),
+            "ok"
+        );
+        drop(original);
+
+        for format in ["json", "md", "human"] {
+            let output_path = directory.path().join(format!("repaired-{format}.sqlite"));
+            let output = run(directory.path(), &output_path, format);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if format == "json" {
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["schemaVersion"], "caut.v1");
+                assert_eq!(report["command"], "history repair");
+                assert_eq!(report["data"]["sourceUnchanged"], true);
+                assert_eq!(report["data"]["databaseSchemaVersion"], version);
+                assert!(report["data"]["indexesRebuilt"].as_u64().unwrap() > 0);
+                assert_eq!(report["data"]["output"], output_path.display().to_string());
+            } else {
+                let text = String::from_utf8(output.stdout).unwrap();
+                assert!(text.contains("Saved verified history copy"));
+                assert!(text.contains("current history database is unchanged"));
+            }
+            assert_repaired_copy(&output_path, &rows);
+            assert_eq!(std::fs::read(&database).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn repair_copies_committed_wal_without_waiting_for_an_active_writer() {
+        let (_, directory) = super::setup_env();
+        let database = directory.path().join("history data/usage-history.sqlite");
+        let output_path = directory.path().join("repaired.sqlite");
+        drop(HistoryStore::open(&database).unwrap());
+        let writer = Connection::open(&database).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 INSERT INTO usage_snapshots(provider,fetched_at,source,primary_used_pct)
+                    VALUES ('claude','2026-12-11T00:00:00Z','oauth',25);
+                 BEGIN IMMEDIATE;
+                 INSERT INTO usage_snapshots(provider,fetched_at,source,primary_used_pct)
+                    VALUES ('claude','2026-12-11T00:01:00Z','oauth',50);",
+            )
+            .unwrap();
+
+        let output = run(directory.path(), &output_path, "json");
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        writer.execute_batch("COMMIT").unwrap();
+        let repaired = Connection::open(&output_path).unwrap();
+        assert_eq!(
+            repaired
+                .query_row("SELECT COUNT(*) FROM usage_snapshots", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            repaired
+                .query_row("SELECT primary_used_pct FROM usage_snapshots", [], |row| {
+                    row.get::<_, f64>(0)
+                })
+                .unwrap(),
+            25.0
+        );
+        assert_eq!(
+            writer
+                .query_row("SELECT COUNT(*) FROM usage_snapshots", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn repair_cli_failure_never_publishes_or_overwrites_a_destination() {
+        let (_, directory) = super::setup_env();
+        let database = directory.path().join("history data/usage-history.sqlite");
+        drop(HistoryStore::open(&database).unwrap());
+        let output_path = directory.path().join("repaired.sqlite");
+        std::fs::write(&output_path, b"existing backup").unwrap();
+        let output = run(directory.path(), &output_path, "json");
+        assert!(!output.status.success());
+        assert_eq!(std::fs::read(&output_path).unwrap(), b"existing backup");
+
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 INSERT INTO schema_migrations(version) VALUES (999);",
+            )
+            .unwrap();
+        drop(connection);
+        let before = std::fs::read(&database).unwrap();
+        let unpublished = directory.path().join("future-schema.sqlite");
+        let output = run(directory.path(), &unpublished, "json");
+        assert!(!output.status.success());
+        assert!(!unpublished.exists());
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+    }
+}
+
 mod bounded_exports {
     use std::path::Path;
 

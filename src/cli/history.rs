@@ -50,7 +50,46 @@ pub fn execute(
             eprintln!("Saved history database to {}", output.display());
             Ok(())
         }
+        HistoryCommand::Repair { output } => execute_repair(output, format, pretty),
     }
+}
+
+fn execute_repair(output: &Path, format: OutputFormat, pretty: bool) -> Result<()> {
+    let result = files::repair(&AppPaths::new().history_db_file(), output)?;
+    let output_path = output.display().to_string();
+    match format {
+        OutputFormat::Json => {
+            let document = serde_json::json!({
+                "schemaVersion": "caut.v1",
+                "command": "history repair",
+                "data": {
+                    "output": output_path,
+                    "databaseSchemaVersion": result.schema_version,
+                    "indexesRebuilt": result.indexes_rebuilt,
+                    "sourceUnchanged": true,
+                },
+            });
+            let rendered = if pretty {
+                serde_json::to_string_pretty(&document)?
+            } else {
+                serde_json::to_string(&document)?
+            };
+            println!("{rendered}");
+        }
+        OutputFormat::Md | OutputFormat::Human => {
+            let heading = if format == OutputFormat::Md { "## " } else { "" };
+            let output_path =
+                crate::cli::accounts::display_text(&output_path, format == OutputFormat::Md);
+            println!("{heading}History index recovery");
+            println!("Saved verified history copy to {output_path}");
+            println!(
+                "Rebuilt {} indexes; preserved recorded history and database schema {}.",
+                result.indexes_rebuilt, result.schema_version,
+            );
+            println!("The current history database is unchanged.");
+        }
+    }
+    Ok(())
 }
 
 /// Execute the show subcommand - display usage history with trend visualization.

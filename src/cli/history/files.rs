@@ -1,4 +1,4 @@
-//! Publish exports and complete SQLite backups without truncating existing files.
+//! Publish exports, complete backups, and repaired history copies atomically.
 
 use std::ffi::OsString;
 use std::io::{BufWriter, Write};
@@ -8,6 +8,7 @@ use rusqlite::{Connection, MAIN_DB, OpenFlags, backup::NO_PROGRESS};
 use tempfile::NamedTempFile;
 
 use crate::error::{CautError, Result};
+use crate::storage::history_schema::{IndexRepairSummary, rebuild_history_indexes};
 
 fn parent(path: &Path) -> &Path {
     path.parent()
@@ -94,13 +95,45 @@ pub(super) fn write_export(
 /// Copy a consistent online snapshot, including committed WAL pages, without
 /// applying migrations to the source database.
 pub(super) fn backup(database: &Path, output: &Path) -> Result<()> {
-    protect_database(database, output)?;
+    let output = copy_destination(database, output)?;
+    let (temp, copy) = copied_history(database, &output)?;
+    verify_integrity(&copy, "backup")?;
+    drop(copy);
+    publish_copy(temp, &output)
+}
+
+/// Rebuild indexes only on a private copy. The original database, its migration
+/// ledger, and recorded history remain untouched, even when recovery fails.
+pub(super) fn repair(database: &Path, output: &Path) -> Result<IndexRepairSummary> {
+    let output = copy_destination(database, output)?;
+    let (temp, mut copy) = copied_history(database, &output)?;
+    copy.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON")
+        .map_err(|error| CautError::Other(anyhow::anyhow!("prepare history repair: {error}")))?;
+    let result = rebuild_history_indexes(&mut copy)?;
+    verify_integrity(&copy, "repair")?;
+    verify_account_links(&copy, result.schema_version)?;
+    drop(copy);
+    publish_copy(temp, &output)?;
+    Ok(result)
+}
+
+fn copy_destination(database: &Path, output: &Path) -> Result<PathBuf> {
+    let name = output
+        .file_name()
+        .ok_or_else(|| CautError::Config("Expected a history output filename".into()))?;
+    let output = parent(output).canonicalize()?.join(name);
+    protect_database(database, &output)?;
+    ensure_copy_destination_clear(&output)?;
+    Ok(output)
+}
+
+fn ensure_copy_destination_clear(output: &Path) -> Result<()> {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let path = sidecar(output, suffix);
         match path.symlink_metadata() {
             Ok(_) => {
                 return Err(CautError::Config(format!(
-                    "Backup destination already exists: {}",
+                    "History copy destination already exists: {}",
                     path.display()
                 )));
             }
@@ -108,7 +141,10 @@ pub(super) fn backup(database: &Path, output: &Path) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+    Ok(())
+}
 
+fn copied_history(database: &Path, output: &Path) -> Result<(NamedTempFile, Connection)> {
     let temp = NamedTempFile::new_in(parent(output))?;
     let mut source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| CautError::Other(anyhow::anyhow!("open history for backup: {e}")))?;
@@ -125,30 +161,84 @@ pub(super) fn backup(database: &Path, output: &Path) -> Result<()> {
         .map_err(|e| CautError::Other(anyhow::anyhow!("copy history database: {e}")))?;
     drop(tx);
 
-    {
-        let copy = Connection::open(temp.path())
-            .map_err(|e| CautError::Other(anyhow::anyhow!("open copied history: {e}")))?;
-        let mode: String = copy
-            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
-            .map_err(|e| CautError::Other(anyhow::anyhow!("finalize standalone backup: {e}")))?;
-        if !mode.eq_ignore_ascii_case("delete") {
-            return Err(CautError::Config(
-                "Could not finalize a standalone history backup".into(),
-            ));
-        }
-        // Full index/table validation takes longer than quick_check on large
-        // archives, but catches inconsistent entries before publishing a backup.
-        // (1) stops after the first error, not after inspecting the first row.
-        let check: String = copy
-            .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
-            .map_err(|e| CautError::Other(anyhow::anyhow!("verify copied history: {e}")))?;
-        if check != "ok" {
-            return Err(CautError::Config(format!(
-                "History backup failed SQLite verification: {check}"
-            )));
-        }
+    let copy = Connection::open(temp.path())
+        .map_err(|e| CautError::Other(anyhow::anyhow!("open copied history: {e}")))?;
+    let mode: String = copy
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .map_err(|e| CautError::Other(anyhow::anyhow!("finalize standalone history copy: {e}")))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(CautError::Config(
+            "Could not finalize a standalone history copy".into(),
+        ));
     }
+    Ok((temp, copy))
+}
+
+fn verify_integrity(copy: &Connection, operation: &str) -> Result<()> {
+    // Full validation includes index/table consistency and UNIQUE constraints.
+    // (1) stops after the first error, not after inspecting the first row.
+    let check: String = copy
+        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+        .map_err(|e| CautError::Other(anyhow::anyhow!("verify copied history: {e}")))?;
+    if check != "ok" {
+        return Err(CautError::Config(format!(
+            "History {operation} failed SQLite verification: {check}"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_account_links(copy: &Connection, version: i32) -> Result<()> {
+    let error =
+        |error| CautError::Other(anyhow::anyhow!("verify repaired history links: {error}"));
+    let foreign_key_violation = copy
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(error)?
+        .query([])
+        .map_err(error)?
+        .next()
+        .map_err(error)?
+        .is_some();
+    let mismatched: bool = if version >= 3 {
+        copy.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM usage_snapshots s JOIN accounts a ON a.id=s.account_id
+                WHERE a.provider != s.provider
+                UNION ALL
+                SELECT 1 FROM switch_log s JOIN accounts a ON a.id=s.to_account_id OR a.id=s.from_account_id
+                WHERE a.provider != s.provider
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(error)?
+    } else {
+        false
+    };
+    let aggregate_mismatch: bool = if version >= 6 {
+        copy.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM daily_aggregates d LEFT JOIN accounts a ON a.id=d.account_id
+                WHERE d.account_id IS NOT NULL AND (a.id IS NULL OR a.provider != d.provider)
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(error)?
+    } else {
+        false
+    };
+    if foreign_key_violation || mismatched || aggregate_mismatch {
+        return Err(CautError::Config(
+            "History repair found orphaned or cross-provider account references; index rebuilding cannot recover these records".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn publish_copy(temp: NamedTempFile, output: &Path) -> Result<()> {
     temp.as_file().sync_all()?;
+    ensure_copy_destination_clear(output)?;
     temp.persist_noclobber(output)
         .map_err(|error| error.error)?;
     Ok(())
@@ -239,6 +329,122 @@ mod tests {
         assert!(!copy_path.exists());
         assert_eq!(std::fs::read(&db).unwrap(), before);
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn index_repair_rejects_unsupported_schema_and_logically_damaged_history() {
+        let mutations = [
+            "DELETE FROM schema_migrations WHERE version=2",
+            "INSERT INTO schema_migrations(version) VALUES (99)",
+            "ALTER TABLE usage_snapshots ADD COLUMN unexpected INTEGER",
+            "DROP TABLE provider_health",
+            "CREATE INDEX unexpected_index ON usage_snapshots(source)",
+            "CREATE TRIGGER unexpected_trigger AFTER INSERT ON usage_snapshots BEGIN SELECT 1; END",
+            "CREATE TABLE sqliteXextra(value TEXT)",
+            "CREATE TRIGGER sqliteXtrigger AFTER INSERT ON usage_snapshots BEGIN SELECT 1; END",
+            "INSERT INTO usage_snapshots(provider,fetched_at,source,account_id)
+             VALUES ('claude','2026-12-11T00:00:00Z','oauth','missing-account')",
+            "INSERT INTO accounts(id,provider,email,added_at)
+             VALUES ('other','codex','other@example.test','2026-12-11T00:00:00Z');
+             INSERT INTO usage_snapshots(provider,fetched_at,source,account_id)
+             VALUES ('claude','2026-12-11T00:00:00Z','oauth','other')",
+            "INSERT INTO accounts(id,provider,email,added_at)
+             VALUES ('other','codex','other@example.test','2026-12-11T00:00:00Z');
+             INSERT INTO switch_log(timestamp,provider,to_account_id,trigger_type,success)
+             VALUES ('2026-12-11T00:00:00Z','claude','other','manual',1)",
+            "INSERT INTO daily_aggregates(provider,date,account_id)
+             VALUES ('claude','2026-12-11','missing-account')",
+        ];
+        for mutation in mutations {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("history.sqlite");
+            let output = directory.path().join("repaired.sqlite");
+            drop(HistoryStore::open(&database).unwrap());
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=OFF;")
+                .unwrap();
+            connection.execute_batch(mutation).unwrap();
+            drop(connection);
+            let before = std::fs::read(&database).unwrap();
+
+            assert!(repair(&database, &output).is_err(), "{mutation}");
+
+            assert!(!output.exists(), "{mutation}");
+            assert_eq!(std::fs::read(&database).unwrap(), before, "{mutation}");
+            assert_eq!(
+                directory.path().read_dir().unwrap().count(),
+                1,
+                "{mutation}"
+            );
+        }
+    }
+
+    #[test]
+    fn index_repair_rejects_physical_table_damage_without_publishing() {
+        use std::io::{Seek, SeekFrom};
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("history.sqlite");
+        let output = directory.path().join("repaired.sqlite");
+        drop(HistoryStore::open(&database).unwrap());
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 INSERT INTO usage_snapshots(provider,fetched_at,source)
+                 VALUES ('claude','2026-12-11T00:00:00Z','oauth');",
+            )
+            .unwrap();
+        let page_size: u64 = connection
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        let root_page: u64 = connection
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name='usage_snapshots'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(connection);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&database)
+            .unwrap();
+        file.seek(SeekFrom::Start((root_page - 1) * page_size))
+            .unwrap();
+        file.write_all(&[0xff]).unwrap();
+        drop(file);
+        let before = std::fs::read(&database).unwrap();
+
+        let error = repair(&database, &output)
+            .err()
+            .expect("table damage must fail");
+
+        assert!(error.to_string().contains("malformed"), "{error}");
+        assert!(!output.exists());
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+        assert_eq!(directory.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn index_repair_preserves_existing_destinations_and_the_live_journal_names() {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("history.sqlite");
+            let output = directory.path().join("repaired.sqlite");
+            drop(HistoryStore::open(&database).unwrap());
+            let before = std::fs::read(&database).unwrap();
+            let occupied = sidecar(&output, suffix);
+            std::fs::write(&occupied, b"existing destination").unwrap();
+
+            assert!(repair(&database, &output).is_err());
+            assert!(repair(&database, &sidecar(&database, suffix)).is_err());
+
+            assert_eq!(std::fs::read(&occupied).unwrap(), b"existing destination");
+            assert_eq!(std::fs::read(&database).unwrap(), before);
+            assert_eq!(directory.path().read_dir().unwrap().count(), 2);
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use chrono::{Duration, Utc};
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use std::collections::BTreeMap;
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::error::{CautError, Result};
@@ -120,14 +121,7 @@ pub(crate) struct SchemaInspection {
 /// An in-memory reference uses the same migration prefix as the inspected file,
 /// distinguishing a valid older database from an incomplete upgrade.
 pub(crate) fn inspect_schema(conn: &Connection) -> Result<SchemaInspection> {
-    let version = get_schema_version(conn, HISTORY_MIGRATIONS)?;
-    let mut reference = Connection::open_in_memory()
-        .map_err(|error| CautError::Other(anyhow::anyhow!("open schema reference: {error}")))?;
-    let prefix = HISTORY_MIGRATIONS
-        .iter()
-        .take_while(|migration| migration.version <= version)
-        .count();
-    run_migration_plan(&mut reference, &HISTORY_MIGRATIONS[..prefix])?;
+    let (version, reference) = schema_reference(conn)?;
     let mut inspection = SchemaInspection {
         version,
         latest_version: HISTORY_MIGRATIONS
@@ -180,6 +174,103 @@ pub(crate) fn inspect_schema(conn: &Connection) -> Result<SchemaInspection> {
         CautError::Other(anyhow::anyhow!("inspect history schema structure: {error}"))
     })?;
     Ok(inspection)
+}
+
+fn schema_reference(conn: &Connection) -> Result<(i32, Connection)> {
+    let version = get_schema_version(conn, HISTORY_MIGRATIONS)?;
+    let mut reference = Connection::open_in_memory()
+        .map_err(|error| CautError::Other(anyhow::anyhow!("open schema reference: {error}")))?;
+    let prefix = HISTORY_MIGRATIONS
+        .iter()
+        .take_while(|migration| migration.version <= version)
+        .count();
+    run_migration_plan(&mut reference, &HISTORY_MIGRATIONS[..prefix])?;
+    Ok((version, reference))
+}
+
+/// The limited recovery performed on a private copy of a known history schema.
+pub(crate) struct IndexRepairSummary {
+    pub schema_version: i32,
+    pub indexes_rebuilt: usize,
+}
+
+/// Reconstruct known indexes without changing recorded history or migrations.
+/// The caller must only supply an unpublished copy, then validate its complete
+/// physical and logical integrity before publishing it as a repaired database.
+pub(crate) fn rebuild_history_indexes(conn: &mut Connection) -> Result<IndexRepairSummary> {
+    let (version, reference) = schema_reference(conn)?;
+    if version == 0 {
+        return Err(CautError::Config(
+            "History repair requires a recorded, supported schema version".into(),
+        ));
+    }
+    let error =
+        |error| CautError::Other(anyhow::anyhow!("inspect history for index repair: {error}"));
+    let structure = |connection: &Connection| -> rusqlite::Result<Vec<(String, String, String)>> {
+        connection
+            .prepare(
+                "SELECT type,name,sql FROM sqlite_schema
+                 WHERE type != 'index' AND name NOT GLOB 'sqlite_*' ORDER BY type,name",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
+    };
+    if structure(conn).map_err(error)? != structure(&reference).map_err(error)? {
+        return Err(CautError::Config(
+            "History repair requires unchanged table definitions from a known migration; missing, altered, or additional schema objects cannot be repaired as indexes".into(),
+        ));
+    }
+    let indexes =
+        |connection: &Connection| -> rusqlite::Result<BTreeMap<String, (String, Option<String>)>> {
+            connection
+                .prepare(
+                    "SELECT name,tbl_name,sql FROM sqlite_schema WHERE type='index' ORDER BY name",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+                .collect()
+        };
+    let expected = indexes(&reference).map_err(error)?;
+    let actual = indexes(conn).map_err(error)?;
+    if actual.iter().any(|(name, definition)| {
+        expected
+            .get(name)
+            .is_none_or(|known| known.1.is_none() && definition != known)
+    }) || expected
+        .iter()
+        .any(|(name, (_, sql))| sql.is_none() && !actual.contains_key(name))
+    {
+        return Err(CautError::Config(
+            "History repair cannot replace unknown indexes or missing constraint definitions".into(),
+        ));
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(error)?;
+    for (name, (_, sql)) in &expected {
+        // Identifiers and CREATE statements come only from our migration
+        // reference. Never execute a damaged database's index declaration.
+        let identifier = format!("main.\"{}\"", name.replace('"', "\"\""));
+        if let Some(sql) = sql {
+            tx.execute_batch(&format!("DROP INDEX IF EXISTS {identifier};"))
+                .and_then(|()| tx.execute_batch(sql))
+                .map_err(|error| {
+                    CautError::Other(anyhow::anyhow!("rebuild history index {name}: {error}"))
+                })?;
+        } else {
+            tx.execute_batch(&format!("REINDEX {identifier};"))
+                .map_err(|error| {
+                    CautError::Other(anyhow::anyhow!(
+                        "rebuild history constraint index {name}: {error}"
+                    ))
+                })?;
+        }
+    }
+    tx.commit()
+        .map_err(|error| CautError::Other(anyhow::anyhow!("commit history index repair: {error}")))?;
+    Ok(IndexRepairSummary {
+        schema_version: version,
+        indexes_rebuilt: expected.len(),
+    })
 }
 
 fn run_migration_plan(conn: &mut Connection, migrations: &[Migration]) -> Result<i32> {
@@ -315,6 +406,68 @@ mod tests {
 
     fn open_in_memory() -> Connection {
         Connection::open_in_memory().expect("open in-memory db")
+    }
+
+    #[test]
+    fn index_recovery_preserves_each_supported_schema_prefix_and_its_rows() {
+        for prefix in 1..=HISTORY_MIGRATIONS.len() {
+            let mut connection = open_in_memory();
+            let version =
+                run_migration_plan(&mut connection, &HISTORY_MIGRATIONS[..prefix]).unwrap();
+            connection
+                .execute_batch(
+                    "INSERT INTO usage_snapshots(provider,fetched_at,source,primary_used_pct)
+                     VALUES ('claude','2026-12-11T00:00:00Z','oauth',42.5);
+                     DROP INDEX idx_snapshots_provider_time;",
+                )
+                .unwrap();
+            let before: Vec<(String, String)> = connection
+                .prepare("SELECT name,sql FROM sqlite_schema WHERE type='table' ORDER BY name")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+
+            let result = rebuild_history_indexes(&mut connection).unwrap();
+
+            assert_eq!(result.schema_version, version);
+            let inspection = inspect_schema(&connection).unwrap();
+            assert_eq!(inspection.version, version);
+            assert_eq!(inspection.missing_indexes, [] as [String; 0]);
+            let after: Vec<(String, String)> = connection
+                .prepare("SELECT name,sql FROM sqlite_schema WHERE type='table' ORDER BY name")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(after, before);
+            assert_eq!(
+                connection
+                    .query_row("SELECT primary_used_pct FROM usage_snapshots", [], |row| {
+                        row.get::<_, f64>(0)
+                    })
+                    .unwrap(),
+                42.5
+            );
+            assert_eq!(
+                connection
+                    .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                        row.get::<_, usize>(0)
+                    })
+                    .unwrap(),
+                prefix
+            );
+            assert_eq!(
+                connection
+                    .query_row("PRAGMA integrity_check", [], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .unwrap(),
+                "ok"
+            );
+        }
     }
 
     #[test]

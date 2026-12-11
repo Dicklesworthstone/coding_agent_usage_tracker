@@ -292,6 +292,12 @@ pub enum HistoryCommand {
         #[arg(short, long, value_name = "PATH")]
         output: std::path::PathBuf,
     },
+    /// Rebuild known history indexes into a verified new SQLite file
+    Repair {
+        /// New repaired file path; the current history database is preserved
+        #[arg(short, long, value_name = "PATH")]
+        output: std::path::PathBuf,
+    },
 }
 
 /// Arguments for `history show`.

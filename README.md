@@ -1902,6 +1902,30 @@ the requested destination unpublished. Verification scans the complete copy and
 can take longer for large histories. JSON and CSV exports contain detailed
 observations only.
 
+### `caut history repair`
+
+Recover missing or inconsistent indexes into a new standalone SQLite database:
+
+```bash
+caut history repair --output usage-history-recovered.sqlite
+caut history repair --output usage-history-recovered.sqlite --json --pretty
+```
+
+The command takes a consistent snapshot, including committed WAL observations,
+and rebuilds indexes from caut's trusted migration definitions for the database's
+recorded schema version. It preserves the application tables, observations,
+account records and migration ledger, then checks SQLite integrity, foreign keys
+and account ownership before publishing the copy. Older supported schema versions
+stay at their recorded version.
+
+Recovery leaves the active database in place and requires a fresh output path.
+Existing destinations and journal files are never replaced. Unsupported or
+altered schemas, unrecognized objects, damaged table data, and orphaned or
+cross-provider account links cause failure without publishing a repaired file.
+This command repairs indexes; it does not reconstruct lost table records or
+automatically activate the recovered copy. Keep the original database and review
+the recovered file before adopting it through an offline restore procedure.
+
 ### `caut auth refresh`
 
 Refresh the Codex CLI's existing managed ChatGPT login:
