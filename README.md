@@ -1970,9 +1970,9 @@ caut run --provider codex --account work --dry-run --json
 caut run --provider codex --account work
 caut run --provider codex --account work -- exec "Review the failing tests"
 
-# A quota-based rotation can choose the profile for the next invocation
-caut token-accounts rotate --provider codex --min-remaining 20 --apply
-caut run --provider codex -- exec "Continue the implementation"
+# Choose a linked profile for this invocation from its live quota
+caut run --provider codex --min-remaining 20 --dry-run --json
+caut run --provider codex --min-remaining 20 -- exec "Continue the implementation"
 ```
 
 Use `--account <label>`, `--account-index <1-based index>`, or omit both to use
@@ -1980,6 +1980,24 @@ the saved active Codex account. The account must have been registered with
 `--native-home` and must still contain the enrolled user and workspace. A missing
 selection, copied static token, unavailable home, changed login, or unsupported
 credential store stops the launch. Token renewal for the same identity is allowed.
+
+Use `--min-remaining <percent>` to choose from linked homes using current quota.
+The active linked account stays selected when every measured limit has enough
+headroom; otherwise caut selects the linked account with the most capacity in
+its tightest limit. Static-token accounts are excluded before fetching. This
+mode cannot be combined with `--account` or `--account-index`, and even a zero
+threshold requires positive usable headroom.
+
+Every linked home must be observed successfully. A fetch or storage error,
+cached fallback, changed saved account, changed source policy, or no qualifying
+current quota stops the launch. The saved registry, credential scope, quota
+freshness and native profile are rechecked before execution. The selection
+applies to the new process and preserves the saved default.
+
+A quota-aware `--dry-run` performs normal live quota reads and history/cache
+recording, then reports the chosen account, measured headroom, threshold,
+observation time and selection reason. It does not start Codex. An ordinary
+`--dry-run` without the threshold remains a local profile check.
 
 The child receives the verified `CODEX_HOME`, Codex's file credential store,
 ChatGPT login mode, the enrolled workspace, and the OpenAI model provider.

@@ -87,7 +87,19 @@
         "account": { "type": "string", "minLength": 1 },
         "nativeHome": { "type": "string", "minLength": 1 },
         "executable": { "type": "string", "minLength": 1 },
-        "scope": { "const": "process" }
+        "scope": { "const": "process" },
+        "quotaSelection": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["minimumRemainingPercent", "remainingPercent", "selectionReason", "observedAt"],
+          "properties": {
+            "minimumRemainingPercent": { "type": "number", "minimum": 0, "maximum": 100 },
+            "remainingPercent": { "type": "number", "exclusiveMinimum": 0, "maximum": 100 },
+            "selectionReason": { "enum": ["active_has_headroom", "selected_for_headroom"] },
+            "observedAt": { "type": "string", "format": "date-time" }
+          },
+          "description": "Fresh quota evidence used for an opt-in process-scoped account choice; the saved default is unchanged."
+        }
       }
     },
     "ReportCount": {

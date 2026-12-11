@@ -20,7 +20,7 @@ use crate::storage::{AppPaths, SwitchTrigger};
 
 pub(super) const DEFAULT_MIN_REMAINING: f64 = 20.0;
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Candidate<'a> {
     pub account: &'a str,
@@ -103,6 +103,24 @@ pub(super) fn ranked_accounts<'a>(
     candidates
 }
 
+/// Keep a qualifying active account before choosing the best ranked spare.
+/// Both saved-default rotation and process-scoped native launches use this rule.
+pub(super) fn preferred_account<'a>(
+    candidates: &[Candidate<'a>],
+    active: Option<&str>,
+    minimum: f64,
+) -> Option<Candidate<'a>> {
+    candidates
+        .iter()
+        .find(|candidate| Some(candidate.account) == active && candidate.qualifies(minimum))
+        .or_else(|| {
+            candidates
+                .first()
+                .filter(|candidate| candidate.qualifies(minimum))
+        })
+        .copied()
+}
+
 pub(super) async fn observe(
     provider: Provider,
     path: &Path,
@@ -156,14 +174,7 @@ impl<'a> Rotation<'a> {
         results: &'a UsageResults,
     ) -> Self {
         let candidates = ranked_accounts(results, Some(active));
-        let selected_account = candidates
-            .iter()
-            .find(|candidate| candidate.account == active && candidate.qualifies(minimum))
-            .or_else(|| {
-                candidates
-                    .first()
-                    .filter(|candidate| candidate.qualifies(minimum))
-            })
+        let selected_account = preferred_account(&candidates, Some(active), minimum)
             .map(|candidate| candidate.account);
         Self {
             provider: provider.cli_name(),

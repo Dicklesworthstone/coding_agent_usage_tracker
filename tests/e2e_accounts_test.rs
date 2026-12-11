@@ -942,3 +942,356 @@ fn native_run_preserves_native_signal_termination() {
         .unwrap();
     assert_eq!(output.status.signal(), Some(15));
 }
+
+fn quota_run_fixture(api_base: &str, static_active: bool) -> RunFixture {
+    let fixture = RunFixture::new();
+    fixture.write_login("work", "work-space", "work-user", "work-access");
+    fixture.write_login(
+        "personal",
+        "personal-space",
+        "personal-user",
+        "personal-access",
+    );
+    fixture.link("work", "work");
+    fixture.link("personal", "personal");
+    let mut add_static = fixture.command();
+    add_static.args([
+        "token-accounts",
+        "add",
+        "--provider",
+        "codex",
+        "--label",
+        "static",
+        "--token",
+        "private-token",
+    ]);
+    if static_active {
+        add_static.arg("--activate");
+    }
+    let output = add_static.output().unwrap();
+    assert!(output.status.success());
+    std::fs::write(
+        fixture.root().join("monitor.toml"),
+        format!("[providers.codex]\napi_base = '{api_base}'\nstrategies = ['oauth']\n"),
+    )
+    .unwrap();
+    fixture
+}
+
+fn native_quota_body(used: f64, weekly: f64) -> Value {
+    json!({"rate_limit": {
+        "allowed": true,
+        "primary_window": {"used_percent": used, "limit_window_seconds": 18000},
+        "secondary_window": {"used_percent": weekly, "limit_window_seconds": 604800}
+    }})
+}
+
+async fn native_quota(server: &MockServer, home: &str, body: Value, calls: u64) {
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .and(header("Authorization", format!("Bearer {home}-access")))
+        .and(header("ChatGPT-Account-Id", format!("{home}-space")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(calls)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_run_quota_preview_keeps_qualified_active_or_selects_linked_headroom() {
+    for (active, used, weekly, minimum, expected, remaining) in [
+        ("work", 30.0, 40.0, "20", "work", 60.0),
+        ("work", 5.0, 95.0, "20", "personal", 90.0),
+        ("static", 50.0, 10.0, "20", "personal", 90.0),
+        ("work", 0.0, 0.0, "100", "work", 100.0),
+    ] {
+        let server = MockServer::start().await;
+        let fixture = quota_run_fixture(&server.uri(), active == "static");
+        let registry = fixture.registry();
+        native_quota(&server, "work", native_quota_body(used, weekly), 1).await;
+        native_quota(&server, "personal", native_quota_body(10.0, 0.0), 1).await;
+        let output = fixture
+            .run_command(&[
+                "--min-remaining",
+                minimum,
+                "--dry-run",
+                "--json",
+                "--",
+                "exec",
+                "private-prompt-do-not-render",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = account_output(&output);
+        let schema: Value =
+            serde_json::from_str(include_str!("../schemas/caut-v1.schema.json")).unwrap();
+        jsonschema::validator_for(&schema)
+            .unwrap()
+            .validate(&report)
+            .unwrap();
+        let plan = &report["data"][0];
+        assert_eq!(plan["account"], expected);
+        assert_eq!(
+            plan["nativeHome"],
+            fixture.root().join(expected).display().to_string()
+        );
+        assert_eq!(plan["quotaSelection"]["remainingPercent"], remaining);
+        assert_eq!(
+            plan["quotaSelection"]["minimumRemainingPercent"],
+            minimum.parse::<f64>().unwrap()
+        );
+        assert_eq!(
+            plan["quotaSelection"]["selectionReason"],
+            if expected == active {
+                "active_has_headroom"
+            } else {
+                "selected_for_headroom"
+            }
+        );
+        for secret in ["private-prompt", "work-access", "personal-access", "refresh"] {
+            assert!(!report.to_string().contains(secret));
+        }
+        assert!(!fixture.root().join("run-starts").exists());
+        assert_eq!(fixture.registry(), registry);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_run_quota_launch_uses_selected_home_without_changing_the_default() {
+    let server = MockServer::start().await;
+    let fixture = quota_run_fixture(&server.uri(), false);
+    let registry = fixture.registry();
+    let auth = std::fs::read(fixture.root().join("personal/auth.json")).unwrap();
+    native_quota(&server, "work", native_quota_body(95.0, 10.0), 1).await;
+    native_quota(&server, "personal", native_quota_body(25.0, 50.0), 1).await;
+    let mut child = fixture
+        .run_command(&["--min-remaining", "20", "--", "exec", "private task"])
+        .env("RUN_EXIT", "29")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\ninput bytes\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(29));
+    assert_eq!(output.stdout, b"native stdout\ninput bytes\n");
+    assert_eq!(output.stderr, b"native stderr");
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("run-home")).unwrap(),
+        fixture.root().join("personal").display().to_string()
+    );
+    let args = std::fs::read(fixture.root().join("run-args")).unwrap();
+    assert!(
+        args.split(|byte| *byte == 0)
+            .any(|arg| arg == b"forced_chatgpt_workspace_id=\"personal-space\"")
+    );
+    assert_eq!(fixture.registry(), registry);
+    assert_eq!(
+        std::fs::read(fixture.root().join("personal/auth.json")).unwrap(),
+        auth
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_run_quota_rejects_partial_failure_even_with_cached_headroom() {
+    let server = MockServer::start().await;
+    let fixture = quota_run_fixture(&server.uri(), false);
+    native_quota(&server, "work", native_quota_body(10.0, 10.0), 1).await;
+    native_quota(&server, "personal", native_quota_body(10.0, 10.0), 1).await;
+    let seed = fixture
+        .run_command(&["--min-remaining", "20", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    server.verify().await;
+    let registry = fixture.registry();
+    for status in [401, 429] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/api/codex/usage"))
+            .and(header("Authorization", "Bearer work-access"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(json!({"error": "unavailable"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        native_quota(&server, "personal", native_quota_body(0.0, 0.0), 1).await;
+        let output = fixture
+            .run_command(&["--min-remaining", "20", "--", "exec", "private task"])
+            .output()
+            .unwrap();
+        fixture.assert_not_started(&output);
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("requires successful observations for every linked Codex home")
+        );
+        assert_eq!(fixture.registry(), registry);
+        server.verify().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_run_quota_does_not_launch_exhausted_denied_or_elapsed_windows() {
+    for kind in ["exhausted", "denied", "elapsed"] {
+        let server = MockServer::start().await;
+        let fixture = quota_run_fixture(&server.uri(), false);
+        let mut body = native_quota_body(0.0, 0.0);
+        match kind {
+            "exhausted" => body["rate_limit"]["primary_window"]["used_percent"] = json!(100.0),
+            "denied" => body["rate_limit"]["allowed"] = json!(false),
+            "elapsed" => body["rate_limit"]["primary_window"]["reset_at"] = json!(1),
+            _ => unreachable!(),
+        }
+        native_quota(&server, "work", body.clone(), 1).await;
+        native_quota(&server, "personal", body, 1).await;
+        let output = fixture
+            .run_command(&["--min-remaining", "0", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        fixture.assert_not_started(&output);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("current live quota data"));
+    }
+}
+
+fn change_native_launch_evidence(root: &Path, mutation: &str) {
+    match mutation {
+        "registry" => {
+            let path = root.join("config/token-accounts.json");
+            let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            saved["providers"]["codex"]["accounts"][0]["id"] = json!("replacement-saved-id");
+            std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        }
+        "source" => {
+            std::fs::write(
+                root.join("monitor.toml"),
+                "[providers.codex]\napi_base = 'http://127.0.0.1:1'\nstrategies = ['oauth']\n",
+            )
+            .unwrap();
+        }
+        "credential" | "identity" => {
+            let path = root.join("work/auth.json");
+            let mut auth: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if mutation == "credential" {
+                auth["tokens"]["access_token"] = json!("changed-access-token");
+            } else {
+                auth["tokens"]["account_id"] = json!("changed-workspace");
+            }
+            std::fs::write(path, serde_json::to_vec(&auth).unwrap()).unwrap();
+        }
+        "home" => {
+            std::fs::rename(root.join("work"), root.join("original-work")).unwrap();
+            std::os::unix::fs::symlink(root.join("personal"), root.join("work")).unwrap();
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_run_quota_rechecks_saved_id_source_and_native_profile_after_measurement() {
+    for mutation in ["registry", "source", "credential", "identity", "home"] {
+        let server = MockServer::start().await;
+        let fixture = quota_run_fixture(&server.uri(), false);
+        let registry = fixture.registry();
+        let root = fixture.root().to_path_buf();
+        Mock::given(method("GET"))
+            .and(path("/api/codex/usage"))
+            .and(header("Authorization", "Bearer work-access"))
+            .respond_with(move |_: &wiremock::Request| {
+                change_native_launch_evidence(&root, mutation);
+                ResponseTemplate::new(200).set_body_json(native_quota_body(10.0, 10.0))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        native_quota(&server, "personal", native_quota_body(0.0, 0.0), 1).await;
+        let output = fixture
+            .run_command(&["--min-remaining", "20", "--", "exec", "private task"])
+            .output()
+            .unwrap();
+        fixture.assert_not_started(&output);
+        if mutation == "registry" {
+            let saved: Value = serde_json::from_slice(&fixture.registry()).unwrap();
+            assert_eq!(
+                saved["providers"]["codex"]["accounts"][0]["id"],
+                "replacement-saved-id"
+            );
+        } else {
+            assert_eq!(fixture.registry(), registry);
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_run_quota_rejects_ambiguous_saved_accounts_before_fetching() {
+    let server = MockServer::start().await;
+    let fixture = quota_run_fixture(&server.uri(), false);
+    let path = fixture.root().join("config/token-accounts.json");
+    let original: Value = serde_json::from_slice(&fixture.registry()).unwrap();
+    for field in ["id", "label"] {
+        let mut saved = original.clone();
+        saved["providers"]["codex"]["accounts"][1][field] =
+            saved["providers"]["codex"]["accounts"][0][field].clone();
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let output = fixture
+            .run_command(&["--min-remaining", "20", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        fixture.assert_not_started(&output);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("nonempty and unique"));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[test]
+fn native_run_quota_validates_threshold_and_selection_before_launch() {
+    let fixture = RunFixture::new();
+    for arguments in [
+        vec!["--min-remaining=-1"],
+        vec!["--min-remaining", "100.1"],
+        vec!["--min-remaining", "NaN"],
+        vec!["--min-remaining", "inf"],
+        vec!["--min-remaining", "20", "--account", "work"],
+        vec!["--min-remaining", "20", "--account-index", "1"],
+    ] {
+        fixture.assert_not_started(&fixture.run_command(&arguments).output().unwrap());
+    }
+    let added = fixture
+        .command()
+        .args([
+            "token-accounts",
+            "add",
+            "--provider",
+            "codex",
+            "--label",
+            "static",
+            "--token",
+            "private-token",
+        ])
+        .output()
+        .unwrap();
+    assert!(added.status.success());
+    let output = fixture
+        .run_command(&["--min-remaining", "20", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    fixture.assert_not_started(&output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("at least one linked Codex home"));
+}

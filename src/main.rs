@@ -189,7 +189,7 @@ async fn run(cli: Cli, output: ResolvedOutput) -> caut::Result<ExitCode> {
         Some(Commands::Auth(cmd)) => caut::cli::auth::execute(&cmd, format, pretty).await,
 
         Some(Commands::Run(args)) => {
-            return caut::cli::run::execute(&args, format, pretty);
+            return caut::cli::run::execute(&args, format, pretty).await;
         }
 
         Some(Commands::Accounts(cmd)) => caut::cli::accounts::execute(&cmd, format, pretty),
