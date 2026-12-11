@@ -189,8 +189,7 @@ fn verify_integrity(copy: &Connection, operation: &str) -> Result<()> {
 }
 
 fn verify_account_links(copy: &Connection, version: i32) -> Result<()> {
-    let error =
-        |error| CautError::Other(anyhow::anyhow!("verify repaired history links: {error}"));
+    let error = |error| CautError::Other(anyhow::anyhow!("verify repaired history links: {error}"));
     let foreign_key_violation = copy
         .prepare("PRAGMA foreign_key_check")
         .map_err(error)?
@@ -396,10 +395,10 @@ mod tests {
                  VALUES ('claude','2026-12-11T00:00:00Z','oauth');",
             )
             .unwrap();
-        let page_size: u64 = connection
+        let page_size: i64 = connection
             .query_row("PRAGMA page_size", [], |row| row.get(0))
             .unwrap();
-        let root_page: u64 = connection
+        let root_page: i64 = connection
             .query_row(
                 "SELECT rootpage FROM sqlite_schema WHERE name='usage_snapshots'",
                 [],
@@ -411,8 +410,8 @@ mod tests {
             .write(true)
             .open(&database)
             .unwrap();
-        file.seek(SeekFrom::Start((root_page - 1) * page_size))
-            .unwrap();
+        let offset = u64::try_from((root_page - 1) * page_size).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(&[0xff]).unwrap();
         drop(file);
         let before = std::fs::read(&database).unwrap();

@@ -1712,6 +1712,7 @@ pub(crate) fn render_usage_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::OfflineCacheConfig;
     use crate::storage::token_accounts::TokenAccount;
 
     fn incident_status() -> HashMap<&'static str, StatusPayload> {
@@ -2038,7 +2039,10 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let history_path = directory.path().join("history.sqlite");
-        let cache = OfflineCache::with_dir(directory.path().join("offline"), Default::default());
+        let cache = OfflineCache::with_dir(
+            directory.path().join("offline"),
+            OfflineCacheConfig::default(),
+        );
         let history = HistoryStore::open(&history_path).unwrap();
         let now = chrono::Utc::now();
         let current = history_usage(now, 80.0);
@@ -2064,7 +2068,10 @@ mod tests {
                 .starts_with("codex [work]: history observation was not saved:")
         );
         assert!(failed.results.errors[0].contains("locked"));
-        assert_eq!(failed.results.payloads[0].usage, current);
+        assert_eq!(
+            serde_json::to_value(&failed.results.payloads[0].usage).unwrap(),
+            serde_json::to_value(&current).unwrap()
+        );
         assert!(failed.results.payloads[0].cache.is_none());
         let forecast = failed.results.payloads[0].forecasts.as_ref().unwrap();
         assert!(
@@ -2117,7 +2124,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let _data = CursorEnvGuard::set("CAUT_DATA_DIR", directory.path().to_str().unwrap());
         let history_path = AppPaths::new().history_db_file();
-        let cache = OfflineCache::with_dir(directory.path().join("offline"), Default::default());
+        let cache = OfflineCache::with_dir(
+            directory.path().join("offline"),
+            OfflineCacheConfig::default(),
+        );
         let history = HistoryStore::open(&history_path).unwrap();
         let now = chrono::Utc::now();
         let current = history_usage(now, 80.0);

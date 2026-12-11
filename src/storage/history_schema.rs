@@ -240,7 +240,8 @@ pub(crate) fn rebuild_history_indexes(conn: &mut Connection) -> Result<IndexRepa
         .any(|(name, (_, sql))| sql.is_none() && !actual.contains_key(name))
     {
         return Err(CautError::Config(
-            "History repair cannot replace unknown indexes or missing constraint definitions".into(),
+            "History repair cannot replace unknown indexes or missing constraint definitions"
+                .into(),
         ));
     }
     let tx = conn
@@ -265,8 +266,9 @@ pub(crate) fn rebuild_history_indexes(conn: &mut Connection) -> Result<IndexRepa
                 })?;
         }
     }
-    tx.commit()
-        .map_err(|error| CautError::Other(anyhow::anyhow!("commit history index repair: {error}")))?;
+    tx.commit().map_err(|error| {
+        CautError::Other(anyhow::anyhow!("commit history index repair: {error}"))
+    })?;
     Ok(IndexRepairSummary {
         schema_version: version,
         indexes_rebuilt: expected.len(),
@@ -454,10 +456,10 @@ mod tests {
             assert_eq!(
                 connection
                     .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
-                        row.get::<_, usize>(0)
+                        row.get::<_, i64>(0)
                     })
                     .unwrap(),
-                prefix
+                i64::try_from(prefix).unwrap()
             );
             assert_eq!(
                 connection

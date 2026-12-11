@@ -77,7 +77,11 @@ fn execute_repair(output: &Path, format: OutputFormat, pretty: bool) -> Result<(
             println!("{rendered}");
         }
         OutputFormat::Md | OutputFormat::Human => {
-            let heading = if format == OutputFormat::Md { "## " } else { "" };
+            let heading = if format == OutputFormat::Md {
+                "## "
+            } else {
+                ""
+            };
             let output_path =
                 crate::cli::accounts::display_text(&output_path, format == OutputFormat::Md);
             println!("{heading}History index recovery");

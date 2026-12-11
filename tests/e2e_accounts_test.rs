@@ -982,7 +982,7 @@ fn native_quota_body(used: f64, weekly: f64) -> Value {
     json!({"rate_limit": {
         "allowed": true,
         "primary_window": {"used_percent": used, "limit_window_seconds": 18000},
-        "secondary_window": {"used_percent": weekly, "limit_window_seconds": 604800}
+        "secondary_window": {"used_percent": weekly, "limit_window_seconds": 604_800}
     }})
 }
 
@@ -1053,7 +1053,12 @@ async fn native_run_quota_preview_keeps_qualified_active_or_selects_linked_headr
                 "selected_for_headroom"
             }
         );
-        for secret in ["private-prompt", "work-access", "personal-access", "refresh"] {
+        for secret in [
+            "private-prompt",
+            "work-access",
+            "personal-access",
+            "refresh",
+        ] {
             assert!(!report.to_string().contains(secret));
         }
         assert!(!fixture.root().join("run-starts").exists());
