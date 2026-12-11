@@ -428,6 +428,15 @@ tokens carry no refresh credential: replace an expired token and restart caut,
 or unset the variable to return to the local Claude Code login. See the
 [Claude Code environment reference](https://code.claude.com/docs/en/env-vars).
 
+When `CLAUDE_CONFIG_DIR` selects a separate Claude profile, caut reads that
+profile's `.credentials.json` and local identity. Claude also isolates macOS
+Keychain entries by configuration directory. caut currently supports the default
+native Keychain entry only, so it skips that entry for relocated profiles instead
+of reporting another account's quota. For a relocated profile stored only in
+Keychain, supply an explicit monitoring token or use `--source cli` for Claude's
+authentication-status view. See
+[Claude Code credential management](https://code.claude.com/docs/en/authentication#credential-management).
+
 For native Claude file logins, a rejected access token can recover when Claude
 Code has already persisted a replacement. On HTTP `401`, caut rereads the same
 credential file once and retries only when the original account and organization

@@ -193,14 +193,16 @@ impl OauthCredential {
     }
 
     fn from_keychain_payload(payload: &str) -> Option<Self> {
-        // The native Keychain service is global, even when a different Claude
-        // config directory is selected. Its token cannot establish ownership
-        // of the identity stored in that relocated directory.
-        let relocated = std::env::var("CLAUDE_CONFIG_DIR").is_ok_and(|dir| !dir.trim().is_empty());
+        // This reader supports only the default native Keychain service.
+        // A relocated Claude profile has a separate entry: dropping identity
+        // metadata would still fetch the wrong account's quota with this token.
+        if !default_native_keychain_selected() {
+            return None;
+        }
         let oauth = oauth_from_credentials_json(payload)?;
         Some(Self {
             token: oauth.access_token?,
-            identity: (!relocated).then(|| local_identity_with_method(SOURCE_OAUTH)),
+            identity: Some(local_identity_with_method(SOURCE_OAUTH)),
             expires_at: oauth.expires_at,
             native_file: None,
         })
@@ -389,8 +391,8 @@ fn session_key_from_credential(raw: &str) -> Option<String> {
 /// 3. Claude Code's credentials file (`<claude_dir>/.credentials.json`, key
 ///    `claudeAiOauth.accessToken`) — `<claude_dir>` honors `CLAUDE_CONFIG_DIR`
 ///    via [`get_claude_dir`].
-/// 4. On macOS, the `Claude Code-credentials` Keychain entry (which holds the
-///    same JSON payload as the credentials file).
+/// 4. On macOS with the default config directory, the `Claude Code-credentials`
+///    Keychain entry (which holds the same JSON payload as the credentials file).
 ///
 /// Expired native tokens remain selected so their failure cannot become
 /// another login's observation. Fetching reports `AuthExpired`; a missing,
@@ -441,8 +443,8 @@ impl CredentialsSource {
     }
 }
 
-/// Read Claude Code's raw credentials JSON payload from wherever the CLI
-/// stored it: the credentials file first, then (macOS only) the Keychain.
+/// Read Claude Code's raw credentials JSON payload from the credentials file
+/// first, then the default profile's macOS Keychain entry when applicable.
 ///
 /// Used by `caut doctor`, which previously only looked at the file and so
 /// told every macOS user to re-authenticate. See issue #10.
@@ -451,6 +453,17 @@ pub(crate) fn read_credentials_payload() -> Option<(CredentialsSource, String)> 
         return Some((CredentialsSource::File, content));
     }
     read_macos_keychain_payload().map(|payload| (CredentialsSource::MacosKeychain, payload))
+}
+
+/// Claude isolates native Keychain entries by `CLAUDE_CONFIG_DIR`. Until the
+/// relocated service can be resolved, never probe the default entry for it.
+/// See <https://code.claude.com/docs/en/authentication#credential-management>.
+fn default_native_keychain_selected() -> bool {
+    std::env::var_os("CLAUDE_CONFIG_DIR").is_none_or(|directory| {
+        directory
+            .to_str()
+            .is_some_and(|directory| directory.trim().is_empty())
+    })
 }
 
 /// The Keychain service name Claude Code uses for its OAuth credentials.
@@ -469,6 +482,10 @@ const MACOS_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 /// is kept as a fallback for items whose ACL does allow it. See issue #10.
 #[cfg(target_os = "macos")]
 fn read_macos_keychain_payload() -> Option<String> {
+    if !default_native_keychain_selected() {
+        tracing::debug!("Skipping the default Claude Keychain entry for a relocated configuration");
+        return None;
+    }
     let user = std::env::var("USER").ok().filter(|u| !u.trim().is_empty());
 
     // Prefer the current user's account; fall back to any account.
@@ -2258,7 +2275,7 @@ mod tests {
     }
 
     #[test]
-    fn native_keychain_does_not_inherit_relocated_account_identity() {
+    fn relocated_config_rejects_default_native_keychain_credentials() {
         let _lock = CLAUDE_CONFIG_DIR_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2278,9 +2295,15 @@ mod tests {
             Some("relocated@example.com")
         );
 
-        let keychain = OauthCredential::from_keychain_payload(payload).unwrap();
-        assert_eq!(keychain.token, "sk-ant-oat-native-keychain");
-        assert!(keychain.identity.is_none());
+        assert!(OauthCredential::from_keychain_payload(payload).is_none());
+        assert!(!default_native_keychain_selected());
+
+        // Profile-local files continue to work for both fetching and doctor.
+        let local_payload = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-relocated-file"}}"#;
+        fs::write(dir.path().join(".credentials.json"), local_payload).unwrap();
+        let (source, content) = read_credentials_payload().unwrap();
+        assert_eq!(source, CredentialsSource::File);
+        assert_eq!(content, local_payload);
     }
 
     #[test]
