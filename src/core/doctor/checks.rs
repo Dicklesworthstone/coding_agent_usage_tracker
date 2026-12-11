@@ -667,6 +667,7 @@ mod tests {
 
     #[tokio::test]
     async fn check_cli_installed_nonexistent() {
+        let _env = crate::test_utils::lock_env();
         let provider = Provider::Codex;
         let (check, version) = check_cli_installed(provider).await;
 
