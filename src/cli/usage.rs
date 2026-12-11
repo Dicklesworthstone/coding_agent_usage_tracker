@@ -283,6 +283,7 @@ pub(crate) struct PendingUsageReport {
     source_mode: SourceMode,
     trigger: SnapshotTrigger,
     history: Option<HistoryStore>,
+    history_error: Option<String>,
     fetched: Vec<FetchOutcome>,
     statuses: HashMap<&'static str, StatusPayload>,
     offline: bool,
@@ -685,6 +686,7 @@ async fn fetch_usage_context(
         source_mode,
         trigger,
         history: None,
+        history_error: None,
         fetched: Vec::new(),
         statuses: HashMap::new(),
         offline: args.offline,
@@ -694,9 +696,9 @@ async fn fetch_usage_context(
         return Ok(pending);
     }
 
-    // Validate storage before fetching, so a storage error cannot hide provider
-    // outcomes after a request was made.
-    pending.history = maintained_usage_history(&config)?;
+    // Invalid retention settings fail before collection. Runtime storage errors
+    // accompany live results instead of preventing a usable provider refresh.
+    (pending.history, pending.history_error) = maintained_usage_history(&config)?;
     let timeout_override = args.effective_timeout_override().map(Duration::from_secs);
     let fetch_started = tokio::time::Instant::now();
     let requests = &pending.requests;
@@ -924,10 +926,10 @@ impl PendingUsageReport {
             source_mode,
             trigger,
             history,
+            history_error,
             fetched,
             statuses,
-            offline: _,
-            monitored_accounts: _,
+            ..
         } = self;
         let auth_checker = AuthHealthAggregator::new();
         let mut payloads = Vec::new();
@@ -971,18 +973,18 @@ impl PendingUsageReport {
                         current_scope.as_deref(),
                     );
                     payload.observation_scope = stable_scope.map(str::to_string);
-                    if let Some(scope) = stable_scope
-                        && let Err(error) = cache.set_scoped(scope, &payload)
-                    {
-                        tracing::warn!("Failed to save offline observation: {error}");
-                    }
-                    let snapshot_id = record_observation_and_forecast(
+                    save_offline_observation(cache, stable_scope, &payload);
+                    let (snapshot_id, storage_error) = record_observation_and_forecast(
                         &mut payload,
                         request,
                         history.as_ref(),
+                        history_error.as_deref(),
                         trigger,
                         total_fetch_duration_ms(&outcome.attempts),
                     );
+                    if let Some(error) = storage_error {
+                        errors.push(format!("{}: {error}", request_name(request)));
+                    }
                     if update_prompt && let Some(prompt) = prompt_observation(request, &payload) {
                         prompt_data.push(prompt);
                     }
@@ -1097,30 +1099,57 @@ fn fallback_observation(
     Some(payload)
 }
 
+fn save_offline_observation(cache: &OfflineCache, scope: Option<&str>, payload: &ProviderPayload) {
+    if let Some(scope) = scope
+        && let Err(error) = cache.set_scoped(scope, payload)
+    {
+        tracing::warn!("Failed to save offline observation: {error}");
+    }
+}
+
 fn record_observation_and_forecast(
     payload: &mut ProviderPayload,
     request: &FetchRequest,
     history: Option<&HistoryStore>,
+    history_error: Option<&str>,
     trigger: SnapshotTrigger,
     duration_ms: Option<i64>,
-) -> Option<i64> {
+) -> (Option<i64>, Option<String>) {
     let token_account_id = observation_token_account_id(request);
-    let snapshot_id = history.and_then(|store| {
-        store
-            .record_fetch(payload, trigger, token_account_id, duration_ms)
-            .map_err(|error| tracing::warn!("Failed to record snapshot: {error}"))
-            .ok()
-    });
+    let recorded = history
+        .map(|store| store.record_fetch(payload, trigger, token_account_id, duration_ms))
+        .transpose();
+    let (snapshot_id, error) = match recorded {
+        Ok(snapshot_id) => (snapshot_id, history_error.map(str::to_string)),
+        Err(error) => (
+            None,
+            Some(format!(
+                "history observation was not saved: {error}; run `caut doctor` to inspect storage"
+            )),
+        ),
+    };
     // Reuse persistence's stable token or provider identity, which survives
     // custom labels and separates shared-email logins.
     let account_key = crate::storage::history::observed_account_key(payload, token_account_id);
     // Vertex reports allocation and rate gauges, not cumulative spending
     // windows. These measurements can rise or fall without exhausting a quota.
     if request.provider != Provider::VertexAI {
-        payload.forecasts =
-            forecast_from_store(payload, history, account_key.as_deref(), chrono::Utc::now());
+        // An unsaved observation cannot extend durable history or authorize a
+        // measured forecast alert. Reset-based window pace still uses live data.
+        // Maintenance errors do not discard history when this write succeeded.
+        payload.forecasts = forecast_from_store(
+            payload,
+            snapshot_id.and(history),
+            account_key.as_deref(),
+            chrono::Utc::now(),
+        );
+        if snapshot_id.is_none()
+            && let Some(forecasts) = &mut payload.forecasts
+        {
+            forecasts.history_error.clone_from(&error);
+        }
     }
-    snapshot_id
+    (snapshot_id, error)
 }
 
 /// Total attempt duration representable in history's signed integer column.
@@ -1221,20 +1250,26 @@ fn cached_usage_results(
     UsageResults { payloads, errors }
 }
 
-fn maintained_usage_history(config: &Config) -> Result<Option<HistoryStore>> {
-    let history = HistoryStore::open(&AppPaths::new().history_db_file())
-        .map_err(|e| tracing::warn!("History unavailable: {}", e))
-        .ok();
+fn maintained_usage_history(config: &Config) -> Result<(Option<HistoryStore>, Option<String>)> {
     // The same configured policy governs CLI, watch/TUI, MCP and the daemon.
     // Offline reads do not mutate history. Maintenance is limited to once/day
     // by the store, and the default policy preserves all observations.
     let retention = config.storage.retention_policy()?;
-    if let Some(store) = &history
-        && let Err(error) = store.maybe_prune(&retention)
-    {
-        tracing::warn!("Failed to maintain history: {error}");
-    }
-    Ok(history)
+    let history = match HistoryStore::open(&AppPaths::new().history_db_file()) {
+        Ok(history) => history,
+        Err(error) => {
+            return Ok((
+                None,
+                Some(format!(
+                    "history unavailable; live observation was not saved: {error}; run `caut doctor` to inspect storage"
+                )),
+            ));
+        }
+    };
+    let error = history.maybe_prune(&retention).err().map(|error| {
+        format!("history maintenance failed: {error}; run `caut doctor` to inspect storage")
+    });
+    Ok((Some(history), error))
 }
 
 fn request_name(request: &FetchRequest) -> String {
@@ -1917,6 +1952,7 @@ mod tests {
                 source_mode: SourceMode::Local,
                 trigger: SnapshotTrigger::Periodic,
                 history: Some(HistoryStore::open(&history_path).unwrap()),
+                history_error: None,
                 fetched: vec![fetched],
                 statuses: HashMap::new(),
                 offline: false,
@@ -1938,6 +1974,7 @@ mod tests {
             source_mode: SourceMode::OAuth,
             trigger: SnapshotTrigger::Periodic,
             history: Some(history),
+            history_error: None,
             fetched: vec![FetchOutcome::success(
                 Provider::Codex,
                 UsageSnapshot {
@@ -1951,6 +1988,184 @@ mod tests {
             offline: false,
             monitored_accounts: None,
         }
+    }
+
+    fn saved_history_observation(
+        history: HistoryStore,
+        usage: UsageSnapshot,
+    ) -> PendingUsageReport {
+        let request = FetchRequest {
+            provider: Provider::Codex,
+            ctx: FetchContext::with_account("work", "selected-token")
+                .with_account_id("selected-id"),
+            timeout: None,
+        };
+        PendingUsageReport {
+            cache_scopes: vec![cache_scope(&request, SourceMode::OAuth)],
+            requests: vec![request],
+            source_mode: SourceMode::OAuth,
+            trigger: SnapshotTrigger::Periodic,
+            history: Some(history),
+            history_error: None,
+            fetched: vec![FetchOutcome::success(
+                Provider::Codex,
+                usage,
+                "oauth",
+                Vec::new(),
+            )],
+            statuses: HashMap::new(),
+            offline: false,
+            monitored_accounts: None,
+        }
+    }
+
+    fn history_usage(at: chrono::DateTime<chrono::Utc>, used_percent: f64) -> UsageSnapshot {
+        UsageSnapshot {
+            primary: Some(crate::core::models::RateWindow {
+                used_percent,
+                window_minutes: Some(300),
+                resets_at: Some(at + chrono::Duration::hours(2)),
+                reset_description: None,
+            }),
+            updated_at: at,
+            ..UsageSnapshot::empty()
+        }
+    }
+
+    #[test]
+    fn failed_history_write_preserves_live_results_and_recovers_without_transport_failure() {
+        use crate::core::prediction::ForecastMethod;
+
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.sqlite");
+        let cache = OfflineCache::with_dir(directory.path().join("offline"), Default::default());
+        let history = HistoryStore::open(&history_path).unwrap();
+        let now = chrono::Utc::now();
+        let current = history_usage(now, 80.0);
+        let mut prior = crate::test_utils::make_test_provider_payload_minimal("codex", "oauth");
+        prior.account = Some("work".into());
+        prior.usage = current.clone();
+        prior.usage.updated_at = now - chrono::Duration::hours(1);
+        prior.usage.primary.as_mut().unwrap().used_percent = 40.0;
+        history
+            .record_fetch(&prior, SnapshotTrigger::Periodic, Some("selected-id"), None)
+            .unwrap();
+
+        // A real concurrent writer prevents the snapshot transaction from
+        // committing while reads and the offline observation remain available.
+        let writer = rusqlite::Connection::open(&history_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let failed = saved_history_observation(history, current.clone()).commit_live(&cache, false);
+        assert!(failed.outcomes[0].error.is_none());
+        assert!(failed.outcomes[0].snapshot_id.is_none());
+        assert_eq!(failed.results.errors.len(), 1);
+        assert!(
+            failed.results.errors[0]
+                .starts_with("codex [work]: history observation was not saved:")
+        );
+        assert!(failed.results.errors[0].contains("locked"));
+        assert_eq!(failed.results.payloads[0].usage, current);
+        assert!(failed.results.payloads[0].cache.is_none());
+        let forecast = failed.results.payloads[0].forecasts.as_ref().unwrap();
+        assert!(
+            forecast
+                .history_error
+                .as_ref()
+                .unwrap()
+                .contains("not saved")
+        );
+        assert_eq!(
+            forecast.primary_forecast.unwrap().method,
+            Some(ForecastMethod::WindowPace)
+        );
+        assert_eq!(
+            writer
+                .query_row("SELECT COUNT(*) FROM usage_snapshots", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        let recovered =
+            saved_history_observation(HistoryStore::open(&history_path).unwrap(), current)
+                .commit_live(&cache, false);
+        assert!(recovered.outcomes[0].error.is_none());
+        assert!(recovered.outcomes[0].snapshot_id.is_some());
+        assert_eq!(recovered.results.errors, Vec::<String>::new());
+        let forecast = recovered.results.payloads[0].forecasts.as_ref().unwrap();
+        assert!(forecast.history_error.is_none());
+        assert_eq!(
+            forecast.primary_forecast.unwrap().method,
+            Some(ForecastMethod::RecentHistory)
+        );
+        assert_eq!(
+            writer
+                .query_row("SELECT COUNT(*) FROM usage_snapshots", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn failed_retention_reports_degradation_without_discarding_saved_forecasts() {
+        use crate::core::prediction::ForecastMethod;
+        use crate::storage::config::DataRetention;
+
+        let _lock = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let _data = CursorEnvGuard::set("CAUT_DATA_DIR", directory.path().to_str().unwrap());
+        let history_path = AppPaths::new().history_db_file();
+        let cache = OfflineCache::with_dir(directory.path().join("offline"), Default::default());
+        let history = HistoryStore::open(&history_path).unwrap();
+        let now = chrono::Utc::now();
+        let current = history_usage(now, 80.0);
+        let mut prior = crate::test_utils::make_test_provider_payload_minimal("codex", "oauth");
+        prior.account = Some("work".into());
+        prior.usage = current.clone();
+        prior.usage.primary.as_mut().unwrap().used_percent = 40.0;
+        for observed_at in [
+            now - chrono::Duration::days(2),
+            now - chrono::Duration::hours(1),
+        ] {
+            prior.usage.updated_at = observed_at;
+            history
+                .record_fetch(&prior, SnapshotTrigger::Periodic, Some("selected-id"), None)
+                .unwrap();
+        }
+        drop(history);
+        let connection = rusqlite::Connection::open(&history_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER deny_retention BEFORE DELETE ON usage_snapshots
+             BEGIN SELECT RAISE(ABORT, 'retention denied'); END;",
+            )
+            .unwrap();
+        let mut config = Config::default();
+        config.storage.retention = DataRetention::Days(1);
+        let (history, history_error) = maintained_usage_history(&config).unwrap();
+        let mut pending = saved_history_observation(history.unwrap(), current);
+        pending.history_error = history_error;
+        let report = pending.commit_live(&cache, false);
+        assert!(report.outcomes[0].snapshot_id.is_some());
+        assert!(report.outcomes[0].error.is_none());
+        assert_eq!(report.results.errors.len(), 1);
+        assert!(report.results.errors[0].starts_with("codex [work]: history maintenance failed:"));
+        assert!(report.results.errors[0].contains("retention denied"));
+        let forecast = report.results.payloads[0].forecasts.as_ref().unwrap();
+        assert!(forecast.history_error.is_none());
+        assert_eq!(
+            forecast.primary_forecast.unwrap().method,
+            Some(ForecastMethod::RecentHistory)
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM usage_snapshots", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
     }
 
     fn write_native_login_fixture(path: &std::path::Path, revision: &str, workspace: &str) {
@@ -3227,6 +3442,7 @@ mod tests {
                 source_mode: SourceMode::Api,
                 trigger: SnapshotTrigger::Periodic,
                 history: Some(HistoryStore::open(&history_path).unwrap()),
+                history_error: None,
                 fetched: vec![FetchOutcome::success(
                     provider,
                     UsageSnapshot {

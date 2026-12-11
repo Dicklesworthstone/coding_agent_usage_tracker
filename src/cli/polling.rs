@@ -1072,6 +1072,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn history_degradation_keeps_live_polling_and_clears_after_recovery() {
+        let now = Instant::now();
+        let wall = Utc::now();
+        let mut state = PollingState::default();
+        state.select(
+            HashMap::from([(Provider::Codex, selected_scope(&[Some("work")]))]),
+            now,
+            wall,
+        );
+        let storage_error = "codex [work]: history observation was not saved: database is locked";
+        for _ in 0..4 {
+            let mut failed = report(
+                Provider::Codex,
+                vec![sample(Provider::Codex, "work", Some("work"), wall)],
+                None,
+            );
+            failed.outcomes[0].snapshot_id = None;
+            failed.results.errors.push(storage_error.into());
+            state.apply(Provider::Codex, failed, now, wall);
+            let snapshot = state.snapshot(now, wall);
+            assert_eq!(snapshot.errors, vec![storage_error.to_string()]);
+            assert_eq!(snapshot.payloads.len(), 1);
+            assert!(snapshot.payloads[0].cache.is_none());
+            assert_eq!(state.admit(false, now, wall), vec![Provider::Codex]);
+        }
+        state.apply(
+            Provider::Codex,
+            report(
+                Provider::Codex,
+                vec![sample(Provider::Codex, "work", Some("work"), wall)],
+                None,
+            ),
+            now,
+            wall,
+        );
+        assert_eq!(state.snapshot(now, wall).errors, Vec::<String>::new());
+        assert!(state.snapshot(now, wall).payloads[0].cache.is_none());
+    }
+
     fn assert_peer_progress_and_fallback_age(
         state: &PollingState,
         now: Instant,

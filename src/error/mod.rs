@@ -288,8 +288,8 @@ pub enum CautError {
     // ==========================================================================
     // Partial failure (Category: Provider)
     // ==========================================================================
-    /// Some providers succeeded, some failed.
-    #[error("partial failure: {failed} provider(s) failed")]
+    /// Usable results are accompanied by provider, storage, or other failures.
+    #[error("partial failure: {failed} operation(s) failed")]
     PartialFailure { failed: usize },
 
     // ==========================================================================
@@ -670,7 +670,7 @@ impl CautError {
             Self::PartialFailure { failed } => {
                 vec![FixSuggestion::new(
                     vec!["caut doctor".to_string()],
-                    format!("{failed} provider(s) failed. Run diagnostics to identify issues."),
+                    format!("{failed} operation(s) failed. Run diagnostics to identify issues."),
                 )]
             }
 

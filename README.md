@@ -302,6 +302,16 @@ previous login's data, including an observation still in flight. Copilot's
 `gh`-only login needs an explicit token for offline caching because the CLI's
 active account cannot be established by the passive credential check.
 
+If SQLite history cannot be opened, an observation cannot be saved, or retention
+maintenance fails, live usage remains available alongside an account-scoped error.
+Both `usage` and `forecast` return a nonzero partial-failure status, and continuous
+monitors expose the same degradation without treating a successful provider
+request as a network failure. An unsaved observation cannot produce a measured
+history forecast; an available reset-based estimate carries `historyError`.
+A retention-only error does not discard a successfully saved observation or its
+measured forecast. Later successful collection clears the storage diagnostic;
+`--offline` continues to read cached observations without opening history.
+
 Continuous watch and the direct terminal dashboard keep separate provider
 refresh schedules and publish results as each provider finishes. A slow or
 stalled provider does not delay another provider's updates, next refresh or

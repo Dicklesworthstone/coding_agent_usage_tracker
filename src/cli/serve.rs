@@ -2495,6 +2495,50 @@ mod tests {
     }
 
     #[test]
+    fn history_degradation_is_visible_without_opening_provider_circuits() {
+        let now = Instant::now();
+        let wall = chrono::Utc::now();
+        let mut state = ServerState {
+            providers: vec![Provider::Codex],
+            ..ServerState::default()
+        };
+        let mut circuits = HashMap::new();
+        let storage_error = "codex [work]: history observation was not saved: database is locked";
+        for _ in 0..4 {
+            let mut report = successful_refresh(Provider::Codex, "work", wall);
+            report.outcomes[0].snapshot_id = None;
+            report.results.errors.push(storage_error.into());
+            assert!(apply_fetch_report(
+                &mut state,
+                &mut circuits,
+                &[Provider::Codex],
+                Ok(report),
+                now,
+                wall,
+            ));
+            assert_eq!(state.errors, vec![storage_error.to_string()]);
+            assert_eq!(health_response(&state, now).status, "degraded");
+            assert_eq!(
+                state.circuits[0].state,
+                crate::storage::CircuitState::Closed
+            );
+            assert_eq!(state.payloads.len(), 1);
+            assert!(state.payloads[0].cache.is_none());
+        }
+        assert!(apply_fetch_report(
+            &mut state,
+            &mut circuits,
+            &[Provider::Codex],
+            Ok(successful_refresh(Provider::Codex, "work", wall)),
+            now,
+            wall,
+        ));
+        assert_eq!(state.errors, Vec::<String>::new());
+        assert_eq!(health_response(&state, now).status, "ok");
+        assert!(state.payloads[0].cache.is_none());
+    }
+
+    #[test]
     fn partial_account_refresh_retains_failed_sibling_without_disk_cache() {
         use crate::cli::usage::ProviderFetchResult;
 

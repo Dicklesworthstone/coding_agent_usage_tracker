@@ -1343,6 +1343,148 @@ async fn forecast_command_reports_observed_rate_ranges_and_suppresses_fallbacks(
     );
 }
 
+#[cfg(target_os = "linux")]
+fn history_failure_command(
+    temp: &TempDir,
+    config_path: &std::path::Path,
+    codex_home: &std::path::Path,
+    command: &str,
+    format: &str,
+) -> Command {
+    let mut process = caut_cmd();
+    process
+        .args([
+            command,
+            "--provider",
+            "codex",
+            "--source",
+            "oauth",
+            "--account",
+            "work",
+            "--format",
+            format,
+            "--no-color",
+        ])
+        .env("CAUT_CONFIG", config_path)
+        .env("CODEX_HOME", codex_home)
+        .env("CAUT_DATA_DIR", temp.path().join("history-fixture"))
+        .env("XDG_CONFIG_HOME", temp.path().join("config"))
+        .env("XDG_CACHE_HOME", temp.path().join("cache"));
+    process
+}
+
+#[cfg(target_os = "linux")]
+fn assert_live_history_failure(output: &std::process::Output, command: &str, format: &str) {
+    assert_eq!(output.status.code(), Some(1));
+    if format == "json" {
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["command"], command);
+        assert_eq!(document["errors"].as_array().unwrap().len(), 1);
+        assert!(
+            document["errors"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("codex [work]: history unavailable; live observation was not saved:")
+        );
+        let live = &document["data"][0];
+        assert_eq!(live["account"], "work");
+        assert_eq!(live["usage"]["primary"]["usedPercent"], 80.0);
+        assert!(live.get("cache").is_none());
+        assert_eq!(live["forecasts"]["primaryForecast"]["method"], "windowPace");
+        assert!(
+            live["forecasts"]["historyError"]
+                .as_str()
+                .unwrap()
+                .contains("not saved")
+        );
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../schemas/caut-v1.schema.json")).unwrap();
+        jsonschema::validator_for(&schema)
+            .unwrap()
+            .validate(&document)
+            .unwrap();
+    } else {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains("work"));
+        assert!(text.contains("history unavailable; live observation was not saved:"));
+        assert!(text.contains("caut doctor"));
+        assert!(!text.contains("provider(s) failed"));
+    }
+}
+
+/// Unavailable history must be explicit without throwing away live provider
+/// results, overwriting the damaged file, or breaking intentional offline reads.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_usage_reports_history_initialization_failure_and_recovers() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let (temp, server, codex_home, config_path) = setup_offline_usage().await;
+    let reset = seed_codex_forecast_accounts(&temp);
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .and(header("authorization", "Bearer selected-bearer-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(codex_forecast_fixture(reset)))
+        .mount(&server)
+        .await;
+    let history_dir = temp.path().join("history-fixture");
+    fs::create_dir_all(&history_dir).unwrap();
+    let history_path = history_dir.join("usage-history.sqlite");
+    let damaged = b"This is not a SQLite database; preserve it for diagnosis.";
+    fs::write(&history_path, damaged).unwrap();
+    for (command, format) in [
+        ("usage", "json"),
+        ("usage", "human"),
+        ("usage", "md"),
+        ("forecast", "json"),
+        ("forecast", "md"),
+    ] {
+        let output = history_failure_command(&temp, &config_path, &codex_home, command, format)
+            .output()
+            .unwrap();
+        assert_live_history_failure(&output, command, format);
+    }
+    assert_eq!(fs::read(&history_path).unwrap(), damaged);
+    let offline = history_failure_command(&temp, &config_path, &codex_home, "usage", "json")
+        .arg("--offline")
+        .output()
+        .unwrap();
+    let offline = assert_successful_json(&offline);
+    assert_eq!(offline["errors"], serde_json::json!([]));
+    assert_eq!(offline["data"][0]["cache"]["reason"], "offline");
+    assert!(offline["data"][0].get("forecasts").is_none());
+
+    fs::rename(
+        &history_path,
+        history_dir.join("usage-history.invalid.sqlite"),
+    )
+    .unwrap();
+    let recovered = history_failure_command(&temp, &config_path, &codex_home, "usage", "json")
+        .output()
+        .unwrap();
+    let recovered = assert_successful_json(&recovered);
+    assert_eq!(recovered["errors"], serde_json::json!([]));
+    assert!(
+        recovered["data"][0]["forecasts"]
+            .get("historyError")
+            .is_none()
+    );
+    assert_eq!(
+        caut::storage::HistoryStore::open(&history_path)
+            .unwrap()
+            .count_rows("usage_snapshots")
+            .unwrap(),
+        1
+    );
+}
+
 /// Setup a test environment with a temporary directory.
 fn setup_env() -> (Command, TempDir) {
     let temp_dir = TempDir::new().expect("failed to create temp dir");
