@@ -2834,8 +2834,11 @@ fn codex_compression_and_resumption_keep_cached_totals_and_session_identity() {
     fs::write(&compressed, b"stale compressed sibling is unreadable").unwrap();
     assert_codex_home_totals(root, 2, true);
     let resumed = isolated_local_json_with("session", "codex", root, &["--id", "session"]);
-    assert_eq!(resumed["totals"]["totalInputTokens"], 2_000);
-    assert_eq!(resumed["totals"]["totalOutputTokens"], 200);
+    assert_eq!(resumed["sessions"].as_array().unwrap().len(), 1);
+    let resumed_session = &resumed["sessions"][0];
+    assert_eq!(resumed_session["session_id"], "session");
+    assert_eq!(resumed_session["input_tokens"], 2_000);
+    assert_eq!(resumed_session["output_tokens"], 200);
 
     fs::write(&compressed, compressed_codex_receipts(&[first, second])).unwrap();
     fs::rename(&plain, root.join("resumed-plain.backup")).unwrap();
@@ -2844,7 +2847,20 @@ fn codex_compression_and_resumption_keep_cached_totals_and_session_identity() {
     fs::rename(&compressed, archive.join("session.jsonl.zst")).unwrap();
     assert_codex_home_totals(root, 2, true);
     let archived = isolated_local_json_with("session", "codex", root, &["--id", "session"]);
-    assert_eq!(archived["totals"], resumed["totals"]);
+    assert_eq!(archived["sessions"].as_array().unwrap().len(), 1);
+    let archived_session = &archived["sessions"][0];
+    assert_eq!(
+        archived_session["session_id"],
+        resumed_session["session_id"]
+    );
+    assert_eq!(
+        archived_session["input_tokens"],
+        resumed_session["input_tokens"]
+    );
+    assert_eq!(
+        archived_session["output_tokens"],
+        resumed_session["output_tokens"]
+    );
 }
 
 #[test]

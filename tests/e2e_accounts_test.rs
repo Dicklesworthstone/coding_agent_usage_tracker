@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use caut::core::provider::Provider;
-use caut::storage::token_accounts::{TokenAccount, TokenAccountStore};
+use caut::storage::token_accounts::{TokenAccount, TokenAccountStore, TokenAccountsFile, convert};
 use caut::storage::{HistoryStore, SnapshotTrigger};
 use caut::test_utils::make_test_provider_payload;
 use serde_json::{Value, json};
@@ -1583,7 +1583,15 @@ fn linked_gemini_registration_rejects_duplicate_logins_and_invalid_options() {
         .unwrap();
     assert!(!converted.status.success());
     assert!(
-        String::from_utf8_lossy(&converted.stderr).contains("cannot represent linked native homes")
+        String::from_utf8_lossy(&converted.stderr)
+            .contains("CodexBar token accounts path not available (macOS only)")
+    );
+    let data: TokenAccountsFile = serde_json::from_slice(&registered).unwrap();
+    let error = convert::to_codexbar(&data).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot represent linked native homes")
     );
     assert_eq!(std::fs::read(&registry_path).unwrap(), registered);
     let listing = isolated_account_command(root)

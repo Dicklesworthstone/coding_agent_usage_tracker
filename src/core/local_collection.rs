@@ -958,7 +958,7 @@ mod tests {
 
         // Fail after a complete receipt. It remains available, with persistent
         // incomplete coverage; repeated polls must not reuse a healthy result.
-        let mut damaged = bytes.clone();
+        let mut damaged = bytes;
         damaged.extend_from_slice(b"truncated-next-frame");
         fs::write(&compressed, damaged).unwrap();
         fs::rename(&plain, fixture.directory.path().join("plain.backup")).unwrap();
@@ -993,6 +993,7 @@ mod tests {
         )
         .unwrap();
         let retained = fixture.collect();
+        drop(fixture);
         assert_eq!(retained.source_files, 0);
         assert_eq!(retained.responses, 2);
         assert!(retained.persisted);
