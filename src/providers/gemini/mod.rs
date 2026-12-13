@@ -9,6 +9,10 @@
 //! Wire contracts: google-gemini/gemini-cli, `packages/core/src/code_assist/`
 //! (`types.ts`, `server.ts`, `oauth2.ts`) and `utils/paths.ts`.
 
+mod profile;
+
+pub use profile::GeminiProfile;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -159,7 +163,8 @@ fn credentials_for(ctx: &FetchContext) -> Result<Credentials> {
     resolve_client_metadata(&mut credentials);
     // Named accounts may bind their own Code Assist project. A process-wide
     // project still configures the native login or an unscoped saved token.
-    if (ctx.account_token().is_none() || credentials.project().is_none())
+    if ctx.gemini_profile.is_none()
+        && (ctx.account_token().is_none() || credentials.project().is_none())
         && let Some(project) =
             common::env_secret(&["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"])
     {
@@ -374,6 +379,7 @@ fn missing_refresh_client() -> CautError {
 }
 
 fn load_credentials(ctx: &FetchContext) -> Result<Credentials> {
+    ctx.validate_account_token(Provider::Gemini)?;
     // A selected account is an isolation boundary. Never borrow identity,
     // refresh tokens or quota data from the user's current local login.
     if let Some(token) = ctx.account_token() {
@@ -465,6 +471,7 @@ pub(crate) fn auth_summary_for(ctx: &FetchContext) -> Result<&'static str> {
 pub(crate) fn credential_fingerprint(ctx: &FetchContext) -> Option<String> {
     let credentials = credentials_for(ctx).ok()?;
     let material = json!([
+        ctx.gemini_profile,
         credentials.access_token,
         credentials.refresh_token,
         credentials.expiry_date,
@@ -868,7 +875,7 @@ async fn fetch_quota(
         .ok_or_else(|| {
             common::fetch_failed(
                 Provider::Gemini,
-                "Code Assist returned no project; finish signing in with `gemini` or set GOOGLE_CLOUD_PROJECT",
+                "Code Assist returned no project; finish signing in with `gemini` or configure a project (--native-project when linking a home, GOOGLE_CLOUD_PROJECT otherwise)",
             )
         })?;
     let quota: QuotaResponse = code_assist_json(

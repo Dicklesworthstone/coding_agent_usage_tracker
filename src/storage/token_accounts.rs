@@ -34,6 +34,8 @@ pub struct TokenAccount {
     /// A linked profile stores a reference, never a copy of its credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_profile: Option<crate::providers::codex::CodexProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gemini_profile: Option<crate::providers::gemini::GeminiProfile>,
     #[serde(skip)]
     profile_credential: Option<String>,
     /// When this account was added.
@@ -71,6 +73,7 @@ impl TokenAccount {
             label,
             token,
             codex_profile: None,
+            gemini_profile: None,
             profile_credential: None,
             added_at: Utc::now(),
             last_used: None,
@@ -86,17 +89,34 @@ impl TokenAccount {
         Ok(account)
     }
 
+    pub(crate) fn linked_gemini(label: &str, home: &Path, project: Option<&str>) -> Result<Self> {
+        let profile = crate::providers::gemini::GeminiProfile::link(home, project)?;
+        let mut account = Self::new(label, "");
+        account.gemini_profile = Some(profile);
+        account.resolve_profile(Provider::Gemini);
+        Ok(account)
+    }
+
     fn resolve_profile(&mut self, provider: Provider) {
-        if provider == Provider::Codex && self.token.is_empty() {
-            self.profile_credential = self
+        self.profile_credential = None;
+        if !self.token.is_empty() {
+            return;
+        }
+        self.profile_credential = match provider {
+            Provider::Codex if self.gemini_profile.is_none() => self
                 .codex_profile
                 .as_ref()
-                .and_then(crate::providers::codex::CodexProfile::credential);
-        }
+                .and_then(crate::providers::codex::CodexProfile::credential),
+            Provider::Gemini if self.codex_profile.is_none() => self
+                .gemini_profile
+                .as_ref()
+                .and_then(crate::providers::gemini::GeminiProfile::credential),
+            _ => None,
+        };
     }
 
     pub(crate) fn credential(&self) -> &str {
-        if self.codex_profile.is_some() {
+        if self.codex_profile.is_some() || self.gemini_profile.is_some() {
             self.profile_credential.as_deref().unwrap_or("")
         } else {
             &self.token
@@ -108,6 +128,7 @@ impl TokenAccount {
             crate::core::fetch_plan::FetchContext::with_account(&self.label, self.credential())
                 .with_account_id(&self.id);
         ctx.codex_profile.clone_from(&self.codex_profile);
+        ctx.gemini_profile.clone_from(&self.gemini_profile);
         ctx
     }
 
@@ -116,6 +137,9 @@ impl TokenAccount {
     pub fn masked_token(&self) -> String {
         if self.codex_profile.is_some() {
             return "linked Codex home".to_owned();
+        }
+        if self.gemini_profile.is_some() {
+            return "linked Gemini home".to_owned();
         }
         let chars: Vec<char> = self.token.trim().chars().collect();
         if chars.len() <= 8 {
@@ -213,10 +237,10 @@ impl TokenAccountStore {
             }
             Err(error) => return Err(error.into()),
         };
-        if let Some(codex) = data.providers.get_mut(Provider::Codex.cli_name()) {
-            for account in &mut codex.accounts {
-                if account.codex_profile.is_some() {
-                    account.resolve_profile(Provider::Codex);
+        for provider in [Provider::Codex, Provider::Gemini] {
+            if let Some(accounts) = data.providers.get_mut(provider.cli_name()) {
+                for account in &mut accounts.accounts {
+                    account.resolve_profile(provider);
                 }
             }
         }
@@ -341,7 +365,7 @@ impl TokenAccountStore {
     ///
     /// # Errors
     /// Returns an error for an empty label/token, a duplicate label, or an
-    /// already registered native Codex home or login.
+    /// already registered native home or login.
     pub fn add(&mut self, provider: Provider, account: TokenAccount) -> Result<()> {
         if account.label.trim().is_empty() {
             return Err(CautError::Config("Account label must not be empty".into()));
@@ -349,6 +373,7 @@ impl TokenAccountStore {
         if account.credential().trim().is_empty() {
             return Err(CautError::Config("Account token must not be empty".into()));
         }
+        account.fetch_context().validate_account_token(provider)?;
         if self.get_by_label(provider, &account.label).is_some() {
             return Err(CautError::Config(format!(
                 "A {} token account labeled '{}' already exists",
@@ -368,6 +393,21 @@ impl TokenAccountStore {
         {
             return Err(CautError::Config(format!(
                 "The Codex home or login is already linked under the label '{}'",
+                existing.label
+            )));
+        }
+        if provider == Provider::Gemini
+            && let Some(candidate) = &account.gemini_profile
+            && let Some(data) = self.get_provider(provider)
+            && let Some(existing) = data.accounts.iter().find(|saved| {
+                saved
+                    .gemini_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.already_links(candidate))
+            })
+        {
+            return Err(CautError::Config(format!(
+                "The Gemini home or login/project is already linked under the label '{}'",
                 existing.label
             )));
         }
@@ -637,7 +677,7 @@ pub mod convert {
         let data: TokenAccountsFile = serde_json::from_str(content)?;
         if has_linked_profiles(&data) {
             return Err(crate::error::CautError::Config(
-                "Link a native Codex home explicitly with token-accounts add --native-home".into(),
+                "Link a native home explicitly with token-accounts add --native-home".into(),
             ));
         }
         Ok(data)
@@ -650,7 +690,7 @@ pub mod convert {
     pub fn to_codexbar(data: &TokenAccountsFile) -> Result<String> {
         if has_linked_profiles(data) {
             return Err(crate::error::CautError::Config(
-                "CodexBar cannot represent linked Codex homes; conversion would lose their credentials".into(),
+                "CodexBar cannot represent linked native homes; conversion would lose their credentials".into(),
             ));
         }
         let mut value = serde_json::to_value(data)?;
@@ -693,13 +733,68 @@ pub mod convert {
         data.providers
             .values()
             .flat_map(|provider| &provider.accounts)
-            .any(|account| account.codex_profile.is_some())
+            .any(|account| account.codex_profile.is_some() || account.gemini_profile.is_some())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_linked_records_never_use_static_or_another_providers_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".gemini")).unwrap();
+        std::fs::write(
+            root.path().join(".gemini/oauth_creds.json"),
+            r#"{"access_token":"native-access","refresh_token":"native-refresh"}"#,
+        )
+        .unwrap();
+        let account = TokenAccount::linked_gemini("work", root.path(), None).unwrap();
+        assert!(
+            TokenAccountStore::empty()
+                .add(Provider::Codex, account.clone())
+                .is_err()
+        );
+        let original = serde_json::to_value(&account).unwrap();
+        let path = root.path().join("accounts.json");
+        for (provider, scenario) in [
+            (Provider::Gemini, "static-token"),
+            (Provider::Gemini, "mixed-profiles"),
+            (Provider::Codex, "wrong-provider"),
+            (Provider::Zai, "wrong-provider-with-static-token"),
+        ] {
+            let mut account = original.clone();
+            match scenario {
+                "static-token" | "wrong-provider-with-static-token" => {
+                    account["token"] = serde_json::json!("unrelated-static-token");
+                }
+                "mixed-profiles" => {
+                    account["codexProfile"] = serde_json::json!({
+                        "home": root.path(), "principal": "unrelated", "pin": "user"
+                    });
+                }
+                _ => {}
+            }
+            let stored = serde_json::json!({
+                "version": 1,
+                "providers": {provider.cli_name(): {
+                    "version": 1, "accounts": [account], "activeIndex": 0
+                }}
+            });
+            std::fs::write(&path, stored.to_string()).unwrap();
+            let loaded = TokenAccountStore::load(&path).unwrap();
+            let account = loaded.get_active(provider).unwrap();
+            assert!(account.credential().is_empty(), "{scenario}");
+            assert!(
+                account
+                    .fetch_context()
+                    .validate_account_token(provider)
+                    .is_err(),
+                "{scenario}"
+            );
+        }
+    }
 
     const CODEXBAR_FILE: &str = r#"{
       "version": 1,

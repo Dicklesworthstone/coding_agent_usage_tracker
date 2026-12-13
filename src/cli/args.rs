@@ -957,9 +957,15 @@ pub enum TokenAccountsCommand {
         #[arg(long)]
         token: Option<String>,
 
-        /// Link a file-backed Codex home and follow its current `ChatGPT` credential.
+        /// Link a file-backed Codex or Gemini CLI home and follow its current login.
+        /// For Gemini, this is `GEMINI_CLI_HOME`, containing `.gemini/oauth_creds.json`.
         #[arg(long, conflicts_with = "token")]
         native_home: Option<std::path::PathBuf>,
+
+        /// Code Assist project for a linked Gemini home; otherwise use the file's
+        /// project or provider discovery, never another login's environment project.
+        #[arg(long, requires = "native_home")]
+        native_project: Option<String>,
 
         /// Make this the provider's active account
         #[arg(long)]

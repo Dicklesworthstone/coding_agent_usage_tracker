@@ -36,10 +36,17 @@ pub async fn execute(cmd: TokenAccountsCommand, format: OutputFormat, pretty: bo
             label,
             token,
             native_home,
+            native_project,
             activate,
         } => {
             let provider = Provider::from_cli_name(&provider)?;
-            let account = new_account(provider, label.trim(), token, native_home.as_deref())?;
+            let account = new_account(
+                provider,
+                label.trim(),
+                token,
+                native_home.as_deref(),
+                native_project.as_deref(),
+            )?;
             AuditedSelection {
                 token_path: &path,
                 history_path: &history_path,
@@ -113,14 +120,21 @@ fn new_account(
     label: &str,
     token: Option<String>,
     native_home: Option<&Path>,
+    native_project: Option<&str>,
 ) -> Result<TokenAccount> {
+    if native_project.is_some() && (native_home.is_none() || provider != Provider::Gemini) {
+        return Err(CautError::Config(
+            "--native-project requires --provider gemini and --native-home".into(),
+        ));
+    }
     if let Some(home) = native_home {
-        if provider != Provider::Codex {
-            return Err(CautError::Config(
-                "--native-home requires --provider codex".into(),
-            ));
-        }
-        return TokenAccount::linked_codex(label, home);
+        return match provider {
+            Provider::Codex => TokenAccount::linked_codex(label, home),
+            Provider::Gemini => TokenAccount::linked_gemini(label, home, native_project),
+            _ => Err(CautError::Config(
+                "--native-home requires --provider codex or gemini".into(),
+            )),
+        };
     }
     let token = match token {
         Some(token) => token,

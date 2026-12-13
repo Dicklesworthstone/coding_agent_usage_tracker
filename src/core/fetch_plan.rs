@@ -69,6 +69,8 @@ pub struct FetchContext {
     pub account_token: Option<String>,
     /// Explicit registered Codex home, bound to its enrolled identity.
     pub codex_profile: Option<crate::providers::codex::CodexProfile>,
+    /// Explicit Gemini CLI home, bound to its enrolled file login and project.
+    pub gemini_profile: Option<crate::providers::gemini::GeminiProfile>,
     /// Label of the selected token account, echoed into the payload.
     pub account_label: Option<String>,
     /// Stable token-store identifier, used to attribute history even when
@@ -106,6 +108,7 @@ impl FetchContext {
         Self {
             account_token: Some(token.into()),
             codex_profile: None,
+            gemini_profile: None,
             account_label: Some(label.into()),
             account_id: None,
             api_base: None,
@@ -159,6 +162,17 @@ impl FetchContext {
                 reason: "the linked Codex profile is unavailable or its login identity changed; check its auth.json or link the new account".to_string(),
             });
         }
+        if let Some(profile) = &self.gemini_profile
+            && (provider != Provider::Gemini
+                || self.codex_profile.is_some()
+                || self.account_token().is_none()
+                || profile.credential().as_deref() != self.account_token())
+        {
+            return Err(CautError::AuthInvalid {
+                provider: provider.cli_name().to_string(),
+                reason: "the linked Gemini profile is unavailable or its login identity changed; check .gemini/oauth_creds.json or link the new account".to_string(),
+            });
+        }
         let selected = self.account_token.is_some()
             || self.account_label.is_some()
             || self.account_id.is_some();
@@ -170,6 +184,10 @@ impl FetchContext {
             });
         }
         Ok(())
+    }
+
+    pub(crate) const fn has_linked_profile(&self) -> bool {
+        self.codex_profile.is_some() || self.gemini_profile.is_some()
     }
 }
 

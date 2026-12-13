@@ -958,7 +958,7 @@ impl PendingUsageReport {
                     );
                     let current_scope = cache_scope(request, source_mode);
                     if current_scope != *scope
-                        || (request.ctx.codex_profile.is_some() && current_scope.is_none())
+                        || (request.ctx.has_linked_profile() && current_scope.is_none())
                     {
                         errors.push(format!(
                         "{}: credentials changed during refresh; retry for the selected account",
@@ -1370,6 +1370,11 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
             "credentials".to_string(),
             crate::providers::vertexai::credential_fingerprint(&request.ctx)?,
         ));
+    } else if request.provider == Provider::Gemini && request.ctx.gemini_profile.is_some() {
+        material.push((
+            "credentials".to_string(),
+            crate::providers::gemini::credential_fingerprint(&request.ctx)?,
+        ));
     } else if request.provider == Provider::Zai {
         material.push((
             "credentials".to_string(),
@@ -1400,7 +1405,7 @@ fn cache_scope(request: &FetchRequest, mode: SourceMode) -> Option<String> {
     if material.is_empty() {
         return None;
     }
-    if request.provider == Provider::Gemini {
+    if request.provider == Provider::Gemini && request.ctx.gemini_profile.is_none() {
         for name in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"] {
             if let Some(value) = crate::providers::common::env_secret(&[name]) {
                 material.push((name.to_string(), value));
@@ -2283,6 +2288,106 @@ mod tests {
         request.ctx.api_base = Some(server.uri());
         let renewed_scope = cache_scope(&request, mode).unwrap();
         assert_ne!(renewed_scope, scope);
+    }
+
+    #[tokio::test]
+    async fn linked_gemini_generation_must_match_before_fetch_cache_read_and_commit() {
+        let _lock = crate::test_utils::lock_env();
+        let dir = tempfile::tempdir().unwrap();
+        let _cache = CursorEnvGuard::set("CAUT_CACHE_DIR", dir.path().to_str().unwrap());
+        let _encrypted = CursorEnvGuard::set("GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "false");
+        let registry = dir.path().join("token-accounts.json");
+        std::fs::create_dir(dir.path().join(".gemini")).unwrap();
+        let auth = dir.path().join(".gemini/oauth_creds.json");
+        let write_login = |access: &str| {
+            std::fs::write(
+                &auth,
+                serde_json::json!({
+                    "access_token": access, "refresh_token": "profile-refresh",
+                    "expiry_date": 4_102_444_800_000_i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_login("first");
+        TokenAccountStore::update(&registry, |store| {
+            store.add(
+                Provider::Gemini,
+                TokenAccount::linked_gemini("work", dir.path(), Some("work-project"))?,
+            )
+        })
+        .unwrap();
+        let load = || {
+            TokenAccountStore::load(&registry)
+                .unwrap()
+                .get_active(Provider::Gemini)
+                .unwrap()
+                .fetch_context()
+        };
+        let server = wiremock::MockServer::start().await;
+        let mut request = FetchRequest::new(Provider::Gemini);
+        request.ctx = load();
+        request.ctx.api_base = Some(server.uri());
+        let mode = SourceMode::OAuth;
+        let scope = cache_scope(&request, mode).unwrap();
+        let history = dir.path().join("history.sqlite");
+        let observation = |scope: Option<String>| PendingUsageReport {
+            requests: vec![request.clone()],
+            cache_scopes: vec![scope],
+            source_mode: mode,
+            trigger: SnapshotTrigger::Periodic,
+            history: Some(HistoryStore::open(&history).unwrap()),
+            history_error: None,
+            fetched: vec![FetchOutcome::success(
+                Provider::Gemini,
+                UsageSnapshot {
+                    primary: Some(crate::core::models::RateWindow::new(40.0)),
+                    ..UsageSnapshot::empty()
+                },
+                "oauth",
+                Vec::new(),
+            )],
+            statuses: HashMap::new(),
+            offline: false,
+            monitored_accounts: None,
+        };
+        let first = observation(Some(scope.clone())).commit();
+        assert_eq!(first.results.payloads.len(), 1);
+        let snapshot_id = first.outcomes[0].snapshot_id.unwrap();
+        write_login("renewed");
+        assert!(cache_scope(&request, mode).is_none());
+        let outcome = crate::core::pipeline::fetch_provider_with_context(
+            Provider::Gemini,
+            mode,
+            &request.ctx,
+        )
+        .await;
+        assert!(matches!(outcome.result, Err(CautError::AuthInvalid { .. })));
+        assert!(outcome.attempts.is_empty());
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let offline = cached_usage_results(
+            &OfflineCache::new(),
+            std::slice::from_ref(&request),
+            &[Some(scope.clone())],
+            mode,
+        );
+        assert!(offline.payloads.is_empty());
+        assert!(offline.errors[0].contains("linked Gemini profile"));
+        let rejected = observation(None).commit();
+        assert!(rejected.results.payloads.is_empty());
+        assert!(rejected.results.errors[0].contains("credentials changed"));
+        assert_eq!(
+            HistoryStore::open(&history)
+                .unwrap()
+                .get_latest_all()
+                .unwrap()[&Provider::Gemini]
+                .id,
+            snapshot_id
+        );
+        request.ctx = load();
+        request.ctx.api_base = Some(server.uri());
+        assert_ne!(cache_scope(&request, mode).unwrap(), scope);
     }
 
     #[tokio::test]

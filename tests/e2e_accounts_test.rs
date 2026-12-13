@@ -1300,3 +1300,421 @@ fn native_run_quota_validates_threshold_and_selection_before_launch() {
     fixture.assert_not_started(&output);
     assert!(String::from_utf8_lossy(&output.stderr).contains("at least one linked Codex home"));
 }
+
+fn write_gemini_profile(home: &Path, access: &str, refresh: &str, subject: &str) {
+    use base64::Engine as _;
+
+    std::fs::create_dir_all(home.join(".gemini")).unwrap();
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        json!({
+            "iss": "https://accounts.google.com", "sub": subject,
+            "email": format!("{subject}@example.com")
+        })
+        .to_string(),
+    );
+    std::fs::write(
+        home.join(".gemini/oauth_creds.json"),
+        json!({
+            "access_token": access,
+            "refresh_token": refresh,
+            "id_token": format!("e30.{claims}.sig"),
+            "expiry_date": 4_102_444_800_000_i64,
+            "project_id": format!("file-{subject}")
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn add_gemini_profile(root: &Path, label: &str, home: &Path, project: Option<&str>) -> Output {
+    let mut command = isolated_account_command(root);
+    command
+        .args([
+            "token-accounts",
+            "add",
+            "--provider",
+            "gemini",
+            "--label",
+            label,
+            "--native-home",
+        ])
+        .arg(home);
+    if let Some(project) = project {
+        command.args(["--native-project", project]);
+    }
+    command.output().unwrap()
+}
+
+async fn linked_gemini_quota(server: &MockServer, token: &str, project: &str, remaining: f64) {
+    Mock::given(method("POST"))
+        .and(path("/v1internal:loadCodeAssist"))
+        .and(header("Authorization", format!("Bearer {token}")))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "cloudaicompanionProject": project,
+            "metadata": {"duetProject": project}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cloudaicompanionProject": project,
+            "currentTier": {"id": "standard-tier"}
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:retrieveUserQuota"))
+        .and(header("Authorization", format!("Bearer {token}")))
+        .and(wiremock::matchers::body_json(json!({"project": project})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "buckets": [{"modelId": "gemini-3.1-pro", "tokenType": "REQUESTS",
+                "remainingFraction": remaining, "resetTime": "2100-01-01T00:00:00Z"}]
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_gemini_profiles_follow_native_renewal_and_isolate_quota_history_and_cache() {
+    let server = MockServer::start().await;
+    let temp = multi_provider_home(&server.uri());
+    let root = temp.path();
+    std::fs::write(
+        root.join("monitor.toml"),
+        format!("[providers.gemini]\napi_base = '{}'\n", server.uri()),
+    )
+    .unwrap();
+    let work = root.join("work-home");
+    let personal = root.join("personal-home");
+    write_gemini_profile(&work, "first-access", "work-refresh", "work");
+    write_gemini_profile(&personal, "personal-access", "personal-refresh", "personal");
+    assert!(
+        add_gemini_profile(root, "work", &work, Some("selected-work"))
+            .status
+            .success()
+    );
+    assert!(
+        add_gemini_profile(root, "personal", &personal, None)
+            .status
+            .success()
+    );
+    let registry_path = root.join("config/token-accounts.json");
+    let registry = std::fs::read(&registry_path).unwrap();
+    let registry_text = std::str::from_utf8(&registry).unwrap();
+    assert!(registry_text.contains("geminiProfile"));
+    for private in [
+        "first-access",
+        "work-refresh",
+        "personal-refresh",
+        "work@example.com",
+    ] {
+        assert!(!registry_text.contains(private));
+    }
+    let usage = |offline: bool| {
+        let mut command = isolated_account_command(root);
+        command
+            .args(["usage", "--provider", "gemini", "--all-accounts", "--json"])
+            .env("GEMINI_ACCESS_TOKEN", "unrelated-environment-login")
+            .env("GOOGLE_CLOUD_ACCESS_TOKEN", "another-unrelated-login")
+            .env("GOOGLE_CLOUD_PROJECT", "unrelated-project")
+            .env("GOOGLE_CLOUD_PROJECT_ID", "another-project")
+            .env("GEMINI_CLI_HOME", root.join("unrelated-home"));
+        if offline {
+            command.arg("--offline");
+        }
+        command.output().unwrap()
+    };
+    let mut identities = Vec::new();
+    for (revision, access, remaining) in [(1, "first-access", 0.8), (2, "renewed-access", 0.5)] {
+        server.reset().await;
+        write_gemini_profile(&work, access, "work-refresh", "work");
+        let native_before = std::fs::read(work.join(".gemini/oauth_creds.json")).unwrap();
+        linked_gemini_quota(&server, access, "selected-work", remaining).await;
+        linked_gemini_quota(&server, "personal-access", "file-personal", 0.9).await;
+        for offline in [false, true] {
+            let output = usage(offline);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let output = account_output(&output);
+            let rows = output["data"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            let work = rows.iter().find(|row| row["account"] == "work").unwrap();
+            assert_eq!(
+                work["usage"]["identity"]["accountEmail"],
+                "work@example.com"
+            );
+            assert_eq!(
+                work["usage"]["identity"]["accountOrganization"],
+                "selected-work"
+            );
+            assert!(
+                (work["usage"]["primary"]["usedPercent"].as_f64().unwrap()
+                    - (1.0 - remaining) * 100.0)
+                    .abs()
+                    < 1e-9
+            );
+            assert_eq!(work["cache"].is_object(), offline);
+            assert!(output["errors"].as_array().unwrap().is_empty());
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        assert_eq!(
+            std::fs::read(work.join(".gemini/oauth_creds.json")).unwrap(),
+            native_before
+        );
+        let history = account_history_fingerprints(root);
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|account| account[1] == revision));
+        let current: Vec<_> = history.iter().map(|account| account[0].clone()).collect();
+        if identities.is_empty() {
+            identities = current;
+        } else {
+            assert_eq!(current, identities);
+        }
+    }
+
+    server.reset().await;
+    write_gemini_profile(&work, "unrelated-secret", "different-refresh", "other-user");
+    let old_history = account_history_fingerprints(root);
+    let offline = usage(true);
+    assert!(!offline.status.success());
+    let offline = account_output(&offline);
+    assert_eq!(offline["data"].as_array().unwrap().len(), 1);
+    assert_eq!(offline["data"][0]["account"], "personal");
+    assert!(
+        offline["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("linked Gemini profile")
+    );
+    assert_eq!(account_history_fingerprints(root), old_history);
+    linked_gemini_quota(&server, "personal-access", "file-personal", 0.9).await;
+    let live = usage(false);
+    assert!(!live.status.success());
+    let live = account_output(&live);
+    assert_eq!(live["data"].as_array().unwrap().len(), 1);
+    assert_eq!(live["data"][0]["account"], "personal");
+    assert!(!live.to_string().contains("unrelated-secret"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(std::fs::read(&registry_path).unwrap(), registry);
+}
+
+#[test]
+fn linked_gemini_registration_rejects_duplicate_logins_and_invalid_options() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let work = root.join("work");
+    let copy = root.join("copy");
+    write_gemini_profile(&work, "one-access", "one-refresh", "user");
+    write_gemini_profile(&copy, "another-access", "another-refresh", "user");
+    assert!(
+        add_gemini_profile(root, "work", &work, None)
+            .status
+            .success()
+    );
+    let registry_path = root.join("config/token-accounts.json");
+    let registered = std::fs::read(&registry_path).unwrap();
+    for home in [&work, &copy] {
+        let output = add_gemini_profile(root, "duplicate", home, None);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("already linked"));
+    }
+    // Explicitly distinct projects may share a Google principal when they
+    // have separate native homes; the same physical home is never counted twice.
+    assert_eq!(std::fs::read(&registry_path).unwrap(), registered);
+    let other_project = add_gemini_profile(root, "other-project", &copy, Some("other-project"));
+    assert!(other_project.status.success());
+    let registered = std::fs::read(&registry_path).unwrap();
+    for args in [
+        vec![
+            "--provider",
+            "codex",
+            "--native-home",
+            work.to_str().unwrap(),
+            "--native-project",
+            "project",
+        ],
+        vec![
+            "--provider",
+            "gemini",
+            "--token",
+            "private-token",
+            "--native-project",
+            "project",
+        ],
+        vec![
+            "--provider",
+            "gemini",
+            "--native-home",
+            work.to_str().unwrap(),
+            "--native-project",
+            " ",
+        ],
+    ] {
+        let output = isolated_account_command(root)
+            .args(["token-accounts", "add", "--label", "invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+    }
+    let converted = isolated_account_command(root)
+        .args([
+            "token-accounts",
+            "convert",
+            "--from",
+            "caut",
+            "--to",
+            "codexbar",
+        ])
+        .output()
+        .unwrap();
+    assert!(!converted.status.success());
+    assert!(
+        String::from_utf8_lossy(&converted.stderr).contains("cannot represent linked native homes")
+    );
+    assert_eq!(std::fs::read(&registry_path).unwrap(), registered);
+    let listing = isolated_account_command(root)
+        .args(["token-accounts", "list", "--provider", "gemini"])
+        .output()
+        .unwrap();
+    assert!(listing.status.success());
+    assert!(String::from_utf8_lossy(&listing.stdout).contains("linked Gemini home"));
+    assert!(!String::from_utf8_lossy(&listing.stdout).contains("one-refresh"));
+}
+
+#[test]
+fn encrypted_gemini_selection_never_uses_a_stale_plaintext_native_file() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("profile");
+    write_gemini_profile(&home, "stale-access", "stale-refresh", "stale-user");
+    let rejected = isolated_account_command(root.path())
+        .env("GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "true")
+        .args([
+            "token-accounts",
+            "add",
+            "--provider",
+            "gemini",
+            "--label",
+            "stale",
+            "--native-home",
+        ])
+        .arg(&home)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(!root.path().join("config/token-accounts.json").exists());
+    assert!(
+        add_gemini_profile(root.path(), "file-login", &home, None)
+            .status
+            .success()
+    );
+    let usage = isolated_account_command(root.path())
+        .env("GEMINI_FORCE_ENCRYPTED_FILE_STORAGE", "true")
+        .env("GEMINI_ACCESS_TOKEN", "unrelated-ambient-token")
+        .args([
+            "usage",
+            "--provider",
+            "gemini",
+            "--account",
+            "file-login",
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!usage.status.success());
+    let output = account_output(&usage);
+    assert!(output["data"].as_array().unwrap().is_empty());
+    assert!(
+        output["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("linked Gemini profile")
+    );
+    assert!(!output.to_string().contains("stale-access"));
+    assert!(!output.to_string().contains("unrelated-ambient-token"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_gemini_replacement_during_quota_fetch_cannot_publish_an_observation() {
+    let server = MockServer::start().await;
+    let temp = multi_provider_home(&server.uri());
+    let root = temp.path();
+    std::fs::write(
+        root.join("monitor.toml"),
+        format!("[providers.gemini]\napi_base = '{}'\n", server.uri()),
+    )
+    .unwrap();
+    let profile = root.join("gemini-home");
+    write_gemini_profile(&profile, "old-access", "same-refresh", "user");
+    assert!(
+        add_gemini_profile(root, "work", &profile, None)
+            .status
+            .success()
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1internal:loadCodeAssist"))
+        .and(header("Authorization", "Bearer old-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cloudaicompanionProject": "file-user"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1internal:retrieveUserQuota"))
+        .and(header("Authorization", "Bearer old-access"))
+        .respond_with(move |_: &wiremock::Request| {
+            write_gemini_profile(&profile, "renewed-access", "same-refresh", "user");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "buckets": [{"modelId":"gemini-3.1-pro", "remainingFraction": 0.5}]
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let before = account_history_fingerprints(root);
+    let output = isolated_account_command(root)
+        .args([
+            "usage",
+            "--provider",
+            "gemini",
+            "--account",
+            "work",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report = account_output(&output);
+    assert!(report["data"].as_array().unwrap().is_empty());
+    assert!(
+        report["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("credentials changed")
+    );
+    assert_eq!(account_history_fingerprints(root), before);
+    let offline = isolated_account_command(root)
+        .args([
+            "usage",
+            "--provider",
+            "gemini",
+            "--account",
+            "work",
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!offline.status.success());
+    assert!(
+        account_output(&offline)["data"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}

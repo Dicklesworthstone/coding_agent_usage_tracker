@@ -2045,6 +2045,14 @@ caut token-accounts use --provider zai --label team
 caut token-accounts add --provider codex --label work --native-home ~/.codex-work
 caut usage --provider codex --account work --json
 
+# Link Gemini's file-backed login; this home contains .gemini/oauth_creds.json
+caut token-accounts add --provider gemini --label work --native-home ~/gemini-work
+caut usage --provider gemini --all-accounts --json
+
+# Bind an enterprise Code Assist project when it is not in the credential file
+caut token-accounts add --provider gemini --label enterprise \
+  --native-home ~/gemini-enterprise --native-project my-cloud-project
+
 # Select one account or query saved accounts across providers
 caut usage --provider zai --account team
 caut usage --provider zai --all-accounts --json
@@ -2074,6 +2082,31 @@ new link from duplicating that quota in `--all-accounts`. Linked homes work with
 selection, watch and rotation.
 The account registry contains no copy of the linked tokens, and conversion to
 CodexBar reports an error for registries containing linked homes.
+
+A linked Gemini home is the value of `GEMINI_CLI_HOME`, containing
+`.gemini/oauth_creds.json`. It requires file-backed user OAuth credentials with a
+refresh token. Each collection reads that file again, so native access-token
+renewal is followed without copying tokens into caut's registry. Registration
+pins the canonical home and credential path, together with a one-way login
+fingerprint. A missing or redirected file, replaced login, or credentials that
+change during collection prevents the observation from being published or reused
+from cache. Other ambient tokens, application-default credentials and native
+account-cache files cannot supply a missing linked login.
+
+Use `--native-project` to bind the link to a specific Code Assist project.
+Otherwise caut retains a project recorded in the credential file at enrollment,
+or lets Code Assist discover the project. Process-wide project variables and
+native `.env` files do not override a linked account's project. Duplicate links
+to the same home or the same identifiable login/project are rejected.
+
+Gemini links read the plaintext credential file only. Encrypted or keychain-only
+stores are not read, and `GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true` rejects a
+plaintext link. When an ID token supplies the Google account subject, native
+renewal may replace the refresh token for that same subject. Without that
+identity evidence, a changed refresh token requires registering the link again.
+Links work with usage, forecasts, watch, daemon monitoring, MCP and saved-account
+rotation. They select caut's quota account; `caut run` continues to support Codex
+only.
 
 Preview a quota-based rotation or apply it to caut's saved default:
 
