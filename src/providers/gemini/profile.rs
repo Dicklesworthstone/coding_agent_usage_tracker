@@ -114,9 +114,10 @@ impl GeminiProfile {
     pub(crate) fn already_links(&self, candidate: &Self) -> bool {
         self.home == candidate.home
             || self.credentials_path == candidate.credentials_path
-            || (self.project == candidate.project
-                && (self.refresh_identity == candidate.refresh_identity
-                    || (self.principal.is_some() && self.principal == candidate.principal)))
+            || self.refresh_identity == candidate.refresh_identity
+            // Code Assist can resolve different requested projects to the same
+            // managed quota. A project override does not establish a new login.
+            || (self.principal.is_some() && self.principal == candidate.principal)
     }
 }
 
@@ -140,7 +141,12 @@ fn read_native(home: &Path) -> Option<NativeCredential> {
     }
     let source = home.join(".gemini").join("oauth_creds.json");
     let path = source.canonicalize().ok()?;
-    let file = fs::File::open(&source).ok()?;
+    // Reject nonregular targets before opening: a native store must be a file,
+    // and opening a stream could wait indefinitely before the bounded read.
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let file = fs::File::open(&path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -261,6 +267,29 @@ mod tests {
     }
 
     #[test]
+    fn login_deduplication_does_not_depend_on_requested_project() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        write_login(&first, "first-access", "first-refresh", Some("same-user"));
+        let enrolled = GeminiProfile::link(&first, Some("first-project")).unwrap();
+
+        write_login(&second, "next-access", "next-refresh", Some("same-user"));
+        let same_user = GeminiProfile::link(&second, Some("different-project")).unwrap();
+        assert!(enrolled.already_links(&same_user));
+
+        write_login(&second, "next-access", "first-refresh", None);
+        let same_refresh = GeminiProfile::link(&second, Some("different-project")).unwrap();
+        assert!(enrolled.already_links(&same_refresh));
+
+        write_login(&second, "other-access", "other-refresh", Some("other-user"));
+        for project in ["first-project", "different-project"] {
+            let independent = GeminiProfile::link(&second, Some(project)).unwrap();
+            assert!(!enrolled.already_links(&independent));
+        }
+    }
+
+    #[test]
     fn native_link_requires_refreshable_user_credentials_and_a_valid_project() {
         let home = tempfile::tempdir().unwrap();
         assert!(GeminiProfile::link(home.path(), None).is_err());
@@ -278,6 +307,12 @@ mod tests {
             fs::write(&path, invalid).unwrap();
             assert!(GeminiProfile::link(home.path(), None).is_err());
         }
+        fs::rename(&path, home.path().join("invalid-credentials.backup")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(GeminiProfile::link(home.path(), None).is_err());
+        let invalid_home = home.path().join("home-is-a-file");
+        fs::write(&invalid_home, "not a native home").unwrap();
+        assert!(GeminiProfile::link(&invalid_home, None).is_err());
     }
 
     #[cfg(unix)]

@@ -407,7 +407,7 @@ impl TokenAccountStore {
             })
         {
             return Err(CautError::Config(format!(
-                "The Gemini home or login/project is already linked under the label '{}'",
+                "The Gemini home or Google login is already linked under the label '{}'",
                 existing.label
             )));
         }

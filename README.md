@@ -2097,7 +2097,9 @@ Use `--native-project` to bind the link to a specific Code Assist project.
 Otherwise caut retains a project recorded in the credential file at enrollment,
 or lets Code Assist discover the project. Process-wide project variables and
 native `.env` files do not override a linked account's project. Duplicate links
-to the same home or the same identifiable login/project are rejected.
+to the same home or the same identifiable login are rejected, even with different
+requested projects: Code Assist can resolve those projects to the same managed
+quota. Distinct Google logins can each have their own linked project.
 
 Gemini links read the plaintext credential file only. Encrypted or keychain-only
 stores are not read, and `GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true` rejects a

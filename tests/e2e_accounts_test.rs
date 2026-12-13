@@ -1520,10 +1520,18 @@ fn linked_gemini_registration_rejects_duplicate_logins_and_invalid_options() {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("already linked"));
     }
-    // Explicitly distinct projects may share a Google principal when they
-    // have separate native homes; the same physical home is never counted twice.
+    // A requested project does not prove independent quota: Code Assist can
+    // resolve different requests to the same managed project for this login.
     assert_eq!(std::fs::read(&registry_path).unwrap(), registered);
-    let other_project = add_gemini_profile(root, "other-project", &copy, Some("other-project"));
+    let same_login = add_gemini_profile(root, "other-project", &copy, Some("other-project"));
+    assert!(!same_login.status.success());
+    assert!(String::from_utf8_lossy(&same_login.stderr).contains("already linked"));
+    assert_eq!(std::fs::read(&registry_path).unwrap(), registered);
+
+    let independent = root.join("independent");
+    write_gemini_profile(&independent, "other-access", "other-refresh", "other-user");
+    let other_project =
+        add_gemini_profile(root, "other-project", &independent, Some("other-project"));
     assert!(other_project.status.success());
     let registered = std::fs::read(&registry_path).unwrap();
     for args in [
