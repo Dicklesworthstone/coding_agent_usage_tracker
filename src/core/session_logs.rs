@@ -161,7 +161,9 @@ impl SessionLogFinder {
         let mut results = Vec::new();
         let mut seen = BTreeSet::new();
         for directory in codex_session_dirs(&self.codex_bases) {
-            for path in collect_jsonl_files(&directory) {
+            let mut paths = BTreeSet::new();
+            collect_logs_for(Provider::Codex, &directory, &mut paths, &mut Vec::new());
+            for path in paths {
                 if !seen.insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
                     continue;
                 }
@@ -654,6 +656,7 @@ pub(super) struct ParsedSessionLog {
     pub sessions: Vec<SessionUsage>,
     pub malformed_lines: usize,
     invalid_utf8: bool,
+    incomplete_read: bool,
     issues: Vec<String>,
     usage_diagnostics: UsageDiagnostics,
 }
@@ -859,6 +862,13 @@ impl ParsedSessionLog {
             )
             .into());
         }
+        if self.incomplete_read {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Session transcript could not be read completely",
+            )
+            .into());
+        }
         Ok(self.sessions)
     }
 }
@@ -867,9 +877,8 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
     if provider == Provider::Gemini {
         return gemini::parse(path);
     }
-    let file = File::open(path)
+    let mut reader = open_session_reader(path, provider)
         .map_err(|e| CautError::Config(format!("Failed to open session log: {e}")))?;
-    let mut reader = BufReader::new(file);
     let mut parsed = ParsedSessionLog::default();
     let mut bytes = Vec::new();
     let mut session_id = session_id_from_path(path);
@@ -879,8 +888,16 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
 
     loop {
         bytes.clear();
-        if reader.read_until(b'\n', &mut bytes)? == 0 {
-            break;
+        match reader.inner.read_until(b'\n', &mut bytes) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                parsed.incomplete_read = true;
+                parsed.issues.push(format!(
+                    "Cannot finish reading session transcript: {error}; totals are incomplete"
+                ));
+                break;
+            }
         }
         let Ok(line) = std::str::from_utf8(&bytes) else {
             parsed.invalid_utf8 = true;
@@ -952,6 +969,13 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
             usage.record_timestamp(timestamp);
         }
         responses.extend(response);
+    }
+    if reader.changed() {
+        parsed.incomplete_read = true;
+        parsed.issues.push(
+            "Session transcript changed during the scan; run again for a complete observation"
+                .into(),
+        );
     }
     parsed.usage_diagnostics.merge(codex.diagnostics);
     parsed.sessions = sessions
@@ -1663,6 +1687,128 @@ fn is_jsonl_file(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "jsonl")
 }
 
+fn is_compressed_codex_log(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst") && is_jsonl_file(&path.with_extension(""))
+}
+
+fn plain_codex_log_path(path: &Path) -> PathBuf {
+    if is_compressed_codex_log(path) {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn is_codex_log(path: &Path) -> bool {
+    is_jsonl_file(path) || is_compressed_codex_log(path)
+}
+
+struct SessionLogReader {
+    inner: Box<dyn BufRead>,
+    path: PathBuf,
+    opened: fs::Metadata,
+    plain_sibling: Option<PathBuf>,
+}
+
+impl SessionLogReader {
+    fn new(path: &Path, file: File, compressed: bool) -> std::io::Result<Self> {
+        let opened = file.metadata()?;
+        if !opened.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "session transcript is not a regular file",
+            ));
+        }
+        let inner: Box<dyn BufRead> = if compressed {
+            let mut decoder = zstd::stream::read::Decoder::new(file)?;
+            // Bound decoder memory without loading the expanded journal.
+            // Read every frame to EOF so a damaged tail cannot pass unnoticed.
+            decoder.window_log_max(27)?;
+            Box::new(BufReader::new(decoder))
+        } else {
+            Box::new(BufReader::new(file))
+        };
+        Ok(Self {
+            inner,
+            path: path.to_path_buf(),
+            opened,
+            plain_sibling: compressed.then(|| plain_codex_log_path(path)),
+        })
+    }
+
+    fn changed(&self) -> bool {
+        // A resumed plain journal outranks this archive, even when the archive
+        // itself stays untouched throughout the read.
+        if self.plain_sibling.as_ref().is_some_and(|plain| {
+            !matches!(fs::symlink_metadata(plain), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        }) {
+            return true;
+        }
+        let Ok(after) = fs::symlink_metadata(&self.path) else {
+            return true;
+        };
+        if !after.is_file()
+            || after.len() != self.opened.len()
+            || after.modified().ok() != self.opened.modified().ok()
+            || after.created().ok() != self.opened.created().ok()
+        {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+                != (
+                    self.opened.dev(),
+                    self.opened.ino(),
+                    self.opened.ctime(),
+                    self.opened.ctime_nsec(),
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Codex publishes a replacement before removing the old representation, and
+/// always prefers an existing plain journal. A compressed sibling can be stale.
+/// Retry only missing files: unreadable or invalid plain sources cannot fall
+/// through to another representation and silently undercount resumed usage.
+fn open_session_reader(path: &Path, provider: Provider) -> std::io::Result<SessionLogReader> {
+    if provider != Provider::Codex || !is_codex_log(path) {
+        return SessionLogReader::new(path, File::open(path)?, false);
+    }
+    let plain = plain_codex_log_path(path);
+    let compressed = plain.with_extension("jsonl.zst");
+    for _ in 0..4 {
+        for candidate in [&plain, &compressed] {
+            let opened = std::fs::symlink_metadata(candidate).and_then(|metadata| {
+                if !metadata.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "session transcript is not a regular file",
+                    ));
+                }
+                File::open(candidate)
+            });
+            let file = match opened {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            return SessionLogReader::new(candidate, file, candidate == &compressed);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "session transcript is missing in both plain and compressed representations",
+    ))
+}
+
 pub(crate) fn collect_jsonl_files(root: &Path) -> Vec<PathBuf> {
     let mut paths = BTreeSet::new();
     collect_logs(root, &mut paths, &mut Vec::new());
@@ -1684,6 +1830,14 @@ pub(super) fn collect_logs_for(
 ) {
     if provider == Provider::Gemini {
         gemini::collect_logs(root, paths, issues);
+    } else if provider == Provider::Codex {
+        collect_matching_logs(root, paths, issues, is_codex_log);
+        // Use one representation per logical rollout. Keeping physical paths
+        // here also makes cost and collection manifests notice every transition.
+        let discovered = paths.clone();
+        paths.retain(|path| {
+            !is_compressed_codex_log(path) || !discovered.contains(&plain_codex_log_path(path))
+        });
     } else {
         collect_logs(root, paths, issues);
     }
@@ -1932,7 +2086,17 @@ fn retain_session_sources(
         directories,
         observed.sessions.clone(),
         &observed.issues,
-        &coverage.sources,
+        &coverage
+            .sources
+            .iter()
+            .map(|path| {
+                if provider == Provider::Codex {
+                    plain_codex_log_path(path)
+                } else {
+                    path.clone()
+                }
+            })
+            .collect::<Vec<_>>(),
         &retention,
     ) {
         Ok(retained) => {
@@ -2071,7 +2235,9 @@ fn scan_directory_sessions(
         let after = fs::metadata(&path)
             .ok()
             .map(|data| (data.len(), data.modified().ok()));
-        if before != after {
+        // JSONL readers verify the actual opened file, which can change from
+        // the discovered name while Codex compresses or resumes a rollout.
+        if provider == Provider::Gemini && before != after {
             observed.issues.push(format!(
                 "{} changed during the scan; run again for a complete observation",
                 path.display()
@@ -2082,7 +2248,8 @@ fn scan_directory_sessions(
 }
 
 fn session_id_from_path(path: &Path) -> String {
-    path.file_stem()
+    plain_codex_log_path(path)
+        .file_stem()
         .and_then(|s| s.to_str())
         .map_or_else(|| "unknown".to_string(), str::to_string)
 }
@@ -2270,6 +2437,187 @@ mod tests {
 
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].session_id, "session_xyz");
+    }
+
+    fn compressed_codex_record(id: &str, input: i64) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "response.completed", "timestamp": "2026-11-20T12:00:00Z",
+                "response": {"object": "response", "id": id, "model": "gpt-4o",
+                    "usage": {"input_tokens": input, "output_tokens": 100}}
+            })
+        )
+    }
+
+    #[test]
+    fn codex_discovery_finds_compressed_archives_and_prefers_plain_siblings() {
+        let directory = TempDir::new().unwrap();
+        let home = directory.path().join("codex");
+        let active = home.join("sessions/2026/11/20");
+        let archived = home.join("archived_sessions");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        let contents = compressed_codex_record("resp_active", 1_000);
+        let compressed = zstd::stream::encode_all(contents.as_bytes(), 3).unwrap();
+        fs::write(active.join("active.jsonl"), &contents).unwrap();
+        fs::write(active.join("active.jsonl.zst"), &compressed).unwrap();
+        fs::write(archived.join("cold.jsonl.zst"), &compressed).unwrap();
+        fs::write(archived.join("cold.jsonl.zst.compress.1.tmp"), &compressed).unwrap();
+        fs::write(archived.join("unrelated.zst"), &compressed).unwrap();
+
+        let finder = SessionLogFinder::with_paths(directory.path().join("claude"), home);
+        let logs = finder.find_sessions(Provider::Codex, None, None);
+        let paths: BTreeSet<_> = logs.iter().map(|log| log.path.clone()).collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from([active.join("active.jsonl"), archived.join("cold.jsonl.zst")])
+        );
+        assert_eq!(
+            logs.iter()
+                .map(|log| log.session_id.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["active", "cold"])
+        );
+        let observations = scan_directories(Provider::Codex, &[active, archived]);
+        assert_eq!(observations.log_files, 2);
+        assert_eq!(observations.responses.len(), 1);
+        assert!(observations.issues.is_empty(), "{:?}", observations.issues);
+    }
+
+    #[test]
+    fn codex_reader_follows_representation_transitions_without_changing_identity() {
+        let directory = TempDir::new().unwrap();
+        let plain = directory.path().join("rollout.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let contents = compressed_codex_record("resp_resume", 1_000);
+        fs::write(&plain, &contents).unwrap();
+        let original = CodexSessionParser.parse(&plain).unwrap();
+        let archive = zstd::stream::encode_all(contents.as_bytes(), 3).unwrap();
+        fs::write(&compressed, &archive).unwrap();
+        fs::rename(&plain, directory.path().join("before-compression.backup")).unwrap();
+
+        // Discovery can precede compression: a remembered plain path still reads.
+        let cold = CodexSessionParser.parse(&plain).unwrap();
+        let explicit = CodexSessionParser.parse(&compressed).unwrap();
+        assert_eq!(original.session_id, "rollout");
+        assert_eq!(cold.session_id, original.session_id);
+        assert_eq!(explicit.session_id, original.session_id);
+        assert_eq!(cold.input_tokens, 1_000);
+        assert_eq!(explicit.input_tokens, 1_000);
+
+        // Resumption makes the plain journal authoritative even when the old
+        // compressed sibling survives. A stale remembered path follows it too.
+        let resumed = compressed_codex_record("resp_resume", 2_000);
+        fs::write(&plain, &resumed).unwrap();
+        let current = CodexSessionParser.parse(&compressed).unwrap();
+        assert_eq!(current.session_id, original.session_id);
+        assert_eq!(current.input_tokens, 2_000);
+        fs::rename(&compressed, directory.path().join("compressed.backup")).unwrap();
+        assert_eq!(
+            CodexSessionParser.parse(&compressed).unwrap().input_tokens,
+            2_000
+        );
+        assert_eq!(fs::read(&plain).unwrap(), resumed.as_bytes());
+        assert_eq!(
+            fs::read(directory.path().join("compressed.backup")).unwrap(),
+            archive
+        );
+    }
+
+    #[test]
+    fn codex_compressed_reader_handles_multiple_frames_and_reports_damaged_tails() {
+        let directory = TempDir::new().unwrap();
+        let compressed = directory.path().join("frames.jsonl.zst");
+        let first = compressed_codex_record("resp_first", 1_000);
+        let second = compressed_codex_record("resp_second", 2_000);
+        let first_frame = zstd::stream::encode_all(first.as_bytes(), 3).unwrap();
+        let second_frame = zstd::stream::encode_all(second.as_bytes(), 3).unwrap();
+        let mut archive = first_frame.clone();
+        archive.extend_from_slice(&second_frame);
+        fs::write(&compressed, &archive).unwrap();
+        let complete = CodexSessionParser.parse(&compressed).unwrap();
+        assert_eq!(complete.input_tokens, 3_000);
+        assert_eq!(complete.responses.len(), 2);
+
+        for tail in [
+            &second_frame[..second_frame.len() / 2],
+            b"invalid-zstd-frame",
+        ] {
+            let mut damaged = first_frame.clone();
+            damaged.extend_from_slice(tail);
+            fs::write(&compressed, damaged).unwrap();
+            assert!(CodexSessionParser.parse(&compressed).is_err());
+            let observed = scan_directories(Provider::Codex, &[directory.path().to_path_buf()]);
+            assert_eq!(observed.log_files, 1);
+            assert_eq!(observed.responses.len(), 1);
+            assert_eq!(observed.responses[0].tokens.input, 1_000);
+            assert!(
+                observed
+                    .issues
+                    .iter()
+                    .any(|issue| issue.contains("Cannot finish reading"))
+            );
+        }
+    }
+
+    #[test]
+    fn codex_reader_does_not_hide_damaged_plain_input_behind_compressed_sibling() {
+        let directory = TempDir::new().unwrap();
+        let plain = directory.path().join("rollout.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let archive =
+            zstd::stream::encode_all(compressed_codex_record("resp_stale", 1_000).as_bytes(), 3)
+                .unwrap();
+        fs::write(&compressed, archive).unwrap();
+        fs::write(&plain, "{malformed\n").unwrap();
+        let observed = scan_directories(Provider::Codex, &[directory.path().to_path_buf()]);
+        assert_eq!(observed.log_files, 1);
+        assert!(observed.responses.is_empty());
+        assert!(
+            observed
+                .issues
+                .iter()
+                .any(|issue| issue.contains("malformed JSON"))
+        );
+
+        fs::rename(&plain, directory.path().join("damaged.backup")).unwrap();
+        fs::create_dir(&plain).unwrap();
+        assert!(CodexSessionParser.parse(&compressed).is_err());
+    }
+
+    #[test]
+    fn codex_reader_verifies_the_opened_representation_and_plain_precedence() {
+        let directory = TempDir::new().unwrap();
+        let plain = directory.path().join("rollout.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let contents = compressed_codex_record("resp_resume", 1_000);
+        fs::write(
+            &compressed,
+            zstd::stream::encode_all(contents.as_bytes(), 3).unwrap(),
+        )
+        .unwrap();
+        let cold = open_session_reader(&plain, Provider::Codex).unwrap();
+        assert_eq!(cold.path, compressed);
+        assert!(!cold.changed());
+        fs::write(&plain, &contents).unwrap();
+        assert!(
+            cold.changed(),
+            "a newly preferred plain journal invalidates the archive read"
+        );
+
+        let resumed = open_session_reader(&compressed, Provider::Codex).unwrap();
+        assert_eq!(resumed.path, plain);
+        assert!(!resumed.changed());
+        fs::write(
+            &plain,
+            format!("{contents}{}", compressed_codex_record("resp_new", 2_000)),
+        )
+        .unwrap();
+        assert!(
+            resumed.changed(),
+            "the opened plain journal is verified, not the requested archive"
+        );
     }
 
     #[test]

@@ -2400,6 +2400,61 @@ mod tests {
     }
 
     #[test]
+    fn codex_cost_cache_tracks_compression_damage_and_resumption() {
+        let dir = TempDir::new().unwrap();
+        let now = claude_scan_now();
+        let roots = vec![dir.path().to_path_buf()];
+        let plain = dir.path().join("archived_sessions/rollout.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+        let bytes = zstd::stream::encode_all(CODEX_ROLLOUT.as_bytes(), 3).unwrap();
+        std::fs::write(&compressed, &bytes).unwrap();
+        let scanner = isolated_scanner(dir.path());
+
+        // A cold archive must count on the first run, without retained history.
+        let first = scanner
+            .scan_cached(Provider::Codex, &roots, false, now)
+            .unwrap();
+        assert_eq!(first.last_30_days_tokens, Some(3_350));
+        assert_cost(first.last_30_days_cost_usd, 0.006_925);
+        assert!(first.source_issues.is_empty(), "{:?}", first.source_issues);
+        let cached = scanner
+            .scan_cached(Provider::Codex, &roots, false, now + Duration::seconds(1))
+            .unwrap();
+        assert_eq!(cached.updated_at, first.updated_at);
+
+        std::fs::write(&compressed, &bytes[..bytes.len() / 2]).unwrap();
+        let damaged = scanner
+            .scan_cached(Provider::Codex, &roots, false, now + Duration::seconds(2))
+            .unwrap();
+        assert!(damaged.has_incomplete_source());
+        assert_ne!(damaged.updated_at, first.updated_at);
+
+        // Rematerialization outranks the broken archive and invalidates its cache.
+        std::fs::write(&plain, CODEX_ROLLOUT).unwrap();
+        let resumed = scanner
+            .scan_cached(Provider::Codex, &roots, false, now + Duration::seconds(3))
+            .unwrap();
+        assert_eq!(resumed.last_30_days_tokens, Some(3_350));
+        assert!(
+            resumed.source_issues.is_empty(),
+            "{:?}",
+            resumed.source_issues
+        );
+        assert_eq!(resumed.updated_at, now + Duration::seconds(3));
+
+        // A later native compression pass changes the physical manifest again.
+        std::fs::write(&compressed, &bytes).unwrap();
+        std::fs::rename(&plain, dir.path().join("plain.backup")).unwrap();
+        let cold = scanner
+            .scan_cached(Provider::Codex, &roots, false, now + Duration::seconds(4))
+            .unwrap();
+        assert_eq!(cold.last_30_days_tokens, Some(3_350));
+        assert!(cold.source_issues.is_empty(), "{:?}", cold.source_issues);
+        assert_eq!(cold.updated_at, now + Duration::seconds(4));
+    }
+
+    #[test]
     fn cost_cache_tracks_claude_stats_fallback_and_transition_to_logs() {
         let dir = TempDir::new().unwrap();
         let now = claude_scan_now();

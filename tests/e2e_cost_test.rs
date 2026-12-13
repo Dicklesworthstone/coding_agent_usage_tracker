@@ -2737,6 +2737,158 @@ fn assert_profile_totals(root: &Path, provider: &str, responses: u32, price: f64
     }
 }
 
+fn compressed_codex_receipts(records: &[serde_json::Value]) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 0).unwrap();
+    encoder.include_checksum(true).unwrap();
+    for record in records {
+        writeln!(encoder, "{record}").unwrap();
+    }
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn compressed_codex_receipts_are_ingested_by_each_local_report_before_any_prior_scan() {
+    for first_reader in ["cost", "session", "budget", "report"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let extra = root.join("extra profile");
+        let (_, first, _, _) = retained_usage_fixture(root, "codex", "first");
+        let (_, second, _, _) = retained_usage_fixture(&extra, "codex", "second");
+        let archive = root.join("archived_sessions/2026/12");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(
+            archive.join("session.jsonl.zst"),
+            compressed_codex_receipts(std::slice::from_ref(&first)),
+        )
+        .unwrap();
+        // The second selected home includes a replay of the first response.
+        // Discovery and billing identity must work across compressed roots too.
+        fs::write(
+            extra.join("sessions/session.jsonl.zst"),
+            compressed_codex_receipts(&[first, second]),
+        )
+        .unwrap();
+        write_codex_homes_config(root, &[&extra]);
+        write_retained_budget(root, "codex", 1.0);
+
+        let since = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        let args = if first_reader == "report" {
+            vec!["--since", since.as_str()]
+        } else {
+            Vec::new()
+        };
+        let initial = isolated_local_json_with(first_reader, "codex", root, &args);
+        let observed = match first_reader {
+            "cost" => &initial["data"][0]["last30DaysTokens"],
+            "session" => &initial["totals"]["totalInputTokens"],
+            "budget" => &initial["providers"][0]["budgets"][0]["spentUsd"],
+            _ => &initial["data"][0]["current"]["totals"]["totalTokens"],
+        };
+        match first_reader {
+            "session" => assert_eq!(observed, 2_000),
+            "budget" => assert_json_cost(observed, 0.007),
+            _ => assert_eq!(observed, 2_200),
+        }
+        assert_codex_home_totals(root, 2, true);
+        let connection =
+            rusqlite::Connection::open(root.join("caut-data/usage-history.sqlite")).unwrap();
+        let documents: String = connection
+            .query_row(
+                "SELECT group_concat(usage_json) FROM session_usage_archive",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!documents.contains("private-transcript-never-retained"));
+    }
+}
+
+#[test]
+fn codex_compression_and_resumption_keep_cached_totals_and_session_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (plain, first, _, _) = retained_usage_fixture(root, "codex", "first");
+    let (_, second, _, _) = retained_usage_fixture(root, "codex", "second");
+    let compressed = plain.with_extension("jsonl.zst");
+    write_retained_budget(root, "codex", 1.0);
+    fs::write(&plain, format!("{first}\n")).unwrap();
+    assert_codex_home_totals(root, 1, true);
+
+    fs::write(
+        &compressed,
+        compressed_codex_receipts(std::slice::from_ref(&first)),
+    )
+    .unwrap();
+    fs::rename(&plain, root.join("original-plain.backup")).unwrap();
+    assert_codex_home_totals(root, 1, true);
+    let sessions = isolated_local_json_with("session", "codex", root, &["--list"]);
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(sessions["sessions"][0]["session_id"], "session");
+
+    // Native resumption may briefly leave the old compressed sibling behind.
+    // The current plain file owns the receipt stream, including new usage.
+    fs::write(&plain, format!("{first}\n{second}\n")).unwrap();
+    assert_codex_home_totals(root, 2, true);
+    fs::write(&compressed, b"stale compressed sibling is unreadable").unwrap();
+    assert_codex_home_totals(root, 2, true);
+    let resumed = isolated_local_json_with("session", "codex", root, &["--id", "session"]);
+    assert_eq!(resumed["totals"]["totalInputTokens"], 2_000);
+    assert_eq!(resumed["totals"]["totalOutputTokens"], 200);
+
+    fs::write(&compressed, compressed_codex_receipts(&[first, second])).unwrap();
+    fs::rename(&plain, root.join("resumed-plain.backup")).unwrap();
+    let archive = root.join("archived_sessions");
+    fs::create_dir_all(&archive).unwrap();
+    fs::rename(&compressed, archive.join("session.jsonl.zst")).unwrap();
+    assert_codex_home_totals(root, 2, true);
+    let archived = isolated_local_json_with("session", "codex", root, &["--id", "session"]);
+    assert_eq!(archived["totals"], resumed["totals"]);
+}
+
+#[test]
+fn damaged_compressed_codex_receipts_preserve_subtotals_and_block_budget_certification() {
+    for truncated in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (plain, first, _, _) = retained_usage_fixture(root, "codex", "first");
+        let (_, second, _, _) = retained_usage_fixture(root, "codex", "second");
+        fs::write(&plain, format!("{first}\n")).unwrap();
+        let archive = root.join("archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        let path = archive.join("damaged.jsonl.zst");
+        let complete = compressed_codex_receipts(std::slice::from_ref(&second));
+        let damaged = if truncated {
+            complete[..complete.len() / 2].to_vec()
+        } else {
+            b"private-damaged-compressed-transcript".to_vec()
+        };
+        fs::write(&path, &damaged).unwrap();
+        write_retained_budget(root, "codex", 1.0);
+
+        assert_codex_home_totals(root, 1, false);
+        let budget = isolated_local_command("budget", "codex", root)
+            .args(["--check", "--json"])
+            .output()
+            .unwrap();
+        assert!(!budget.status.success());
+        assert!(!String::from_utf8_lossy(&budget.stdout).contains("private-damaged"));
+
+        fs::write(&path, &complete).unwrap();
+        assert_codex_home_totals(root, 2, true);
+        // Once observed, the second receipt survives archive corruption. The
+        // known subtotal remains visible, while coverage must become incomplete.
+        fs::write(&path, damaged).unwrap();
+        assert_codex_home_totals(root, 2, false);
+
+        // Native decompression is a repair of the same logical receipt source.
+        // A stale damaged compressed sibling cannot keep a repaired source partial.
+        fs::write(path.with_extension(""), format!("{second}\n")).unwrap();
+        assert_codex_home_totals(root, 2, true);
+    }
+}
+
 #[test]
 fn gemini_profiles_combine_live_and_retained_receipts_without_double_charging() {
     let temp = tempfile::tempdir().unwrap();

@@ -928,6 +928,79 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn compressed_codex_collection_tracks_transitions_and_recovers_logical_source_coverage() {
+        let fixture = CollectionFixture::new(Provider::Codex);
+        let plain = fixture.roots[0].join("rollout.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let receipt = |id, input| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "response.completed", "timestamp": Utc::now(),
+                    "response": {"object": "response", "id": id, "model": "gpt-4o",
+                        "usage": {"input_tokens": input, "output_tokens": 100}}
+                })
+            )
+        };
+        let original = receipt("resp_original", 1_000);
+        let bytes = zstd::stream::encode_all(original.as_bytes(), 3).unwrap();
+        fs::write(&compressed, &bytes).unwrap();
+        fixture.warm();
+        assert_eq!(fixture.archived_input(), 1_000);
+        let initial_scans = fixture.full_scans.get();
+
+        fs::write(&plain, &original).unwrap();
+        let materialized = fixture.collect();
+        assert_eq!(materialized.source_files, 1);
+        assert_eq!(materialized.responses, 1);
+        assert_eq!(materialized.problems, []);
+        assert_eq!(fixture.full_scans.get(), initial_scans + 1);
+
+        // Fail after a complete receipt. It remains available, with persistent
+        // incomplete coverage; repeated polls must not reuse a healthy result.
+        let mut damaged = bytes.clone();
+        damaged.extend_from_slice(b"truncated-next-frame");
+        fs::write(&compressed, damaged).unwrap();
+        fs::rename(&plain, fixture.directory.path().join("plain.backup")).unwrap();
+        for _ in 0..2 {
+            let before = fixture.full_scans.get();
+            let partial = fixture.collect();
+            assert_eq!(partial.source_files, 1);
+            assert_eq!(partial.responses, 1);
+            assert!(partial.persisted);
+            assert!(partial.problems.contains(&Problem::IncompleteCoverage));
+            assert_eq!(fixture.full_scans.get(), before + 1);
+            assert_eq!(fixture.archived_input(), 1_000);
+        }
+
+        // Native resumption repairs the same logical source despite its new
+        // extension, clears prior damage, and retains both billing identities.
+        fs::write(
+            &plain,
+            format!("{original}{}", receipt("resp_resumed", 2_000)),
+        )
+        .unwrap();
+        let recovered = fixture.collect();
+        assert_eq!(recovered.source_files, 1);
+        assert_eq!(recovered.sessions, 1);
+        assert_eq!(recovered.responses, 2);
+        assert_eq!(recovered.problems, []);
+        assert!(recovered.persisted);
+        fs::rename(&plain, fixture.directory.path().join("resumed.backup")).unwrap();
+        fs::rename(
+            &compressed,
+            fixture.directory.path().join("compressed.backup"),
+        )
+        .unwrap();
+        let retained = fixture.collect();
+        assert_eq!(retained.source_files, 0);
+        assert_eq!(retained.responses, 2);
+        assert!(retained.persisted);
+        assert!(retained.problems.contains(&Problem::IncompleteCoverage));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unchanged_collection_skips_receipt_reads_and_rechecks_replacement_damage_and_removal() {
         use std::io::Write;
         let fixture = CollectionFixture::new(Provider::Claude);

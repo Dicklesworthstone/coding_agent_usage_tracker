@@ -888,6 +888,17 @@ The response's recorded model and billing time determine its model breakdown
 and day, even when the summary arrives later. Compaction checkpoints and context
 estimates do not create additional billable responses.
 
+Native `.jsonl.zst` rollouts are read directly from both `sessions` and
+`archived_sessions`, including additional configured Codex homes. Compressed
+receipts participate in cost, session, report and budget queries, retained history
+and background collection. Compression and later resumption preserve billing and
+session identity. When a plain `.jsonl` and compressed sibling coexist, the plain
+journal is authoritative, matching Codex's own reader. A truncated or corrupt
+compressed stream leaves coverage incomplete; readable receipts and previously
+retained usage remain visible, and incomplete evidence cannot pass a budget check.
+Repairing the archive or resuming it as a valid plain journal clears the source
+failure on the next scan.
+
 Legacy-only records remain supported. Matching requires recorded response
 identity or a summary linked by the native counters; caut does not merge unrelated
 responses merely because their token counts are equal. Incomplete log fragments

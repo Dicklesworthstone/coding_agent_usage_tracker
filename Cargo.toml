@@ -89,6 +89,8 @@ fs2 = "0.4.3"
 # Atomic history exports and database-file identity checks
 tempfile = "3.25"
 same-file = "1"
+# Codex compresses inactive native rollouts as streaming .jsonl.zst archives.
+zstd = { version = "0.14.5", default-features = false }
 
 [build-dependencies]
 # Note: vergen-gix 9.1 requires Rust 1.88+; using 9.1 to match build.rs API
