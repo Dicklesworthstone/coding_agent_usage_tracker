@@ -1373,6 +1373,34 @@ async fn linked_gemini_quota(server: &MockServer, token: &str, project: &str, re
         .await;
 }
 
+fn assert_linked_gemini_usage(output: &Output, offline: bool, remaining: f64) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = account_output(output);
+    let rows = output["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let work = rows.iter().find(|row| row["account"] == "work").unwrap();
+    assert_eq!(
+        work["usage"]["identity"]["accountEmail"],
+        "work@example.com"
+    );
+    assert_eq!(
+        work["usage"]["identity"]["accountOrganization"],
+        "selected-work"
+    );
+    let expected_used = (1.0 - remaining) * 100.0;
+    let actual_used = work["usage"]["primary"]["usedPercent"].as_f64().unwrap();
+    assert!((actual_used - expected_used).abs() < 1e-9);
+    assert_eq!(work["cache"].is_object(), offline);
+    assert_eq!(
+        output["errors"].as_array().unwrap().as_slice(),
+        &[] as &[Value]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn linked_gemini_profiles_follow_native_renewal_and_isolate_quota_history_and_cache() {
     let server = MockServer::start().await;
@@ -1431,32 +1459,7 @@ async fn linked_gemini_profiles_follow_native_renewal_and_isolate_quota_history_
         linked_gemini_quota(&server, access, "selected-work", remaining).await;
         linked_gemini_quota(&server, "personal-access", "file-personal", 0.9).await;
         for offline in [false, true] {
-            let output = usage(offline);
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let output = account_output(&output);
-            let rows = output["data"].as_array().unwrap();
-            assert_eq!(rows.len(), 2);
-            let work = rows.iter().find(|row| row["account"] == "work").unwrap();
-            assert_eq!(
-                work["usage"]["identity"]["accountEmail"],
-                "work@example.com"
-            );
-            assert_eq!(
-                work["usage"]["identity"]["accountOrganization"],
-                "selected-work"
-            );
-            assert!(
-                (work["usage"]["primary"]["usedPercent"].as_f64().unwrap()
-                    - (1.0 - remaining) * 100.0)
-                    .abs()
-                    < 1e-9
-            );
-            assert_eq!(work["cache"].is_object(), offline);
-            assert!(output["errors"].as_array().unwrap().is_empty());
+            assert_linked_gemini_usage(&usage(offline), offline, remaining);
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 4);
         assert_eq!(
@@ -1634,7 +1637,10 @@ fn encrypted_gemini_selection_never_uses_a_stale_plaintext_native_file() {
         .unwrap();
     assert!(!usage.status.success());
     let output = account_output(&usage);
-    assert!(output["data"].as_array().unwrap().is_empty());
+    assert_eq!(
+        output["data"].as_array().unwrap().as_slice(),
+        &[] as &[Value]
+    );
     assert!(
         output["errors"][0]
             .as_str()
@@ -1697,7 +1703,10 @@ async fn linked_gemini_replacement_during_quota_fetch_cannot_publish_an_observat
         .unwrap();
     assert!(!output.status.success());
     let report = account_output(&output);
-    assert!(report["data"].as_array().unwrap().is_empty());
+    assert_eq!(
+        report["data"].as_array().unwrap().as_slice(),
+        &[] as &[Value]
+    );
     assert!(
         report["errors"][0]
             .as_str()
@@ -1718,11 +1727,12 @@ async fn linked_gemini_replacement_during_quota_fetch_cannot_publish_an_observat
         .output()
         .unwrap();
     assert!(!offline.status.success());
-    assert!(
+    assert_eq!(
         account_output(&offline)["data"]
             .as_array()
             .unwrap()
-            .is_empty()
+            .as_slice(),
+        &[] as &[Value]
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }

@@ -915,28 +915,7 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
             codex.projects.clear();
             continue;
         };
-        let metadata_id = if provider == Provider::Codex {
-            if value.get("type").and_then(Value::as_str) == Some("session_meta") {
-                value
-                    .get("payload")
-                    .and_then(|p| p.get("id"))
-                    .and_then(Value::as_str)
-            } else if value.get("type").and_then(Value::as_str) == Some("token_usage_record") {
-                value
-                    .get("payload")
-                    .and_then(|p| p.get("thread_id"))
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-            } else {
-                None
-            }
-        } else {
-            value
-                .get("sessionId")
-                .or_else(|| value.get("session_id"))
-                .and_then(Value::as_str)
-        };
-        if let Some(id) = metadata_id {
+        if let Some(id) = recorded_session_id(&value, provider) {
             session_id = id.to_string();
         }
         if provider == Provider::Claude
@@ -987,6 +966,30 @@ pub(super) fn parse_session_logs(path: &Path, provider: Provider) -> Result<Pars
         })
         .collect();
     Ok(parsed)
+}
+
+fn recorded_session_id(value: &Value, provider: Provider) -> Option<&str> {
+    if provider == Provider::Codex {
+        if value.get("type").and_then(Value::as_str) == Some("session_meta") {
+            value
+                .get("payload")
+                .and_then(|p| p.get("id"))
+                .and_then(Value::as_str)
+        } else if value.get("type").and_then(Value::as_str) == Some("token_usage_record") {
+            value
+                .get("payload")
+                .and_then(|p| p.get("thread_id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        } else {
+            None
+        }
+    } else {
+        value
+            .get("sessionId")
+            .or_else(|| value.get("session_id"))
+            .and_then(Value::as_str)
+    }
 }
 
 /// An explicit cwd belongs to this point in the native journal. Missing or
