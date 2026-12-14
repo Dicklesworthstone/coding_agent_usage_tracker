@@ -119,6 +119,15 @@ impl GeminiProfile {
             // managed quota. A project override does not establish a new login.
             || (self.principal.is_some() && self.principal == candidate.principal)
     }
+
+    /// The enrolled OAuth file supplies identity; ambient Google account and
+    /// project caches never participate in a linked profile's selection.
+    pub(crate) fn watch_paths(&self) -> Vec<PathBuf> {
+        vec![
+            self.home.join(".gemini").join("oauth_creds.json"),
+            self.credentials_path.clone(),
+        ]
+    }
 }
 
 fn validate_project(project: &str) -> Result<String> {

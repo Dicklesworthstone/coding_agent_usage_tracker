@@ -2336,9 +2336,17 @@ use their local credentials. For example, `caut daemon start --provider both
 --all-accounts` monitors the saved Codex and Claude accounts. Each account keeps
 its own history, forecasts, cached observations, and prompt entry. An invalid
 credential appears in the response errors while successful accounts keep updating.
-Provider cooldowns apply to the whole provider. Registry edits take effect on
-the next polling interval, and a response obtained with a replaced credential
+Registry edits and changes to linked Claude, Codex or Gemini native credentials
+wake the monitor before its next polling interval. The monitor watches the selected
+profile files and checks their metadata every two seconds to recover missed events,
+atomic replacements and recreated directories. Changes to unrelated ambient logins
+or native UI metadata do not force usage API calls. Removed or replaced accounts
+retire their live observations; a response obtained with an obsolete credential
 is discarded before it can update history or caches.
+
+Provider cooldowns apply to the whole provider and survive credential changes.
+A queued rate-limit response establishes its `Retry-After` delay before a
+replacement account can be admitted, while other providers continue polling.
 
 The default monitor uses `caut-server.json` in caut's data directory. Supply the
 same `--pid-file PATH` to each command to manage a separate instance. Logs from

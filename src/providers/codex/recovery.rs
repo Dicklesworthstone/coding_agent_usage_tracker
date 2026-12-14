@@ -214,6 +214,11 @@ impl CodexProfile {
         self.verified_login().map(|(_, credential)| credential)
     }
 
+    /// Native inputs that can change this profile's credential or source policy.
+    pub(crate) fn watch_paths(&self) -> Vec<PathBuf> {
+        vec![self.home.join("auth.json"), self.home.join("config.toml")]
+    }
+
     /// Resolve a launch destination only while it still contains the enrolled
     /// workspace and user. No access or refresh token leaves this boundary.
     pub(crate) fn verified_launch_home(&self) -> Result<(PathBuf, String)> {

@@ -79,6 +79,132 @@ fn write_monitor_policy(home: &Path, endpoint: &str, strategies: &[&str]) {
     .unwrap();
 }
 
+fn write_monitor_claude_token(profile: &Path, token: &str) {
+    std::fs::create_dir_all(profile).unwrap();
+    std::fs::write(
+        profile.join(".credentials.json"),
+        serde_json::json!({"claudeAiOauth": {
+            "accessToken": format!("sk-ant-oat01-{token}"),
+            "refreshToken": format!("sk-ant-ort01-{token}"),
+            "expiresAt": 4_102_444_800_000_i64,
+            "scopes": ["user:profile", "user:inference"]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn write_monitor_claude_profile(profile: &Path, label: &str, token: &str) {
+    write_monitor_claude_token(profile, token);
+    std::fs::write(
+        profile.join(".claude.json"),
+        serde_json::json!({"oauthAccount": {
+            "accountUuid": label,
+            "organizationUuid": format!("{label}-org"),
+            "emailAddress": format!("{label}@local.example")
+        }})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn register_monitor_claude_profile(home: &Path, label: &str) {
+    let output = isolated_command(home)
+        .env("CAUT_CONFIG_DIR", home)
+        .args([
+            "token-accounts",
+            "add",
+            "--provider",
+            "claude",
+            "--label",
+            label,
+            "--native-home",
+        ])
+        .arg(home.join(label))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn linked_claude_monitor_fixture(home: &Path) -> wiremock::MockServer {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let api = MockServer::start().await;
+    for (token, label, utilization) in [
+        ("initial", "work", Some(10)),
+        ("renewed", "work", Some(65)),
+        ("team", "team", Some(35)),
+        ("team-renewed", "team", Some(70)),
+        ("replacement", "other", None),
+    ] {
+        let authorization = format!("Bearer sk-ant-oat01-{token}");
+        Mock::given(method("GET"))
+            .and(path("/api/oauth/profile"))
+            .and(header("Authorization", authorization.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "account": {"uuid": label, "email_address": format!("{label}@verified.example")},
+                "organization": {"uuid": format!("{label}-org")}
+            })))
+            .mount(&api)
+            .await;
+        let quota = Mock::given(method("GET"))
+            .and(path("/api/oauth/usage"))
+            .and(header("Authorization", authorization))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "five_hour": {"utilization": utilization, "resets_at": "2100-01-01T00:00:00Z"}
+            })));
+        if utilization.is_some() {
+            quota.mount(&api).await;
+        } else {
+            quota.expect(0).mount(&api).await;
+        }
+    }
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[api.rate_limit]\nenabled = false\n\n[providers.claude]\napi_base = {:?}\nstrategies = [\"oauth\"]\n",
+            api.uri()
+        ),
+    )
+    .unwrap();
+    write_monitor_claude_profile(&home.join("work"), "work", "initial");
+    write_monitor_claude_profile(&home.join("ambient"), "ambient", "unselected");
+    register_monitor_claude_profile(home, "work");
+    api
+}
+
+fn spawn_linked_claude_monitor(home: &Path) -> tokio::process::Child {
+    let mut command = isolated_command(home);
+    command
+        .env("CAUT_CONFIG", home.join("config.toml"))
+        .env("CAUT_CONFIG_DIR", home)
+        .env("CLAUDE_CONFIG_DIR", home.join("ambient"))
+        .env("PATH", home.join("bin"))
+        .args([
+            "serve",
+            "--provider",
+            "claude",
+            "--all-accounts",
+            "--source",
+            "oauth",
+            "--interval",
+            "3600",
+            "--port",
+            "0",
+            "--pid-file",
+        ])
+        .arg(home.join("monitor.json"));
+    tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
 async fn policy_monitor_fixture(
     home: &Path,
 ) -> (
@@ -706,6 +832,115 @@ fn manage_background_monitor_through_cli() {
     assert!(!discovery.exists());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_observes_linked_claude_renewal_and_replacement_before_periodic_poll() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let api = linked_claude_monitor_fixture(home).await;
+    let discovery = home.join("monitor.json");
+    let profile = home.join("work");
+    let mut daemon = spawn_linked_claude_monitor(home);
+    let initial = wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"][0]["usage"]["primary"]["usedPercent"] == 10.0
+    })
+    .await;
+    write_monitor_claude_token(&profile, "renewed");
+    let renewed = wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"][0]["usage"]["primary"]["usedPercent"] == 65.0
+    })
+    .await;
+    assert_eq!(renewed["data"][0]["account"], "work");
+    assert!(renewed["data"][0]["cache"].is_null());
+    assert_ne!(
+        renewed["data"][0]["usage"]["updatedAt"],
+        initial["data"][0]["usage"]["updatedAt"]
+    );
+
+    // The local account metadata still describes work, but the new token is
+    // owned by somebody else. Retire the previous quota without publishing it.
+    write_monitor_claude_token(&profile, "replacement");
+    let replaced = wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"] == serde_json::json!([]) && value["errors"].to_string().contains("work")
+    })
+    .await;
+    assert!(!replaced.to_string().contains("sk-ant-oat01"));
+    write_monitor_claude_token(&profile, "renewed");
+    let recovered = wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"][0]["usage"]["primary"]["usedPercent"] == 65.0
+    })
+    .await;
+    assert_eq!(recovered["errors"], serde_json::json!([]));
+    assert_eq!(
+        recovered["data"][0]["usage"]["identity"]["accountEmail"],
+        "work@verified.example"
+    );
+    daemon.kill().await.unwrap();
+    daemon.wait().await.unwrap();
+    api.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_reconciles_linked_registry_without_polling_or_ambient_refreshes() {
+    use caut::core::provider::Provider;
+    use caut::storage::TokenAccountStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let api = linked_claude_monitor_fixture(home).await;
+    let discovery = home.join("monitor.json");
+    let mut daemon = spawn_linked_claude_monitor(home);
+    wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"][0]["usage"]["primary"]["usedPercent"] == 10.0
+    })
+    .await;
+    let requests = api.received_requests().await.unwrap().len();
+    write_monitor_claude_token(&home.join("ambient"), "unselected-renewal");
+    let metadata_path = home.join("work/.claude.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["numStartups"] = serde_json::json!(42);
+    std::fs::write(metadata_path, metadata.to_string()).unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        api.received_requests().await.unwrap().len(),
+        requests,
+        "unselected logins and unrelated native metadata must not trigger provider requests"
+    );
+
+    write_monitor_claude_profile(&home.join("team"), "team", "team");
+    register_monitor_claude_profile(home, "team");
+    wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"].as_array().is_some_and(|rows| {
+            rows.len() == 2
+                && rows.iter().any(|row| {
+                    row["account"] == "team" && row["usage"]["primary"]["usedPercent"] == 35.0
+                })
+        })
+    })
+    .await;
+    TokenAccountStore::update(&home.join("token-accounts.json"), |store| {
+        store.remove(Provider::Claude, "work").map(|_| ())
+    })
+    .unwrap();
+    wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"].as_array().is_some_and(|rows| rows.len() == 1)
+            && value["data"][0]["account"] == "team"
+            && value["errors"] == serde_json::json!([])
+    })
+    .await;
+    // A profile enrolled after startup must acquire its own native watch.
+    write_monitor_claude_token(&home.join("team"), "team-renewed");
+    let updated = wait_for_monitor_usage(home, &discovery, |value| {
+        value["data"][0]["usage"]["primary"]["usedPercent"] == 70.0
+    })
+    .await;
+    assert_eq!(updated["data"][0]["account"], "team");
+    assert!(!updated.to_string().contains("sk-ant-oat01"));
+    daemon.kill().await.unwrap();
+    daemon.wait().await.unwrap();
+    api.verify().await;
+}
+
 #[tokio::test]
 async fn daemon_captures_a_claude_identity_only_switch_before_the_next_poll() {
     use serde_json::{Value, json};
@@ -1208,8 +1443,39 @@ async fn quota_cooldown_fixture(home: &Path) -> wiremock::MockServer {
     server
 }
 
+async fn monitor_health_after_healthy_polls(
+    home: &Path,
+    discovery: &Path,
+    server: &wiremock::MockServer,
+    minimum_polls: usize,
+) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let requests = server.received_requests().await.unwrap();
+            let healthy_polls = requests
+                .iter()
+                .filter(|request| request.url.path() == "/api/oauth/usage")
+                .count();
+            if healthy_polls >= minimum_polls {
+                let mut query = isolated_command(home);
+                query.args(["query", "health", "--pid-file"]).arg(discovery);
+                let output = tokio::process::Command::from(query).output().await.unwrap();
+                if output.status.success() {
+                    break serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a throttled provider must not stop healthy provider polling")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn monitor_honors_server_retry_after_while_healthy_providers_keep_polling() {
+    use caut::core::provider::Provider;
+    use caut::storage::{TokenAccount, TokenAccountStore};
+
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let server = quota_cooldown_fixture(home).await;
@@ -1237,30 +1503,27 @@ async fn monitor_honors_server_retry_after_while_healthy_providers_keep_polling(
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let observed = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let requests = server.received_requests().await.unwrap();
-            let healthy_polls = requests
-                .iter()
-                .filter(|request| request.url.path() == "/api/oauth/usage")
-                .count();
-            if healthy_polls >= 3 {
-                let mut query = isolated_command(home);
-                query
-                    .args(["query", "health", "--pid-file"])
-                    .arg(&discovery);
-                let output = tokio::process::Command::from(query).output().await.unwrap();
-                if output.status.success() {
-                    break serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    let initial = monitor_health_after_healthy_polls(home, &discovery, &server, 3).await;
+    assert!(
+        initial["circuits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|circuit| { circuit["provider"] == "codex" && circuit["state"] == "open" })
+    );
+    // Replacing a saved credential wakes selection immediately but must keep
+    // the provider-wide Retry-After already returned for the old credential.
+    TokenAccountStore::update(&home.join("token-accounts.json"), |store| {
+        store.remove(Provider::Codex, "throttled")?;
+        store.add(
+            Provider::Codex,
+            TokenAccount::new("throttled", "codex-replacement"),
+        )
     })
-    .await;
+    .unwrap();
+    let health = monitor_health_after_healthy_polls(home, &discovery, &server, 6).await;
     daemon.kill().await.unwrap();
     daemon.wait().await.unwrap();
-    let health = observed.expect("a throttled provider must not stop healthy provider polling");
     let circuits = health["circuits"].as_array().unwrap();
     let throttled = circuits
         .iter()

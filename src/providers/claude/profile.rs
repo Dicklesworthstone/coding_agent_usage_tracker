@@ -75,6 +75,26 @@ impl ClaudeProfile {
             .then_some(native.payload)
     }
 
+    /// Watch both native names and pinned targets, including creation of local
+    /// metadata that would supersede the default home's neighboring account file.
+    pub(crate) fn watch_paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![
+            self.home.join(".credentials.json"),
+            self.home.join(".claude.json"),
+            self.credentials_path.clone(),
+            self.account_path.clone(),
+        ];
+        paths.extend(account_file(&self.home));
+        // Keep the lexical default-home alias even when local metadata is
+        // currently present. Its symlink can be retargeted without changing the
+        // enrolled canonical file, and it becomes selected if local metadata
+        // disappears during a native save.
+        if let Some(base) = directories::BaseDirs::new() {
+            paths.extend(default_account_file(&self.home, base.home_dir()));
+        }
+        paths
+    }
+
     pub(crate) fn already_links(&self, candidate: &Self) -> bool {
         self.home == candidate.home
             || self.credentials_path == candidate.credentials_path
@@ -245,14 +265,12 @@ fn account_file(home: &Path) -> Option<PathBuf> {
     // The default native home keeps account metadata beside the directory.
     // A relocated profile must never borrow that unrelated login's metadata.
     let base = directories::BaseDirs::new()?;
-    (base
-        .home_dir()
-        .join(".claude")
-        .canonicalize()
-        .ok()?
-        .as_path()
-        == home)
-        .then(|| base.home_dir().join(".claude.json"))
+    default_account_file(home, base.home_dir())
+}
+
+fn default_account_file(home: &Path, user_home: &Path) -> Option<PathBuf> {
+    (user_home.join(".claude").canonicalize().ok()?.as_path() == home)
+        .then(|| user_home.join(".claude.json"))
 }
 
 fn read_native(home: &Path) -> Option<NativeCredential> {

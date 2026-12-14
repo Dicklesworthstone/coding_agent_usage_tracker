@@ -47,7 +47,7 @@ use crate::cli::usage::{
 use crate::cli::watch::{BudgetMonitor, MonitoredBudget};
 use crate::core::api_rate_limit::{ApiRateLimiter, RateLimitExceeded};
 use crate::core::circuit_breaker::{CircuitBreaker, CircuitHealth};
-use crate::core::credential_watcher::{CredentialWatcher, WatchEvent};
+use crate::core::credential_watcher::{CredentialWatcher, SavedAccountWatcher, WatchEvent};
 use crate::core::models::ProviderPayload;
 use crate::core::provider::Provider;
 use crate::core::quota_alerts::{AlertOrigin, QuotaAlertMonitor, QuotaAlertPermit, QuotaAlerts};
@@ -450,6 +450,9 @@ struct ProviderRefreshes<T> {
     running: HashMap<Provider, AbortHandle>,
     generations: HashMap<Provider, u64>,
     pending_switches: HashSet<Provider>,
+    // A received 429 may await alert-history admission. Credential changes
+    // cannot admit its replacement before that response establishes cooldown.
+    pending_rate_limits: HashSet<(Provider, u64)>,
 }
 
 impl<T: Send + 'static> ProviderRefreshes<T> {
@@ -459,6 +462,7 @@ impl<T: Send + 'static> ProviderRefreshes<T> {
             running: HashMap::new(),
             generations: HashMap::new(),
             pending_switches: HashSet::new(),
+            pending_rate_limits: HashSet::new(),
         }
     }
 
@@ -694,6 +698,10 @@ async fn schedule_refreshes(
             .is_some_and(|request| request.provider == provider && request.is_pending());
         if (changed_providers.is_some() && !changed && !manual)
             || refreshes.running.contains_key(&provider)
+            || refreshes
+                .pending_rate_limits
+                .iter()
+                .any(|(pending, _)| *pending == provider)
             || !circuits
                 .entry(provider)
                 .or_default()
@@ -1049,6 +1057,21 @@ fn completion_matches_selection(
         .is_some_and(|captured| Some(captured) == selection.scopes.get(&completed.provider))
 }
 
+fn enqueue_refresh_completion(
+    completed: RefreshCompletion<Result<PendingUsageReport>>,
+    refreshes: &mut ProviderRefreshes<Result<PendingUsageReport>>,
+    ready: &mut VecDeque<RefreshCompletion<Result<PendingUsageReport>>>,
+) {
+    if let Ok(Ok(report)) = &completed.result
+        && report.rate_limit_error().is_some()
+    {
+        refreshes
+            .pending_rate_limits
+            .insert((completed.provider, completed.generation));
+    }
+    ready.push_back(completed);
+}
+
 /// This whole handoff is synchronous under the state lock. In particular, no
 /// queued login change can be handled between checking the generation and
 /// writing/publishing that generation's observations.
@@ -1088,6 +1111,14 @@ fn finish_refresh(
                 .provider_errors
                 .insert(provider, format!("{}: {error}", provider.cli_name()));
         }
+    }
+    if refreshes
+        .pending_rate_limits
+        .remove(&(provider, completed.generation))
+        && !generation_current
+    {
+        // Retry selection only after preserving the old response's cooldown.
+        changes.entry(provider).or_insert(CredentialChange::Refresh);
     }
     invalidate_refreshes(state, circuits, refreshes, changes);
     let selection = match selection {
@@ -1240,6 +1271,14 @@ fn spawn_refresh_task(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut credential_timer = interval(Duration::from_millis(200));
         credential_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut saved_watcher = if usage_args.all_accounts {
+            Some(SavedAccountWatcher::new(
+                AppPaths::new().token_accounts_file(),
+                &state.read().await.providers,
+            ))
+        } else {
+            None
+        };
         let mut circuits = HashMap::new();
         let mut refreshes = ProviderRefreshes::new();
         let mut ready: VecDeque<RefreshCompletion<Result<PendingUsageReport>>> = VecDeque::new();
@@ -1320,7 +1359,7 @@ fn spawn_refresh_task(
                 // establishes its cooldown even when a switch is also pending.
                 biased;
                 Some(completed) = refreshes.pending.next(), if !refreshes.pending.is_empty() => {
-                    ready.push_back(completed);
+                    enqueue_refresh_completion(completed, &mut refreshes, &mut ready);
                 }
                 () = async {
                     match &alerts {
@@ -1368,14 +1407,23 @@ fn spawn_refresh_task(
                     }
                 }
                 _ = credential_timer.tick() => {
+                    let saved_changed = saved_watcher
+                        .as_mut()
+                        .is_some_and(SavedAccountWatcher::changed);
                     let changed = {
                         let mut state = state.write().await;
                         let changed = pending_credential_changes(watcher.as_ref(), usage_args.all_accounts);
                         invalidate_refreshes(&mut state, &mut circuits, &mut refreshes, &changed);
                         changed
                     };
-                    if !changed.is_empty() {
+                    // File events only wake selection reconciliation. Registry
+                    // timestamps and native UI metadata cannot force API calls,
+                    // erase a Retry-After, or invalidate an unchanged sibling.
+                    if saved_changed || !changed.is_empty() {
                         schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, watcher.as_mut(), Some(&changed), None).await;
+                    }
+                    if let Some(watcher) = &mut saved_watcher {
+                        update_saved_account_watches(watcher, &state.read().await);
                     }
                 }
                 _ = ticker.tick() => {
@@ -1392,6 +1440,15 @@ fn spawn_refresh_task(
             }
         }
     })
+}
+
+fn update_saved_account_watches(watcher: &mut SavedAccountWatcher, state: &ServerState) {
+    // A failed selection retires displayed data but does not establish a new
+    // set of native sources. Keep those watches so recovery can wake the daemon
+    // before the next periodic refresh, as with ambient credential watches.
+    if state.refresh_error.is_none() {
+        watcher.select_providers(&state.providers);
+    }
 }
 
 async fn wait_for_shutdown() {
@@ -3002,6 +3059,123 @@ mod tests {
         assert_eq!(writes.load(Ordering::SeqCst), 2);
     }
 
+    async fn saved_account_rate_limit_fixture(config: &std::path::Path) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/api/monitor/usage/quota/limit"))
+            .respond_with(wiremock::ResponseTemplate::new(429).insert_header("Retry-After", "180"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        std::fs::write(
+            config,
+            format!("[providers.zai]\napi_base = {:?}\n", server.uri()),
+        )
+        .unwrap();
+        server
+    }
+
+    #[tokio::test]
+    async fn saved_account_change_cannot_overtake_a_queued_rate_limit() {
+        use crate::storage::{TokenAccount, TokenAccountStore};
+
+        let _lock = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let _config = CostEnvVar::set("CAUT_CONFIG", &config);
+        let _config_dir = CostEnvVar::set("CAUT_CONFIG_DIR", directory.path());
+        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path().join("cache"));
+        let _data = CostEnvVar::set("CAUT_DATA_DIR", directory.path().join("data"));
+        let server = saved_account_rate_limit_fixture(&config).await;
+        let registry = AppPaths::new().token_accounts_file();
+        TokenAccountStore::update(&registry, |store| {
+            store.add(Provider::Zai, TokenAccount::new("first", "first-key"))
+        })
+        .unwrap();
+        let args = crate::cli::args::UsageArgs::parse_from([
+            "usage",
+            "--provider",
+            "zai",
+            "--all-accounts",
+            "--source",
+            "api",
+        ]);
+        let state = Arc::new(RwLock::new(ServerState::default()));
+        let mut circuits = HashMap::new();
+        let mut refreshes = ProviderRefreshes::new();
+        schedule_refreshes(
+            &args,
+            &state,
+            &mut circuits,
+            &mut refreshes,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let completed = tokio::time::timeout(Duration::from_secs(5), refreshes.pending.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ready = VecDeque::new();
+        enqueue_refresh_completion(completed, &mut refreshes, &mut ready);
+        assert_eq!(refreshes.pending_rate_limits.len(), 1);
+
+        // Keep the completed response queued, just as when durable alert
+        // admission is busy. A registry event must retire its generation now,
+        // but it cannot admit either the old account or the newly added one.
+        TokenAccountStore::update(&registry, |store| {
+            store.add(Provider::Zai, TokenAccount::new("second", "second-key"))
+        })
+        .unwrap();
+        schedule_refreshes(
+            &args,
+            &state,
+            &mut circuits,
+            &mut refreshes,
+            None,
+            Some(&HashMap::new()),
+            None,
+        )
+        .await;
+        assert!(refreshes.running.is_empty());
+        assert!(refreshes.pending.is_empty());
+        let mut changes = HashMap::new();
+        {
+            let mut state = state.write().await;
+            assert!(!finish_refresh(
+                ready.pop_front().unwrap(),
+                &args,
+                &mut state,
+                &mut circuits,
+                &mut refreshes,
+                &mut changes,
+            ));
+        }
+        assert!(refreshes.pending_rate_limits.is_empty());
+        schedule_refreshes(
+            &args,
+            &state,
+            &mut circuits,
+            &mut refreshes,
+            None,
+            Some(&changes),
+            None,
+        )
+        .await;
+        assert!(refreshes.running.is_empty());
+        assert!(refreshes.pending.is_empty());
+        let state = state.read().await;
+        assert!(state.payloads.is_empty());
+        assert_eq!(state.circuits[0].consecutive_failures, 1);
+        assert_eq!(state.circuits[0].state, crate::storage::CircuitState::Open);
+        assert!(state.circuits[0].retry_after_seconds.unwrap() > 170);
+        drop(state);
+        server.verify().await;
+    }
+
     #[tokio::test]
     async fn reloading_monitored_providers_moves_native_switch_detection() {
         let _lock = crate::test_utils::lock_env();
@@ -3052,6 +3226,149 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn write_saved_claude_login(home: &std::path::Path, token: &str) {
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::write(
+            home.join(".credentials.json"),
+            serde_json::json!({"claudeAiOauth": {"accessToken": token}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({"oauthAccount": {
+                "accountUuid": "saved-user", "organizationUuid": "saved-org"
+            }})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    async fn await_saved_source_change(watcher: &mut SavedAccountWatcher) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !watcher.changed() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the selected native source must remain monitored");
+    }
+
+    #[tokio::test]
+    async fn saved_source_watches_survive_invalid_configuration_until_native_recovery() {
+        use crate::storage::{TokenAccount, TokenAccountStore};
+
+        let _lock = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let _config = CostEnvVar::set("CAUT_CONFIG", &config);
+        let _config_dir = CostEnvVar::set("CAUT_CONFIG_DIR", directory.path());
+        let _cache = CostEnvVar::set("CAUT_CACHE_DIR", directory.path().join("cache"));
+        let _data = CostEnvVar::set("CAUT_DATA_DIR", directory.path().join("data"));
+        let home = directory.path().join("native");
+        write_saved_claude_login(&home, "sk-ant-oat-first");
+        let registry = AppPaths::new().token_accounts_file();
+        TokenAccountStore::update(&registry, |store| {
+            store.add(
+                Provider::Claude,
+                TokenAccount::linked_claude("work", &home)?,
+            )
+        })
+        .unwrap();
+        std::fs::write(&config, "").unwrap();
+        let args = crate::cli::args::UsageArgs::parse_from([
+            "usage",
+            "--provider",
+            "claude",
+            "--all-accounts",
+            "--offline",
+        ]);
+        let state = Arc::new(RwLock::new(ServerState::default()));
+        let mut circuits = HashMap::new();
+        let mut refreshes = ProviderRefreshes::new();
+        let mut watcher = SavedAccountWatcher::new(registry, &[Provider::Claude]);
+        schedule_refreshes(
+            &args,
+            &state,
+            &mut circuits,
+            &mut refreshes,
+            None,
+            None,
+            None,
+        )
+        .await;
+        std::fs::write(&config, "[invalid TOML").unwrap();
+        schedule_refreshes(
+            &args,
+            &state,
+            &mut circuits,
+            &mut refreshes,
+            None,
+            Some(&HashMap::new()),
+            None,
+        )
+        .await;
+        {
+            let state = state.read().await;
+            assert!(state.providers.is_empty());
+            assert!(state.refresh_error.is_some());
+            update_saved_account_watches(&mut watcher, &state);
+        }
+        assert!(refreshes.running.is_empty());
+        std::fs::write(&config, "").unwrap();
+        write_saved_claude_login(&home, "sk-ant-oat-renewed");
+        await_saved_source_change(&mut watcher).await;
+        schedule_refreshes(
+            &args,
+            &state,
+            &mut circuits,
+            &mut refreshes,
+            None,
+            Some(&HashMap::new()),
+            None,
+        )
+        .await;
+        assert_eq!(state.read().await.providers, [Provider::Claude]);
+        assert!(state.read().await.refresh_error.is_none());
+        assert!(refreshes.running.contains_key(&Provider::Claude));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_default_claude_metadata_alias_is_watched_when_retargeted() {
+        use crate::storage::{TokenAccount, TokenAccountStore};
+
+        let _lock = crate::test_utils::lock_env();
+        let directory = tempfile::tempdir().unwrap();
+        let user_home = directory.path().join("user");
+        let _user_home = CostEnvVar::set("HOME", &user_home);
+        let home = user_home.join(".claude");
+        write_saved_claude_login(&home, "sk-ant-oat-first");
+        let first = directory.path().join("first-account.json");
+        let second = directory.path().join("second-account.json");
+        std::fs::rename(home.join(".claude.json"), &first).unwrap();
+        std::fs::copy(&first, &second).unwrap();
+        let alias = user_home.join(".claude.json");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let account = TokenAccount::linked_claude("work", &home).unwrap();
+        let profile = account.fetch_context().claude_profile.unwrap();
+        let paths = profile.watch_paths();
+        assert!(paths.contains(&alias));
+        assert!(paths.contains(&first.canonicalize().unwrap()));
+        assert!(paths.contains(&home.canonicalize().unwrap().join(".claude.json")));
+        let registry = directory.path().join("accounts.json");
+        TokenAccountStore::update(&registry, |store| store.add(Provider::Claude, account)).unwrap();
+        let mut watcher = SavedAccountWatcher::new(registry, &[Provider::Claude]);
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+        await_saved_source_change(&mut watcher).await;
+        assert!(profile.credential().is_none());
+
+        // A local account file can temporarily shadow the default alias. Both
+        // names must stay watched so a later native save cannot hide its change.
+        std::fs::copy(&first, home.join(".claude.json")).unwrap();
+        assert!(profile.watch_paths().contains(&alias));
     }
 
     #[tokio::test]

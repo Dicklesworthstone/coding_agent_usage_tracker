@@ -38,9 +38,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -49,10 +50,233 @@ use crate::core::credential_hash::{
 };
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
+use crate::storage::TokenAccountStore;
 
 /// How long to wait after the last filesystem event before processing,
 /// to coalesce rapid writes (e.g., atomic rename patterns).
 const DEBOUNCE_DURATION: Duration = Duration::from_millis(500);
+
+/// Recover missed events and reattach watches after directories are replaced.
+/// This checks metadata only; idle profiles never need credential-content scans.
+const SOURCE_RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, PartialEq, Eq)]
+struct SourceMetadata {
+    length: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    file_type: std::fs::FileType,
+    readonly: bool,
+    #[cfg(unix)]
+    identity: (u64, u64, u32, i64, i64),
+}
+
+impl From<std::fs::Metadata> for SourceMetadata {
+    fn from(metadata: std::fs::Metadata) -> Self {
+        Self {
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            file_type: metadata.file_type(),
+            readonly: metadata.permissions().readonly(),
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt as _;
+                (
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.mode(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                )
+            },
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SourceStamp {
+    link: Option<SourceMetadata>,
+    target: Option<SourceMetadata>,
+    canonical: Option<PathBuf>,
+}
+
+impl SourceStamp {
+    fn read(path: &Path) -> Self {
+        Self {
+            link: std::fs::symlink_metadata(path).ok().map(Into::into),
+            target: std::fs::metadata(path).ok().map(Into::into),
+            canonical: path.canonicalize().ok(),
+        }
+    }
+}
+
+/// Watches registry and linked native sources without classifying them as an
+/// ambient account switch. Events are hints: callers must resolve their selected
+/// credential/policy scopes before invalidating data or admitting an API fetch.
+pub(crate) struct SavedAccountWatcher {
+    registry: PathBuf,
+    providers: Vec<Provider>,
+    watcher: Option<RecommendedWatcher>,
+    event_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    dirty: Arc<AtomicBool>,
+    sources: HashMap<PathBuf, SourceStamp>,
+    roots: HashMap<PathBuf, SourceStamp>,
+    last_reconcile: Instant,
+}
+
+impl SavedAccountWatcher {
+    pub(crate) fn new(registry: PathBuf, providers: &[Provider]) -> Self {
+        let event_paths = Arc::new(Mutex::new(HashSet::new()));
+        let dirty = Arc::new(AtomicBool::new(false));
+        let callback_paths = Arc::clone(&event_paths);
+        let callback_dirty = Arc::clone(&dirty);
+        let watcher = RecommendedWatcher::new(
+            move |event: notify::Result<Event>| {
+                let changed = match event {
+                    Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
+                        let paths = callback_paths
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        event.paths.is_empty()
+                            || event.paths.iter().any(|changed| {
+                                paths.iter().any(|source| source.starts_with(changed))
+                            })
+                    }
+                    Ok(_) => false,
+                    Err(error) => {
+                        tracing::warn!("Saved account watcher: {error}");
+                        true
+                    }
+                };
+                if changed {
+                    callback_dirty.store(true, Ordering::Release);
+                }
+            },
+            Config::default(),
+        )
+        .map_err(|error| tracing::warn!("Saved account watcher using metadata fallback: {error}"))
+        .ok();
+        let mut selected = Self {
+            registry,
+            providers: providers.to_vec(),
+            watcher,
+            event_paths,
+            dirty,
+            sources: HashMap::new(),
+            roots: HashMap::new(),
+            last_reconcile: Instant::now(),
+        };
+        selected.reload_sources();
+        selected
+    }
+
+    pub(crate) fn select_providers(&mut self, providers: &[Provider]) {
+        if self.providers != providers {
+            self.providers = providers.to_vec();
+            self.reload_sources();
+        }
+    }
+
+    /// Coalesce native events without an unbounded queue. Metadata reconciliation
+    /// also detects missing-file recovery, symlink retargeting and lost events.
+    pub(crate) fn changed(&mut self) -> bool {
+        let hinted = self.dirty.swap(false, Ordering::AcqRel);
+        if !hinted && self.last_reconcile.elapsed() < SOURCE_RECONCILE_INTERVAL {
+            return false;
+        }
+        self.last_reconcile = Instant::now();
+        let mut changed = hinted;
+        for (path, previous) in &mut self.sources {
+            let current = SourceStamp::read(path);
+            if *previous != current {
+                *previous = current;
+                changed = true;
+            }
+        }
+        if changed {
+            self.reload_sources();
+        } else {
+            self.reconcile_roots();
+        }
+        changed
+    }
+
+    fn reload_sources(&mut self) {
+        let mut paths = HashSet::from([self.registry.clone()]);
+        match TokenAccountStore::load(&self.registry) {
+            Ok(store) => {
+                for provider in &self.providers {
+                    for account in store.get_all(*provider) {
+                        let context = account.fetch_context();
+                        if let Some(profile) = context.codex_profile {
+                            paths.extend(profile.watch_paths());
+                        }
+                        if let Some(profile) = context.claude_profile {
+                            paths.extend(profile.watch_paths());
+                        }
+                        if let Some(profile) = context.gemini_profile {
+                            paths.extend(profile.watch_paths());
+                        }
+                    }
+                }
+                self.sources.retain(|path, _| paths.contains(path));
+            }
+            Err(error) => {
+                // Keep old watches across partial writes so both registry repair
+                // and source recovery can wake a paused selection.
+                tracing::debug!("Cannot resolve saved account watches: {error}");
+            }
+        }
+        for path in paths {
+            self.sources
+                .entry(path.clone())
+                .or_insert_with(|| SourceStamp::read(&path));
+        }
+        self.reconcile_roots();
+    }
+
+    fn reconcile_roots(&mut self) {
+        let mut paths = HashSet::new();
+        for (path, stamp) in &self.sources {
+            paths.insert(path.clone());
+            paths.extend(stamp.canonical.iter().cloned());
+        }
+        let roots: HashSet<_> = paths
+            .iter()
+            .filter_map(|path| path.ancestors().skip(1).find(|parent| parent.is_dir()))
+            .map(Path::to_path_buf)
+            .collect();
+        *self
+            .event_paths
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = paths;
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        self.roots.retain(|root, stamp| {
+            if roots.contains(root) && *stamp == SourceStamp::read(root) {
+                true
+            } else {
+                let _ = watcher.unwatch(root);
+                false
+            }
+        });
+        for root in roots {
+            if self.roots.contains_key(&root) {
+                continue;
+            }
+            match watcher.watch(&root, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    self.roots.insert(root.clone(), SourceStamp::read(&root));
+                }
+                Err(error) => {
+                    tracing::debug!(path = %root.display(), "Cannot watch saved source: {error}");
+                }
+            }
+        }
+    }
+}
 
 /// Events emitted by the credential watcher.
 #[derive(Debug, Clone)]
@@ -683,6 +907,192 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    fn saved_registry(path: &Path, profiles: &[(Provider, &Path)]) {
+        let mut providers = serde_json::Map::new();
+        for (provider, home) in profiles {
+            let (field, profile) = match provider {
+                Provider::Codex => (
+                    "codexProfile",
+                    serde_json::json!({"home": home, "principal": "enrolled-user"}),
+                ),
+                Provider::Claude => (
+                    "claudeProfile",
+                    serde_json::json!({
+                        "home": home,
+                        "credentialsPath": home.join(".credentials.json"),
+                        "accountPath": home.join(".claude.json"),
+                        "identity": "enrolled-user"
+                    }),
+                ),
+                Provider::Gemini => (
+                    "geminiProfile",
+                    serde_json::json!({
+                        "home": home,
+                        "credentialsPath": home.join(".gemini/oauth_creds.json"),
+                        "refreshIdentity": "enrolled-user"
+                    }),
+                ),
+                _ => panic!("test profile must support native linking"),
+            };
+            let mut account = serde_json::json!({
+                "id": provider.cli_name(), "label": "native", "token": "",
+                "addedAt": "2026-01-01T00:00:00Z"
+            });
+            account[field] = profile;
+            providers.insert(
+                provider.cli_name().into(),
+                serde_json::json!({"version": 1, "accounts": [account], "activeIndex": 0}),
+            );
+        }
+        fs::write(
+            path,
+            serde_json::json!({"version": 1, "providers": providers}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn reconcile_sources(watcher: &mut SavedAccountWatcher) -> bool {
+        watcher.last_reconcile = Instant::now() - SOURCE_RECONCILE_INTERVAL;
+        watcher.changed()
+    }
+
+    #[test]
+    fn saved_sources_cover_identity_and_policy_files_for_only_selected_providers() {
+        let directory = TempDir::new().unwrap();
+        let registry = directory.path().join("accounts.json");
+        let codex = directory.path().join("codex");
+        let claude = directory.path().join("claude");
+        let gemini = directory.path().join("gemini");
+        saved_registry(
+            &registry,
+            &[
+                (Provider::Codex, &codex),
+                (Provider::Claude, &claude),
+                (Provider::Gemini, &gemini),
+            ],
+        );
+        let mut watcher = SavedAccountWatcher::new(registry.clone(), &[Provider::Codex]);
+        assert_eq!(
+            watcher.sources.keys().cloned().collect::<HashSet<_>>(),
+            HashSet::from([
+                registry.clone(),
+                codex.join("auth.json"),
+                codex.join("config.toml"),
+            ])
+        );
+        watcher.select_providers(&[Provider::Claude, Provider::Gemini]);
+        assert_eq!(
+            watcher.sources.keys().cloned().collect::<HashSet<_>>(),
+            HashSet::from([
+                registry,
+                claude.join(".credentials.json"),
+                claude.join(".claude.json"),
+                gemini.join(".gemini/oauth_creds.json"),
+            ])
+        );
+    }
+
+    #[test]
+    fn saved_sources_reconcile_registry_repair_add_remove_and_native_recreation() {
+        let directory = TempDir::new().unwrap();
+        let registry = directory.path().join("accounts.json");
+        let native = directory.path().join("native");
+        let mut watcher = SavedAccountWatcher::new(registry.clone(), &[Provider::Claude]);
+        // Exercise the fallback independently of platform event delivery.
+        watcher.watcher = None;
+        saved_registry(&registry, &[(Provider::Claude, &native)]);
+        assert!(reconcile_sources(&mut watcher));
+        let credential = native.join(".credentials.json");
+        assert!(watcher.sources.contains_key(&credential));
+        fs::create_dir_all(&native).unwrap();
+        fs::write(&credential, "first token").unwrap();
+        assert!(reconcile_sources(&mut watcher));
+        fs::write(&credential, "renewed native token").unwrap();
+        assert!(reconcile_sources(&mut watcher));
+        fs::remove_file(&credential).unwrap();
+        assert!(reconcile_sources(&mut watcher));
+        fs::write(&credential, "recovered token").unwrap();
+        assert!(reconcile_sources(&mut watcher));
+        assert!(!reconcile_sources(&mut watcher));
+
+        fs::write(&registry, "{unfinished").unwrap();
+        assert!(reconcile_sources(&mut watcher));
+        assert!(watcher.sources.contains_key(&credential));
+        saved_registry(&registry, &[]);
+        assert!(reconcile_sources(&mut watcher));
+        assert_eq!(watcher.sources.len(), 1);
+        assert!(watcher.sources.contains_key(&registry));
+        fs::write(&credential, "unselected native update").unwrap();
+        assert!(!reconcile_sources(&mut watcher));
+    }
+
+    #[test]
+    fn saved_source_native_events_wake_registry_reconciliation() {
+        let directory = TempDir::new().unwrap();
+        let registry = directory.path().join("accounts.json");
+        saved_registry(&registry, &[]);
+        let mut watcher = SavedAccountWatcher::new(registry.clone(), &[Provider::Claude]);
+        assert!(watcher.watcher.is_some());
+        saved_registry(&registry, &[(Provider::Claude, directory.path())]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !watcher.dirty.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "native registry event was not delivered"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(watcher.changed());
+        assert!(
+            watcher
+                .sources
+                .contains_key(&directory.path().join(".claude.json"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_sources_reconcile_symlink_targets_and_missing_parent_watches() {
+        let directory = TempDir::new().unwrap();
+        let registry = directory.path().join("accounts.json");
+        let native = directory.path().join("native");
+        saved_registry(&registry, &[(Provider::Gemini, &native)]);
+        let mut watcher = SavedAccountWatcher::new(registry, &[Provider::Gemini]);
+        let source = native.join(".gemini/oauth_creds.json");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let first = directory.path().join("first.json");
+        let second = directory.path().join("second.json");
+        fs::write(&first, "first login").unwrap();
+        fs::write(&second, "second login").unwrap();
+        std::os::unix::fs::symlink(&first, &source).unwrap();
+        assert!(reconcile_sources(&mut watcher));
+        assert!(watcher.roots.contains_key(source.parent().unwrap()));
+        assert!(
+            watcher
+                .event_paths
+                .lock()
+                .unwrap()
+                .contains(&first.canonicalize().unwrap())
+        );
+        fs::remove_file(&source).unwrap();
+        std::os::unix::fs::symlink(&second, &source).unwrap();
+        assert!(reconcile_sources(&mut watcher));
+        assert!(
+            watcher
+                .event_paths
+                .lock()
+                .unwrap()
+                .contains(&second.canonicalize().unwrap())
+        );
+        assert!(
+            !watcher
+                .event_paths
+                .lock()
+                .unwrap()
+                .contains(&first.canonicalize().unwrap())
+        );
+    }
 
     #[test]
     fn claude_sidecar_changes_only_when_the_login_changes() {
