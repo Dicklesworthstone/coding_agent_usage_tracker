@@ -538,9 +538,10 @@ failed refreshes retain the observation age and omit forecasts.
 
 In a direct live dashboard, select a saved account and press `s` to preview the
 change, then `y` to confirm. The change sets the default for future caut
-invocations that use the saved selection. For a linked Codex home, the next
-`caut run --provider codex` uses that account. Existing provider sessions retain
-their login. Explicit `--account` selections continue to select that account.
+invocations that use the saved selection. For linked Codex and Gemini homes,
+the next `caut run` invocation for that provider uses the selected account.
+Existing provider sessions retain their login. Explicit `--account` selections
+continue to select that account.
 
 The preview stays bound to the same saved account while observations refresh.
 Confirmation rechecks its credentials, source configuration, and the previous
@@ -2037,8 +2038,9 @@ and network/server failures do not trigger token renewal.
 
 ### `caut run`
 
-Run Codex using a saved, linked native home. The selected login applies to this
-invocation, including an interactive terminal session or a noninteractive task:
+Run Codex or Gemini using a saved, linked native home. The selected login applies
+to this invocation, including an interactive terminal session or a noninteractive
+task:
 
 ```bash
 caut token-accounts add --provider codex --label work --native-home ~/.codex-work
@@ -2049,11 +2051,17 @@ caut run --provider codex --account work -- exec "Review the failing tests"
 # Choose a linked profile for this invocation from its live quota
 caut run --provider codex --min-remaining 20 --dry-run --json
 caut run --provider codex --min-remaining 20 -- exec "Continue the implementation"
+
+# Use an existing Gemini CLI home containing .gemini/oauth_creds.json
+caut token-accounts add --provider gemini --label work --native-home ~/.gemini-work
+caut run --provider gemini --account work --dry-run --json
+caut run --provider gemini --account work -- --prompt "Review the failing tests"
+caut run --provider gemini --min-remaining 20 -- --prompt "Continue the implementation"
 ```
 
 Use `--account <label>`, `--account-index <1-based index>`, or omit both to use
-the saved active Codex account. The account must have been registered with
-`--native-home` and must still contain the enrolled user and workspace. A missing
+the provider's saved active account. The account must have been registered with
+`--native-home` and must still contain the enrolled login. A missing
 selection, copied static token, unavailable home, changed login, or unsupported
 credential store stops the launch. Token renewal for the same identity is allowed.
 
@@ -2072,10 +2080,10 @@ applies to the new process and preserves the saved default.
 
 A quota-aware `--dry-run` performs normal live quota reads and history/cache
 recording, then reports the chosen account, measured headroom, threshold,
-observation time and selection reason. It does not start Codex. An ordinary
+observation time and selection reason. It does not start a native process. An ordinary
 `--dry-run` without the threshold remains a local profile check.
 
-The child receives the verified `CODEX_HOME`, Codex's file credential store,
+For Codex, the child receives the verified `CODEX_HOME`, the file credential store,
 ChatGPT login mode, the enrolled workspace, and the OpenAI model provider.
 Ambient API/access-token overrides are removed. Execution uses Codex's
 `--no-daemon` option to keep the invocation attached to the selected home; the
@@ -2088,12 +2096,29 @@ Use separate short flags and values, such as `-m <model>`. To pass a literal
 prompt that resembles a reserved command or option, include Codex's own `--`,
 for example `caut run --provider codex -- exec -- "login"`.
 
-Standard input, output, and error belong to Codex during execution. On Unix,
-Codex replaces caut, retaining terminal control, signals, and the native exit
+For Gemini, the home must already contain `.gemini/settings.json` with
+`security.auth.selectedType` set to `oauth-personal`. Sign in with Gemini CLI
+using that `GEMINI_CLI_HOME` before registering the link. Launching pins that home,
+the enrolled project when present, and the normal Code Assist endpoint. Conflicting
+API keys, access tokens, ADC and project overrides are blanked in the child so a
+native `.env` file cannot restore them. Gemini retains ownership of token refresh
+and its native credential file.
+
+System, user and workspace settings must permit that OAuth login. External auth,
+sandbox, worktree and remote-control routing are not supported for a linked
+Gemini launch. Conflicting settings or sandbox environment files stop execution;
+caut does not rewrite them. Native settings and environment files are checked
+again alongside the login before handing over the terminal. Gemini accepts
+ordinary coding flags after `--`, such as `--prompt`, `--model`, `--resume` and
+`--output-format`; a second `--` marks literal positional prompts.
+
+Standard input, output, and error belong to the native CLI during execution. On Unix,
+the CLI replaces caut, retaining terminal control, signals, and the native exit
 status. `--dry-run` verifies the selection and reports the account, native home,
 executable, and process scope; it omits prompts, arguments, and credentials.
-Output format flags describe the preview or caut errors; put Codex's own flags,
-such as `exec --json`, after `--`. Launching does not change caut's saved default
+Output format flags describe the preview or caut errors; put native output flags,
+such as Codex's `exec --json` or Gemini's `--output-format json`, after `--`.
+Launching does not change caut's saved default
 or rewrite a provider login. Already-running coding sessions keep their accounts.
 
 ### `caut token-accounts`
@@ -2172,7 +2197,7 @@ require an observation cached for the exact current linked credential generation
 Claude links support usage, forecasts, watch, dashboards, daemon monitoring,
 MCP and saved-account rotation. They require file-backed subscription logins;
 keychain-only and Claude Console profiles are not linked. Token renewal remains
-owned by Claude Code, and `caut run` continues to launch Codex only. Selecting a
+owned by Claude Code. Native launch currently supports Codex and Gemini. Selecting a
 quota profile does not automatically add its local transcripts to cost reports;
 receipt source directories are configured separately.
 
@@ -2200,8 +2225,8 @@ plaintext link. When an ID token supplies the Google account subject, native
 renewal may replace the refresh token for that same subject. Without that
 identity evidence, a changed refresh token requires registering the link again.
 Links work with usage, forecasts, watch, daemon monitoring, MCP and saved-account
-rotation. They select caut's quota account; `caut run` continues to support Codex
-only.
+rotation. `caut run --provider gemini` also launches the linked login for a new
+local process, including optional live-quota selection with `--min-remaining`.
 
 Preview a quota-based rotation or apply it to caut's saved default:
 

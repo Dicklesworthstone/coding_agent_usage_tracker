@@ -83,7 +83,7 @@
       "additionalProperties": false,
       "required": ["provider", "account", "nativeHome", "executable", "scope"],
       "properties": {
-        "provider": { "const": "codex" },
+        "provider": { "enum": ["codex", "gemini"] },
         "account": { "type": "string", "minLength": 1 },
         "nativeHome": { "type": "string", "minLength": 1 },
         "executable": { "type": "string", "minLength": 1 },

@@ -1,7 +1,7 @@
-//! Execute Codex with a selected, identity-pinned native home.
+//! Execute a coding CLI with a selected, identity-pinned native home.
 //!
 //! The selected profile supplies the login for this invocation. Native
-//! credentials stay in Codex's store and caut's saved selection is unchanged.
+//! credentials stay in the native store and caut's saved selection is unchanged.
 //!
 //! Native CLI contracts were checked against `openai/codex`:
 //! - `codex-rs/login/src/auth/manager.rs` (environment precedence)
@@ -21,6 +21,8 @@ use crate::cli::args::{OutputFormat, UsageArgs};
 use crate::core::models::RobotOutput;
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
+use crate::providers::codex::CodexProfile;
+use crate::providers::gemini::GeminiProfile;
 use crate::storage::AppPaths;
 use crate::storage::config::Config;
 use crate::storage::token_accounts::{
@@ -30,11 +32,55 @@ use crate::storage::token_accounts::{
 use super::rotation::{preferred_account, ranked_accounts};
 use super::usage::{UsageResults, fetch_token_account_usage, saved_account_scopes};
 
+#[path = "run_gemini.rs"]
+mod gemini;
+
 /// Providers with verified native profile execution.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum RunProvider {
     /// Run the installed Codex CLI with a linked `ChatGPT` login
     Codex,
+    /// Run the installed Gemini CLI with a linked Google OAuth login
+    Gemini,
+}
+
+impl RunProvider {
+    const fn provider(self) -> Provider {
+        match self {
+            Self::Codex => Provider::Codex,
+            Self::Gemini => Provider::Gemini,
+        }
+    }
+
+    fn has_profile(self, account: &TokenAccount) -> bool {
+        let context = account.fetch_context();
+        match self {
+            Self::Codex => context.codex_profile.is_some(),
+            Self::Gemini => context.gemini_profile.is_some(),
+        }
+    }
+
+    fn verify_profile(self, account: &TokenAccount) -> Result<()> {
+        let context = account.fetch_context();
+        match self {
+            Self::Codex => context
+                .codex_profile
+                .map(|profile| profile.verified_launch_home().map(|_| ())),
+            Self::Gemini => context
+                .gemini_profile
+                .map(|profile| profile.verified_launch_home().map(|_| ())),
+        }
+        .ok_or_else(|| self.missing_profile())?
+    }
+
+    fn missing_profile(self) -> CautError {
+        let provider = self.provider();
+        CautError::Config(format!(
+            "caut run requires a linked {} home. Register one with: caut token-accounts add --provider {} --label <name> --native-home <directory>",
+            provider.display_name(),
+            provider.cli_name(),
+        ))
+    }
 }
 
 /// Launch a coding CLI using one of caut's linked native accounts.
@@ -58,14 +104,14 @@ pub struct RunArgs {
     #[arg(long, value_name = "PERCENT", conflicts_with_all = ["account", "account_index"])]
     pub min_remaining: Option<f64>,
 
-    /// Verify and show the launch destination without starting Codex
+    /// Verify and show the launch destination without starting the native CLI
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Arguments passed verbatim to Codex after --; omit for an interactive session.
+    /// Arguments passed verbatim to the native CLI after --; omit for an interactive session.
     /// Authentication, config-profile and remote-routing overrides are unsupported.
     /// Use separate short flags and values, and a second -- for literal prompts.
-    #[arg(last = true, value_name = "CODEX_ARGS", allow_hyphen_values = true)]
+    #[arg(last = true, value_name = "NATIVE_ARGS", allow_hyphen_values = true)]
     pub arguments: Vec<OsString>,
 }
 
@@ -108,6 +154,7 @@ struct LaunchQuota {
 // Registry records and private observation scopes are admission evidence only;
 // they must never be serialized, logged, or included in a dry-run report.
 struct QuotaEvidence {
+    provider: RunProvider,
     before: ProviderTokenAccountData,
     scopes: HashMap<(Provider, String), String>,
     results: UsageResults,
@@ -121,9 +168,104 @@ struct SelectedLaunch {
     evidence: Option<QuotaEvidence>,
 }
 
+enum NativeLaunch {
+    Codex {
+        profile: CodexProfile,
+        home: PathBuf,
+        workspace: String,
+    },
+    Gemini {
+        profile: GeminiProfile,
+        home: PathBuf,
+        project: Option<String>,
+        policy: gemini::LaunchPolicy,
+    },
+}
+
+impl NativeLaunch {
+    fn resolve(provider: RunProvider, account: &TokenAccount) -> Result<Self> {
+        let context = account.fetch_context();
+        match provider {
+            RunProvider::Codex => {
+                let profile = context
+                    .codex_profile
+                    .ok_or_else(|| provider.missing_profile())?;
+                let (home, workspace) = profile.verified_launch_home()?;
+                Ok(Self::Codex {
+                    profile,
+                    home,
+                    workspace,
+                })
+            }
+            RunProvider::Gemini => {
+                let profile = context
+                    .gemini_profile
+                    .ok_or_else(|| provider.missing_profile())?;
+                let (home, project) = profile.verified_launch_home()?;
+                let policy = gemini::LaunchPolicy::load(&home)?;
+                Ok(Self::Gemini {
+                    profile,
+                    home,
+                    project,
+                    policy,
+                })
+            }
+        }
+    }
+
+    fn home(&self) -> &Path {
+        match self {
+            Self::Codex { home, .. } | Self::Gemini { home, .. } => home,
+        }
+    }
+
+    fn command(&self, plan: &LaunchPlan, arguments: &[OsString]) -> Command {
+        match self {
+            Self::Codex { workspace, .. } => native_command(plan, workspace, arguments),
+            Self::Gemini {
+                project, policy, ..
+            } => policy.command(
+                &plan.executable,
+                &plan.native_home,
+                project.as_deref(),
+                arguments,
+            ),
+        }
+    }
+
+    fn verify(&self) -> Result<()> {
+        let unchanged = match self {
+            Self::Codex {
+                profile,
+                home,
+                workspace,
+            } => {
+                let current = profile.verified_launch_home()?;
+                current.0 == *home && current.1 == *workspace
+            }
+            Self::Gemini {
+                profile,
+                home,
+                project,
+                policy,
+            } => {
+                let current = profile.verified_launch_home()?;
+                policy.verify()?;
+                current.0 == *home && current.1 == *project
+            }
+        };
+        if !unchanged {
+            return Err(CautError::Config(
+                "The linked native home changed while preparing the launch; retry the native launch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Run the selected native account, or render a verified dry-run plan.
 ///
-/// On Unix the process is replaced with Codex, preserving terminal control,
+/// On Unix the process is replaced with the native CLI, preserving terminal control,
 /// signals and exit status. Other platforms wait and return the native process
 /// status. Output format flags apply only to the dry-run plan or caut errors;
 /// an actual invocation inherits stdin, stdout and stderr unchanged.
@@ -132,43 +274,32 @@ struct SelectedLaunch {
 /// Returns an error for an unsupported override, missing selection or CLI,
 /// unavailable native profile, changed identity, or failed process launch.
 pub async fn execute(args: &RunArgs, format: OutputFormat, pretty: bool) -> Result<ExitCode> {
-    validate_arguments(&args.arguments)?;
+    match args.provider {
+        RunProvider::Codex => validate_arguments(&args.arguments)?,
+        RunProvider::Gemini => gemini::validate_arguments(&args.arguments)?,
+    }
     validate_selection(args)?;
     let path = AppPaths::new().token_accounts_file();
     let selection = select_account(args, &path).await?;
-    let profile = selection.account.fetch_context().codex_profile.ok_or_else(|| {
-        CautError::Config(
-            "caut run requires a linked Codex home. Register one with: caut token-accounts add --provider codex --label <name> --native-home <directory>".into(),
-        )
-    })?;
-    let (native_home, workspace) = profile.verified_launch_home()?;
+    let native = NativeLaunch::resolve(args.provider, &selection.account)?;
+    let provider = args.provider.provider().cli_name();
     let executable =
-        which::which("codex").map_err(|_| CautError::ProviderNotFound("codex".into()))?;
+        which::which(provider).map_err(|_| CautError::ProviderNotFound(provider.into()))?;
     let plan = LaunchPlan {
-        provider: "codex",
+        provider,
         account: selection.account.label,
-        native_home,
+        native_home: native.home().to_path_buf(),
         executable,
         scope: "process",
         quota_selection: selection.quota,
     };
-    let mut command = native_command(&plan, &workspace, &args.arguments);
-    let verify_profile = || {
-        let (home, identity) = profile.verified_launch_home()?;
-        if home != plan.native_home || identity != workspace {
-            return Err(CautError::AuthInvalid {
-                provider: "codex".into(),
-                reason: "the linked Codex home changed while preparing the launch".into(),
-            });
-        }
-        Ok(())
-    };
+    let mut command = native.command(&plan, &args.arguments);
     if let Some(evidence) = selection.evidence {
         // Lock only while rechecking the decision. Release before handing off,
         // including on Windows where caut waits for the native child to exit.
         TokenAccountStore::try_with_locked_file(&path, |store, _| {
             evidence.verify(store)?;
-            verify_profile()
+            native.verify()
         })?
         .ok_or_else(|| {
             CautError::Config("Token accounts are being updated; retry the native launch".into())
@@ -176,7 +307,7 @@ pub async fn execute(args: &RunArgs, format: OutputFormat, pretty: bool) -> Resu
     } else {
         // A renewed token for the same identity is fine for an ordinary launch;
         // a changed workspace/user or a replaced directory must not start a child.
-        verify_profile()?;
+        native.verify()?;
     }
     if args.dry_run {
         println!("{}", render_plan(&plan, format, pretty)?);
@@ -216,7 +347,7 @@ fn validate_selection(args: &RunArgs) -> Result<()> {
 async fn select_account(args: &RunArgs, path: &Path) -> Result<SelectedLaunch> {
     let store = TokenAccountStore::load(path)?;
     if let Some(minimum) = args.min_remaining {
-        return select_with_headroom(&store, minimum).await;
+        return select_with_headroom(args.provider, &store, minimum).await;
     }
     let selection = AccountSelection {
         label: args.account.clone(),
@@ -231,10 +362,14 @@ async fn select_account(args: &RunArgs, path: &Path) -> Result<SelectedLaunch> {
             .transpose()?,
         all: false,
     };
-    let selected = store.resolve(Provider::Codex, &selection)?;
-    let account = selected
-        .first()
-        .ok_or_else(|| CautError::Config("No active Codex token account is configured".into()))?;
+    let provider = args.provider.provider();
+    let selected = store.resolve(provider, &selection)?;
+    let account = selected.first().ok_or_else(|| {
+        CautError::Config(format!(
+            "No active {} token account is configured",
+            provider.display_name(),
+        ))
+    })?;
     Ok(SelectedLaunch {
         account: (**account).clone(),
         quota: None,
@@ -242,9 +377,9 @@ async fn select_account(args: &RunArgs, path: &Path) -> Result<SelectedLaunch> {
     })
 }
 
-fn quota_args() -> UsageArgs {
+fn quota_args(provider: RunProvider) -> UsageArgs {
     UsageArgs {
-        provider: Some(Provider::Codex.cli_name().into()),
+        provider: Some(provider.provider().cli_name().into()),
         all_accounts: true,
         ..UsageArgs::default()
     }
@@ -252,7 +387,10 @@ fn quota_args() -> UsageArgs {
 
 /// Static saved tokens cannot launch a native home and are deliberately not
 /// fetched. A broken linked home is an error, rather than a silent exclusion.
-fn linked_store(before: &ProviderTokenAccountData) -> Result<TokenAccountStore> {
+fn linked_store(
+    provider: RunProvider,
+    before: &ProviderTokenAccountData,
+) -> Result<TokenAccountStore> {
     let mut ids = HashSet::new();
     let mut labels = HashSet::new();
     let mut linked = TokenAccountStore::empty();
@@ -267,51 +405,72 @@ fn linked_store(before: &ProviderTokenAccountData) -> Result<TokenAccountStore> 
                     .into(),
             ));
         }
-        if let Some(profile) = account.fetch_context().codex_profile {
-            profile.verified_launch_home()?;
-            linked.add(Provider::Codex, account.clone())?;
+        if provider.has_profile(account) {
+            provider.verify_profile(account)?;
+            linked.add(provider.provider(), account.clone())?;
         }
     }
-    if linked.get_all(Provider::Codex).is_empty() {
-        return Err(CautError::Config(
-            "Quota-aware launch requires at least one linked Codex home; static token accounts cannot launch Codex"
-                .into(),
-        ));
+    if linked.get_all(provider.provider()).is_empty() {
+        let name = provider.provider().display_name();
+        return Err(CautError::Config(format!(
+            "Quota-aware launch requires at least one linked {name} home; static token accounts cannot launch {name}"
+        )));
     }
     Ok(linked)
 }
 
-async fn select_with_headroom(store: &TokenAccountStore, minimum: f64) -> Result<SelectedLaunch> {
+async fn select_with_headroom(
+    provider: RunProvider,
+    store: &TokenAccountStore,
+    minimum: f64,
+) -> Result<SelectedLaunch> {
+    let name = provider.provider().display_name();
     let before = store
-        .get_provider(Provider::Codex)
-        .ok_or_else(|| CautError::Config("No saved Codex accounts are configured".into()))?
+        .get_provider(provider.provider())
+        .ok_or_else(|| CautError::Config(format!("No saved {name} accounts are configured")))?
         .clone();
     let scopes = saved_account_scopes(
-        &quota_args(),
+        &quota_args(provider),
         &Config::load_for_invocation()?,
-        linked_store(&before)?,
+        linked_store(provider, &before)?,
     )?;
-    let results = fetch_token_account_usage(Provider::Codex, linked_store(&before)?).await?;
-    verify_observations(&before, &scopes, &results)?;
+    let results =
+        fetch_token_account_usage(provider.provider(), linked_store(provider, &before)?).await?;
+    verify_observations(provider, &before, &scopes, &results)?;
     let active = before
         .accounts
         .get(before.clamped_active_index())
         .map(|account| account.label.as_str());
     let candidates = ranked_accounts(&results, active);
     let selected = preferred_account(&candidates, active, minimum).ok_or_else(|| {
-        quota_error("No linked Codex home meets the requested minimum with current live quota data")
+        quota_error(
+            provider,
+            &format!(
+                "No linked {name} home meets the requested minimum with current live quota data"
+            ),
+        )
     })?;
     let account = before
         .accounts
         .iter()
         .find(|account| account.label == selected.account)
-        .ok_or_else(|| quota_error("The measured native account is no longer configured"))?
+        .ok_or_else(|| {
+            quota_error(
+                provider,
+                "The measured native account is no longer configured",
+            )
+        })?
         .clone();
     let observed_at = results
         .payloads
         .iter()
         .find(|payload| payload.selected_account_id.as_deref() == Some(account.id.as_str()))
-        .ok_or_else(|| quota_error("The selected native account has no verified observation"))?
+        .ok_or_else(|| {
+            quota_error(
+                provider,
+                "The selected native account has no verified observation",
+            )
+        })?
         .usage
         .updated_at;
     let quota = LaunchQuota {
@@ -329,6 +488,7 @@ async fn select_with_headroom(store: &TokenAccountStore, minimum: f64) -> Result
         account,
         quota: Some(quota),
         evidence: Some(QuotaEvidence {
+            provider,
             before,
             scopes,
             results,
@@ -338,28 +498,33 @@ async fn select_with_headroom(store: &TokenAccountStore, minimum: f64) -> Result
     })
 }
 
-fn quota_error(message: &str) -> CautError {
+fn quota_error(provider: RunProvider, message: &str) -> CautError {
     CautError::ProviderUnavailable {
-        provider: Provider::Codex.cli_name().into(),
+        provider: provider.provider().cli_name().into(),
         message: message.into(),
     }
 }
 
 fn verify_observations(
+    provider: RunProvider,
     before: &ProviderTokenAccountData,
     scopes: &HashMap<(Provider, String), String>,
     results: &UsageResults,
 ) -> Result<()> {
     if !results.errors.is_empty() {
-        return Err(quota_error(&format!(
-            "Quota-aware launch requires successful observations for every linked Codex home: {}",
-            results.errors.join("; ")
-        )));
+        return Err(quota_error(
+            provider,
+            &format!(
+                "Quota-aware launch requires successful observations for every linked {} home: {}",
+                provider.provider().display_name(),
+                results.errors.join("; ")
+            ),
+        ));
     }
     let linked_count = before
         .accounts
         .iter()
-        .filter(|account| account.fetch_context().codex_profile.is_some())
+        .filter(|account| provider.has_profile(account))
         .count();
     let mut seen = HashSet::new();
     if scopes.len() != linked_count
@@ -369,10 +534,10 @@ fn verify_observations(
                 return true;
             };
             payload.cache.is_some()
-                || payload.provider != Provider::Codex.cli_name()
+                || payload.provider != provider.provider().cli_name()
                 || !seen.insert(id)
                 || scopes
-                    .get(&(Provider::Codex, id.clone()))
+                    .get(&(provider.provider(), id.clone()))
                     .is_none_or(|scope| payload.observation_scope.as_ref() != Some(scope))
                 || !before.accounts.iter().any(|account| {
                     account.id == *id && payload.account.as_deref() == Some(account.label.as_str())
@@ -380,7 +545,11 @@ fn verify_observations(
         })
     {
         return Err(quota_error(
-            "Every linked Codex home must have a live observation bound to its exact saved identity and source; cached or incomplete results cannot authorize a launch",
+            provider,
+            &format!(
+                "Every linked {} home must have a live observation bound to its exact saved identity and source; cached or incomplete results cannot authorize a launch",
+                provider.provider().display_name(),
+            ),
         ));
     }
     Ok(())
@@ -388,29 +557,34 @@ fn verify_observations(
 
 impl QuotaEvidence {
     fn verify(&self, store: &TokenAccountStore) -> Result<()> {
-        if store.get_provider(Provider::Codex) != Some(&self.before) {
-            return Err(CautError::Config(
-                "Saved Codex accounts changed during measurement; retry the native launch".into(),
-            ));
+        let name = self.provider.provider().display_name();
+        if store.get_provider(self.provider.provider()) != Some(&self.before) {
+            return Err(CautError::Config(format!(
+                "Saved {name} accounts changed during measurement; retry the native launch"
+            )));
         }
         let scopes = saved_account_scopes(
-            &quota_args(),
+            &quota_args(self.provider),
             &Config::load_for_invocation()?,
-            linked_store(&self.before)?,
+            linked_store(self.provider, &self.before)?,
         )?;
         if scopes != self.scopes {
-            return Err(CautError::Config(
-                "Codex credentials or source policy changed during measurement; retry the native launch"
-                    .into(),
-            ));
+            return Err(CautError::Config(format!(
+                "{name} credentials or source policy changed during measurement; retry the native launch"
+            )));
         }
-        verify_observations(&self.before, &scopes, &self.results)?;
+        verify_observations(self.provider, &self.before, &scopes, &self.results)?;
         let selected = self
             .before
             .accounts
             .iter()
             .find(|account| account.id == self.selected_id)
-            .ok_or_else(|| quota_error("The selected native account is no longer configured"))?;
+            .ok_or_else(|| {
+                quota_error(
+                    self.provider,
+                    "The selected native account is no longer configured",
+                )
+            })?;
         if !ranked_accounts(&self.results, None)
             .iter()
             .any(|candidate| {
@@ -418,6 +592,7 @@ impl QuotaEvidence {
             })
         {
             return Err(quota_error(
+                self.provider,
                 "The selected account's quota observation expired before launch; retry the measurement",
             ));
         }
@@ -534,10 +709,15 @@ fn render_plan(plan: &LaunchPlan, format: OutputFormat, pretty: bool) -> Result<
         }
         OutputFormat::Human | OutputFormat::Md => {
             let heading = if format == OutputFormat::Md { "# " } else { "" };
+            let provider_name = if plan.provider == "gemini" {
+                "Gemini"
+            } else {
+                "Codex"
+            };
             // Escape metadata so labels and paths cannot inject terminal control
             // sequences. Arguments and credentials never enter this view.
             let mut output = format!(
-                "{heading}Codex launch preview\n\nAccount: {}\nNative home: {}\nExecutable: {}\nScope: this process\n",
+                "{heading}{provider_name} launch preview\n\nAccount: {}\nNative home: {}\nExecutable: {}\nScope: this process\n",
                 serde_json::to_string(&plan.account)?,
                 serde_json::to_string(&plan.native_home)?,
                 serde_json::to_string(&plan.executable)?,
@@ -587,6 +767,23 @@ mod tests {
             panic!("expected run command");
         };
         assert_eq!(args.arguments, ["exec", "--json"].map(OsString::from));
+        let gemini = Cli::try_parse_from([
+            "caut",
+            "run",
+            "--provider",
+            "gemini",
+            "--",
+            "-p",
+            "private prompt",
+        ])
+        .unwrap();
+        let Some(Commands::Run(gemini_args)) = gemini.command else {
+            panic!("expected Gemini run command");
+        };
+        assert_eq!(
+            gemini_args.arguments,
+            ["-p", "private prompt"].map(OsString::from)
+        );
         for args in [
             vec!["caut", "run"],
             vec!["caut", "run", "--provider", "claude"],

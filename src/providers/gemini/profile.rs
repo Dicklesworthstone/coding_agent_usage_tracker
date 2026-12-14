@@ -111,6 +111,16 @@ impl GeminiProfile {
         identity_matches.then_some(native)
     }
 
+    /// Resolve the enrolled native home and project without exposing tokens.
+    /// Gemini CLI remains responsible for refreshing and persisting its login.
+    pub(crate) fn verified_launch_home(&self) -> Result<(PathBuf, Option<String>)> {
+        self.verified_login().ok_or_else(|| CautError::AuthInvalid {
+            provider: "gemini".into(),
+            reason: "the linked Gemini home is unavailable or its login identity changed; check .gemini/oauth_creds.json or link the new account".into(),
+        })?;
+        Ok((self.home.clone(), self.project.clone()))
+    }
+
     pub(crate) fn already_links(&self, candidate: &Self) -> bool {
         self.home == candidate.home
             || self.credentials_path == candidate.credentials_path

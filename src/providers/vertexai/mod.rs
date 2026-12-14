@@ -277,7 +277,7 @@ fn external_account_identity(value: &serde_json::Value) -> Result<Option<String>
             "executable-sourced Google federation is not enabled for Vertex AI quota reads",
         ));
     }
-    let regional_sts = reqwest::Url::parse(token_url).ok().is_some_and(|url| {
+    let regional_sts = reqwest::Url::parse(token_url).is_ok_and(|url| {
         url.scheme() == "https"
             && url.username().is_empty()
             && url.password().is_none()
@@ -518,14 +518,12 @@ fn credential_source(ctx: &FetchContext) -> Result<CredentialSource> {
         (raw, Some(file))
     };
     let workload = file.filter(|_| {
-        serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
-            .is_some_and(|value| {
-                matches!(
-                    value.get("type").and_then(serde_json::Value::as_str),
-                    Some("service_account" | "impersonated_service_account" | "external_account")
-                )
-            })
+        serde_json::from_str::<serde_json::Value>(&raw).is_ok_and(|value| {
+            matches!(
+                value.get("type").and_then(serde_json::Value::as_str),
+                Some("service_account" | "impersonated_service_account" | "external_account")
+            )
+        })
     });
     let credentials = if workload.is_some() {
         workload_credentials(&raw)?
