@@ -1533,6 +1533,11 @@ mod tests {
         .unwrap();
         let original = snapshot(&path, Provider::Claude, &selected).unwrap();
         let connection = Connection::open(&path).unwrap();
+        let original_roots: String = connection
+            .query_row("SELECT roots_json FROM session_usage_scopes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
         // These are valid JSON arrays accepted by the database constraint,
         // but they cannot describe the scope identified by the saved key.
         for corrupted_roots in [
@@ -1557,7 +1562,7 @@ mod tests {
         connection
             .execute(
                 "UPDATE session_usage_scopes SET roots_json=?1",
-                [serde_json::to_string(&selected).unwrap()],
+                [original_roots],
             )
             .unwrap();
         assert_eq!(

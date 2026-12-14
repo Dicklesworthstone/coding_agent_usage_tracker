@@ -137,7 +137,7 @@ impl SavedAccountWatcher {
                     Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
                         let paths = callback_paths
                             .lock()
-                            .unwrap_or_else(|error| error.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         event.paths.is_empty()
                             || event.paths.iter().any(|changed| {
                                 paths.iter().any(|source| source.starts_with(changed))
@@ -250,7 +250,7 @@ impl SavedAccountWatcher {
         *self
             .event_paths
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = paths;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = paths;
         let Some(watcher) = &mut self.watcher else {
             return;
         };
