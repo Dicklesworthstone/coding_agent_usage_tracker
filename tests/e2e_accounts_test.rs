@@ -1745,6 +1745,18 @@ async fn native_run_quota_rechecks_saved_id_source_and_native_profile_after_meas
         let fixture = quota_run_fixture(&server.uri(), false);
         let registry = fixture.registry();
         let root = fixture.root().to_path_buf();
+        if mutation == "credential" {
+            // A replacement for the same pinned login gets one fresh measurement.
+            // Rejected replacement quota must not authorize the native handoff.
+            Mock::given(method("GET"))
+                .and(path("/api/codex/usage"))
+                .and(header("Authorization", "Bearer changed-access-token"))
+                .and(header("ChatGPT-Account-Id", "work-space"))
+                .respond_with(ResponseTemplate::new(401))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
         Mock::given(method("GET"))
             .and(path("/api/codex/usage"))
             .and(header("Authorization", "Bearer work-access"))
@@ -1761,6 +1773,12 @@ async fn native_run_quota_rechecks_saved_id_source_and_native_profile_after_meas
             .output()
             .unwrap();
         fixture.assert_not_started(&output);
+        if mutation == "credential" {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("requires successful observations for every linked Codex home")
+            );
+        }
         if mutation == "registry" {
             let saved: Value = serde_json::from_slice(&fixture.registry()).unwrap();
             assert_eq!(
@@ -1770,7 +1788,13 @@ async fn native_run_quota_rechecks_saved_id_source_and_native_profile_after_meas
         } else {
             assert_eq!(fixture.registry(), registry);
         }
-        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        let expected_requests = if mutation == "credential" { 3 } else { 2 };
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            expected_requests,
+            "{mutation}"
+        );
+        server.verify().await;
     }
 }
 
