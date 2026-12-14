@@ -199,14 +199,15 @@ fn default_system_settings() -> PathBuf {
 
 fn validate_sandbox_environment() -> Result<()> {
     let sandbox = std::env::var_os("SANDBOX").is_some_and(|value| !value.is_empty());
-    let configured = std::env::var("GEMINI_SANDBOX")
-        .map(|value| {
+    let configured = std::env::var("GEMINI_SANDBOX").map_or_else(
+        |_| std::env::var_os("GEMINI_SANDBOX").is_some(),
+        |value| {
             !matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "" | "0" | "false"
             )
-        })
-        .unwrap_or_else(|_| std::env::var_os("GEMINI_SANDBOX").is_some());
+        },
+    );
     if sandbox || configured {
         return Err(policy_error(
             "native sandbox routing is unsupported for account-bound launch; use a local Gemini process",
