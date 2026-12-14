@@ -1769,6 +1769,110 @@ fn session_cli_filters_resumed_usage_and_groups_projects_after_deduplication() {
     assert_json_cost(&projects[1]["totalCostUsd"], 0.003_015);
 }
 
+fn write_temporal_activity_fixture(root: &Path) {
+    let logs = root.join("projects/activity");
+    fs::create_dir_all(&logs).unwrap();
+    let records = [
+        (
+            "known",
+            Some("2026-11-20T10:00:00Z"),
+            "claude-sonnet-4-6",
+            1_000,
+        ),
+        (
+            "unknown",
+            Some("2026-11-20T11:00:00Z"),
+            "unpriced-test-model",
+            2_000,
+        ),
+        ("undated", None, "claude-sonnet-4-6", 90_000),
+    ]
+    .map(|(id, at, model, input)| {
+        serde_json::json!({
+            "type": "assistant", "sessionId": "activity", "requestId": id,
+            "timestamp": at, "cwd": "/work/activity",
+            "message": {"id": id, "model": model, "usage": {
+                "input_tokens": input, "output_tokens": 100, "cache_read_input_tokens": 50
+            }}
+        })
+        .to_string()
+    })
+    .join("\n");
+    fs::write(logs.join("active.jsonl"), &records).unwrap();
+    fs::write(logs.join("archive.jsonl"), &records).unwrap();
+}
+
+#[test]
+fn session_cli_time_activity_keeps_dated_receipts_and_pricing_coverage_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    write_temporal_activity_fixture(temp.path());
+    let period = [
+        "--since",
+        "2026-11-20T00:00:00Z",
+        "--until",
+        "2026-11-21T00:00:00Z",
+    ];
+    for grouping in ["hour", "weekday"] {
+        let mut args = vec!["--by-time", grouping];
+        args.extend(period);
+        let output = isolated_local_json_with("session", "claude", temp.path(), &args);
+        assert_eq!(output["coverageComplete"], false);
+        assert_eq!(output["totals"]["sessionCount"], 1);
+        assert_eq!(output["totals"]["totalInputTokens"], 3_000);
+        assert_eq!(output["totals"]["totalOutputTokens"], 200);
+        assert_eq!(output["totals"]["totalCacheReadTokens"], 100);
+        assert_json_cost(&output["totals"]["totalCostUsd"], 0.012_03);
+        assert_json_cost(&output["totals"]["fallbackCostUsd"], 0.007_515);
+        let activity = &output["activity"];
+        assert_eq!(activity["groupBy"], grouping);
+        assert_eq!(activity["timezone"], "UTC");
+        assert_eq!(activity["undatedResponseCount"], 1);
+        let buckets = activity["buckets"].as_array().unwrap();
+        assert_eq!(
+            buckets
+                .iter()
+                .map(|row| row["responseCount"].as_u64().unwrap())
+                .sum::<u64>(),
+            2
+        );
+        assert_eq!(
+            buckets
+                .iter()
+                .map(|row| row["totalTokens"].as_i64().unwrap())
+                .sum::<i64>(),
+            3_300
+        );
+        let known: f64 = buckets
+            .iter()
+            .map(|row| row["knownCostUsd"].as_f64().unwrap())
+            .sum();
+        assert!((known - 0.004_515).abs() < 1e-12);
+        assert_eq!(buckets.last().unwrap()["pricingComplete"], false);
+        if grouping == "hour" {
+            assert_eq!(buckets.len(), 2);
+            assert_eq!(buckets[0]["label"], "10:00");
+            assert_eq!(buckets[1]["label"], "11:00");
+            assert_eq!(buckets[0]["sessionCount"], 1);
+            assert_eq!(buckets[1]["sessionCount"], 1);
+        } else {
+            assert_eq!(buckets.len(), 1);
+            assert_eq!(buckets[0]["label"], "Friday");
+            assert_eq!(buckets[0]["sessionCount"], 1);
+        }
+        for format in ["human", "md"] {
+            isolated_local_command("session", "claude", temp.path())
+                .args(&args)
+                .args(["--format", format, "--no-color"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("(UTC)"))
+                .stdout(predicate::str::contains("observed subtotals"))
+                .stdout(predicate::str::contains("fallback"))
+                .stdout(predicate::str::contains("omitted 1 response"));
+        }
+    }
+}
+
 #[test]
 fn session_cli_can_find_old_sessions_without_misattributing_them_to_today() {
     let temp = tempfile::TempDir::new().unwrap();

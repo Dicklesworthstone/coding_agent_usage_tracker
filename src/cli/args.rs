@@ -719,16 +719,26 @@ pub struct DashboardArgs {
     pub api_token_file: Option<std::path::PathBuf>,
 }
 
+/// UTC calendar buckets for recorded session activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionTimeGrouping {
+    /// Combine responses from the same hour of the day (00 through 23 UTC)
+    Hour,
+    /// Combine responses from the same weekday (Monday through Sunday UTC)
+    Weekday,
+}
+
 /// Arguments for the `session` command.
 #[derive(Parser, Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)] // Clap switches; report modes are mutually exclusive.
 pub struct SessionArgs {
     /// Show a session from any date by ID (unique partial match supported)
-    #[arg(long, value_name = "ID", conflicts_with_all = ["list", "by_project", "by_model"])]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["list", "by_project", "by_model", "by_time"])]
     pub id: Option<String>,
 
     /// List recent sessions across all history, newest first
-    #[arg(long, short = 'l', conflicts_with_all = ["by_project", "by_model"])]
+    #[arg(long, short = 'l', conflicts_with_all = ["by_project", "by_model", "by_time"])]
     pub list: bool,
 
     /// Show usage recorded since local midnight (not entire resumed sessions)
@@ -744,12 +754,21 @@ pub struct SessionArgs {
     pub until: Option<String>,
 
     /// Aggregate costs by project (last 30 days unless a date range is given)
-    #[arg(long, visible_alias = "project", conflicts_with = "by_model")]
+    #[arg(long, visible_alias = "project", conflicts_with_all = ["by_model", "by_time"])]
     pub by_project: bool,
 
     /// Aggregate tokens and costs by model (last 30 days unless dates are given)
     #[arg(long)]
     pub by_model: bool,
+
+    /// Aggregate recorded tokens and costs by UTC hour or weekday (last 30 days)
+    #[arg(
+        long,
+        value_enum,
+        value_name = "HOUR|WEEKDAY",
+        conflicts_with = "by_model"
+    )]
+    pub by_time: Option<SessionTimeGrouping>,
 
     /// Filter by provider (claude, codex, gemini)
     #[arg(long, short = 'p', value_name = "PROVIDER")]

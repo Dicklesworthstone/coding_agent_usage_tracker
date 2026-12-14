@@ -1,14 +1,14 @@
 //! Session cost attribution command.
 //!
-//! Implements `caut session` to show session, project and model cost breakdowns
+//! Implements `caut session` to show session, project, model and time cost breakdowns
 //! from Claude Code, Codex and Gemini CLI session logs.
 
-use crate::cli::args::{OutputFormat, SessionArgs};
+use crate::cli::args::{OutputFormat, SessionArgs, SessionTimeGrouping};
 use crate::core::pricing::{PricingTable, SessionCostCalculator, SessionModelCost};
 use crate::core::provider::Provider;
 use crate::core::session_logs::{ResponseProject, SessionLogFinder, SessionUsage};
 use crate::error::{CautError, Result};
-use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike, Utc};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,7 +52,7 @@ impl SessionPeriod {
         } else {
             Self {
                 start_inclusive: Some(
-                    now - if args.by_project || args.by_model {
+                    now - if args.by_project || args.by_model || args.by_time.is_some() {
                         Duration::days(30)
                     } else {
                         Duration::hours(24)
@@ -200,6 +200,8 @@ pub struct SessionOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<TimeActivity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub totals: Option<SessionTotals>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
@@ -253,6 +255,38 @@ pub struct ModelSummary {
     pub fallback_cost_usd: f64,
 }
 
+/// Actual receipt activity grouped by a UTC calendar component.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeActivity {
+    pub group_by: SessionTimeGrouping,
+    pub timezone: &'static str,
+    /// These responses cannot be assigned to a calendar bucket or date range.
+    pub undated_response_count: usize,
+    /// Only buckets with dated observations are included; missing data is not zero.
+    pub buckets: Vec<TimeBucketSummary>,
+}
+
+/// Each response belongs to one bucket, but a session can span several buckets.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeBucketSummary {
+    /// Hour 0..23, or weekday 0..6 with Monday first.
+    pub index: u32,
+    pub label: String,
+    pub session_count: usize,
+    pub response_count: usize,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub total_tokens: i64,
+    pub known_cost_usd: f64,
+    pub fallback_cost_usd: f64,
+    pub total_cost_usd: f64,
+    pub pricing_complete: bool,
+}
+
 /// Build session output data without rendering.
 ///
 /// This is the shared data-building logic used by both `execute` (the CLI
@@ -298,40 +332,19 @@ fn build_session_output_selected(
 ) -> Result<SessionOutput> {
     let period = SessionPeriod::from_args(args, now)?;
 
-    let mut usages = Vec::new();
     let mut errors = Vec::new();
     let calculator = SessionCostCalculator::with_pricing(PricingTable::configured()?);
-
-    for &provider in providers {
-        usages.extend(collect_provider_sessions(provider, finder, &mut errors));
-    }
-
-    select_session_id(&mut usages, args.id.as_deref()).map_err(|error| {
-        if errors.is_empty() {
-            error
-        } else {
-            CautError::Config(format!(
-                "{error}; source coverage is incomplete: {}",
-                errors.join("; ")
-            ))
-        }
-    })?;
+    let usages = collect_selected_sessions(providers, finder, args.id.as_deref(), &mut errors)?;
 
     let mut sessions = Vec::new();
     let mut project_sessions = Vec::new();
+    let mut time_buckets = BTreeMap::new();
     let mut undated_by_provider = BTreeMap::new();
     for (provider, mut usage) in usages {
-        if period.is_bounded() {
-            let undated =
-                usage.retain_response_period(period.start_inclusive, period.end_exclusive);
-            if undated > 0 {
-                *undated_by_provider
-                    .entry(provider.cli_name().to_string())
-                    .or_insert(0_usize) += undated;
-            }
-            if usage.responses.is_empty() {
-                continue;
-            }
+        if (period.is_bounded() || args.by_time.is_some())
+            && !retain_period_usage(&mut usage, provider, &period, &mut undated_by_provider)
+        {
+            continue;
         }
         if args.by_project {
             for (project, part) in usage.project_usages() {
@@ -341,6 +354,9 @@ fn build_session_output_selected(
                 ));
             }
         }
+        if let Some(group_by) = args.by_time {
+            aggregate_time_activity(&usage, group_by, &calculator, &mut time_buckets);
+        }
         sessions.push(SessionSummary::from_usage(
             &usage,
             provider,
@@ -348,11 +364,12 @@ fn build_session_output_selected(
             args.id.is_some() || args.by_model,
         ));
     }
-    for (provider, undated) in undated_by_provider {
-        errors.push(format!(
-            "{provider}: omitted {undated} response(s) without timestamps from the selected period; use --list or --id without dates to inspect all available responses"
-        ));
-    }
+    let undated_response_count = undated_by_provider
+        .values()
+        .fold(0_usize, |total, count| total.saturating_add(*count));
+    errors.extend(undated_by_provider.into_iter().map(|(provider, undated)| {
+        format!("{provider}: omitted {undated} response(s) without timestamps from the selected period; use --list or --id without dates to inspect all available responses")
+    }));
     if let Some(id) = args.id.as_deref()
         && sessions.is_empty()
     {
@@ -402,6 +419,12 @@ fn build_session_output_selected(
         sessions,
         projects,
         models,
+        activity: args.by_time.map(|group_by| TimeActivity {
+            group_by,
+            timezone: "UTC",
+            undated_response_count,
+            buckets: time_buckets.into_values().collect(),
+        }),
         totals,
         errors,
     })
@@ -417,19 +440,42 @@ fn selection_totals(
         || args.today
         || args.by_project
         || args.by_model
+        || args.by_time.is_some()
         || period.is_bounded())
     .then(|| calculate_totals(sessions))
 }
 
+fn retain_period_usage(
+    usage: &mut SessionUsage,
+    provider: Provider,
+    period: &SessionPeriod,
+    undated_by_provider: &mut BTreeMap<String, usize>,
+) -> bool {
+    let undated = usage.retain_response_period(period.start_inclusive, period.end_exclusive);
+    if undated > 0 {
+        let count = undated_by_provider
+            .entry(provider.cli_name().to_string())
+            .or_default();
+        *count = count.saturating_add(undated);
+    }
+    !usage.responses.is_empty()
+}
+
 fn validate_session_selection(args: &SessionArgs) -> Result<Vec<Provider>> {
-    if [args.id.is_some(), args.list, args.by_project, args.by_model]
-        .into_iter()
-        .filter(|selected| *selected)
-        .count()
+    if [
+        args.id.is_some(),
+        args.list,
+        args.by_project,
+        args.by_model,
+        args.by_time.is_some(),
+    ]
+    .into_iter()
+    .filter(|selected| *selected)
+    .count()
         > 1
     {
         return Err(CautError::Config(
-            "Choose only one of --id, --list, --by-project, or --by-model".to_string(),
+            "Choose only one of --id, --list, --by-project, --by-model, or --by-time".to_string(),
         ));
     }
     if args.id.as_deref().is_some_and(|id| id.trim().is_empty()) {
@@ -455,6 +501,29 @@ fn validate_session_selection(args: &SessionArgs) -> Result<Vec<Provider>> {
         )));
     }
     Ok(providers)
+}
+
+fn collect_selected_sessions(
+    providers: &[Provider],
+    finder: &SessionLogFinder,
+    id: Option<&str>,
+    errors: &mut Vec<String>,
+) -> Result<Vec<(Provider, SessionUsage)>> {
+    let mut usages = Vec::new();
+    for &provider in providers {
+        usages.extend(collect_provider_sessions(provider, finder, errors));
+    }
+    select_session_id(&mut usages, id).map_err(|error| {
+        if errors.is_empty() {
+            error
+        } else {
+            CautError::Config(format!(
+                "{error}; source coverage is incomplete: {}",
+                errors.join("; ")
+            ))
+        }
+    })?;
+    Ok(usages)
 }
 
 fn collect_provider_sessions(
@@ -536,6 +605,68 @@ fn aggregate_projects(
             .then_with(|| a.attribution.cmp(b.attribution))
     });
     projects
+}
+
+fn aggregate_time_activity(
+    usage: &SessionUsage,
+    group_by: SessionTimeGrouping,
+    calculator: &SessionCostCalculator,
+    buckets: &mut BTreeMap<u32, TimeBucketSummary>,
+) {
+    // Split each already deduplicated session by response time. A response's
+    // own model, tariff date and service tier remain intact for pricing.
+    let mut grouped = BTreeMap::<u32, (String, SessionUsage)>::new();
+    for response in &usage.responses {
+        let Some(timestamp) = response.timestamp else {
+            continue;
+        };
+        let index = match group_by {
+            SessionTimeGrouping::Hour => timestamp.hour(),
+            SessionTimeGrouping::Weekday => timestamp.weekday().num_days_from_monday(),
+        };
+        let (_, part) = grouped.entry(index).or_insert_with(|| {
+            let label = match group_by {
+                SessionTimeGrouping::Hour => format!("{index:02}:00"),
+                SessionTimeGrouping::Weekday => timestamp.format("%A").to_string(),
+            };
+            (
+                label,
+                SessionUsage {
+                    session_id: usage.session_id.clone(),
+                    ..SessionUsage::default()
+                },
+            )
+        });
+        part.responses.push(response.clone());
+    }
+    for (index, (label, mut part)) in grouped {
+        part.refresh_totals();
+        let cost = calculator.calculate(&part);
+        let row = buckets.entry(index).or_insert_with(|| TimeBucketSummary {
+            index,
+            label,
+            pricing_complete: true,
+            ..TimeBucketSummary::default()
+        });
+        row.session_count = row.session_count.saturating_add(1);
+        row.response_count = row.response_count.saturating_add(part.responses.len());
+        row.input_tokens = row.input_tokens.saturating_add(part.input_tokens);
+        row.output_tokens = row.output_tokens.saturating_add(part.output_tokens);
+        row.cache_read_tokens = row.cache_read_tokens.saturating_add(part.cache_read_tokens);
+        row.cache_creation_tokens = row
+            .cache_creation_tokens
+            .saturating_add(part.cache_creation_tokens);
+        row.total_tokens = row
+            .total_tokens
+            .saturating_add(part.input_tokens)
+            .saturating_add(part.output_tokens)
+            .saturating_add(part.cache_read_tokens)
+            .saturating_add(part.cache_creation_tokens);
+        row.known_cost_usd += (cost.total_usd - cost.fallback_cost_usd).max(0.0);
+        row.fallback_cost_usd += cost.fallback_cost_usd;
+        row.total_cost_usd += cost.total_usd;
+        row.pricing_complete &= cost.model_known;
+    }
 }
 
 fn aggregate_models(sessions: &[SessionSummary]) -> Vec<ModelSummary> {
@@ -654,7 +785,7 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
     let mut buf = String::new();
     render_coverage(&mut buf, output);
 
-    if output.sessions.is_empty() {
+    if output.sessions.is_empty() && output.activity.is_none() {
         writeln!(buf, "No sessions found in the specified time range.").ok();
         writeln!(buf, "\nTip: Use --today to show all sessions from today,").ok();
         writeln!(buf, "     or --list to show recent sessions.").ok();
@@ -663,7 +794,9 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
     }
 
     // Header
-    let title = if output.sessions.len() == 1 {
+    let title = if output.activity.is_some() {
+        "Session Activity"
+    } else if output.sessions.len() == 1 {
         "Session Summary"
     } else {
         "Session Summaries"
@@ -677,7 +810,9 @@ fn render_human(output: &SessionOutput, no_color: bool) -> String {
 
     render_period(&mut buf, &output.period);
 
-    if !output.models.is_empty() {
+    if let Some(activity) = &output.activity {
+        render_human_activity(&mut buf, activity);
+    } else if !output.models.is_empty() {
         render_human_models(&mut buf, &output.models);
     } else if output.projects.is_empty() {
         for session in &output.sessions {
@@ -748,6 +883,57 @@ fn render_period(buf: &mut String, period: &SessionPeriod) {
     } else {
         writeln!(buf, "Recorded sessions across all available history.\n").ok();
     }
+}
+
+const fn activity_heading(activity: &TimeActivity) -> &'static str {
+    match activity.group_by {
+        SessionTimeGrouping::Hour => "Usage by Hour of Day (UTC)",
+        SessionTimeGrouping::Weekday => "Usage by Weekday (UTC)",
+    }
+}
+
+fn render_activity_notes(buf: &mut String) {
+    use std::fmt::Write;
+    writeln!(
+        buf,
+        "\nOnly buckets with dated responses are shown, combined across the selected period. A session spanning buckets counts once in each row. Costs are token-price estimates; known and fallback pricing are shown separately.\n"
+    )
+    .ok();
+}
+
+fn render_human_activity(buf: &mut String, activity: &TimeActivity) {
+    use std::fmt::Write;
+    writeln!(buf, "{}\n", activity_heading(activity)).ok();
+    if activity.buckets.is_empty() {
+        writeln!(buf, "No dated responses found in the selected period.").ok();
+    }
+    for bucket in &activity.buckets {
+        writeln!(
+            buf,
+            "{}: ${:.4} estimated (${:.4} known + ${:.4} fallback)",
+            bucket.label, bucket.total_cost_usd, bucket.known_cost_usd, bucket.fallback_cost_usd
+        )
+        .ok();
+        writeln!(
+            buf,
+            "  {} sessions | {} responses | {} in / {} out / {} cache read / {} cache write",
+            bucket.session_count,
+            bucket.response_count,
+            bucket.input_tokens,
+            bucket.output_tokens,
+            bucket.cache_read_tokens,
+            bucket.cache_creation_tokens
+        )
+        .ok();
+        if !bucket.pricing_complete {
+            writeln!(
+                buf,
+                "  Some responses lack a known price; fallback estimates are included."
+            )
+            .ok();
+        }
+    }
+    render_activity_notes(buf);
 }
 
 fn render_human_models(buf: &mut String, models: &[ModelSummary]) {
@@ -1019,7 +1205,7 @@ fn render_markdown(output: &SessionOutput) -> String {
     )
     .ok();
 
-    if output.sessions.is_empty() {
+    if output.sessions.is_empty() && output.activity.is_none() {
         writeln!(buf, "No sessions found.\n").ok();
         render_warnings(&mut buf, &output.errors);
         return buf;
@@ -1028,7 +1214,9 @@ fn render_markdown(output: &SessionOutput) -> String {
     render_period(&mut buf, &output.period);
     render_markdown_projects(&mut buf, &output.projects);
 
-    if output.models.is_empty() {
+    if let Some(activity) = &output.activity {
+        render_markdown_activity(&mut buf, activity);
+    } else if output.models.is_empty() {
         render_markdown_sessions(&mut buf, &output.sessions);
     } else {
         render_markdown_model_summary(&mut buf, &output.models);
@@ -1063,6 +1251,54 @@ fn render_markdown(output: &SessionOutput) -> String {
     render_warnings(&mut buf, &output.errors);
 
     buf
+}
+
+fn render_markdown_activity(buf: &mut String, activity: &TimeActivity) {
+    use std::fmt::Write;
+    writeln!(buf, "## {}\n", activity_heading(activity)).ok();
+    if activity.buckets.is_empty() {
+        writeln!(buf, "No dated responses found in the selected period.").ok();
+    } else {
+        writeln!(
+            buf,
+            "| Time (UTC) | Sessions | Responses | Input | Output | Cache read | Cache write | Known estimate | Fallback estimate | Total estimate |"
+        )
+        .ok();
+        writeln!(
+            buf,
+            "|------------|----------|-----------|-------|--------|------------|-------------|----------------|-------------------|----------------|"
+        )
+        .ok();
+        for bucket in &activity.buckets {
+            writeln!(
+                buf,
+                "| {} | {} | {} | {} | {} | {} | {} | ${:.4} | ${:.4} | ${:.4} |",
+                bucket.label,
+                bucket.session_count,
+                bucket.response_count,
+                bucket.input_tokens,
+                bucket.output_tokens,
+                bucket.cache_read_tokens,
+                bucket.cache_creation_tokens,
+                bucket.known_cost_usd,
+                bucket.fallback_cost_usd,
+                bucket.total_cost_usd
+            )
+            .ok();
+        }
+        if activity
+            .buckets
+            .iter()
+            .any(|bucket| !bucket.pricing_complete)
+        {
+            writeln!(
+                buf,
+                "\nSome responses lack a known price; fallback estimates are included."
+            )
+            .ok();
+        }
+    }
+    render_activity_notes(buf);
 }
 
 fn render_markdown_sessions(buf: &mut String, sessions: &[SessionSummary]) {
@@ -2144,6 +2380,253 @@ mod tests {
         assert!(!markdown.contains('\x1b'));
     }
 
+    #[test]
+    fn hour_activity_deduplicates_before_date_filtering_and_uses_response_hours() {
+        let root = tempfile::tempdir().unwrap();
+        let records = vec![
+            claude_record("first", "before", Some("2026-11-20T09:59:59Z"), 90_000),
+            claude_record("first", "start", Some("2026-11-20T10:00:00Z"), 1_000),
+            claude_record("first", "next-day", Some("2026-11-21T10:15:00Z"), 2_000),
+            claude_record("first", "offset", Some("2026-11-20T06:30:00-05:00"), 3_000),
+            claude_record("second", "same-hour", Some("2026-11-20T10:40:00Z"), 4_000),
+            claude_record("second", "end", Some("2026-11-22T00:00:00Z"), 80_000),
+            claude_record("second", "undated", None, 100_000),
+        ];
+        write_claude_log(root.path(), "active.jsonl", &records);
+        let mut replay = records;
+        replay[0] = claude_record("first", "before", Some("2026-11-20T10:05:00Z"), 90_000);
+        replay.push("malformed response".into());
+        write_claude_log(root.path(), "replay.jsonl", &replay);
+        let report = build_session_output_with(
+            &SessionArgs {
+                by_time: Some(SessionTimeGrouping::Hour),
+                provider: Some("claude".into()),
+                since: Some("2026-11-20T10:00:00Z".into()),
+                until: Some("2026-11-22T00:00:00Z".into()),
+                ..SessionArgs::default()
+            },
+            &fixture_finder(root.path()),
+            timestamp("2026-11-25T12:00:00Z"),
+        )
+        .unwrap();
+        assert!(!report.coverage_complete);
+        let activity = report.activity.as_ref().unwrap();
+        assert_eq!(activity.undated_response_count, 1);
+        assert_eq!(activity.timezone, "UTC");
+        assert_eq!(activity.buckets.len(), 2);
+        let ten = &activity.buckets[0];
+        assert_eq!((ten.index, ten.label.as_str()), (10, "10:00"));
+        assert_eq!((ten.session_count, ten.response_count), (2, 3));
+        assert_eq!((ten.input_tokens, ten.output_tokens), (7_000, 300));
+        assert_eq!(ten.cache_read_tokens, 300);
+        let eleven = &activity.buckets[1];
+        assert_eq!(
+            (eleven.index, eleven.session_count, eleven.response_count),
+            (11, 1, 1)
+        );
+        assert_eq!(eleven.input_tokens, 3_000);
+        let totals = report.totals.as_ref().unwrap();
+        assert_eq!(totals.session_count, 2);
+        assert_eq!(
+            totals.total_input_tokens,
+            ten.input_tokens + eleven.input_tokens
+        );
+        assert!((totals.total_cost_usd - ten.total_cost_usd - eleven.total_cost_usd).abs() < 1e-12);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("malformed JSON"))
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("omitted 1 response"))
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["activity"]["groupBy"], "hour");
+        assert_eq!(json["activity"]["buckets"][0]["totalTokens"], 7_600);
+        assert_eq!(json["activity"]["buckets"][0]["pricingComplete"], true);
+        assert!(render_human(&report, true).contains("Usage by Hour of Day (UTC)"));
+        let markdown = render_markdown(&report);
+        assert!(markdown.contains("| 10:00 | 2 | 3 | 7000 | 300 | 300 | 0 |"));
+        assert!(markdown.contains("observed subtotals"));
+        assert!(!markdown.contains("| Provider | Session |"));
+    }
+
+    #[test]
+    fn weekday_activity_uses_utc_monday_order_and_distinct_sessions_across_weeks() {
+        let root = tempfile::tempdir().unwrap();
+        write_claude_log(
+            root.path(),
+            "weekdays.jsonl",
+            &[
+                claude_record("repeat", "sunday", Some("2026-11-22T23:00:00Z"), 1_000),
+                claude_record("repeat", "monday", Some("2026-11-22T23:30:00-02:00"), 2_000),
+                claude_record("repeat", "last-week", Some("2026-11-16T11:00:00Z"), 3_000),
+            ],
+        );
+        let now = timestamp("2026-11-25T12:00:00Z");
+        let report = build_session_output_with(
+            &SessionArgs {
+                by_time: Some(SessionTimeGrouping::Weekday),
+                provider: Some("claude".into()),
+                ..SessionArgs::default()
+            },
+            &fixture_finder(root.path()),
+            now,
+        )
+        .unwrap();
+        assert!(report.coverage_complete);
+        assert_eq!(
+            report.period.start_inclusive,
+            Some(now - Duration::days(30))
+        );
+        let buckets = &report.activity.as_ref().unwrap().buckets;
+        assert_eq!(buckets.len(), 2);
+        assert_eq!((buckets[0].index, buckets[0].label.as_str()), (0, "Monday"));
+        assert_eq!(
+            (buckets[0].session_count, buckets[0].response_count),
+            (1, 2)
+        );
+        assert_eq!(buckets[0].input_tokens, 5_000);
+        assert_eq!((buckets[1].index, buckets[1].label.as_str()), (6, "Sunday"));
+        assert_eq!(buckets[1].input_tokens, 1_000);
+        assert_eq!(report.totals.as_ref().unwrap().session_count, 1);
+        assert!(render_human(&report, true).contains("Usage by Weekday (UTC)"));
+        assert!(render_markdown(&report).contains("| Monday | 1 | 2 |"));
+    }
+
+    fn activity_response(
+        at: &str,
+        model: &str,
+        tokens: crate::core::pricing::ResponseTokens,
+    ) -> crate::core::session_logs::SessionResponse {
+        crate::core::session_logs::SessionResponse {
+            timestamp: Some(timestamp(at)),
+            model: model.into(),
+            tokens,
+            project: ResponseProject::Unknown,
+            dedup_key: None,
+            dedup_aliases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn time_activity_preserves_historical_rates_cache_tokens_and_fallback_estimates() {
+        use crate::core::pricing::ResponseTokens;
+
+        let mut source = String::new();
+        for (date, rate) in [("2026-11-01", 2), ("2026-11-02", 4)] {
+            use std::fmt::Write;
+            writeln!(source, "[[historical]]\nmodel = 'claude-sonnet-4-6'\neffective_from = '{date}'\n[historical.rates]\ninput_per_million = {rate}\noutput_per_million = {rate}\ncache_read_per_million = {rate}\ncache_creation_per_million = {rate}\ncache_creation_1h_per_million = {rate}").unwrap();
+        }
+        let calculator =
+            SessionCostCalculator::with_pricing(PricingTable::with_overrides(&source).unwrap());
+        let usage = SessionUsage {
+            session_id: "historical".into(),
+            responses: vec![
+                activity_response(
+                    "2026-11-01T10:00:00Z",
+                    "claude-sonnet-4-6",
+                    ResponseTokens {
+                        input: 1_000_000,
+                        ..ResponseTokens::default()
+                    },
+                ),
+                activity_response(
+                    "2026-11-02T10:00:00Z",
+                    "claude-sonnet-4-6",
+                    ResponseTokens {
+                        input: 1_000_000,
+                        output: 400_000,
+                        cache_read: 300_000,
+                        cache_write_5m: 100_000,
+                        cache_write_1h: 200_000,
+                        ..ResponseTokens::default()
+                    },
+                ),
+                activity_response(
+                    "2026-11-02T10:30:00Z",
+                    "unpriced-test-model",
+                    ResponseTokens {
+                        output: 100_000,
+                        ..ResponseTokens::default()
+                    },
+                ),
+            ],
+            ..SessionUsage::default()
+        };
+        let mut buckets = BTreeMap::new();
+        aggregate_time_activity(&usage, SessionTimeGrouping::Hour, &calculator, &mut buckets);
+        let bucket = &buckets[&10];
+        assert_eq!((bucket.session_count, bucket.response_count), (1, 3));
+        assert_eq!(
+            (bucket.input_tokens, bucket.output_tokens),
+            (2_000_000, 500_000)
+        );
+        assert_eq!(
+            (bucket.cache_read_tokens, bucket.cache_creation_tokens),
+            (300_000, 300_000)
+        );
+        assert_eq!(bucket.total_tokens, 3_100_000);
+        assert!((bucket.known_cost_usd - 10.0).abs() < 1e-12);
+        assert!((bucket.fallback_cost_usd - 1.5).abs() < 1e-12);
+        assert!((bucket.total_cost_usd - 11.5).abs() < 1e-12);
+        assert!(!bucket.pricing_complete);
+    }
+
+    #[test]
+    fn time_activity_without_dates_is_incomplete_with_no_invented_buckets() {
+        let root = tempfile::tempdir().unwrap();
+        write_claude_log(
+            root.path(),
+            "undated.jsonl",
+            &[claude_record("unknown", "undated", None, 1_000)],
+        );
+        let report = build_session_output_with(
+            &SessionArgs {
+                by_time: Some(SessionTimeGrouping::Hour),
+                provider: Some("claude".into()),
+                ..SessionArgs::default()
+            },
+            &fixture_finder(root.path()),
+            timestamp("2026-11-25T12:00:00Z"),
+        )
+        .unwrap();
+        assert!(!report.coverage_complete);
+        assert!(report.sessions.is_empty());
+        let activity = report.activity.as_ref().unwrap();
+        assert_eq!(activity.undated_response_count, 1);
+        assert!(activity.buckets.is_empty());
+        for rendered in [render_human(&report, true), render_markdown(&report)] {
+            assert!(rendered.contains("No dated responses found"));
+            assert!(rendered.contains("observed subtotals"));
+            assert!(rendered.contains("omitted 1 response"));
+        }
+    }
+
+    #[test]
+    fn time_activity_rejects_conflicting_modes_and_invalid_groupings() {
+        use clap::Parser;
+
+        for flag in ["--id", "--list", "--by-project", "--by-model"] {
+            let mut argv = vec!["session", "--by-time", "hour", flag];
+            if flag == "--id" {
+                argv.push("session-id");
+            }
+            assert!(SessionArgs::try_parse_from(argv).is_err());
+        }
+        assert!(SessionArgs::try_parse_from(["session", "--by-time", "month"]).is_err());
+        let args = SessionArgs {
+            by_time: Some(SessionTimeGrouping::Weekday),
+            by_model: true,
+            ..SessionArgs::default()
+        };
+        assert!(validate_session_selection(&args).is_err());
+    }
+
     fn make_test_usage() -> SessionUsage {
         SessionUsage {
             session_id: "test-session-123".to_string(),
@@ -2209,6 +2692,7 @@ mod tests {
             sessions: vec![],
             projects: vec![],
             models: vec![],
+            activity: None,
             totals: None,
             errors: vec![],
         };
@@ -2240,6 +2724,7 @@ mod tests {
             sessions: vec![summary],
             projects: vec![],
             models: vec![],
+            activity: None,
             totals: Some(totals),
             errors: vec![],
         };

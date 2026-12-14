@@ -1377,9 +1377,36 @@ JSON exposes the aggregate rows under `models`, with `sessionCount`,
 `cacheCreationTokens`, `totalCostUsd` and `fallbackCostUsd`. Model cost and token
 subtotals reconcile to the report totals. Session counts across model rows can
 sum to more than the unique session total because a session may use several
-models. `--by-model` cannot be combined with `--id`, `--list` or `--by-project`.
+models. `--by-model` cannot be combined with `--id`, `--list`, `--by-project`
+or `--by-time`.
 
-Session, project and model reports share the same transcript reader as cost and budget
+Use `--by-time hour` or `--by-time weekday` to see when recorded usage occurs:
+
+```bash
+caut session --by-time hour --since 2026-11-01 --until 2026-11-30
+caut session --by-time weekday --provider claude --json
+caut session --by-time hour --today --format md
+```
+
+These reports default to the preceding 30 days and group responses by **UTC**
+hour of day or weekday, with Monday first. Hours combine across days and weekdays
+combine across weeks. Date filters retain their existing local-date or RFC 3339
+semantics. Each row shows distinct sessions, response counts, input and output
+tokens, cache reads and writes, and estimated cost. A session spanning several
+buckets counts once in each row, so row session counts can exceed the report's
+unique session total. Response, token and cost amounts remain partitioned without
+duplication. Costs preserve each response's original model, date and service tier.
+
+JSON exposes `activity.groupBy`, `activity.timezone`,
+`activity.undatedResponseCount` and `activity.buckets`. Buckets separate
+`knownCostUsd` from `fallbackCostUsd`, include their sum as `totalCostUsd`, and
+report `pricingComplete` independently of source coverage. Only buckets with
+dated observations appear. Undated responses are omitted from both the buckets
+and the report's dated totals, counted explicitly and reported as incomplete
+coverage. `--by-time` cannot be combined with `--id`, `--list`, `--by-project`
+or `--by-model`.
+
+Session, project, model and time reports share the same transcript reader as cost and budget
 reports. Readable records survive malformed JSON or invalid UTF-8, and replayed
 records remain deduplicated across active files and archives. JSON exposes
 `coverageComplete: false` when discovery failures, damaged records or omitted
