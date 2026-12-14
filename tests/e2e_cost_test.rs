@@ -2937,6 +2937,291 @@ fn gemini_profiles_combine_live_and_retained_receipts_without_double_charging() 
     assert_profile_totals(root, "gemini", 2, price, false);
 }
 
+fn write_claude_profiles_config(root: &Path, profiles: &[&Path]) {
+    let config = root.join("caut-config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        format!(
+            "[local_sources]\nclaude_config_dirs={}\n",
+            serde_json::to_string(profiles).unwrap()
+        ),
+    )
+    .unwrap();
+}
+
+fn write_current_claude_stats(profile: &Path, tokens: u32) {
+    fs::create_dir_all(profile).unwrap();
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    fs::write(
+        profile.join("stats-cache.json"),
+        serde_json::json!({
+            "version": 1, "lastComputedDate": today, "dailyActivity": [],
+            "dailyModelTokens": [{"date": today, "tokensByModel": {"claude-sonnet-4-6": tokens}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn claude_profiles_reconcile_copies_and_retain_separate_selected_archives() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let extra = root.join("work profile");
+    let (active, first, _, price) = retained_usage_fixture(root, "claude", "personal");
+    let (work, second, _, _) = retained_usage_fixture(&extra, "claude", "work");
+    fs::write(active, first.to_string()).unwrap();
+    fs::write(&work, format!("{first}\n{second}\n")).unwrap();
+    write_retained_budget(root, "claude", 1.0);
+    assert_profile_totals(root, "claude", 1, price, true);
+    write_claude_profiles_config(root, &[&extra, &extra, root]);
+    for _ in 0..2 {
+        assert_profile_totals(root, "claude", 2, price, true);
+    }
+    fs::rename(work, root.join("rotated-work-receipts.backup")).unwrap();
+    assert_profile_totals(root, "claude", 2, price, false);
+    write_claude_profiles_config(root, &[]);
+    assert_profile_totals(root, "claude", 1, price, true);
+    write_claude_profiles_config(root, &[&extra]);
+    assert_profile_totals(root, "claude", 2, price, false);
+}
+
+#[cfg(unix)]
+fn default_claude_json(command: &str, root: &Path, args: &[&str]) -> serde_json::Value {
+    claude_home_json(command, root, None, args)
+}
+
+#[cfg(unix)]
+fn claude_home_json(
+    command: &str,
+    root: &Path,
+    home: Option<&Path>,
+    args: &[&str],
+) -> serde_json::Value {
+    let mut process = isolated_local_command(command, "claude", root);
+    process.env_remove("CLAUDE_CONFIG_DIR").env("HOME", root);
+    if let Some(home) = home {
+        process.env("CLAUDE_CONFIG_DIR", home);
+    }
+    let output = process.args(["--json"]).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_default_pair_keeps_its_prior_archive_when_other_profiles_are_selected() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let home = root.join(".claude");
+    let extra = root.join("work profile");
+    let (active, first, _, price) = retained_usage_fixture(&home, "claude", "personal");
+    fs::write(&active, first.to_string()).unwrap();
+    write_retained_budget(root, "claude", 1.0);
+    let initial = default_claude_json("cost", root, &[]);
+    assert_eq!(initial["data"][0]["last30DaysTokens"], 1_100);
+    assert!(initial["data"][0]["sourceIssues"].is_null());
+    let connection =
+        rusqlite::Connection::open(root.join("caut-data/usage-history.sqlite")).unwrap();
+    let (scope, roots): (String, String) = connection
+        .query_row(
+            "SELECT scope_key, roots_json FROM session_usage_scopes WHERE provider='claude'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let saved_roots: Vec<PathBuf> = serde_json::from_str(&roots).unwrap();
+    assert_eq!(
+        saved_roots,
+        vec![home.join("projects"), root.join(".config/claude/projects")]
+    );
+    // The old combined scope must stay reachable after the native file vanishes.
+    fs::rename(active, root.join("rotated-personal.backup")).unwrap();
+    let (work, second, _, _) = retained_usage_fixture(&extra, "claude", "work");
+    fs::write(&work, second.to_string()).unwrap();
+    write_claude_profiles_config(root, &[&extra]);
+    let combined = default_claude_json("cost", root, &[]);
+    assert_eq!(combined["data"][0]["last30DaysTokens"], 2_200);
+    assert_json_cost(&combined["data"][0]["last30DaysCostUsd"], 2.0 * price);
+    assert!(!combined["data"][0]["sourceIssues"].is_null());
+    fs::rename(work, root.join("rotated-work.backup")).unwrap();
+    for (profiles, tokens) in [(vec![], 1_000), (vec![extra.as_path()], 2_000)] {
+        write_claude_profiles_config(root, &profiles);
+        let sessions = default_claude_json("session", root, &["--list"]);
+        assert_eq!(sessions["totals"]["totalInputTokens"], tokens);
+        assert_eq!(sessions["coverageComplete"], false);
+    }
+    // The active native login can switch while the old default pair remains
+    // selected as extras. A combined archive requires both declared roots.
+    let alternate = root.join(".config/claude");
+    for (profiles, tokens) in [
+        (vec![home.as_path(), alternate.as_path()], 2_200),
+        (vec![home.as_path()], 1_100),
+        (vec![home.as_path(), alternate.as_path()], 2_200),
+    ] {
+        write_claude_profiles_config(root, &profiles);
+        for _ in 0..2 {
+            let cost = claude_home_json("cost", root, Some(&extra), &[]);
+            assert_eq!(cost["data"][0]["last30DaysTokens"], tokens);
+        }
+    }
+    let original_scopes: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM session_usage_scopes WHERE scope_key=?1 AND roots_json=?2",
+            rusqlite::params![scope, roots],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(original_scopes, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_singleton_archive_survives_returning_to_default_pair() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let home = root.join(".claude");
+    let alternate = root.join(".config/claude");
+    let (path, record, _, _) = retained_usage_fixture(&home, "claude", "personal");
+    fs::write(&path, record.to_string()).unwrap();
+    let initial = claude_home_json("cost", root, Some(&home), &[]);
+    assert_eq!(initial["data"][0]["last30DaysTokens"], 1_100);
+    fs::rename(path, root.join("old-personal.backup")).unwrap();
+    for _ in 0..2 {
+        let restored = default_claude_json("cost", root, &[]);
+        assert_eq!(restored["data"][0]["last30DaysTokens"], 1_100);
+        assert!(
+            !restored["data"][0]["sourceIssues"]
+                .to_string()
+                .contains("No native")
+        );
+    }
+    let (path, record, _, _) = retained_usage_fixture(&alternate, "claude", "alternate");
+    fs::write(&path, record.to_string()).unwrap();
+    let combined = default_claude_json("cost", root, &[]);
+    assert_eq!(combined["data"][0]["last30DaysTokens"], 2_200);
+    fs::rename(path, root.join("old-alternate.backup")).unwrap();
+    let sessions = default_claude_json("session", root, &["--list"]);
+    assert_eq!(sessions["totals"]["totalInputTokens"], 2_000);
+    // The old singleton is still selectable, but the pair's unrelated receipt
+    // must not follow it when the alternate root is no longer selected.
+    let singleton = claude_home_json("cost", root, Some(&home), &[]);
+    assert_eq!(singleton["data"][0]["last30DaysTokens"], 1_100);
+    let combined = default_claude_json("cost", root, &[]);
+    assert_eq!(combined["data"][0]["last30DaysTokens"], 2_200);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_default_stats_cache_keeps_native_preference_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_current_claude_stats(&root.join(".config/claude"), 7_000);
+    write_current_claude_stats(&root.join(".claude"), 9_000);
+    let cost = default_claude_json("cost", root, &[]);
+    assert_eq!(cost["data"][0]["last30DaysTokens"], 7_000);
+    assert!(cost["data"][0]["sourceIssues"].is_null());
+}
+
+#[test]
+fn incomplete_claude_profiles_preserve_receipt_subtotals_and_block_budget_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (path, record, _, price) = retained_usage_fixture(root, "claude", "personal");
+    fs::write(path, record.to_string()).unwrap();
+    write_retained_budget(root, "claude", 1.0);
+    let missing = root.join("missing-profile");
+    let invalid = root.join("not-a-directory");
+    let stats_only = root.join("stats-only-profile");
+    let damaged = root.join("damaged-profile");
+    let damaged_log = accounting_log(&damaged, "claude");
+    fs::write(&invalid, "private-content-must-not-be-read").unwrap();
+    fs::write(&damaged_log, "{private-content-invalid-json\n").unwrap();
+    write_current_claude_stats(&stats_only, 7_000);
+    for profile in [&missing, &invalid, &stats_only, &damaged] {
+        write_claude_profiles_config(root, &[profile]);
+        assert_profile_totals(root, "claude", 1, price, false);
+        let cost = isolated_local_json("cost", "claude", root);
+        let issues = cost["data"][0]["sourceIssues"].to_string();
+        assert!(issues.contains(profile.file_name().unwrap().to_str().unwrap()));
+        assert!(!cost.to_string().contains("private-content"));
+        if profile == &stats_only {
+            assert!(issues.contains("stats cache"));
+            assert!(issues.contains("excluded from combined receipt totals"));
+        }
+        isolated_local_command("budget", "claude", root)
+            .args(["--check", "--json"])
+            .assert()
+            .failure();
+    }
+    let (_, repaired, _, _) = retained_usage_fixture(&damaged, "claude", "recovered");
+    fs::write(damaged_log, repaired.to_string()).unwrap();
+    assert_profile_totals(root, "claude", 2, price, true);
+    write_claude_profiles_config(root, &[]);
+    assert_profile_totals(root, "claude", 1, price, true);
+}
+
+#[test]
+fn independent_claude_stats_caches_do_not_invent_combined_totals() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let extra = root.join("stats-only-work");
+    write_current_claude_stats(root, 7_000);
+    write_current_claude_stats(&extra, 9_000);
+    write_claude_profiles_config(root, &[&extra]);
+    let combined = isolated_local_json("cost", "claude", root);
+    for field in [
+        "sessionTokens",
+        "last30DaysTokens",
+        "last30DaysCostUsd",
+        "totals",
+    ] {
+        assert!(combined["data"][0][field].is_null(), "{field}: {combined}");
+    }
+    let issues = combined["data"][0]["sourceIssues"].to_string();
+    assert!(issues.contains("stats-only-work"));
+    assert!(issues.contains("cannot establish combined token or cost totals"));
+    // The single-profile fallback remains useful without claiming a token price.
+    write_claude_profiles_config(root, &[]);
+    let single = isolated_local_json("cost", "claude", root);
+    assert_eq!(single["data"][0]["last30DaysTokens"], 7_000);
+    assert!(single["data"][0]["last30DaysCostUsd"].is_null());
+    assert!(single["data"][0]["sourceIssues"].is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_profile_aliases_count_live_receipts_once_and_keep_separate_archives() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let extra = root.join("work");
+    let alias = root.join("work-alias");
+    let (active, first, _, price) = retained_usage_fixture(root, "claude", "personal");
+    fs::write(active, first.to_string()).unwrap();
+    let (work, second, _, _) = retained_usage_fixture(&extra, "claude", "work");
+    let mut anonymous = second.clone();
+    anonymous["requestId"] = serde_json::Value::Null;
+    anonymous["message"]["id"] = serde_json::Value::Null;
+    fs::write(&work, format!("{second}\n{anonymous}\n")).unwrap();
+    std::os::unix::fs::symlink(&extra, &alias).unwrap();
+    write_retained_budget(root, "claude", 1.0);
+    write_claude_profiles_config(root, &[&extra, &alias]);
+    assert_profile_totals(root, "claude", 3, price, false);
+    fs::rename(&alias, root.join("alias.backup")).unwrap();
+    assert_profile_totals(root, "claude", 3, price, false);
+    fs::rename(work, root.join("work-receipts.backup")).unwrap();
+    write_claude_profiles_config(root, &[&extra]);
+    assert_profile_totals(root, "claude", 2, price, false);
+    fs::rename(root.join("alias.backup"), &alias).unwrap();
+    write_claude_profiles_config(root, &[&alias]);
+    assert_profile_totals(root, "claude", 2, price, false);
+}
+
 #[test]
 fn codex_additional_homes_share_totals_and_deduplicate_copied_receipts() {
     let temp = tempfile::tempdir().unwrap();

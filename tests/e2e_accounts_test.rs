@@ -1822,7 +1822,13 @@ async fn linked_claude_identity(server: &MockServer, token: &str, user: &str, or
         .await;
 }
 
-async fn linked_claude_quota(server: &MockServer, token: &str, user: &str, org: &str, used: f64) {
+async fn linked_claude_quota(
+    server: &MockServer,
+    token: &str,
+    user: &str,
+    org: &str,
+    utilization: f64,
+) {
     linked_claude_identity(server, token, user, org).await;
     Mock::given(method("GET"))
         .and(path("/api/oauth/usage"))
@@ -1831,7 +1837,7 @@ async fn linked_claude_quota(server: &MockServer, token: &str, user: &str, org: 
             format!("Bearer sk-ant-oat01-{token}"),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "five_hour": {"utilization": used, "resets_at": "2100-01-01T00:00:00Z"}
+            "five_hour": {"utilization": utilization, "resets_at": "2100-01-01T00:00:00Z"}
         })))
         .expect(1)
         .mount(server)

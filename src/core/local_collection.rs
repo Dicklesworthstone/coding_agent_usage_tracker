@@ -928,6 +928,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn selected_claude_profiles_invalidate_collection_and_keep_separate_archives() {
+        let mut fixture = CollectionFixture::new(Provider::Claude);
+        let primary = fixture.directory.path().join("personal/projects");
+        let extra = fixture.directory.path().join("work/projects");
+        let receipt = |id| {
+            serde_json::json!({
+                "type": "assistant", "sessionId": id, "timestamp": Utc::now(),
+                "message": {"id": id, "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 1_000, "output_tokens": 100}}
+            })
+            .to_string()
+        };
+        fixture.roots = vec![primary.clone()];
+        fixture.write("personal.jsonl", &receipt("personal"));
+        fixture.warm();
+        let original =
+            collection_revision(&fixture.history, Provider::Claude, &fixture.roots).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        let extra_log = extra.join("work.jsonl");
+        fs::write(&extra_log, receipt("work")).unwrap();
+        fixture.roots.push(extra);
+        let combined = fixture.collect();
+        assert_eq!(combined.responses, 2);
+        assert_eq!(combined.problems, []);
+        assert!(combined.persisted);
+        fixture.collect();
+        let verified_scans = fixture.full_scans.get();
+        assert_eq!(fixture.collect().responses, 2);
+        assert_eq!(fixture.full_scans.get(), verified_scans);
+        let all_roots = fixture.roots.clone();
+        fixture.roots = vec![primary];
+        assert_eq!(fixture.collect().responses, 1);
+        assert!(fixture.full_scans.get() > verified_scans);
+        assert_eq!(
+            collection_revision(&fixture.history, Provider::Claude, &fixture.roots).unwrap(),
+            original,
+            "another profile must not change the original retained scope"
+        );
+        fs::rename(extra_log, fixture.directory.path().join("work.backup")).unwrap();
+        fixture.roots = all_roots;
+        let rotated = fixture.collect();
+        drop(fixture);
+        assert_eq!(rotated.responses, 2);
+        assert!(rotated.persisted);
+        assert!(rotated.problems.contains(&Problem::IncompleteCoverage));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn compressed_codex_collection_tracks_transitions_and_recovers_logical_source_coverage() {
         let fixture = CollectionFixture::new(Provider::Codex);
         let plain = fixture.roots[0].join("rollout.jsonl");

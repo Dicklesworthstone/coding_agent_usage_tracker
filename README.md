@@ -1397,17 +1397,34 @@ The archive stores response IDs, model and token metadata, timestamps and projec
 paths; it does not store prompts, response content, credentials or fixed dollar
 amounts. Each provider and set of native source directories has its own archive.
 
-#### Collect receipts from additional Codex and Gemini profiles
+#### Collect receipts from additional Claude, Codex and Gemini profiles
 
-If separate Codex or Gemini logins already use different directories, include their
+If separate Claude, Codex or Gemini logins already use different directories, include their
 local usage in the same cost, session, comparison report and dollar budgets:
 
 ```toml
 # caut's config.toml
 [local_sources]
+claude_config_dirs = ["/home/alex/.claude-work", "/mnt/agent-data/claude-personal"]
 codex_homes = ["/home/alex/.codex-work", "/mnt/agent-data/codex-personal"]
 gemini_config_dirs = ["/mnt/agent-data/work/.gemini"]
 ```
+
+Each Claude entry names the native configuration directory containing `projects`.
+The active `CLAUDE_CONFIG_DIR` remains included; when unset, caut keeps its usual
+`~/.config/claude` and `~/.claude` discovery pair. Additional profiles retain
+separate archives. Previously retained receipts remain available when the active
+profile changes and their source directories are still selected. An older archive
+combining the two default directories remains selected only while both directories
+are included, because its receipts cannot safely be assigned to just one of them.
+
+Claude's `stats-cache.json` contains summary tokens without response identities.
+Those summaries cannot be deduplicated across independent profiles or combined
+with receipt totals. A selected profile with only a stats cache therefore makes
+combined coverage incomplete: known receipts remain visible, while the omitted
+summary is identified in the source diagnostics. With only independent stats
+caches, combined token and dollar totals remain unknown. The existing stats-cache
+fallback for a single profile or the default discovery pair is preserved.
 
 Each Gemini entry names the runtime directory containing `tmp/<project>/chats`.
 The active Gemini CLI runtime is always included. Each selected directory

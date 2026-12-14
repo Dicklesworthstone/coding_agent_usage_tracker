@@ -619,6 +619,21 @@ impl CostScanner {
             return Ok(payload_from_logs("claude", &scan, now));
         }
 
+        if crate::storage::session_history::source_groups(Provider::Claude, &projects_dirs).len()
+            > 1
+        {
+            let mut payload = payload_from_logs("claude", &scan, now);
+            if config_dirs
+                .iter()
+                .any(|dir| dir.join("stats-cache.json").is_file())
+            {
+                payload.add_source_issue(
+                    "Independent Claude profile stats caches lack response identities and cannot establish combined token or cost totals; only verified session receipts are included".into(),
+                );
+            }
+            return Ok(payload);
+        }
+
         if let Some(stats_path) = config_dirs
             .iter()
             .map(|dir| dir.join("stats-cache.json"))
@@ -1779,6 +1794,35 @@ mod tests {
                 .unwrap();
             assert_eq!(payload.last_30_days_tokens, Some(1_100));
             assert_cost(payload.last_30_days_cost_usd, 0.0153);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_nonretaining_aliases_share_physical_coverage_without_counting_twice() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("work");
+        let alias = dir.path().join("work-alias");
+        write_lines(
+            &home.join("projects/app/receipt.jsonl"),
+            &[assistant_line(
+                "msg1",
+                "req1",
+                "2026-11-20T10:00:00Z",
+                "claude-sonnet-4-6",
+                100,
+                1_000,
+                0,
+                (0, 0),
+            )],
+        );
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        for roots in [vec![home.clone(), alias.clone()], vec![alias, home]] {
+            let payload = CostScanner::new()
+                .scan_claude_dirs(&roots, claude_scan_now(), &mut None)
+                .unwrap();
+            assert_eq!(payload.last_30_days_tokens, Some(1_100));
+            assert_eq!(payload.source_issues, [] as [String; 0]);
         }
     }
 

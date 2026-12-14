@@ -140,8 +140,12 @@ impl SessionLogFinder {
         until: Option<DateTime<Utc>>,
     ) -> Vec<SessionLogPath> {
         let mut results = Vec::new();
+        let mut seen = BTreeSet::new();
         for base in &self.claude_bases {
             for path in collect_jsonl_files(&base.join("projects")) {
+                if !seen.insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+                    continue;
+                }
                 let project = extract_claude_project_path(&path);
                 let log = SessionLogPath::new(Provider::Claude, path, project);
                 if within_range(log.modified_at, since, until) {
@@ -1898,11 +1902,27 @@ pub(super) struct CostObservations {
 
 pub(super) fn scan_directories(provider: Provider, directories: &[PathBuf]) -> CostObservations {
     let mut responses = SessionResponses::default();
-    let coverage = scan_directory_sessions(provider, directories, |_, sessions| {
+    let mut coverage = scan_directory_sessions(provider, directories, |_, sessions| {
         for usage in sessions {
             responses.extend(usage.responses);
         }
     });
+    if provider == Provider::Claude {
+        let groups = crate::storage::session_history::source_groups(provider, directories);
+        if groups.len() > 1 {
+            for group in groups {
+                if !coverage
+                    .sources
+                    .iter()
+                    .any(|source| group.iter().any(|root| source_belongs_to(source, root)))
+                {
+                    coverage
+                        .issues
+                        .extend(missing_profile_issues(provider, &group));
+                }
+            }
+        }
+    }
     // Deduplicate complete records before clipping calendar windows. Replays
     // can live in archives or copied logs with unrelated modification dates.
     CostObservations {
@@ -1931,17 +1951,24 @@ pub(crate) fn scan_sessions_retained(
     directories: &[PathBuf],
     history_path: &Path,
 ) -> RetainedSessionScan {
-    let groups = crate::storage::session_history::source_groups(provider, directories);
+    let primary_groups = crate::storage::session_history::source_groups(provider, directories);
+    let (groups, selection_error) = retained_source_groups(history_path, provider, directories);
     let mut confirmed = HashSet::new();
     if let [group] = groups.as_slice() {
         let live = read_session_sources(provider, group, false);
         let mut observed =
             retain_session_sources(provider, group, history_path, live, &mut confirmed);
+        if let Some(error) = selection_error {
+            observed.issues.push(error);
+            observed.history_revision = None;
+            observed.history_digest = None;
+        }
         resolve_pending_usage(&mut observed.issues, &confirmed);
         return observed;
     }
     let mut sessions = Vec::new();
-    let mut issues = Vec::new();
+    let selection_complete = selection_error.is_none();
+    let mut issues: Vec<_> = selection_error.into_iter().collect();
     let mut source_files = BTreeSet::new();
     let mut anonymous_sources = BTreeSet::new();
     let mut snapshots = Vec::new();
@@ -1960,13 +1987,10 @@ pub(crate) fn scan_sessions_retained(
         }
         let mut observed =
             retain_session_sources(provider, &group, history_path, live, &mut confirmed);
-        if observed.log_files == 0 {
-            let home = group.first().and_then(|root| root.parent());
-            observed.issues.push(format!(
-                "No native {} session logs found under selected home {}; coverage is incomplete",
-                provider.display_name(),
-                home.unwrap_or_else(|| Path::new(".")).display()
-            ));
+        if observed.log_files == 0 && primary_groups.len() > 1 && primary_groups.contains(&group) {
+            observed
+                .issues
+                .extend(missing_profile_issues(provider, &group));
         }
         // Each archive sees its own full evidence, including anonymous rows.
         // Their live contribution was selected once per physical file above;
@@ -1992,6 +2016,7 @@ pub(crate) fn scan_sessions_retained(
     let history = snapshots
         .into_iter()
         .collect::<Option<Vec<_>>>()
+        .filter(|_| selection_complete)
         .map(|snapshots| ArchiveSnapshot::combine(&snapshots));
     RetainedSessionScan {
         sessions: merge_session_usages(sessions),
@@ -2000,6 +2025,57 @@ pub(crate) fn scan_sessions_retained(
         history_revision: history.as_ref().map(|snapshot| snapshot.revision.clone()),
         history_digest: history.map(|snapshot| snapshot.content_digest),
     }
+}
+
+fn retained_source_groups(
+    history_path: &Path,
+    provider: Provider,
+    directories: &[PathBuf],
+) -> (Vec<Vec<PathBuf>>, Option<String>) {
+    match crate::storage::session_history::selected_source_groups(
+        history_path,
+        provider,
+        directories,
+    ) {
+        Ok(groups) => (groups, None),
+        Err(error) => (
+            crate::storage::session_history::source_groups(provider, directories),
+            Some(format!(
+                "Cannot select retained session sources: {error}; historical coverage is incomplete"
+            )),
+        ),
+    }
+}
+
+fn source_belongs_to(source: &Path, root: &Path) -> bool {
+    source.starts_with(root)
+        || fs::canonicalize(source)
+            .ok()
+            .zip(fs::canonicalize(root).ok())
+            .is_some_and(|(source, root)| source.starts_with(root))
+}
+
+fn missing_profile_issues(provider: Provider, group: &[PathBuf]) -> Vec<String> {
+    let home = group.first().and_then(|root| root.parent());
+    let mut issues = vec![format!(
+        "No native {} session logs found under selected home {}; coverage is incomplete",
+        provider.display_name(),
+        home.unwrap_or_else(|| Path::new(".")).display()
+    )];
+    if provider == Provider::Claude {
+        for root in group {
+            let Some(home) = root.parent() else {
+                continue;
+            };
+            if home.join("stats-cache.json").is_file() {
+                issues.push(format!(
+                    "Claude profile {} has only a stats cache; its tokens lack response identities and are excluded from combined receipt totals",
+                    home.display()
+                ));
+            }
+        }
+    }
+    issues
 }
 
 struct LiveSessionScan {
@@ -2200,7 +2276,7 @@ fn scan_directory_sessions(
     for directory in directories {
         collect_logs_for(provider, directory, &mut paths, &mut observed.issues);
     }
-    if provider == Provider::Codex {
+    if matches!(provider, Provider::Claude | Provider::Codex) {
         let mut identities = BTreeSet::new();
         paths.retain(|path| {
             identities.insert(fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
@@ -2266,8 +2342,9 @@ fn extract_claude_project_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Shared discovery roots for the cost and session commands.
-pub(crate) fn claude_config_dirs() -> Result<Vec<PathBuf>> {
+/// The native active profile, or the legacy pair of default locations. Keep
+/// this pair together when selecting additional independent receipt archives.
+pub(crate) fn claude_active_config_dirs() -> Result<Vec<PathBuf>> {
     if let Some(path) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|p| !p.is_empty()) {
         return Ok(vec![PathBuf::from(path)]);
     }
@@ -2277,6 +2354,19 @@ pub(crate) fn claude_config_dirs() -> Result<Vec<PathBuf>> {
         home.join(".config").join("claude"),
         home.join(".claude"),
     ])
+}
+
+/// Shared discovery roots for Claude costs, sessions, budgets and collection.
+pub(crate) fn claude_config_dirs() -> Result<Vec<PathBuf>> {
+    let config = crate::storage::Config::load_for_invocation()?;
+    let mut directories = claude_active_config_dirs()?
+        .into_iter()
+        .chain(config.local_sources.claude_config_dirs)
+        .map(|home| std::path::absolute(home).map(|path| path.components().collect::<PathBuf>()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut seen = BTreeSet::new();
+    directories.retain(|home| seen.insert(home.clone()));
+    Ok(directories)
 }
 
 pub(crate) fn codex_config_dir() -> Result<PathBuf> {
@@ -2293,11 +2383,15 @@ pub(crate) fn codex_config_dir() -> Result<PathBuf> {
 /// its own retained scope so removing an alias cannot discard another home's past.
 pub(crate) fn codex_config_dirs() -> Result<Vec<PathBuf>> {
     let config = crate::storage::Config::load_for_invocation()?;
-    selected_directories(codex_config_dir()?, config.local_sources.codex_homes)
+    selected_directories([codex_config_dir()?], config.local_sources.codex_homes)
 }
 
-fn selected_directories(active: PathBuf, additional: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    std::iter::once(active)
+fn selected_directories(
+    active: impl IntoIterator<Item = PathBuf>,
+    additional: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    active
+        .into_iter()
         .chain(additional)
         .map(|home| std::path::absolute(home).map(|path| path.components().collect()))
         .collect::<std::io::Result<BTreeSet<_>>>()
@@ -2341,7 +2435,7 @@ pub(crate) fn gemini_config_dirs() -> Result<Vec<PathBuf>> {
     let sandbox = std::env::var("SANDBOX").is_ok_and(|value| value == "sandbox-exec");
     let config = crate::storage::Config::load_for_invocation()?;
     selected_directories(
-        gemini::runtime_directory(&home, sandbox),
+        [gemini::runtime_directory(&home, sandbox)],
         config.local_sources.gemini_config_dirs,
     )
 }

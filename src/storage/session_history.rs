@@ -91,8 +91,9 @@ impl ArchiveSnapshot {
     }
 }
 
-/// Codex and Gemini profiles own separate archives. Group only native directory shapes;
-/// explicit parser/test directories and other providers keep their old scope.
+/// Native profiles own separate archives. Claude's default roots keep their
+/// existing combined scope whenever both declared paths are selected.
+/// Explicit parser/test directories keep their old scope.
 pub fn source_groups(provider: Provider, roots: &[PathBuf]) -> Vec<Vec<PathBuf>> {
     if roots.is_empty()
         || !roots.iter().all(|root| {
@@ -100,10 +101,14 @@ pub fn source_groups(provider: Provider, roots: &[PathBuf]) -> Vec<Vec<PathBuf>>
                 (provider, root.file_name().and_then(|name| name.to_str())),
                 (Provider::Codex, Some("sessions" | "archived_sessions"))
                     | (Provider::Gemini, Some("tmp"))
+                    | (Provider::Claude, Some("projects"))
             )
         })
     {
         return vec![roots.to_vec()];
+    }
+    if provider == Provider::Claude {
+        return claude_source_groups(roots);
     }
     let mut homes = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
     for root in roots {
@@ -118,6 +123,110 @@ pub fn source_groups(provider: Provider, roots: &[PathBuf]) -> Vec<Vec<PathBuf>>
         .into_values()
         .map(|directories| directories.into_iter().collect())
         .collect()
+}
+
+fn claude_source_groups(roots: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+    let mut remaining: BTreeSet<_> = roots
+        .iter()
+        .map(|root| normalized_source_path(root).unwrap_or_else(|_| root.clone()))
+        .collect();
+    let mut groups = Vec::new();
+    for root in remaining.clone() {
+        let Some(home) = root.parent() else {
+            continue;
+        };
+        if home.file_name().is_some_and(|name| name == ".claude")
+            && let Some(base) = home.parent()
+        {
+            let alternate = base.join(".config/claude/projects");
+            if remaining.remove(&alternate) {
+                remaining.remove(&root);
+                let mut pair = vec![root, alternate];
+                pair.sort();
+                groups.push(pair);
+            }
+        }
+    }
+    groups.extend(remaining.into_iter().map(|root| vec![root]));
+    groups.sort();
+    groups
+}
+
+/// Include older Claude scopes only when all their declared roots remain
+/// selected. A native-home switch can turn a former singleton into the default
+/// pair, or select that pair as extras; neither transition may strand receipts.
+/// Combined receipts cannot safely be attributed to only one surviving root.
+pub(crate) fn selected_source_groups(
+    path: &Path,
+    provider: Provider,
+    roots: &[PathBuf],
+) -> Result<Vec<Vec<PathBuf>>> {
+    if !path.try_exists()? {
+        return Ok(source_groups(provider, roots));
+    }
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(storage_error)?;
+    connection
+        .busy_timeout(Duration::from_secs(1))
+        .map_err(storage_error)?;
+    selected_groups_in(&connection, provider, roots)
+}
+
+fn has_scope_table(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_usage_scopes')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)
+}
+
+fn selected_groups_in(
+    connection: &Connection,
+    provider: Provider,
+    roots: &[PathBuf],
+) -> Result<Vec<Vec<PathBuf>>> {
+    let normal = source_groups(provider, roots);
+    if provider != Provider::Claude
+        || roots.is_empty()
+        || !roots
+            .iter()
+            .all(|root| root.file_name().is_some_and(|name| name == "projects"))
+        || !has_scope_table(connection)?
+    {
+        return Ok(normal);
+    }
+    let selected: BTreeSet<_> = roots
+        .iter()
+        .map(|root| normalized_source_path(root))
+        .collect::<std::io::Result<_>>()?;
+    let mut groups: BTreeSet<_> = normal.into_iter().collect();
+    let mut statement = connection
+        .prepare("SELECT scope_key, roots_json FROM session_usage_scopes WHERE provider=?1")
+        .map_err(storage_error)?;
+    let mut rows = statement
+        .query([provider.cli_name()])
+        .map_err(storage_error)?;
+    while let Some(row) = rows.next().map_err(storage_error)? {
+        let key: String = row.get(0).map_err(storage_error)?;
+        let encoded: String = row.get(1).map_err(storage_error)?;
+        let saved: Vec<PathBuf> = serde_json::from_str(&encoded)
+            .map_err(|_| storage_error("invalid saved source roots"))?;
+        let saved: BTreeSet<_> = saved
+            .iter()
+            .map(|root| normalized_source_path(root))
+            .collect::<std::io::Result<_>>()?;
+        if !saved.is_empty() && saved.is_subset(&selected) {
+            let saved: Vec<_> = saved.into_iter().collect();
+            let scope = SourceScope::new(provider, &saved)?;
+            if scope.key != key || scope.roots_json != encoded {
+                return Err(storage_error("saved source scope does not match its roots"));
+            }
+            groups.insert(saved);
+        }
+    }
+    Ok(groups.into_iter().collect())
 }
 
 pub struct RetainedSessions {
@@ -623,32 +732,48 @@ fn persist_scope(
 
 /// Read cache invalidation state without creating or migrating a database.
 pub fn revision(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<ArchiveRevision> {
-    let groups = source_groups(provider, roots);
-    if groups.len() > 1 {
-        let revisions = groups
-            .iter()
-            .map(|group| revision(path, provider, group))
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(ArchiveRevision::combine(&revisions));
-    }
     if !path.try_exists()? {
-        return Ok(ArchiveRevision::default());
+        return Ok(empty_revision(provider, roots));
     }
-    let scope = SourceScope::new(provider, roots)?;
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(storage_error)?;
     connection
         .busy_timeout(Duration::from_secs(1))
         .map_err(storage_error)?;
-    let exists: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_usage_scopes')",
-            [], |row| row.get(0),
-        )
-        .map_err(storage_error)?;
-    if !exists {
-        return Ok(ArchiveRevision::default());
+    let transaction = connection.transaction().map_err(storage_error)?;
+    if !has_scope_table(&transaction)? {
+        return Ok(empty_revision(provider, roots));
     }
+    selected_revision(&transaction, provider, roots)
+}
+
+fn empty_revision(provider: Provider, roots: &[PathBuf]) -> ArchiveRevision {
+    ArchiveRevision::combine(&vec![
+        ArchiveRevision::default();
+        source_groups(provider, roots).len()
+    ])
+}
+
+fn selected_revision(
+    connection: &Connection,
+    provider: Provider,
+    roots: &[PathBuf],
+) -> Result<ArchiveRevision> {
+    let revisions = selected_groups_in(connection, provider, roots)?
+        .iter()
+        .map(|group| {
+            let scope = SourceScope::new(provider, group)?;
+            scope_revision(connection, &scope, provider)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ArchiveRevision::combine(&revisions))
+}
+
+fn scope_revision(
+    connection: &Connection,
+    scope: &SourceScope,
+    provider: Provider,
+) -> Result<ArchiveRevision> {
     connection
         .query_row(
             "SELECT revision, revision_token FROM session_usage_scopes WHERE scope_key=?1 AND provider=?2 AND roots_json=?3",
@@ -732,23 +857,22 @@ fn read_snapshot(
 /// Multiple declared homes are read inside one transaction, so their combined
 /// content digest describes one consistent database snapshot.
 pub fn snapshot(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<ArchiveSnapshot> {
-    let scopes = source_groups(provider, roots)
-        .iter()
-        .map(|group| SourceScope::new(provider, group))
-        .collect::<Result<Vec<_>>>()?;
     let empty = || {
-        ArchiveSnapshot::combine(
-            &scopes
+        Ok(ArchiveSnapshot::combine(
+            &source_groups(provider, roots)
                 .iter()
-                .map(|scope| ArchiveSnapshot {
-                    revision: ArchiveRevision::default(),
-                    content_digest: hex::encode(snapshot_hasher(scope, provider).finalize()),
+                .map(|group| {
+                    let scope = SourceScope::new(provider, group)?;
+                    Ok(ArchiveSnapshot {
+                        revision: ArchiveRevision::default(),
+                        content_digest: hex::encode(snapshot_hasher(&scope, provider).finalize()),
+                    })
                 })
-                .collect::<Vec<_>>(),
-        )
+                .collect::<Result<Vec<_>>>()?,
+        ))
     };
     if !path.try_exists()? {
-        return Ok(empty());
+        return empty();
     }
     let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(storage_error)?;
@@ -756,20 +880,17 @@ pub fn snapshot(path: &Path, provider: Provider, roots: &[PathBuf]) -> Result<Ar
         .busy_timeout(Duration::from_secs(1))
         .map_err(storage_error)?;
     let transaction = connection.transaction().map_err(storage_error)?;
-    let exists: bool = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_usage_scopes')",
-            [], |row| row.get(0),
-        )
-        .map_err(storage_error)?;
-    if exists {
-        let snapshots = scopes
+    if has_scope_table(&transaction)? {
+        let snapshots = selected_groups_in(&transaction, provider, roots)?
             .iter()
-            .map(|scope| read_snapshot(&transaction, scope, provider))
+            .map(|group| {
+                let scope = SourceScope::new(provider, group)?;
+                read_snapshot(&transaction, &scope, provider)
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(ArchiveSnapshot::combine(&snapshots))
     } else {
-        Ok(empty())
+        empty()
     }
 }
 
@@ -781,18 +902,9 @@ pub fn collection_revision(
     provider: Provider,
     roots: &[PathBuf],
 ) -> Result<ArchiveRevision> {
-    let groups = source_groups(provider, roots);
-    if groups.len() > 1 {
-        let revisions = groups
-            .iter()
-            .map(|group| collection_revision(path, provider, group))
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(ArchiveRevision::combine(&revisions));
-    }
     if !path.try_exists()? {
-        return Ok(ArchiveRevision::default());
+        return Ok(empty_revision(provider, roots));
     }
-    let scope = SourceScope::new(provider, roots)?;
     let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(storage_error)?;
     connection
@@ -801,11 +913,11 @@ pub fn collection_revision(
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(storage_error)?;
-    let revision = transaction.query_row(
-        "SELECT revision, revision_token FROM session_usage_scopes WHERE scope_key=?1 AND provider=?2 AND roots_json=?3",
-        params![scope.key, provider.cli_name(), scope.roots_json],
-        read_revision,
-    ).optional().map_err(storage_error)?.unwrap_or_default();
+    let revision = if has_scope_table(&transaction)? {
+        selected_revision(&transaction, provider, roots)?
+    } else {
+        empty_revision(provider, roots)
+    };
     transaction.rollback().map_err(storage_error)?;
     Ok(revision)
 }
@@ -1337,6 +1449,94 @@ mod tests {
                 ArchiveRevision::default()
             );
         }
+    }
+
+    #[test]
+    fn claude_selected_archives_include_prior_subsets_in_every_revision_and_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let legacy = dir.path().join(".claude/projects");
+        let alternate = dir.path().join(".config/claude/projects");
+        let selected = [legacy.clone(), alternate];
+        reconcile(
+            &path,
+            Provider::Claude,
+            std::slice::from_ref(&legacy),
+            vec![session(
+                "old-singleton",
+                vec![response(Some("old"), 100, 0)],
+            )],
+            &[],
+        )
+        .unwrap();
+        reconcile(
+            &path,
+            Provider::Claude,
+            &selected,
+            vec![session(
+                "default-pair",
+                vec![response(Some("pair"), 200, 0)],
+            )],
+            &[],
+        )
+        .unwrap();
+        let original = snapshot(&path, Provider::Claude, &selected).unwrap();
+        assert_eq!(original.revision.sequence, 2);
+        for current in [
+            revision(&path, Provider::Claude, &selected).unwrap(),
+            collection_revision(&path, Provider::Claude, &selected).unwrap(),
+        ] {
+            assert_eq!(current, original.revision);
+        }
+        assert_eq!(
+            selected_source_groups(&path, Provider::Claude, &selected).unwrap(),
+            vec![vec![legacy.clone()], selected.to_vec()]
+        );
+        assert_eq!(
+            selected_source_groups(&path, Provider::Claude, std::slice::from_ref(&legacy)).unwrap(),
+            vec![vec![legacy.clone()]]
+        );
+        reconcile(
+            &path,
+            Provider::Claude,
+            std::slice::from_ref(&legacy),
+            vec![session(
+                "new-singleton",
+                vec![response(Some("new"), 300, 0)],
+            )],
+            &[],
+        )
+        .unwrap();
+        let changed = snapshot(&path, Provider::Claude, &selected).unwrap();
+        assert_eq!(changed.revision.sequence, 3);
+        assert_ne!(changed.content_digest, original.content_digest);
+        assert_eq!(
+            collection_revision(&path, Provider::Claude, &selected).unwrap(),
+            changed.revision
+        );
+    }
+
+    #[test]
+    fn claude_malformed_saved_source_roots_prevent_complete_archive_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let selected = [dir.path().join("profile/projects")];
+        reconcile(
+            &path,
+            Provider::Claude,
+            &selected,
+            vec![session("saved", vec![response(Some("saved"), 100, 0)])],
+            &[],
+        )
+        .unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute("UPDATE session_usage_scopes SET roots_json='{'", [])
+            .unwrap();
+        assert!(selected_source_groups(&path, Provider::Claude, &selected).is_err());
+        assert!(revision(&path, Provider::Claude, &selected).is_err());
+        assert!(snapshot(&path, Provider::Claude, &selected).is_err());
+        assert!(collection_revision(&path, Provider::Claude, &selected).is_err());
     }
 
     #[test]

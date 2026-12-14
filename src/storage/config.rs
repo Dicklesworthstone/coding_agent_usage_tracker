@@ -476,6 +476,7 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalSourcesConfig {
+    pub claude_config_dirs: Vec<std::path::PathBuf>,
     pub codex_homes: Vec<std::path::PathBuf>,
     pub gemini_config_dirs: Vec<std::path::PathBuf>,
 }
@@ -483,6 +484,7 @@ pub struct LocalSourcesConfig {
 impl LocalSourcesConfig {
     fn validate(&self) -> Result<()> {
         for (key, directories) in [
+            ("claude_config_dirs", &self.claude_config_dirs),
             ("codex_homes", &self.codex_homes),
             ("gemini_config_dirs", &self.gemini_config_dirs),
         ] {
@@ -1110,6 +1112,31 @@ mod tests {
         config.local_sources.codex_homes = vec![home; 33];
         assert!(config.validate().is_err());
         assert!(toml::from_str::<Config>("[local_sources]\ncodex_home=['/typo']").is_err());
+    }
+
+    #[test]
+    fn additional_claude_profiles_are_explicit_bounded_absolute_paths() {
+        assert_eq!(
+            Config::default().local_sources.claude_config_dirs,
+            [] as [std::path::PathBuf; 0]
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("work profile");
+        let mut config = Config::default();
+        config.local_sources.claude_config_dirs = vec![profile.clone()];
+        config.validate().unwrap();
+        let encoded = toml::to_string(&config).unwrap();
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.local_sources.claude_config_dirs,
+            vec![profile.clone()]
+        );
+        for relative in ["", "work", "~/claude-work"] {
+            config.local_sources.claude_config_dirs = vec![relative.into()];
+            assert!(config.validate().is_err(), "{relative}");
+        }
+        config.local_sources.claude_config_dirs = vec![profile; 33];
+        assert!(config.validate().is_err());
     }
 
     #[test]
