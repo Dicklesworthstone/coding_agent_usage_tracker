@@ -9,8 +9,10 @@
 //!
 //! Source labels: `oauth`, `web`, `claude`, `cli-local`, `local`
 
+mod profile;
 pub(crate) mod statusline;
 
+pub use profile::ClaudeProfile;
 pub use statusline::capture_stdin as capture_statusline;
 
 use std::fs;
@@ -175,6 +177,17 @@ impl OauthCredential {
         }
     }
 
+    fn from_linked_payload(payload: &str) -> Option<Self> {
+        let oauth = oauth_from_credentials_json(payload)?;
+        Some(Self {
+            token: oauth.access_token?,
+            // Only the same-token profile response establishes display identity.
+            identity: None,
+            expires_at: oauth.expires_at,
+            native_file: None,
+        })
+    }
+
     fn from_local_payload(payload: &str) -> Option<Self> {
         let oauth = oauth_from_credentials_json(payload)?;
         let account = read_oauth_account_with_path();
@@ -225,6 +238,10 @@ impl OauthCredential {
 
     async fn fetch(mut self, ctx: &FetchContext) -> Result<UsageSnapshot> {
         self.validate()?;
+        if let Some(profile) = &ctx.claude_profile {
+            self.identity = Some(profile.verify_identity(&self.token, ctx).await?);
+            ctx.validate_account_token(Provider::Claude)?;
+        }
         let mut snapshot = match fetch_oauth_once(&self.token, ctx).await {
             Ok(snapshot) => snapshot,
             Err(failure) if failure.unauthorized && !ctx.auth_recovery_disabled => {
@@ -240,6 +257,9 @@ impl OauthCredential {
             }
             Err(failure) => return Err(failure.error),
         };
+        if ctx.claude_profile.is_some() {
+            ctx.validate_account_token(Provider::Claude)?;
+        }
         if let Some(identity) = self.identity {
             snapshot.identity = Some(identity);
         }
@@ -340,6 +360,12 @@ pub(crate) fn native_file_credentials_available(ctx: &FetchContext) -> bool {
 /// override wins over local credential discovery. The pipeline owns
 /// active-account selection.
 fn oauth_credential_for(ctx: &FetchContext) -> Option<OauthCredential> {
+    if let Some(profile) = &ctx.claude_profile {
+        let payload = profile.credential()?;
+        return (ctx.account_token() == Some(payload.as_str()))
+            .then(|| OauthCredential::from_linked_payload(&payload))
+            .flatten();
+    }
     if let Some(token) = ctx.account_token() {
         return is_oauth_access_token(token)
             .then(|| OauthCredential::from_token(common::strip_bearer(token).to_string()));
@@ -364,6 +390,9 @@ pub(crate) fn oauth_token_is_well_formed(token: &str) -> bool {
 
 /// The claude.ai `sessionKey` cookie to use for this fetch.
 fn session_key_for(ctx: &FetchContext) -> Option<String> {
+    if ctx.claude_profile.is_some() {
+        return None;
+    }
     if let Some(token) = ctx.account_token() {
         return (!is_oauth_access_token(token))
             .then(|| session_key_from_credential(token))

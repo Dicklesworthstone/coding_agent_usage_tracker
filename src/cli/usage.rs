@@ -2391,6 +2391,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_claude_generations_guard_native_tokens_and_account_metadata() {
+        let _lock = crate::test_utils::lock_env();
+        let root = tempfile::tempdir().unwrap();
+        let _cache = CursorEnvGuard::set("CAUT_CACHE_DIR", root.path().to_str().unwrap());
+        let _ambient = CursorEnvGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-ambient");
+        let credentials = root.path().join(".credentials.json");
+        let metadata = root.path().join(".claude.json");
+        let write_login = |token: &str, expiry: i64, organization: &str| {
+            std::fs::write(
+                &credentials,
+                serde_json::json!({
+                    "claudeAiOauth": {"accessToken": token, "expiresAt": expiry}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                &metadata,
+                serde_json::json!({
+                    "oauthAccount": {"accountUuid":"user", "organizationUuid":organization}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let server = wiremock::MockServer::start().await;
+        for (token, expiry, organization) in [
+            ("sk-ant-oat-renewed", 4_102_444_800_000_i64, "org"),
+            ("sk-ant-oat-first", 4_102_444_800_001_i64, "org"),
+            ("sk-ant-oat-first", 4_102_444_800_000_i64, "other-org"),
+        ] {
+            write_login("sk-ant-oat-first", 4_102_444_800_000_i64, "org");
+            let mut request = FetchRequest::new(Provider::Claude);
+            request.ctx = TokenAccount::linked_claude("work", root.path())
+                .unwrap()
+                .fetch_context();
+            request.ctx.api_base = Some(server.uri());
+            let scope = cache_scope(&request, SourceMode::OAuth).unwrap();
+            write_login(token, expiry, organization);
+            assert!(cache_scope(&request, SourceMode::OAuth).is_none());
+            let outcome = crate::core::pipeline::fetch_provider_with_context(
+                Provider::Claude,
+                SourceMode::OAuth,
+                &request.ctx,
+            )
+            .await;
+            assert!(matches!(outcome.result, Err(CautError::AuthInvalid { .. })));
+            assert_eq!(outcome.attempts.len(), 0);
+            let offline = cached_usage_results(
+                &OfflineCache::new(),
+                std::slice::from_ref(&request),
+                &[Some(scope)],
+                SourceMode::OAuth,
+            );
+            assert_eq!(offline.payloads.len(), 0);
+            assert!(offline.errors[0].contains("linked Claude profile"));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
     async fn native_rotation_remeasures_before_persisting_and_still_rejects_a_second_change() {
         let _lock = crate::test_utils::lock_env();
         for changes_again in [false, true] {

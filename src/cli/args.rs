@@ -957,7 +957,8 @@ pub enum TokenAccountsCommand {
         #[arg(long)]
         token: Option<String>,
 
-        /// Link a file-backed Codex or Gemini CLI home and follow its current login.
+        /// Link a file-backed Codex, Claude or Gemini CLI home and follow its current login.
+        /// For Claude, this is `CLAUDE_CONFIG_DIR`, containing `.credentials.json` and `.claude.json`.
         /// For Gemini, this is `GEMINI_CLI_HOME`, containing `.gemini/oauth_creds.json`.
         #[arg(long, conflicts_with = "token")]
         native_home: Option<std::path::PathBuf>,

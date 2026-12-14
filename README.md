@@ -2045,6 +2045,10 @@ caut token-accounts use --provider zai --label team
 caut token-accounts add --provider codex --label work --native-home ~/.codex-work
 caut usage --provider codex --account work --json
 
+# Link a separate Claude configuration directory and verify its quota identity
+caut token-accounts add --provider claude --label work --native-home ~/.claude-work
+caut usage --provider claude --all-accounts --json
+
 # Link Gemini's file-backed login; this home contains .gemini/oauth_creds.json
 caut token-accounts add --provider gemini --label work --native-home ~/gemini-work
 caut usage --provider gemini --all-accounts --json
@@ -2082,6 +2086,30 @@ new link from duplicating that quota in `--all-accounts`. Linked homes work with
 selection, watch and rotation.
 The account registry contains no copy of the linked tokens, and conversion to
 CodexBar reports an error for registries containing linked homes.
+
+A linked Claude home is the value of `CLAUDE_CONFIG_DIR`. A separate home must
+contain `.credentials.json` with a Claude OAuth access token and `.claude.json`
+with its account and organization UUIDs. For the default `~/.claude` directory,
+the neighboring `~/.claude.json` account file is also supported. Registration
+pins the canonical directory and file paths, plus a one-way account/organization
+fingerprint. It stores no access token, refresh token, email or account UUID.
+
+Every live quota fetch first verifies the token's account and organization with
+Claude's OAuth profile endpoint. A replaced token cannot inherit an old login's
+label or history just because `.claude.json` still names that login. Native
+token renewal for the same account is followed by reading the files again;
+credentials and metadata are rechecked before publication. Missing files,
+redirected paths, expired access tokens, changed logins and identity-probe errors
+remain visible as failed account observations. Other environment tokens and
+default Keychain entries cannot supply a missing linked login. Offline results
+require an observation cached for the exact current linked credential generation.
+
+Claude links support usage, forecasts, watch, dashboards, daemon monitoring,
+MCP and saved-account rotation. They require file-backed subscription logins;
+keychain-only and Claude Console profiles are not linked. Token renewal remains
+owned by Claude Code, and `caut run` continues to launch Codex only. Selecting a
+quota profile does not automatically add its local transcripts to cost reports;
+receipt source directories are configured separately.
 
 A linked Gemini home is the value of `GEMINI_CLI_HOME`, containing
 `.gemini/oauth_creds.json`. It requires file-backed user OAuth credentials with a

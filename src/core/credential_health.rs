@@ -970,7 +970,9 @@ impl AuthHealthAggregator {
         let health = ctx.account_token().map_or_else(check_local, |token| {
             let selected_health = if provider == Provider::Gemini {
                 crate::providers::gemini::credential_health_for(ctx)
-            } else if provider == Provider::Codex && ctx.codex_profile.is_some() {
+            } else if (provider == Provider::Codex && ctx.codex_profile.is_some())
+                || (provider == Provider::Claude && ctx.claude_profile.is_some())
+            {
                 check_oauth_json(token)
             } else {
                 CredentialHealth::OAuth(OAuthHealth::access_only(oauth_token_health(

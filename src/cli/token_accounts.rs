@@ -130,9 +130,10 @@ fn new_account(
     if let Some(home) = native_home {
         return match provider {
             Provider::Codex => TokenAccount::linked_codex(label, home),
+            Provider::Claude => TokenAccount::linked_claude(label, home),
             Provider::Gemini => TokenAccount::linked_gemini(label, home, native_project),
             _ => Err(CautError::Config(
-                "--native-home requires --provider codex or gemini".into(),
+                "--native-home requires --provider codex, claude or gemini".into(),
             )),
         };
     }

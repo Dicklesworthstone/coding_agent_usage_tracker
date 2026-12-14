@@ -1744,3 +1744,396 @@ async fn linked_gemini_replacement_during_quota_fetch_cannot_publish_an_observat
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
+
+fn write_claude_profile(home: &Path, access: &str, refresh: &str, user: &str, org: &str) {
+    std::fs::create_dir_all(home).unwrap();
+    std::fs::write(
+        home.join(".credentials.json"),
+        json!({"claudeAiOauth": {
+            "accessToken": format!("sk-ant-oat01-{access}"),
+            "refreshToken": format!("sk-ant-ort01-{refresh}"),
+            "expiresAt": 4_102_444_800_000_i64,
+            "scopes": ["user:profile", "user:inference"], "subscriptionType": "max"
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        json!({"oauthAccount": {
+            "accountUuid": user, "organizationUuid": org,
+            "emailAddress": format!("{user}@local.example")
+        }})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn add_claude_profile(root: &Path, label: &str, home: &Path) -> Output {
+    isolated_account_command(root)
+        .args([
+            "token-accounts",
+            "add",
+            "--provider",
+            "claude",
+            "--label",
+            label,
+            "--native-home",
+        ])
+        .arg(home)
+        .output()
+        .unwrap()
+}
+
+fn claude_profile_usage(root: &Path, account: Option<&str>, offline: bool) -> Output {
+    let mut command = isolated_account_command(root);
+    command
+        .args(["usage", "--provider", "claude", "--json"])
+        .env(
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "sk-ant-oat01-unrelated-environment-token",
+        )
+        .env("ANTHROPIC_AUTH_TOKEN", "unrelated-auth-token")
+        .env("CLAUDE_CONFIG_DIR", root.join("unrelated-native-home"));
+    if let Some(label) = account {
+        command.args(["--account", label]);
+    } else {
+        command.arg("--all-accounts");
+    }
+    if offline {
+        command.arg("--offline");
+    }
+    command.output().unwrap()
+}
+
+async fn linked_claude_identity(server: &MockServer, token: &str, user: &str, org: &str) {
+    Mock::given(method("GET"))
+        .and(path("/api/oauth/profile"))
+        .and(header(
+            "Authorization",
+            format!("Bearer sk-ant-oat01-{token}"),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "account": {"uuid": user, "email_address": format!("{user}@verified.example")},
+            "organization": {"uuid": org}
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+async fn linked_claude_quota(server: &MockServer, token: &str, user: &str, org: &str, used: f64) {
+    linked_claude_identity(server, token, user, org).await;
+    Mock::given(method("GET"))
+        .and(path("/api/oauth/usage"))
+        .and(header(
+            "Authorization",
+            format!("Bearer sk-ant-oat01-{token}"),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "five_hour": {"utilization": used, "resets_at": "2100-01-01T00:00:00Z"}
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+fn linked_claude_home(api_base: &str) -> TempDir {
+    let temp = multi_provider_home(api_base);
+    for (label, token, refresh, org) in [
+        (
+            "work",
+            "first-work-access",
+            "first-work-refresh",
+            "work-org",
+        ),
+        (
+            "personal",
+            "personal-access",
+            "personal-refresh",
+            "personal-org",
+        ),
+    ] {
+        let home = temp.path().join(label);
+        write_claude_profile(&home, token, refresh, label, org);
+        let added = add_claude_profile(temp.path(), label, &home);
+        assert!(added.status.success(), "{added:?}");
+    }
+    temp
+}
+
+fn assert_claude_profile_rows(output: &Output, offline: bool, used: f64) {
+    assert!(output.status.success(), "{output:?}");
+    let report = account_output(output);
+    assert_eq!(report["data"].as_array().unwrap().len(), 2);
+    let rows = report["data"].as_array().unwrap();
+    let work = rows.iter().find(|row| row["account"] == "work").unwrap();
+    assert_eq!(work["usage"]["primary"]["usedPercent"], used);
+    assert_eq!(
+        work["usage"]["identity"]["accountEmail"],
+        "work@verified.example"
+    );
+    assert_eq!(work["usage"]["identity"]["accountOrganization"], "work-org");
+    assert!(rows.iter().all(|row| row["cache"].is_object() == offline));
+    assert_eq!(
+        report["errors"].as_array().unwrap().as_slice(),
+        &[] as &[Value]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_claude_profiles_follow_native_renewal_with_verified_identity_and_separate_cache() {
+    let server = MockServer::start().await;
+    let temp = linked_claude_home(&server.uri());
+    let root = temp.path();
+    let work = root.join("work");
+    let registry_path = root.join("config/token-accounts.json");
+    let registry = std::fs::read(&registry_path).unwrap();
+    let text = std::str::from_utf8(&registry).unwrap();
+    assert!(text.contains("claudeProfile"));
+    for private in [
+        "first-work-access",
+        "first-work-refresh",
+        "personal-refresh",
+        "local.example",
+    ] {
+        assert!(!text.contains(private));
+    }
+    let mut identities = Vec::new();
+    for (revision, token, refresh, used) in [
+        (1, "first-work-access", "first-work-refresh", 20.0),
+        (2, "renewed-work-access", "renewed-work-refresh", 50.0),
+    ] {
+        server.reset().await;
+        write_claude_profile(&work, token, refresh, "work", "work-org");
+        if revision > 1 {
+            let stale = claude_profile_usage(root, Some("work"), true);
+            assert!(!stale.status.success());
+            assert_eq!(account_output(&stale)["data"], json!([]));
+        }
+        let native_before = std::fs::read(work.join(".credentials.json")).unwrap();
+        linked_claude_quota(&server, token, "work", "work-org", used).await;
+        linked_claude_quota(&server, "personal-access", "personal", "personal-org", 10.0).await;
+        for offline in [false, true] {
+            assert_claude_profile_rows(&claude_profile_usage(root, None, offline), offline, used);
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        assert_eq!(
+            std::fs::read(work.join(".credentials.json")).unwrap(),
+            native_before
+        );
+        let history = account_history_fingerprints(root);
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|row| row[1] == revision));
+        let current: Vec<_> = history.iter().map(|row| row[0].clone()).collect();
+        if identities.is_empty() {
+            identities = current;
+        } else {
+            assert_eq!(current, identities);
+        }
+    }
+    assert_eq!(std::fs::read(&registry_path).unwrap(), registry);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_claude_rejects_replaced_tokens_even_when_native_metadata_still_names_old_login() {
+    let server = MockServer::start().await;
+    let temp = linked_claude_home(&server.uri());
+    let root = temp.path();
+    linked_claude_quota(&server, "first-work-access", "work", "work-org", 20.0).await;
+    assert!(
+        claude_profile_usage(root, Some("work"), false)
+            .status
+            .success()
+    );
+    let history = account_history_fingerprints(root);
+    let work = root.join("work");
+    write_claude_profile(
+        &work,
+        "replacement-access",
+        "replacement-refresh",
+        "work",
+        "work-org",
+    );
+    for (user, org) in [
+        ("different-user", "work-org"),
+        ("work", "different-org"),
+        ("", ""),
+    ] {
+        server.reset().await;
+        linked_claude_identity(&server, "replacement-access", user, org).await;
+        Mock::given(method("GET"))
+            .and(path("/api/oauth/usage"))
+            .and(header(
+                "Authorization",
+                "Bearer sk-ant-oat01-replacement-access",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"five_hour": {"utilization": 99}})),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        for offline in [false, true] {
+            let output = claude_profile_usage(root, Some("work"), offline);
+            assert!(!output.status.success());
+            let report = account_output(&output);
+            assert_eq!(report["data"], json!([]));
+            assert!(!report.to_string().contains("replacement-access"));
+            assert!(!report.to_string().contains("unrelated-environment-token"));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(account_history_fingerprints(root), history);
+    }
+    server.reset().await;
+    write_claude_profile(
+        &work,
+        "another-access",
+        "another-refresh",
+        "different-user",
+        "work-org",
+    );
+    assert!(
+        !claude_profile_usage(root, Some("work"), false)
+            .status
+            .success()
+    );
+    assert!(
+        !claude_profile_usage(root, Some("work"), true)
+            .status
+            .success()
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "a replaced native identity must not make HTTP requests"
+    );
+    assert_eq!(account_history_fingerprints(root), history);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_claude_replacement_during_usage_cannot_publish_or_cache_an_observation() {
+    let server = MockServer::start().await;
+    let temp = linked_claude_home(&server.uri());
+    let root = temp.path();
+    let work = root.join("work");
+    linked_claude_identity(&server, "first-work-access", "work", "work-org").await;
+    Mock::given(method("GET"))
+        .and(path("/api/oauth/usage"))
+        .and(header(
+            "Authorization",
+            "Bearer sk-ant-oat01-first-work-access",
+        ))
+        .respond_with(move |_: &wiremock::Request| {
+            write_claude_profile(
+                &work,
+                "renewed-access",
+                "renewed-refresh",
+                "work",
+                "work-org",
+            );
+            ResponseTemplate::new(200).set_body_json(json!({"five_hour": {"utilization": 50}}))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let history = account_history_fingerprints(root);
+    for offline in [false, true] {
+        let output = claude_profile_usage(root, Some("work"), offline);
+        assert!(!output.status.success());
+        assert_eq!(account_output(&output)["data"], json!([]));
+        assert_eq!(account_history_fingerprints(root), history);
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[test]
+fn linked_claude_registration_deduplicates_logins_and_keeps_the_registry_secret_free() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let work = root.join("work");
+    let copy = root.join("copy");
+    write_claude_profile(&work, "one-access", "one-refresh", "user", "org");
+    write_claude_profile(&copy, "other-access", "other-refresh", "user", "org");
+    let added = add_claude_profile(root, "work", &work);
+    assert!(added.status.success(), "{added:?}");
+    let registry_path = root.join("config/token-accounts.json");
+    let registered = std::fs::read(&registry_path).unwrap();
+    for home in [&work, &copy] {
+        let duplicate = add_claude_profile(root, "duplicate", home);
+        assert!(!duplicate.status.success());
+        assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already linked"));
+        assert_eq!(std::fs::read(&registry_path).unwrap(), registered);
+    }
+    let data: TokenAccountsFile = serde_json::from_slice(&registered).unwrap();
+    assert!(
+        convert::to_codexbar(&data)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot represent linked native homes")
+    );
+    let listing = isolated_account_command(root)
+        .args(["token-accounts", "list", "--provider", "claude"])
+        .output()
+        .unwrap();
+    assert!(listing.status.success());
+    let listing = String::from_utf8(listing.stdout).unwrap();
+    assert!(listing.contains("linked Claude home"));
+    for private in ["one-access", "one-refresh", "user@local.example"] {
+        assert!(!listing.contains(private));
+        assert!(!std::str::from_utf8(&registered).unwrap().contains(private));
+    }
+    let invalid = isolated_account_command(root)
+        .args([
+            "token-accounts",
+            "add",
+            "--provider",
+            "claude",
+            "--label",
+            "invalid",
+            "--native-project",
+            "project",
+            "--native-home",
+        ])
+        .arg(&copy)
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert_eq!(std::fs::read(&registry_path).unwrap(), registered);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_linked_claude_credentials_never_fall_back_to_environment_or_cached_quota() {
+    let server = MockServer::start().await;
+    let temp = linked_claude_home(&server.uri());
+    let root = temp.path();
+    linked_claude_quota(&server, "first-work-access", "work", "work-org", 20.0).await;
+    assert!(
+        claude_profile_usage(root, Some("work"), false)
+            .status
+            .success()
+    );
+    let history = account_history_fingerprints(root);
+    server.reset().await;
+    std::fs::rename(
+        root.join("work/.credentials.json"),
+        root.join("work/native-backup.json"),
+    )
+    .unwrap();
+    for offline in [false, true] {
+        let output = claude_profile_usage(root, Some("work"), offline);
+        assert!(!output.status.success());
+        let report = account_output(&output);
+        assert_eq!(report["data"], json!([]));
+        assert!(
+            report["errors"][0]
+                .as_str()
+                .unwrap()
+                .contains("linked Claude profile")
+        );
+    }
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "missing linked credentials must not make HTTP requests"
+    );
+    assert_eq!(account_history_fingerprints(root), history);
+}

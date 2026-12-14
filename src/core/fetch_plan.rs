@@ -71,6 +71,8 @@ pub struct FetchContext {
     pub codex_profile: Option<crate::providers::codex::CodexProfile>,
     /// Explicit Gemini CLI home, bound to its enrolled file login and project.
     pub gemini_profile: Option<crate::providers::gemini::GeminiProfile>,
+    /// Explicit Claude configuration directory, bound to its native file login.
+    pub claude_profile: Option<crate::providers::claude::ClaudeProfile>,
     /// Label of the selected token account, echoed into the payload.
     pub account_label: Option<String>,
     /// Stable token-store identifier, used to attribute history even when
@@ -109,6 +111,7 @@ impl FetchContext {
             account_token: Some(token.into()),
             codex_profile: None,
             gemini_profile: None,
+            claude_profile: None,
             account_label: Some(label.into()),
             account_id: None,
             api_base: None,
@@ -154,6 +157,8 @@ impl FetchContext {
     pub(crate) fn validate_account_token(&self, provider: Provider) -> Result<()> {
         if let Some(profile) = &self.codex_profile
             && (provider != Provider::Codex
+                || self.gemini_profile.is_some()
+                || self.claude_profile.is_some()
                 || self.account_token().is_none()
                 || profile.credential().as_deref() != self.account_token())
         {
@@ -165,12 +170,25 @@ impl FetchContext {
         if let Some(profile) = &self.gemini_profile
             && (provider != Provider::Gemini
                 || self.codex_profile.is_some()
+                || self.claude_profile.is_some()
                 || self.account_token().is_none()
                 || profile.credential().as_deref() != self.account_token())
         {
             return Err(CautError::AuthInvalid {
                 provider: provider.cli_name().to_string(),
                 reason: "the linked Gemini profile is unavailable or its login identity changed; check .gemini/oauth_creds.json or link the new account".to_string(),
+            });
+        }
+        if let Some(profile) = &self.claude_profile
+            && (provider != Provider::Claude
+                || self.codex_profile.is_some()
+                || self.gemini_profile.is_some()
+                || self.account_token().is_none()
+                || profile.credential().as_deref() != self.account_token())
+        {
+            return Err(CautError::AuthInvalid {
+                provider: provider.cli_name().to_string(),
+                reason: "the linked Claude profile is unavailable or its login identity changed; check .credentials.json and .claude.json or link the new account".into(),
             });
         }
         let selected = self.account_token.is_some()
@@ -187,7 +205,9 @@ impl FetchContext {
     }
 
     pub(crate) const fn has_linked_profile(&self) -> bool {
-        self.codex_profile.is_some() || self.gemini_profile.is_some()
+        self.codex_profile.is_some()
+            || self.gemini_profile.is_some()
+            || self.claude_profile.is_some()
     }
 }
 

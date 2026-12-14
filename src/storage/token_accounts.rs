@@ -35,6 +35,8 @@ pub struct TokenAccount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_profile: Option<crate::providers::codex::CodexProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_profile: Option<crate::providers::claude::ClaudeProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     gemini_profile: Option<crate::providers::gemini::GeminiProfile>,
     #[serde(skip)]
     profile_credential: Option<String>,
@@ -73,6 +75,7 @@ impl TokenAccount {
             label,
             token,
             codex_profile: None,
+            claude_profile: None,
             gemini_profile: None,
             profile_credential: None,
             added_at: Utc::now(),
@@ -97,26 +100,47 @@ impl TokenAccount {
         Ok(account)
     }
 
+    pub(crate) fn linked_claude(label: &str, home: &Path) -> Result<Self> {
+        let profile = crate::providers::claude::ClaudeProfile::link(home)?;
+        let mut account = Self::new(label, "");
+        account.claude_profile = Some(profile);
+        account.resolve_profile(Provider::Claude);
+        Ok(account)
+    }
+
+    const fn has_linked_profile(&self) -> bool {
+        self.codex_profile.is_some()
+            || self.claude_profile.is_some()
+            || self.gemini_profile.is_some()
+    }
+
     fn resolve_profile(&mut self, provider: Provider) {
         self.profile_credential = None;
         if !self.token.is_empty() {
             return;
         }
         self.profile_credential = match provider {
-            Provider::Codex if self.gemini_profile.is_none() => self
-                .codex_profile
-                .as_ref()
-                .and_then(crate::providers::codex::CodexProfile::credential),
-            Provider::Gemini if self.codex_profile.is_none() => self
-                .gemini_profile
-                .as_ref()
-                .and_then(crate::providers::gemini::GeminiProfile::credential),
+            Provider::Codex if self.claude_profile.is_none() && self.gemini_profile.is_none() => {
+                self.codex_profile
+                    .as_ref()
+                    .and_then(crate::providers::codex::CodexProfile::credential)
+            }
+            Provider::Claude if self.codex_profile.is_none() && self.gemini_profile.is_none() => {
+                self.claude_profile
+                    .as_ref()
+                    .and_then(crate::providers::claude::ClaudeProfile::credential)
+            }
+            Provider::Gemini if self.codex_profile.is_none() && self.claude_profile.is_none() => {
+                self.gemini_profile
+                    .as_ref()
+                    .and_then(crate::providers::gemini::GeminiProfile::credential)
+            }
             _ => None,
         };
     }
 
     pub(crate) fn credential(&self) -> &str {
-        if self.codex_profile.is_some() || self.gemini_profile.is_some() {
+        if self.has_linked_profile() {
             self.profile_credential.as_deref().unwrap_or("")
         } else {
             &self.token
@@ -128,6 +152,7 @@ impl TokenAccount {
             crate::core::fetch_plan::FetchContext::with_account(&self.label, self.credential())
                 .with_account_id(&self.id);
         ctx.codex_profile.clone_from(&self.codex_profile);
+        ctx.claude_profile.clone_from(&self.claude_profile);
         ctx.gemini_profile.clone_from(&self.gemini_profile);
         ctx
     }
@@ -137,6 +162,9 @@ impl TokenAccount {
     pub fn masked_token(&self) -> String {
         if self.codex_profile.is_some() {
             return "linked Codex home".to_owned();
+        }
+        if self.claude_profile.is_some() {
+            return "linked Claude home".to_owned();
         }
         if self.gemini_profile.is_some() {
             return "linked Gemini home".to_owned();
@@ -237,7 +265,7 @@ impl TokenAccountStore {
             }
             Err(error) => return Err(error.into()),
         };
-        for provider in [Provider::Codex, Provider::Gemini] {
+        for provider in [Provider::Codex, Provider::Claude, Provider::Gemini] {
             if let Some(accounts) = data.providers.get_mut(provider.cli_name()) {
                 for account in &mut accounts.accounts {
                     account.resolve_profile(provider);
@@ -408,6 +436,21 @@ impl TokenAccountStore {
         {
             return Err(CautError::Config(format!(
                 "The Gemini home or Google login is already linked under the label '{}'",
+                existing.label
+            )));
+        }
+        if provider == Provider::Claude
+            && let Some(candidate) = &account.claude_profile
+            && let Some(data) = self.get_provider(provider)
+            && let Some(existing) = data.accounts.iter().find(|saved| {
+                saved
+                    .claude_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.already_links(candidate))
+            })
+        {
+            return Err(CautError::Config(format!(
+                "The Claude home or login is already linked under the label '{}'",
                 existing.label
             )));
         }
@@ -666,7 +709,7 @@ fn deserialize_optional_timestamp<'de, D: Deserializer<'de>>(
 
 /// Convert between `CodexBar` and caut formats.
 pub mod convert {
-    use super::{Result, TokenAccountsFile};
+    use super::{Result, TokenAccount, TokenAccountsFile};
     use serde_json::{Value, json};
 
     /// Parse a token accounts file in either format.
@@ -733,7 +776,7 @@ pub mod convert {
         data.providers
             .values()
             .flat_map(|provider| &provider.accounts)
-            .any(|account| account.codex_profile.is_some() || account.gemini_profile.is_some())
+            .any(TokenAccount::has_linked_profile)
     }
 }
 
@@ -761,7 +804,9 @@ mod tests {
         for (provider, scenario) in [
             (Provider::Gemini, "static-token"),
             (Provider::Gemini, "mixed-profiles"),
+            (Provider::Gemini, "mixed-claude-profile"),
             (Provider::Codex, "wrong-provider"),
+            (Provider::Claude, "wrong-provider"),
             (Provider::Zai, "wrong-provider-with-static-token"),
         ] {
             let mut account = original.clone();
@@ -772,6 +817,14 @@ mod tests {
                 "mixed-profiles" => {
                     account["codexProfile"] = serde_json::json!({
                         "home": root.path(), "principal": "unrelated", "pin": "user"
+                    });
+                }
+                "mixed-claude-profile" => {
+                    account["claudeProfile"] = serde_json::json!({
+                        "home": root.path(),
+                        "credentialsPath": root.path().join(".credentials.json"),
+                        "accountPath": root.path().join(".claude.json"),
+                        "identity": "unrelated"
                     });
                 }
                 _ => {}
