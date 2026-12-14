@@ -156,7 +156,7 @@ fn claude_source_groups(roots: &[PathBuf]) -> Vec<Vec<PathBuf>> {
 /// selected. A native-home switch can turn a former singleton into the default
 /// pair, or select that pair as extras; neither transition may strand receipts.
 /// Combined receipts cannot safely be attributed to only one surviving root.
-pub(crate) fn selected_source_groups(
+pub fn selected_source_groups(
     path: &Path,
     provider: Provider,
     roots: &[PathBuf],
@@ -217,12 +217,14 @@ fn selected_groups_in(
             .iter()
             .map(|root| normalized_source_path(root))
             .collect::<std::io::Result<_>>()?;
-        if !saved.is_empty() && saved.is_subset(&selected) {
-            let saved: Vec<_> = saved.into_iter().collect();
-            let scope = SourceScope::new(provider, &saved)?;
-            if scope.key != key || scope.roots_json != encoded {
-                return Err(storage_error("saved source scope does not match its roots"));
-            }
+        let saved: Vec<_> = saved.into_iter().collect();
+        let scope = SourceScope::new(provider, &saved)?;
+        // Check identity before selection: damaged roots must not make a
+        // previously selected archive disappear without a coverage warning.
+        if scope.key != key || scope.roots_json != encoded {
+            return Err(storage_error("saved source scope does not match its roots"));
+        }
+        if !saved.is_empty() && saved.iter().all(|root| selected.contains(root)) {
             groups.insert(saved);
         }
     }
@@ -1517,7 +1519,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_malformed_saved_source_roots_prevent_complete_archive_selection() {
+    fn claude_invalid_saved_source_roots_prevent_complete_archive_selection() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite");
         let selected = [dir.path().join("profile/projects")];
@@ -1529,14 +1531,39 @@ mod tests {
             &[],
         )
         .unwrap();
+        let original = snapshot(&path, Provider::Claude, &selected).unwrap();
         let connection = Connection::open(&path).unwrap();
+        // These are valid JSON arrays accepted by the database constraint,
+        // but they cannot describe the scope identified by the saved key.
+        for corrupted_roots in [
+            "[null]".to_owned(),
+            "[]".to_owned(),
+            serde_json::to_string(&[dir.path().join("unselected/projects")]).unwrap(),
+        ] {
+            connection
+                .execute(
+                    "UPDATE session_usage_scopes SET roots_json=?1",
+                    [&corrupted_roots],
+                )
+                .unwrap();
+            assert!(
+                selected_source_groups(&path, Provider::Claude, &selected).is_err(),
+                "{corrupted_roots}"
+            );
+            assert!(revision(&path, Provider::Claude, &selected).is_err());
+            assert!(snapshot(&path, Provider::Claude, &selected).is_err());
+            assert!(collection_revision(&path, Provider::Claude, &selected).is_err());
+        }
         connection
-            .execute("UPDATE session_usage_scopes SET roots_json='{'", [])
+            .execute(
+                "UPDATE session_usage_scopes SET roots_json=?1",
+                [serde_json::to_string(&selected).unwrap()],
+            )
             .unwrap();
-        assert!(selected_source_groups(&path, Provider::Claude, &selected).is_err());
-        assert!(revision(&path, Provider::Claude, &selected).is_err());
-        assert!(snapshot(&path, Provider::Claude, &selected).is_err());
-        assert!(collection_revision(&path, Provider::Claude, &selected).is_err());
+        assert_eq!(
+            snapshot(&path, Provider::Claude, &selected).unwrap(),
+            original
+        );
     }
 
     #[test]
