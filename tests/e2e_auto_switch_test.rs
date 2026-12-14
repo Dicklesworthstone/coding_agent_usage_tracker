@@ -383,8 +383,28 @@ async fn failed_sibling_and_provider_retry_after_cannot_authorize_extra_requests
         })
         .await;
     assert!(!health.to_string().contains("private-"));
+    // A received 429 can stop a sibling that is still queued. Only requests
+    // already dispatched may complete; another refresh must not bypass the
+    // provider-wide cooldown regardless of their initial completion order.
+    let requests = fixture.server.received_requests().await.unwrap();
+    assert!((1..=3).contains(&requests.len()));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| {
+                request
+                    .headers
+                    .get("authorization")
+                    .is_some_and(|value| value == "private-rate-limited-token")
+            })
+            .count(),
+        1
+    );
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert_eq!(fixture.server.received_requests().await.unwrap().len(), 3);
+    assert_eq!(
+        fixture.server.received_requests().await.unwrap().len(),
+        requests.len()
+    );
     assert_eq!(fixture.active(), "first");
     assert_eq!(fixture.audit_count(), 0);
     stop(daemon).await;

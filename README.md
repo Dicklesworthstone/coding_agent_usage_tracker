@@ -1756,6 +1756,12 @@ the selected project.
 gcloud auth application-default login
 GOOGLE_CLOUD_PROJECT=my-project caut usage --provider vertexai --source oauth
 
+# Use an existing service-account, impersonation, or workload-federation ADC file
+# Requires gcloud on PATH; the native CLI obtains a token for each quota refresh
+GOOGLE_APPLICATION_CREDENTIALS=/path/to/workload-adc.json \
+GOOGLE_CLOUD_PROJECT=my-project \
+caut usage --provider vertexai --source oauth --json
+
 # Or supply an OAuth access token explicitly
 GOOGLE_CLOUD_PROJECT=my-project \
 VERTEXAI_ACCESS_TOKEN='OAUTH_ACCESS_TOKEN' \
@@ -1769,9 +1775,24 @@ accounts accept an access token or authorized-user credential JSON. Include
 `project_id` in saved credential JSON to bind it to a project. Selected
 credentials never fall back to another local account.
 
-Raw access tokens must be replaced when they expire. Service-account/federated
-JSON and metadata-server authentication are not implemented directly, but an
-OAuth access token obtained for that identity can be supplied.
+File-backed `service_account`, `impersonated_service_account`, and
+`external_account` ADC use the installed `gcloud auth application-default
+print-access-token` command. Each refresh pins the selected file and project,
+uses an isolated Cloud SDK configuration, and removes inherited Cloud SDK auth
+overrides. The existing ADC file is not rewritten. Changes to its contents or
+resolved path during collection invalidate the observation.
+
+Federation supports file, URL, and AWS credential sources. Executable-sourced
+federation is rejected. A federated identity without a fixed impersonated service
+account can be queried, but its quota result is not cached for offline reuse.
+The CLI token exchange has bounded output and a timeout; its raw diagnostics
+and token are not included in caut errors. A failed exchange never falls back
+to gcloud's active account.
+
+Saved token accounts still accept an access token or authorized-user JSON;
+workload credentials must be selected through an ADC file. Raw access tokens
+must be replaced when they expire. Metadata-server-only authentication remains
+unsupported; supply an OAuth access token for that identity instead.
 
 Observations use the account label `project:<project-id>`. History and cache remain
 isolated by project even when the same saved credential accesses multiple projects.

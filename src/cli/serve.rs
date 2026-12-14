@@ -3311,9 +3311,10 @@ mod tests {
         .await;
         {
             let state = state.read().await;
-            assert!(state.providers.is_empty());
+            assert_eq!(state.providers, []);
             assert!(state.refresh_error.is_some());
             update_saved_account_watches(&mut watcher, &state);
+            drop(state);
         }
         assert!(refreshes.running.is_empty());
         std::fs::write(&config, "").unwrap();

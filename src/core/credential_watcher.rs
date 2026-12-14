@@ -953,7 +953,9 @@ mod tests {
     }
 
     fn reconcile_sources(watcher: &mut SavedAccountWatcher) -> bool {
-        watcher.last_reconcile = Instant::now() - SOURCE_RECONCILE_INTERVAL;
+        watcher.last_reconcile = Instant::now()
+            .checked_sub(SOURCE_RECONCILE_INTERVAL)
+            .unwrap();
         watcher.changed()
     }
 

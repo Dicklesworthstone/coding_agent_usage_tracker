@@ -1,6 +1,7 @@
 //! Measured Vertex AI project quotas from Google Cloud Monitoring.
 //!
-//! Uses existing authorized-user ADC or an explicitly selected OAuth token.
+//! Uses existing ADC or an explicitly selected OAuth token. File-backed workload
+//! credentials are exchanged by the installed gcloud CLI in an isolated config.
 //! GAUGE allocation and rate-v2 measurements are paired with their exact project,
 //! location, metric and limit. DELTA rate counters, Dynamic Shared Quota capacity,
 //! and missing telemetry are never treated as a known percentage. gcloud retains
@@ -10,11 +11,15 @@
 //! <https://cloud.google.com/monitoring/api/ref_v3/rest/v3/projects.timeSeries/list>
 //! <https://cloud.google.com/monitoring/api/metrics_gcp_p_z#serviceruntime>
 //! <https://cloud.google.com/docs/authentication/application-default-credentials>
+//! <https://cloud.google.com/sdk/gcloud/reference/auth/application-default/print-access-token>
+//! <https://google.aip.dev/auth/4117>
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Duration, Utc};
@@ -23,6 +28,8 @@ use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::core::fetch_plan::{FetchContext, FetchKind, FetchPlan, FetchStrategy};
@@ -47,6 +54,8 @@ const PROJECT_ENV: &[&str] = &[
 const MAX_PAGES: usize = 32;
 const REFRESH_MARGIN_SECONDS: i64 = 30;
 const MAX_REFRESH_SLOTS: usize = 256;
+const MAX_ADC_BYTES: u64 = 1024 * 1024;
+const MAX_GCLOUD_OUTPUT_BYTES: u64 = 16 * 1024;
 const RATE_USAGE_MAX_AGE_MINUTES: i64 = 15;
 // Allocation gauges repeat at least daily when unchanged, as do quota limits.
 const SPARSE_GAUGE_MAX_AGE_HOURS: i64 = 25;
@@ -137,6 +146,265 @@ struct CredentialSource {
     credentials: Credentials,
     project: String,
     raw: String,
+    workload: Option<AdcFile>,
+}
+
+/// Keep both paths: replacing a symlink must invalidate the selected identity,
+/// even when its previous target still exists with the same credential bytes.
+#[derive(PartialEq, Eq)]
+struct AdcFile {
+    selected_path: PathBuf,
+    canonical_path: PathBuf,
+}
+
+impl AdcFile {
+    fn read(path: &Path) -> Result<(Self, String)> {
+        let selected_path = std::path::absolute(path)
+            .map_err(|_| auth_error("cannot resolve the selected Google ADC file"))?;
+        let canonical_path = fs::canonicalize(&selected_path)
+            .map_err(|_| auth_error("cannot read the selected Google ADC file"))?;
+        let before = fs::symlink_metadata(&canonical_path)
+            .map_err(|_| auth_error("cannot inspect the selected Google ADC file"))?;
+        if !before.is_file() || before.len() > MAX_ADC_BYTES {
+            return Err(auth_error(
+                "Google ADC must be a regular file of at most 1 MiB",
+            ));
+        }
+        let file = fs::File::open(&canonical_path)
+            .map_err(|_| auth_error("cannot read the selected Google ADC file"))?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| auth_error("cannot inspect the selected Google ADC file"))?;
+        if !metadata.is_file() || metadata.len() > MAX_ADC_BYTES {
+            return Err(auth_error(
+                "Google ADC must be a regular file of at most 1 MiB",
+            ));
+        }
+        let mut raw = String::new();
+        file.take(MAX_ADC_BYTES + 1)
+            .read_to_string(&mut raw)
+            .map_err(|_| auth_error("cannot read the selected Google ADC file"))?;
+        if raw.len() as u64 > MAX_ADC_BYTES {
+            return Err(auth_error("Google ADC exceeds the 1 MiB limit"));
+        }
+        Ok((
+            Self {
+                selected_path,
+                canonical_path,
+            },
+            raw,
+        ))
+    }
+
+    fn verify(&self, expected: &str) -> Result<()> {
+        let (current, raw) = Self::read(&self.selected_path)?;
+        if &current != self || raw != expected {
+            return Err(auth_error(
+                "the selected Google ADC changed during the quota read; retry with the intended credential",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn adc_field<'a>(value: &'a serde_json::Value, name: &str) -> Result<&'a str> {
+    value
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| auth_error("Google workload ADC is missing a required credential field"))
+}
+
+fn optional_adc_field(value: &serde_json::Value, name: &str) -> Result<Option<String>> {
+    match value.get(name) {
+        None => Ok(None),
+        Some(_) => adc_field(value, name).map(|value| Some(value.to_string())),
+    }
+}
+
+fn service_account_email(value: &str) -> bool {
+    value.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && domain.ends_with(".gserviceaccount.com")
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'.' | b'-' | b'_')
+            })
+    })
+}
+
+fn impersonated_identity(value: &serde_json::Value) -> Result<String> {
+    let url = adc_field(value, "service_account_impersonation_url")?;
+    let target = url
+        .strip_prefix("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/")
+        .and_then(|value| value.strip_suffix(":generateAccessToken"))
+        .filter(|value| service_account_email(value))
+        .ok_or_else(|| {
+            auth_error("Google workload ADC has an invalid service-account impersonation endpoint")
+        })?;
+    Ok(target.to_string())
+}
+
+fn service_account_identity(value: &serde_json::Value) -> Result<String> {
+    let email = adc_field(value, "client_email")?;
+    let key = adc_field(value, "private_key")?.trim();
+    if !service_account_email(email)
+        || !key.starts_with("-----BEGIN PRIVATE KEY-----")
+        || !key.ends_with("-----END PRIVATE KEY-----")
+        || adc_field(value, "token_uri")? != TOKEN_URL
+        || value
+            .get("universe_domain")
+            .is_some_and(|domain| domain.as_str() != Some("googleapis.com"))
+    {
+        return Err(auth_error(
+            "Google service-account ADC has an invalid identity, key or token endpoint",
+        ));
+    }
+    Ok(email.to_string())
+}
+
+fn external_account_identity(value: &serde_json::Value) -> Result<Option<String>> {
+    let audience = adc_field(value, "audience")?;
+    let token_type = adc_field(value, "subject_token_type")?;
+    let token_url = adc_field(value, "token_url")?;
+    let source = value
+        .get("credential_source")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| auth_error("Google external-account ADC needs a credential source"))?;
+    // caut has no policy enabling executable-sourced federation. Do not let an
+    // ambient GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES opt this read-only probe in.
+    if source.contains_key("executable") {
+        return Err(auth_error(
+            "executable-sourced Google federation is not enabled for Vertex AI quota reads",
+        ));
+    }
+    let regional_sts = reqwest::Url::parse(token_url).ok().is_some_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/v1/token"
+            && url.host_str().is_some_and(|host| {
+                host.strip_prefix("sts.")
+                    .and_then(|host| host.strip_suffix(".rep.googleapis.com"))
+                    .is_some_and(|region| {
+                        !region.is_empty()
+                            && region
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    })
+            })
+    });
+    if !(audience.starts_with("//iam.googleapis.com/projects/")
+        || audience.starts_with("//iam.googleapis.com/locations/global/workforcePools/"))
+        || !audience.contains("/providers/")
+        || audience.contains(char::is_whitespace)
+        || !(token_url == "https://sts.googleapis.com/v1/token" || regional_sts)
+        || !matches!(
+            token_type,
+            "urn:ietf:params:oauth:token-type:jwt"
+                | "urn:ietf:params:oauth:token-type:id_token"
+                | "urn:ietf:params:oauth:token-type:saml2"
+                | "urn:ietf:params:aws:token-type:aws4_request"
+        )
+    {
+        return Err(auth_error(
+            "Google external-account ADC has an unrecognized audience, token type or exchange endpoint",
+        ));
+    }
+    let source_value = serde_json::Value::Object(source.clone());
+    if source.contains_key("environment_id") {
+        let verification = adc_field(&source_value, "regional_cred_verification_url")?;
+        if adc_field(&source_value, "environment_id")? != "aws1"
+            || token_type != "urn:ietf:params:aws:token-type:aws4_request"
+            || source.contains_key("file")
+            || !matches!(
+                verification,
+                "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+                    | "https://sts.{region}.amazonaws.com.cn?Action=GetCallerIdentity&Version=2011-06-15"
+            )
+        {
+            return Err(auth_error(
+                "Google external-account ADC has an unsupported AWS source",
+            ));
+        }
+    } else {
+        let file = source.contains_key("file");
+        let url = source.contains_key("url");
+        if file == url
+            || source.contains_key("certificate")
+            || token_type == "urn:ietf:params:aws:token-type:aws4_request"
+        {
+            return Err(auth_error(
+                "Google external-account ADC needs exactly one file or URL credential source",
+            ));
+        }
+        adc_field(&source_value, if file { "file" } else { "url" })?;
+    }
+    if value
+        .get("token_info_url")
+        .is_some_and(|url| url.as_str() != Some("https://sts.googleapis.com/v1/introspect"))
+    {
+        return Err(auth_error(
+            "Google external-account ADC has an unsupported token-info endpoint",
+        ));
+    }
+    value
+        .get("service_account_impersonation_url")
+        .map(|_| impersonated_identity(value))
+        .transpose()
+}
+
+fn workload_credentials(raw: &str) -> Result<Credentials> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| auth_error("invalid Google workload ADC JSON"))?;
+    if value
+        .get("universe_domain")
+        .is_some_and(|domain| domain.as_str() != Some("googleapis.com"))
+    {
+        return Err(auth_error(
+            "Vertex AI workload ADC requires the googleapis.com universe",
+        ));
+    }
+    let kind = adc_field(&value, "type")?;
+    let email = match kind {
+        "service_account" => Some(service_account_identity(&value)?),
+        "impersonated_service_account" => {
+            let source = value
+                .get("source_credentials")
+                .ok_or_else(|| auth_error("Google impersonation ADC needs source credentials"))?;
+            match adc_field(source, "type")? {
+                "authorized_user" => {
+                    for field in ["client_id", "client_secret", "refresh_token"] {
+                        adc_field(source, field)?;
+                    }
+                }
+                "service_account" => {
+                    service_account_identity(source)?;
+                }
+                _ => {
+                    return Err(auth_error(
+                        "Google impersonation ADC has an unsupported source credential type",
+                    ));
+                }
+            }
+            Some(impersonated_identity(&value)?)
+        }
+        "external_account" => external_account_identity(&value)?,
+        _ => {
+            return Err(auth_error(
+                "this Google ADC type is not supported for workload quota reads",
+            ));
+        }
+    };
+    Ok(Credentials {
+        credential_type: Some(kind.to_string()),
+        project_id: optional_adc_field(&value, "project_id")?,
+        quota_project_id: optional_adc_field(&value, "quota_project_id")?,
+        email,
+        ..Credentials::default()
+    })
 }
 
 fn nonempty(value: String) -> Option<String> {
@@ -240,17 +508,30 @@ fn credential_source(ctx: &FetchContext) -> Result<CredentialSource> {
         .clone()
         .or_else(|| TOKEN_ENV.iter().find_map(|name| std::env::var(name).ok()));
     let selected = explicit.is_some();
-    let raw = if let Some(raw) = explicit {
-        raw
+    let (raw, file) = if let Some(raw) = explicit {
+        (raw, None)
     } else {
         let path = credential_path().ok_or_else(|| {
             auth_error("Google ADC was not found; run gcloud auth application-default login")
         })?;
-        fs::read_to_string(path).map_err(|_| {
-            auth_error("cannot read Google ADC; run gcloud auth application-default login")
-        })?
+        let (file, raw) = AdcFile::read(&path)?;
+        (raw, Some(file))
     };
-    let credentials = Credentials::parse(&raw)?;
+    let workload = file.filter(|_| {
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .is_some_and(|value| {
+                matches!(
+                    value.get("type").and_then(serde_json::Value::as_str),
+                    Some("service_account" | "impersonated_service_account" | "external_account")
+                )
+            })
+    });
+    let credentials = if workload.is_some() {
+        workload_credentials(&raw)?
+    } else {
+        Credentials::parse(&raw)?
+    };
     let environment_project = common::env_secret(PROJECT_ENV);
     let project = if selected {
         credentials
@@ -279,7 +560,20 @@ fn credential_source(ctx: &FetchContext) -> Result<CredentialSource> {
         credentials,
         project,
         raw,
+        workload,
     })
+}
+
+fn verify_workload_selection(source: &CredentialSource, current: &CredentialSource) -> Result<()> {
+    if current.raw != source.raw
+        || current.project != source.project
+        || current.workload != source.workload
+    {
+        return Err(auth_error(
+            "Google ADC selection or project changed during the quota read; retry",
+        ));
+    }
+    Ok(())
 }
 
 fn monitoring_base(ctx: &FetchContext) -> Result<&str> {
@@ -308,12 +602,19 @@ fn monitoring_base(ctx: &FetchContext) -> Result<&str> {
 #[must_use]
 pub(crate) fn credential_fingerprint(ctx: &FetchContext) -> Option<String> {
     let source = credential_source(ctx).ok()?;
-    let material = serde_json::to_vec(&[
-        source.raw.as_str(),
-        source.project.as_str(),
-        monitoring_base(ctx).ok()?,
-    ])
-    .ok()?;
+    source_fingerprint(&source, monitoring_base(ctx).ok()?)
+}
+
+fn source_fingerprint(source: &CredentialSource, base: &str) -> Option<String> {
+    let mut material = vec![source.raw.as_str(), source.project.as_str(), base];
+    if let Some(file) = &source.workload {
+        // A direct federated subject can change independently of the ADC file.
+        // Cache only a fixed service-account identity, never a pool or provider.
+        source.credentials.email.as_ref()?;
+        material.push(file.selected_path.to_str()?);
+        material.push(file.canonical_path.to_str()?);
+    }
+    let material = serde_json::to_vec(&material).ok()?;
     Some(hex::encode(Sha256::digest(material)))
 }
 
@@ -347,6 +648,23 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
     let source = credential_source(ctx)?;
     let base = monitoring_base(ctx)?;
     let client = common::http_client()?;
+    if source.workload.is_some() {
+        let program = which::which("gcloud")
+            .map_err(|_| auth_error("Vertex AI workload ADC requires the installed gcloud CLI"))?;
+        let snapshot = fetch_workload_quotas(
+            &client,
+            &source,
+            base,
+            &program,
+            Provider::VertexAI.default_timeout(),
+        )
+        .await?;
+        // Include selection/project changes, not just writes to the original
+        // file, before this observation can enter history or any quota cache.
+        let current = credential_source(ctx)?;
+        verify_workload_selection(&source, &current)?;
+        return Ok(snapshot);
+    }
     OAuthSession {
         client: &client,
         source: &source,
@@ -355,6 +673,132 @@ pub async fn fetch(strategy_id: &str, ctx: &FetchContext) -> Result<UsageSnapsho
     }
     .fetch()
     .await
+}
+
+fn workload_command(
+    mut command: Command,
+    source: &CredentialSource,
+    file: &AdcFile,
+    config: &Path,
+) -> Command {
+    // Cloud SDK documents access-token/file and impersonation overrides. An
+    // isolated configuration also prevents its on-disk auth/* properties from
+    // changing the identity selected by GOOGLE_APPLICATION_CREDENTIALS.
+    // Preserve only the Python interpreter selector needed by some SDK installs.
+    let inherited = std::env::vars_os().map(|(name, _)| name);
+    let overrides = command.as_std().get_envs().map(|(name, _)| name.to_owned());
+    let names: Vec<_> = inherited.chain(overrides).collect();
+    for name in names {
+        let normalized = name.to_string_lossy().to_ascii_uppercase();
+        if normalized.starts_with("CLOUDSDK_") && normalized != "CLOUDSDK_PYTHON" {
+            command.env_remove(name);
+        }
+    }
+    command
+        .args([
+            "auth",
+            "application-default",
+            "print-access-token",
+            "--quiet",
+            "--verbosity=none",
+            "--configuration=NONE",
+            "--project",
+        ])
+        .arg(&source.project)
+        .env("CLOUDSDK_CONFIG", config)
+        .env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1")
+        .env("CLOUDSDK_CORE_DISABLE_FILE_LOGGING", "1")
+        .env("CLOUDSDK_CORE_DISABLE_USAGE_REPORTING", "1")
+        .env("CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK", "1")
+        .env("GOOGLE_APPLICATION_CREDENTIALS", &file.canonical_path)
+        .env("GOOGLE_CLOUD_PROJECT", &source.project)
+        .env("GCLOUD_PROJECT", &source.project)
+        .env("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "0")
+        .env("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+        .env_remove("GOOGLE_API_CERTIFICATE_CONFIG")
+        .env_remove("GOOGLE_CLOUD_QUOTA_PROJECT")
+        .env_remove("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
+        .env_remove("GOOGLE_CLOUD_ACCESS_TOKEN")
+        .env_remove("VERTEXAI_ACCESS_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        // gcloud diagnostics can contain token responses or credential paths.
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+async fn workload_access_token(
+    source: &CredentialSource,
+    program: &Path,
+    timeout_duration: std::time::Duration,
+) -> Result<String> {
+    let file = source
+        .workload
+        .as_ref()
+        .ok_or_else(|| auth_error("Vertex AI workload ADC requires a selected file"))?;
+    file.verify(&source.raw)?;
+    let config = tempfile::Builder::new()
+        .prefix("caut-vertex-adc-")
+        .tempdir()
+        .map_err(|_| auth_error("cannot isolate the Google Cloud CLI configuration"))?;
+    let mut child = workload_command(Command::new(program), source, file, config.path())
+        .spawn()
+        .map_err(|_| auth_error("cannot start the gcloud CLI for the selected workload ADC"))?;
+    let result = tokio::time::timeout(timeout_duration, async {
+        let stdout = child.stdout.take()
+            .ok_or_else(|| auth_error("cannot read the Google Cloud CLI token response"))?;
+        let mut bytes = Vec::new();
+        stdout.take(MAX_GCLOUD_OUTPUT_BYTES + 1).read_to_end(&mut bytes).await
+            .map_err(|_| auth_error("cannot read the Google Cloud CLI token response"))?;
+        if bytes.len() as u64 > MAX_GCLOUD_OUTPUT_BYTES {
+            return Err(auth_error("Google Cloud CLI token response exceeds the 16 KiB limit"));
+        }
+        let status = child.wait().await
+            .map_err(|_| auth_error("cannot wait for the Google Cloud CLI token response"))?;
+        if !status.success() {
+            return Err(auth_error("gcloud could not obtain a token from the selected workload ADC; verify that credential and its permissions"));
+        }
+        let token = std::str::from_utf8(&bytes).ok().map(str::trim)
+            .filter(|token| !token.is_empty() && token.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
+            }))
+            .ok_or_else(|| auth_error("Google Cloud CLI returned an invalid OAuth access token"))?;
+        Ok(token.to_string())
+    }).await;
+    let result = result.unwrap_or_else(|_| {
+        Err(CautError::TimeoutWithProvider {
+            provider: Provider::VertexAI.cli_name().to_string(),
+            seconds: timeout_duration.as_secs(),
+        })
+    });
+    if result.is_err() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    let token = result?;
+    file.verify(&source.raw)?;
+    Ok(token)
+}
+
+async fn fetch_workload_quotas(
+    client: &Client,
+    source: &CredentialSource,
+    base: &str,
+    program: &Path,
+    timeout_duration: std::time::Duration,
+) -> Result<UsageSnapshot> {
+    // The CLI emits no expiry evidence. Obtain a token for each refresh rather
+    // than inventing a cache lifetime. A fresh token has already used the one
+    // renewal allowed for this read, including when Monitoring rejects it.
+    let token = workload_access_token(source, program, timeout_duration).await?;
+    let result = fetch_quotas(client, &token, source, base, Utc::now()).await;
+    if result.is_ok()
+        && let Some(file) = &source.workload
+    {
+        file.verify(&source.raw)?;
+    }
+    result
 }
 
 async fn checked_json<T: DeserializeOwned>(request: RequestBuilder, oauth: bool) -> Result<T> {
@@ -1166,6 +1610,7 @@ mod tests {
             .unwrap(),
             project: "project-a".to_string(),
             raw: "fixture".to_string(),
+            workload: None,
         }
     }
 
@@ -1185,6 +1630,452 @@ mod tests {
 
     fn decode(values: Vec<Value>) -> Vec<TimeSeries> {
         serde_json::from_value(Value::Array(values)).unwrap()
+    }
+
+    fn service_adc() -> Value {
+        json!({
+            "type": "service_account", "project_id": "project-a",
+            "client_email": "tracker@project-a.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nfixture-key\n-----END PRIVATE KEY-----\n",
+            "token_uri": TOKEN_URL
+        })
+    }
+
+    fn impersonation_adc() -> Value {
+        json!({
+            "type": "impersonated_service_account", "quota_project_id": "project-a",
+            "source_credentials": {
+                "type": "authorized_user", "client_id": "fixture-client",
+                "client_secret": "fixture-secret", "refresh_token": "fixture-refresh"
+            },
+            "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/tracker@project-a.iam.gserviceaccount.com:generateAccessToken"
+        })
+    }
+
+    fn external_adc() -> Value {
+        json!({
+            "type": "external_account", "quota_project_id": "project-a",
+            "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/ci/providers/oidc",
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_url": "https://sts.googleapis.com/v1/token",
+            "credential_source": { "file": "subject-token.jwt" }
+        })
+    }
+
+    fn workload_fixture(directory: &Path, value: &Value) -> CredentialSource {
+        let path = directory.join("adc.json");
+        fs::write(&path, value.to_string()).unwrap();
+        let (file, raw) = AdcFile::read(&path).unwrap();
+        CredentialSource {
+            credentials: workload_credentials(&raw).unwrap(),
+            project: "project-a".to_string(),
+            raw,
+            workload: Some(file),
+        }
+    }
+
+    #[test]
+    fn workload_shapes_require_recognized_non_executable_credentials() {
+        let mut federated_impersonation = external_adc();
+        federated_impersonation["service_account_impersonation_url"] =
+            impersonation_adc()["service_account_impersonation_url"].clone();
+        let mut aws = external_adc();
+        aws["subject_token_type"] = json!("urn:ietf:params:aws:token-type:aws4_request");
+        aws["credential_source"] = json!({
+            "environment_id": "aws1",
+            "regional_cred_verification_url": "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+        });
+        let mut url_source = external_adc();
+        url_source["credential_source"] =
+            json!({"url": "http://169.254.169.254/metadata/identity/oauth2/token"});
+        url_source["token_url"] = json!("https://sts.us-central1.rep.googleapis.com/v1/token");
+        for value in [
+            service_adc(),
+            impersonation_adc(),
+            external_adc(),
+            federated_impersonation,
+            aws,
+            url_source,
+        ] {
+            assert!(workload_credentials(&value.to_string()).is_ok());
+            // JSON selected through a saved token remains explicit OAuth data;
+            // it cannot authorize file discovery or a native CLI invocation.
+            let context = FetchContext::with_account("selected", value.to_string());
+            assert!(credential_source(&context).is_err());
+            assert!(credential_fingerprint(&context).is_none());
+        }
+
+        let mut executable = external_adc();
+        executable["credential_source"] = json!({"executable": {"command": "private-command"}});
+        let mut ambiguous = external_adc();
+        ambiguous["credential_source"]["url"] = json!("https://issuer.example.test");
+        let mut unsupported = external_adc();
+        unsupported["credential_source"] = json!({"environment_id": "aws2"});
+        let mut missing = service_adc();
+        missing.as_object_mut().unwrap().remove("private_key");
+        let mut wrong_endpoint = service_adc();
+        wrong_endpoint["token_uri"] = json!("https://other.example.test/token");
+        let mut wrong_impersonation = impersonation_adc();
+        wrong_impersonation["service_account_impersonation_url"] =
+            json!("https://other.example.test/token");
+        let mut nested = impersonation_adc();
+        nested["source_credentials"] = executable.clone();
+        let mut wrong_sts = external_adc();
+        wrong_sts["token_url"] = json!("https://sts.googleapis.com.other.example.test/v1/token");
+        let mut wrong_universe = service_adc();
+        wrong_universe["universe_domain"] = json!("other.example.test");
+        for value in [
+            executable,
+            ambiguous,
+            unsupported,
+            missing,
+            wrong_endpoint,
+            wrong_impersonation,
+            nested,
+            wrong_sts,
+            wrong_universe,
+            json!({}),
+        ] {
+            let error = workload_credentials(&value.to_string()).err().unwrap();
+            assert!(!error.to_string().contains("private-command"));
+            assert!(!error.to_string().contains("fixture-key"));
+            assert!(!error.to_string().contains("fixture-secret"));
+        }
+    }
+
+    #[test]
+    fn workload_cache_and_selection_require_the_same_file_project_and_identity() {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let first = workload_fixture(first_dir.path(), &service_adc());
+        let mut second = workload_fixture(second_dir.path(), &service_adc());
+        let fingerprint = source_fingerprint(&first, MONITORING_BASE).unwrap();
+        assert_ne!(
+            Some(fingerprint.clone()),
+            source_fingerprint(&second, MONITORING_BASE)
+        );
+        assert!(verify_workload_selection(&first, &second).is_err());
+        assert!(!fingerprint.contains("fixture-key"));
+        second.workload = Some(AdcFile::read(&first_dir.path().join("adc.json")).unwrap().0);
+        verify_workload_selection(&first, &second).unwrap();
+        second.project = "project-b".to_string();
+        assert!(verify_workload_selection(&first, &second).is_err());
+        assert_ne!(
+            Some(fingerprint.clone()),
+            source_fingerprint(&second, MONITORING_BASE)
+        );
+        second.project = first.project.clone();
+        second.raw.push('\n');
+        assert!(verify_workload_selection(&first, &second).is_err());
+        assert_ne!(
+            Some(fingerprint.clone()),
+            source_fingerprint(&second, MONITORING_BASE)
+        );
+        assert_ne!(
+            Some(fingerprint),
+            source_fingerprint(&first, "https://other.example.test")
+        );
+        let direct = workload_fixture(second_dir.path(), &external_adc());
+        assert!(direct.credentials.email.is_none());
+        assert!(source_fingerprint(&direct, MONITORING_BASE).is_none());
+    }
+
+    #[test]
+    fn workload_command_pins_adc_and_removes_ambient_authentication_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = workload_fixture(directory.path(), &service_adc());
+        let config = directory.path().join("isolated-config");
+        let mut command = Command::new("gcloud");
+        let conflicting = [
+            "CLOUDSDK_AUTH_ACCESS_TOKEN",
+            "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+            "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+            "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
+            "CLOUDSDK_CORE_ACCOUNT",
+            "CLOUDSDK_ACTIVE_CONFIG_NAME",
+            "CLOUDSDK_CORE_LOG_HTTP",
+            "CLOUDSDK_API_ENDPOINT_OVERRIDES_IAMCREDENTIALS",
+        ];
+        for name in conflicting {
+            command.env(name, "ambient-secret");
+        }
+        command
+            .env("CLOUDSDK_CONFIG", "ambient-config")
+            .env("GOOGLE_APPLICATION_CREDENTIALS", "ambient-adc")
+            .env("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1")
+            .env("CLOUDSDK_PYTHON", "selected-python");
+        let file = source.workload.as_ref().unwrap();
+        let command = workload_command(command, &source, file, &config);
+        let overrides: BTreeMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().to_string(),
+                    value.map(std::ffi::OsStr::to_os_string),
+                )
+            })
+            .collect();
+        for name in conflicting {
+            assert!(matches!(overrides.get(name), Some(None)));
+        }
+        assert_eq!(
+            overrides["GOOGLE_APPLICATION_CREDENTIALS"].as_deref(),
+            Some(file.canonical_path.as_os_str())
+        );
+        assert_eq!(
+            overrides["CLOUDSDK_CONFIG"].as_deref(),
+            Some(config.as_os_str())
+        );
+        assert_eq!(
+            overrides["GOOGLE_CLOUD_PROJECT"].as_deref(),
+            Some(std::ffi::OsStr::new("project-a"))
+        );
+        assert_eq!(
+            overrides["GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"].as_deref(),
+            Some(std::ffi::OsStr::new("0"))
+        );
+        assert_eq!(
+            overrides["CLOUDSDK_PYTHON"].as_deref(),
+            Some(std::ffi::OsStr::new("selected-python"))
+        );
+        let arguments: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                "auth",
+                "application-default",
+                "print-access-token",
+                "--quiet",
+                "--verbosity=none",
+                "--configuration=NONE",
+                "--project",
+                "project-a"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    fn fake_gcloud(directory: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = directory.join("gcloud");
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    const GCLOUD_TOKEN_SCRIPT: &str = r#"
+test "$1" = auth
+test "$2" = application-default
+test "$3" = print-access-token
+test "$6" = --configuration=NONE
+test "$7" = --project
+test "$8" = project-a
+test "$GOOGLE_CLOUD_PROJECT" = project-a
+test "$GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES" = 0
+test -f "$GOOGLE_APPLICATION_CREDENTIALS"
+test -d "$CLOUDSDK_CONFIG"
+test "$CLOUDSDK_CONFIG" != "${GOOGLE_APPLICATION_CREDENTIALS%/*}"
+printf 'call\n' >> "$GOOGLE_APPLICATION_CREDENTIALS.calls"
+printf 'workload-token\n'
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workload_adc_reads_measured_quotas_without_caching_unidentified_federation() {
+        let server = MockServer::start().await;
+        let observed = Utc::now() - Duration::minutes(1);
+        healthy_quota(&server, "workload-token", observed).await;
+        let mut federation = external_adc();
+        federation["service_account_impersonation_url"] =
+            impersonation_adc()["service_account_impersonation_url"].clone();
+        for value in [
+            service_adc(),
+            impersonation_adc(),
+            federation,
+            external_adc(),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let source = workload_fixture(directory.path(), &value);
+            let program = fake_gcloud(directory.path(), GCLOUD_TOKEN_SCRIPT);
+            for _ in 0..2 {
+                let snapshot = fetch_workload_quotas(
+                    &common::http_client().unwrap(),
+                    &source,
+                    &server.uri(),
+                    &program,
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+                assert_eq!(snapshot.updated_at, observed);
+                assert!((snapshot.scoped[0].window.used_percent - 45.0).abs() < 0.001);
+                let identity = snapshot.identity.unwrap();
+                assert_eq!(identity.account_organization.as_deref(), Some("project-a"));
+                assert_eq!(identity.account_email, source.credentials.email);
+            }
+            assert_eq!(
+                fs::read_to_string(directory.path().join("adc.json.calls")).unwrap(),
+                "call\ncall\n"
+            );
+            assert_eq!(
+                fs::read_to_string(directory.path().join("adc.json")).unwrap(),
+                source.raw
+            );
+            if source.credentials.email.is_none() {
+                assert!(source_fingerprint(&source, &server.uri()).is_none());
+            }
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 32);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workload_cli_errors_are_bounded_and_never_leak_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = workload_fixture(directory.path(), &service_adc());
+        let cases = [
+            "printf 'private-output'; printf 'private-diagnostic' >&2; exit 7",
+            "printf '{\"access_token\":\"private-output\"}'",
+            "exit 0",
+            "printf '%20000s' x",
+            "while :; do :; done",
+        ];
+        for (index, body) in cases.into_iter().enumerate() {
+            let program = fake_gcloud(directory.path(), body);
+            let error =
+                workload_access_token(&source, &program, std::time::Duration::from_millis(200))
+                    .await
+                    .unwrap_err();
+            assert!(!error.to_string().contains("private-output"));
+            assert!(!error.to_string().contains("private-diagnostic"));
+            assert!(!error.to_string().contains("fixture-key"));
+            if index == 4 {
+                assert!(matches!(error, CautError::TimeoutWithProvider { .. }));
+            }
+        }
+        let error = workload_access_token(
+            &source,
+            &directory.path().join("absent"),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !error
+                .to_string()
+                .contains(&directory.path().display().to_string())
+        );
+        let oversized = directory.path().join("oversized.json");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_ADC_BYTES + 1)
+            .unwrap();
+        assert!(AdcFile::read(&oversized).is_err());
+        assert!(AdcFile::read(directory.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workload_adc_changes_during_token_generation_discard_the_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = workload_fixture(directory.path(), &service_adc());
+        let program = fake_gcloud(
+            directory.path(),
+            r#"
+printf 'changed' >> "$GOOGLE_APPLICATION_CREDENTIALS"
+printf 'private-token\n'
+"#,
+        );
+        let server = MockServer::start().await;
+        let error = fetch_workload_quotas(
+            &common::http_client().unwrap(),
+            &source,
+            &server.uri(),
+            &program,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("changed"));
+        assert!(!error.to_string().contains("private-token"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let mut source = workload_fixture(directory.path(), &service_adc());
+        let selected = directory.path().join("adc.json.link");
+        fs::write(directory.path().join("adc.json.other"), &source.raw).unwrap();
+        std::os::unix::fs::symlink(directory.path().join("adc.json"), &selected).unwrap();
+        source.workload = Some(AdcFile::read(&selected).unwrap().0);
+        let program = fake_gcloud(
+            directory.path(),
+            r#"
+ln -sf "$GOOGLE_APPLICATION_CREDENTIALS.other" "$GOOGLE_APPLICATION_CREDENTIALS.link"
+printf 'private-token\n'
+"#,
+        );
+        let error = workload_access_token(&source, &program, std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("changed"));
+        assert!(!error.to_string().contains("private-token"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workload_monitoring_failures_do_not_mint_another_token_or_hide_cooldowns() {
+        for status in [401, 403, 429] {
+            let directory = tempfile::tempdir().unwrap();
+            let source = workload_fixture(directory.path(), &service_adc());
+            let program = fake_gcloud(directory.path(), GCLOUD_TOKEN_SCRIPT);
+            let adc_path = directory.path().join("adc.json");
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(header("authorization", "Bearer workload-token"))
+                .respond_with(move |_: &wiremock::Request| {
+                    if status == 429 {
+                        fs::write(&adc_path, "changed while throttled").unwrap();
+                    }
+                    ResponseTemplate::new(status)
+                        .insert_header("Retry-After", "1800")
+                        .set_body_string("private-http-diagnostic")
+                })
+                .mount(&server)
+                .await;
+            let error = fetch_workload_quotas(
+                &common::http_client().unwrap(),
+                &source,
+                &server.uri(),
+                &program,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            match status {
+                401 => assert!(matches!(error, CautError::AuthExpired { .. })),
+                403 => assert!(matches!(error, CautError::AuthInvalid { .. })),
+                _ => assert_eq!(
+                    error.retry_after(),
+                    Some(std::time::Duration::from_secs(1800))
+                ),
+            }
+            assert!(!error.to_string().contains("private-http-diagnostic"));
+            assert_eq!(
+                fs::read_to_string(directory.path().join("adc.json.calls")).unwrap(),
+                "call\n"
+            );
+            let requests = server.received_requests().await.unwrap();
+            assert!((1..=4).contains(&requests.len()));
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.method.as_str() == "GET")
+            );
+        }
     }
 
     #[test]
@@ -1630,6 +2521,7 @@ mod tests {
             credentials: Credentials::parse(&raw).unwrap(),
             project: "project-a".to_string(),
             raw,
+            workload: None,
         }
     }
 
