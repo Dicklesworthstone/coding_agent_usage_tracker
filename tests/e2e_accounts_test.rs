@@ -943,6 +943,287 @@ fn native_run_preserves_native_signal_termination() {
     assert_eq!(output.status.signal(), Some(15));
 }
 
+// Renewal is performed by this isolated native stub, never an installed CLI.
+// It records its selected home and protocol requests, but never token responses.
+const REFRESH_LINKED_CODEX: &str = r#"#!/bin/sh
+printf '%s' "$CODEX_HOME" > "$HOME/refresh-home"
+printf '%s\n' "$@" > "$HOME/refresh-args"
+if [ -n "$CODEX_API_KEY$CODEX_ACCESS_TOKEN$OPENAI_API_KEY$CODEX_EXEC_SERVER_URL" ]; then
+  exit 92
+fi
+printf '%s\n' 'private-refresh-diagnostic' >&2
+renewed=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HOME/refresh-requests"
+  case "$line" in
+    *'"method":"initialized"'*) continue ;;
+  esac
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"getAuthStatus"'*)
+      token=null
+      case "$line" in
+        *'"includeToken":true'*)
+          if [ "$renewed" = 1 ]; then
+            token=$(/bin/cat "$HOME/renewed-access.json") || exit 95
+          else
+            token=$(/bin/cat "$HOME/original-access.json") || exit 96
+          fi ;;
+      esac
+      printf '{"id":%s,"result":{"authMethod":"chatgpt","authToken":%s}}\n' "$id" "$token" ;;
+    *'"method":"account/read"'*)
+      case "$line" in
+        *'"refreshToken":true'*)
+          if [ "$SKIP_PERSIST" != 1 ]; then
+            /bin/cp "$HOME/next-auth.json" "$CODEX_HOME/auth.json" || exit 93
+          fi
+          renewed=1 ;;
+      esac
+      printf '{"id":%s,"result":{"account":{"type":"chatgpt","email":"native@example.com","planType":"pro"},"userId":"work-user","workspaceRouting":{"chatgptAccountId":"work-space"}}}\n' "$id" ;;
+    *) exit 94 ;;
+  esac
+done
+"#;
+
+fn linked_refresh_access_token(generation: u8) -> String {
+    use base64::Engine as _;
+    let claims = json!({
+        "exp": 4_102_444_800_u64,
+        "jti": generation,
+        "email": "native@example.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "work-space",
+            "chatgpt_user_id": "work-user",
+        },
+    });
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+    format!("header.{encoded}.signature")
+}
+
+fn linked_refresh_fixture() -> RunFixture {
+    let fixture = RunFixture::new();
+    fixture.write_login(
+        "personal",
+        "personal-space",
+        "personal-user",
+        "personal-access",
+    );
+    let before_access = linked_refresh_access_token(1);
+    let after_access = linked_refresh_access_token(2);
+    fixture.write_login("work", "work-space", "work-user", &before_access);
+    fixture.link("personal", "Personal");
+    fixture.link("work", "Work");
+    let mut renewed: Value =
+        serde_json::from_slice(&std::fs::read(fixture.root().join("work/auth.json")).unwrap())
+            .unwrap();
+    renewed["tokens"]["access_token"] = json!(after_access);
+    std::fs::write(fixture.root().join("next-auth.json"), renewed.to_string()).unwrap();
+    for (name, access) in [
+        ("original-access.json", before_access),
+        ("renewed-access.json", after_access),
+    ] {
+        std::fs::write(
+            fixture.root().join(name),
+            serde_json::to_vec(&access).unwrap(),
+        )
+        .unwrap();
+    }
+    std::fs::write(fixture.root().join("bin/codex"), REFRESH_LINKED_CODEX).unwrap();
+    fixture
+}
+
+#[test]
+fn linked_native_refresh_selects_label_or_index_without_changing_other_accounts() {
+    for selection in [["--account", "work"], ["--account-index", "2"]] {
+        let fixture = linked_refresh_fixture();
+        let registry = fixture.registry();
+        let ambient = std::fs::read(fixture.root().join("codex/auth.json")).unwrap();
+        let personal = std::fs::read(fixture.root().join("personal/auth.json")).unwrap();
+        let output = fixture
+            .command()
+            .args(["auth", "refresh", "codex", "--json"])
+            .args(selection)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = account_output(&output);
+        assert_eq!(report["command"], "auth");
+        assert_eq!(report["data"][0]["selectedAccount"], "Work");
+        assert_eq!(report["data"][0]["status"], "refreshed");
+        assert_eq!(report["data"][0]["account"]["userId"], "work-user");
+        assert_eq!(report["data"][0]["account"]["workspaceId"], "work-space");
+        let schema: Value =
+            serde_json::from_str(include_str!("../schemas/caut-v1.schema.json")).unwrap();
+        assert!(
+            jsonschema::validator_for(&schema)
+                .unwrap()
+                .is_valid(&report)
+        );
+        assert_eq!(fixture.registry(), registry);
+        assert_eq!(
+            std::fs::read(fixture.root().join("codex/auth.json")).unwrap(),
+            ambient
+        );
+        assert_eq!(
+            std::fs::read(fixture.root().join("personal/auth.json")).unwrap(),
+            personal
+        );
+        assert_eq!(
+            std::fs::read(fixture.root().join("work/auth.json")).unwrap(),
+            std::fs::read(fixture.root().join("next-auth.json")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root().join("refresh-home")).unwrap(),
+            fixture.root().join("work").to_string_lossy()
+        );
+        let arguments = std::fs::read_to_string(fixture.root().join("refresh-args")).unwrap();
+        assert!(arguments.contains("cli_auth_credentials_store=\"file\""));
+        let requests = std::fs::read_to_string(fixture.root().join("refresh-requests")).unwrap();
+        assert_eq!(requests.matches("\"refreshToken\":true").count(), 1);
+        let rendered = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let before_access = linked_refresh_access_token(1);
+        let after_access = linked_refresh_access_token(2);
+        for forbidden in [
+            before_access.as_str(),
+            after_access.as_str(),
+            "private-native-refresh-secret",
+            "private-refresh-diagnostic",
+            "ambient-api-secret",
+        ] {
+            assert!(!rendered.contains(forbidden));
+            assert!(!requests.contains(forbidden));
+        }
+        for forbidden in ["account/login", "account/logout", "turn/start"] {
+            assert!(!requests.contains(forbidden));
+        }
+    }
+}
+
+#[test]
+fn linked_native_refresh_rejects_unpersisted_rotation() {
+    let fixture = linked_refresh_fixture();
+    let registry = fixture.registry();
+    let before = std::fs::read(fixture.root().join("work/auth.json")).unwrap();
+    let output = fixture
+        .command()
+        .args(["auth", "refresh", "codex", "--account", "Work", "--json"])
+        .env("SKIP_PERSIST", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(fixture.registry(), registry);
+    assert_eq!(
+        std::fs::read(fixture.root().join("work/auth.json")).unwrap(),
+        before
+    );
+    let requests = std::fs::read_to_string(fixture.root().join("refresh-requests")).unwrap();
+    assert_eq!(requests.matches("\"refreshToken\":true").count(), 1);
+    let rendered = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(rendered.contains("did not persist the confirmed replacement"));
+    let before_access = linked_refresh_access_token(1);
+    let after_access = linked_refresh_access_token(2);
+    for forbidden in [
+        before_access.as_str(),
+        after_access.as_str(),
+        "private-native-refresh-secret",
+        "private-refresh-diagnostic",
+        "\"status\":\"refreshed\"",
+    ] {
+        assert!(!rendered.contains(forbidden));
+        assert!(!requests.contains(forbidden));
+    }
+}
+
+#[test]
+fn linked_native_refresh_refuses_invalid_selection_before_launching_a_child() {
+    for scenario in [
+        "static",
+        "replaced-user",
+        "keyring",
+        "duplicate-id",
+        "duplicate-label",
+        "missing",
+        "blank",
+    ] {
+        let fixture = linked_refresh_fixture();
+        let mut selection = "Work";
+        match scenario {
+            "static" => {
+                let output = fixture
+                    .command()
+                    .args([
+                        "token-accounts",
+                        "add",
+                        "--provider",
+                        "codex",
+                        "--label",
+                        "Static",
+                        "--token",
+                        "private-token",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                selection = "Static";
+            }
+            "replaced-user" => {
+                fixture.write_login("work", "work-space", "replacement-user", "work-access")
+            }
+            "keyring" => std::fs::write(
+                fixture.root().join("work/config.toml"),
+                "cli_auth_credentials_store = 'keyring'\n",
+            )
+            .unwrap(),
+            "duplicate-id" | "duplicate-label" => {
+                let mut store: Value = serde_json::from_slice(&fixture.registry()).unwrap();
+                let field = if scenario == "duplicate-id" {
+                    "id"
+                } else {
+                    "label"
+                };
+                store["providers"]["codex"]["accounts"][0][field] =
+                    store["providers"]["codex"]["accounts"][1][field].clone();
+                std::fs::write(
+                    fixture.root().join("config/token-accounts.json"),
+                    store.to_string(),
+                )
+                .unwrap();
+            }
+            "missing" => selection = "Missing",
+            "blank" => selection = "   ",
+            _ => unreachable!(),
+        }
+        let registry = fixture.registry();
+        let output = fixture
+            .command()
+            .args(["auth", "refresh", "codex", "--account", selection])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{scenario}");
+        assert!(!fixture.root().join("refresh-home").exists(), "{scenario}");
+        assert_eq!(fixture.registry(), registry);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(!diagnostic.contains("private-token"));
+        assert!(!diagnostic.contains("work-access"));
+        assert!(!diagnostic.contains(linked_refresh_access_token(1).as_str()));
+        assert!(!diagnostic.contains(linked_refresh_access_token(2).as_str()));
+    }
+}
+
 fn quota_run_fixture(api_base: &str, static_active: bool) -> RunFixture {
     let fixture = RunFixture::new();
     fixture.write_login("work", "work-space", "work-user", "work-access");

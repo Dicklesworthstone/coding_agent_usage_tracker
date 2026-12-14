@@ -20,6 +20,10 @@ const SECRET: &str = "native-refresh-material-must-never-be-rendered";
 // Only this isolated stub writes its own temporary login. No installed CLI,
 // browser, real login, or external OAuth endpoint is accessed by these tests.
 const CLI: &str = r#"#!/bin/sh
+if [ "$REQUIRE_LINKED_HOME" = 1 ]; then
+  [ "$CODEX_HOME" = "$HOME/codex" ] || exit 89
+  [ -z "$CODEX_ACCESS_TOKEN$CODEX_API_KEY$OPENAI_API_KEY$CODEX_EXEC_SERVER_URL" ] || exit 88
+fi
 printf '%s\n' started >> "$HOME/cli-starts"
 printf '%s\n' "$@" >> "$HOME/cli-arguments"
 printf '%s\n' "$PRIVATE_DIAGNOSTIC" >&2
@@ -185,6 +189,29 @@ impl Fixture {
         command
     }
 
+    fn link(&self) -> Vec<u8> {
+        let output = self
+            .command()
+            .args([
+                "token-accounts",
+                "add",
+                "--provider",
+                "codex",
+                "--label",
+                "linked",
+                "--native-home",
+            ])
+            .arg(self.home.path().join("codex"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::read(self.home.path().join("config/token-accounts.json")).unwrap()
+    }
+
     fn requests(&self) -> Vec<Value> {
         fs::read_to_string(self.home.path().join("rpc-requests.jsonl"))
             .unwrap_or_default()
@@ -305,6 +332,164 @@ async fn expired_native_login_rotates_once_and_commits_a_fresh_observation() {
         1
     );
     server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_native_homes_recover_expiry_and_401_without_touching_ambient_auth() {
+    for expired in [true, false] {
+        let server = MockServer::start().await;
+        let fixture = Fixture::new(&server.uri(), expired);
+        let registry = fixture.link();
+        let ambient_home = fixture.home.path().join("ambient");
+        fs::create_dir(&ambient_home).unwrap();
+        let ambient_auth = ambient_home.join("auth.json");
+        let ambient =
+            credentials(&token(4_102_444_800, 3, "another-user"), "another-user").to_string();
+        fs::write(&ambient_auth, &ambient).unwrap();
+        if !expired {
+            Mock::given(header(
+                "Authorization",
+                format!("Bearer {}", fixture.before),
+            ))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        }
+        recovered_quota(&server, &fixture).await;
+        let output = fixture
+            .usage()
+            .args(["--account", "linked"])
+            .env("CODEX_HOME", &ambient_home)
+            .env("CODEX_ACCESS_TOKEN", "unrelated-access-token")
+            .env("CODEX_API_KEY", "unrelated-codex-key")
+            .env("OPENAI_API_KEY", "unrelated-api-key")
+            .env("CODEX_EXEC_SERVER_URL", "http://127.0.0.1:1")
+            .env("REQUIRE_LINKED_HOME", "1")
+            .output()
+            .unwrap();
+        verify_persisted_recovery(&fixture, &output);
+        assert_eq!(document(&output)["data"][0]["account"], "linked");
+        assert_eq!(fixture.renewals(), 1);
+        assert_eq!(fs::read_to_string(&ambient_auth).unwrap(), ambient);
+        assert_eq!(
+            fs::read(fixture.home.path().join("config/token-accounts.json")).unwrap(),
+            registry
+        );
+        let arguments = fs::read_to_string(fixture.home.path().join("cli-arguments")).unwrap();
+        for pinned in [
+            "--no-daemon",
+            "forced_login_method=\"chatgpt\"",
+            "model_provider=\"openai\"",
+            "forced_chatgpt_workspace_id=\"native-workspace\"",
+        ] {
+            assert!(arguments.contains(pinned), "missing {pinned}");
+        }
+        server.verify().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_refresh_requires_permitted_refreshable_unchanged_native_sources() {
+    for scenario in [
+        "oauth-only",
+        "external",
+        "no-refresh",
+        "new-user",
+        "keyring",
+    ] {
+        let server = MockServer::start().await;
+        let fixture = Fixture::new(&server.uri(), true);
+        fixture.link();
+        let path = fixture.home.path().join("codex/auth.json");
+        let mut native_document = credentials(&fixture.before, "native-user");
+        match scenario {
+            "oauth-only" => fs::write(
+                fixture.home.path().join("monitor.toml"),
+                format!(
+                    "[providers.codex]\napi_base = '{}'\nstrategies = ['oauth']\n",
+                    server.uri()
+                ),
+            )
+            .unwrap(),
+            "external" => native_document["auth_mode"] = json!("chatgptAuthTokens"),
+            "no-refresh" => native_document["tokens"]["refresh_token"] = Value::Null,
+            "new-user" => native_document = credentials(&token(1, 1, "other-user"), "other-user"),
+            "keyring" => fs::write(
+                fixture.home.path().join("codex/config.toml"),
+                "cli_auth_credentials_store = 'keyring'\n",
+            )
+            .unwrap(),
+            _ => unreachable!(),
+        }
+        fs::write(&path, native_document.to_string()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let output = fixture
+            .usage()
+            .args(["--account", "linked"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "accepted {scenario}");
+        assert_eq!(document(&output)["data"], json!([]));
+        assert!(!fixture.home.path().join("cli-starts").exists());
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(fixture.history(), (0, None));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fixture.assert_no_secrets(&output);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_recovery_rejects_wrong_rpc_owner_and_unconfirmed_native_persistence() {
+    for scenario in ["user", "unpersisted", "failed-verification"] {
+        let server = MockServer::start().await;
+        let fixture = Fixture::new(&server.uri(), true);
+        let registry = fixture.link();
+        let mut command = fixture.usage();
+        command.args(["--account", "linked"]);
+        match scenario {
+            "user" => {
+                command.env("ACCOUNT_AFTER", account("another-user").to_string());
+            }
+            "unpersisted" => {
+                command.env("SKIP_PERSIST", "1");
+            }
+            "failed-verification" => {
+                let calls = AtomicUsize::new(0);
+                Mock::given(header("Authorization", format!("Bearer {}", fixture.after)))
+                    .respond_with(move |_: &wiremock::Request| {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            ResponseTemplate::new(200).set_body_json(usage_body(41))
+                        } else {
+                            ResponseTemplate::new(401)
+                        }
+                    })
+                    .expect(2)
+                    .mount(&server)
+                    .await;
+            }
+            _ => unreachable!(),
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "accepted {scenario}");
+        assert_eq!(document(&output)["data"], json!([]));
+        assert_eq!(fixture.renewals(), 1);
+        assert_eq!(fixture.history(), (0, None));
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            if scenario == "failed-verification" {
+                2
+            } else {
+                0
+            }
+        );
+        assert_eq!(
+            fs::read(fixture.home.path().join("config/token-accounts.json")).unwrap(),
+            registry
+        );
+        fixture.assert_no_secrets(&output);
+        server.verify().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -101,24 +101,30 @@ pub(super) async fn recover_native_auth(
     target: &RecoveryTarget<'_>,
     home: &Path,
     deadline: Instant,
-) -> Result<[u8; 32]> {
+) -> Result<RefreshedNativeAuth> {
     let program =
         which::which(CLI_NAME).map_err(|_| CautError::ProviderNotFound(CLI_NAME.to_string()))?;
     let mut command = Command::new(program);
+    let workspace = toml::Value::String(target.workspace().to_owned());
     command
+        .arg("--no-daemon")
         .args(["-c", "cli_auth_credentials_store=\"file\""])
+        .args(["-c", "forced_login_method=\"chatgpt\""])
+        .args(["-c", "model_provider=\"openai\""])
+        .arg("-c")
+        .arg(format!("forced_chatgpt_workspace_id={workspace}"))
         .args(APP_SERVER_ARGS)
         .env("CODEX_HOME", home)
         .env_remove("CODEX_ACCESS_TOKEN")
-        .env_remove("CODEX_API_KEY");
-    refresh_with_command_until(command, deadline, Some(target))
-        .await
-        .map(|refreshed| refreshed.token_fingerprint)
+        .env_remove("CODEX_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_EXEC_SERVER_URL");
+    refresh_with_command_until(command, deadline, Some(target)).await
 }
 
-struct RefreshedNativeAuth {
-    account: NativeAuthRefresh,
-    token_fingerprint: [u8; 32],
+pub(super) struct RefreshedNativeAuth {
+    pub(super) account: NativeAuthRefresh,
+    pub(super) token_fingerprint: [u8; 32],
 }
 
 #[cfg(all(test, unix))]

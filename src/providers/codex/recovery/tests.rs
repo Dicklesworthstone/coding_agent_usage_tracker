@@ -130,7 +130,7 @@ fn account() -> NativeAuthRefresh {
 }
 
 #[test]
-fn native_gate_rejects_every_explicit_account_selection() {
+fn native_gate_rejects_static_and_incomplete_account_selections() {
     for ctx in [
         FetchContext::with_account("saved", "selected-token"),
         FetchContext::with_account("empty", "  "),
@@ -145,6 +145,91 @@ fn native_gate_rejects_every_explicit_account_selection() {
     ] {
         assert!(!native_managed_credentials_available(&ctx));
     }
+}
+
+#[test]
+fn linked_renewal_tracks_its_pinned_home_and_requires_the_prepared_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("auth.json");
+    let original = native_json();
+    fs::write(&path, original.to_string()).unwrap();
+    let account = crate::storage::TokenAccount::linked_codex("linked", directory.path()).unwrap();
+    let mut ctx = account.fetch_context();
+    let native = NativeLogin::for_context(&ctx).unwrap();
+    assert_eq!(native.path, path.canonicalize().unwrap());
+    assert!(native_managed_credentials_available(&ctx));
+
+    let mut renewed = original.clone();
+    renewed["tokens"]["access_token"] = json!(access("workspace", "user", 4_102_444_801));
+    fs::write(&path, renewed.to_string()).unwrap();
+    assert!(NativeLogin::for_context(&ctx).is_none());
+    let reloaded = native.reload().unwrap();
+    assert_ne!(
+        reloaded.credentials.access_token,
+        native.credentials.access_token
+    );
+    ctx.account_token = ctx.codex_profile.as_ref().unwrap().credential();
+    assert!(native_managed_credentials_available(&ctx));
+
+    for (pointer, value) in [
+        ("/tokens/login_owner_id", json!("different-login")),
+        ("/tokens/account_id", json!("different-workspace")),
+        (
+            "/tokens/access_token",
+            json!(access("workspace", "different-user", 4_102_444_801)),
+        ),
+    ] {
+        let mut changed = renewed.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        fs::write(&path, changed.to_string()).unwrap();
+        assert!(native.reload().is_err(), "accepted {pointer}");
+    }
+    fs::write(&path, renewed.to_string()).unwrap();
+    fs::write(
+        directory.path().join("config.toml"),
+        "cli_auth_credentials_store = 'keyring'\n",
+    )
+    .unwrap();
+    assert!(native.reload().is_err());
+    assert!(!native_managed_credentials_available(&ctx));
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_renewal_rejects_a_retargeted_native_credential_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("auth.json");
+    fs::write(&path, native_json().to_string()).unwrap();
+    let profile = CodexProfile::link(directory.path()).unwrap();
+    let native = NativeLogin::linked(&profile).unwrap();
+    let other = directory.path().join("other-auth.json");
+    fs::rename(&path, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    assert!(native.reload().is_err());
+}
+
+#[test]
+fn failure_cooldowns_remain_independent_when_linked_profiles_interleave() {
+    let mut coordinator = RefreshCoordinator {
+        attempts: Vec::new(),
+    };
+    let now = Instant::now();
+    let first = [1; 32];
+    let second = [2; 32];
+    assert!(coordinator.admit(first, now).is_ok());
+    assert!(coordinator.admit(second, now).is_ok());
+    coordinator.confirmed(second);
+    assert!(
+        coordinator
+            .admit(first, now + Duration::from_secs(1))
+            .is_err()
+    );
+    assert!(
+        coordinator
+            .admit(second, now + Duration::from_secs(1))
+            .is_ok()
+    );
+    assert!(coordinator.admit(first, now + REFRESH_TIMEOUT).is_ok());
 }
 
 #[test]

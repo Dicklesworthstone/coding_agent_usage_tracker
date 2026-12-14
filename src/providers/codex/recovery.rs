@@ -63,11 +63,37 @@ fn file_store_config(home: &Path) -> Result<Option<[u8; 32]>> {
 // An unsuccessful/cancelled exchange must not be repeated by simultaneous
 // callers holding the same refresh token. A replaced file starts a new attempt.
 pub(super) struct RefreshCoordinator {
-    last_attempt: Option<([u8; 32], Instant)>,
+    attempts: Vec<([u8; 32], Instant)>,
 }
 
-static NATIVE_REFRESH: Mutex<RefreshCoordinator> =
-    Mutex::const_new(RefreshCoordinator { last_attempt: None });
+static NATIVE_REFRESH: Mutex<RefreshCoordinator> = Mutex::const_new(RefreshCoordinator {
+    attempts: Vec::new(),
+});
+
+impl RefreshCoordinator {
+    fn admit(&mut self, fingerprint: [u8; 32], now: Instant) -> Result<()> {
+        self.attempts
+            .retain(|(_, attempted)| now.saturating_duration_since(*attempted) < REFRESH_TIMEOUT);
+        if self.attempts.iter().any(|(key, _)| key == &fingerprint) {
+            return Err(recovery_error(
+                "renewal of this native Codex credential was already attempted; check `codex login status` before retrying",
+            ));
+        }
+        // Failed generations stay protected when another linked home refreshes.
+        // Bound the bookkeeping without evicting an unexpired failure guard.
+        if self.attempts.len() >= 1024 {
+            return Err(recovery_error(
+                "too many native Codex renewals are awaiting cooldown; retry later",
+            ));
+        }
+        self.attempts.push((fingerprint, now));
+        Ok(())
+    }
+
+    fn confirmed(&mut self, fingerprint: [u8; 32]) {
+        self.attempts.retain(|(key, _)| key != &fingerprint);
+    }
+}
 
 pub(super) async fn lock_native_refresh(
     deadline: Instant,
@@ -214,6 +240,25 @@ impl CodexProfile {
         self.verified_login().map(|(_, credential)| credential)
     }
 
+    /// Renew this enrolled native login through Codex's own credential owner.
+    /// The selected directory and account are checked before and after renewal;
+    /// the returned metadata contains no credentials.
+    ///
+    /// # Errors
+    /// Rejects an unavailable or changed login, non-file or external stores,
+    /// missing refresh material, unconfirmed persistence, and native CLI errors.
+    pub async fn refresh_native_auth(&self) -> Result<NativeAuthRefresh> {
+        let original = NativeLogin::linked(self).ok_or_else(|| {
+            recovery_error("the linked Codex home has no refreshable enrolled native login")
+        })?;
+        let deadline = Instant::now() + REFRESH_TIMEOUT;
+        let mut coordinator = lock_native_refresh(deadline).await?;
+        let current = original.reload()?;
+        refresh_and_confirm(&original, &current, &mut coordinator, deadline)
+            .await
+            .map(|(_, account)| account)
+    }
+
     /// Native inputs that can change this profile's credential or source policy.
     pub(crate) fn watch_paths(&self) -> Vec<PathBuf> {
         vec![self.home.join("auth.json"), self.home.join("config.toml")]
@@ -267,6 +312,12 @@ impl CodexProfile {
     }
 }
 
+#[derive(Clone)]
+enum NativeSource {
+    Ambient,
+    Linked(CodexProfile),
+}
+
 struct NativeLogin {
     credentials: CodexCredentials,
     path: PathBuf,
@@ -276,6 +327,7 @@ struct NativeLogin {
     provenance: Option<Value>,
     principal: NativePrincipal,
     fingerprint: [u8; 32],
+    source: NativeSource,
 }
 
 impl NativeLogin {
@@ -286,8 +338,37 @@ impl NativeLogin {
         Self::read(codex_home()?.join("auth.json"))
     }
 
+    fn linked(profile: &CodexProfile) -> Option<Self> {
+        let (home, _) = profile.verified_launch_home().ok()?;
+        let mut native = Self::read(home.join("auth.json"))?;
+        if profile.pin.fingerprint(&native.principal)? != profile.principal
+            || parse_auth_json(&profile.credential()?)? != native.credentials
+        {
+            return None;
+        }
+        native.source = NativeSource::Linked(profile.clone());
+        Some(native)
+    }
+
+    fn for_context(ctx: &FetchContext) -> Option<Self> {
+        if let Some(profile) = &ctx.codex_profile {
+            ctx.validate_account_token(Provider::Codex).ok()?;
+            let native = Self::linked(profile)?;
+            (parse_auth_json(ctx.account_token()?)? == native.credentials).then_some(native)
+        } else {
+            native_context(ctx).then(Self::load).flatten()
+        }
+    }
+
     fn read(path: PathBuf) -> Option<Self> {
+        let metadata = fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > 1_048_576 {
+            return None;
+        }
         let raw = fs::read_to_string(&path).ok()?;
+        if raw.len() > 1_048_576 {
+            return None;
+        }
         let json: Value = serde_json::from_str(&raw).ok()?;
         if json
             .get("auth_mode")
@@ -319,14 +400,20 @@ impl NativeLogin {
             provenance: json.pointer("/tokens/oauth_provenance").cloned(),
             principal,
             fingerprint: digest.finalize().into(),
+            source: NativeSource::Ambient,
         })
     }
 
     fn reload(&self) -> Result<Self> {
-        if codex_home().map(|home| home.join("auth.json")).as_ref() != Some(&self.path) {
+        let home = match &self.source {
+            NativeSource::Ambient if native_file_source_available() => codex_home(),
+            NativeSource::Ambient => None,
+            NativeSource::Linked(profile) => profile.verified_launch_home().ok().map(|p| p.0),
+        };
+        if home.map(|home| home.join("auth.json")).as_ref() != Some(&self.path) {
             return Err(recovery_error("the native Codex credential source changed"));
         }
-        let current = Self::read(self.path.clone())
+        let mut current = Self::read(self.path.clone())
             .ok_or_else(|| recovery_error("the native Codex login is no longer refreshable"))?;
         if self.canonical_path != current.canonical_path
             || self.config != current.config
@@ -338,6 +425,7 @@ impl NativeLogin {
                 "the native Codex user, workspace, or credential source changed during renewal",
             ));
         }
+        current.source = self.source.clone();
         Ok(current)
     }
 
@@ -352,7 +440,7 @@ impl NativeLogin {
 /// Used only by the collector to decide whether a fresh generation can be
 /// measured after native renewal. It never admits an old observation.
 pub fn native_managed_credentials_available(ctx: &FetchContext) -> bool {
-    native_context(ctx) && NativeLogin::load().is_some()
+    NativeLogin::for_context(ctx).is_some()
 }
 
 const fn native_context(ctx: &FetchContext) -> bool {
@@ -365,6 +453,10 @@ pub(super) struct RecoveryTarget<'a> {
 }
 
 impl RecoveryTarget<'_> {
+    pub(super) fn workspace(&self) -> &str {
+        &self.principal.workspace
+    }
+
     /// Bind both the CLI's account metadata and its actual bearer token to the
     /// original user/workspace. A workspace alone can contain several users.
     pub(super) fn verify(&self, account: &NativeAuthRefresh, token: &str) -> Result<()> {
@@ -430,7 +522,7 @@ fn token_is_fresh(token: &str) -> bool {
 
 pub(super) async fn fetch_oauth(ctx: &FetchContext) -> Result<ProviderFetch> {
     ctx.validate_account_token(Provider::Codex)?;
-    let native = native_context(ctx).then(NativeLogin::load).flatten();
+    let native = NativeLogin::for_context(ctx);
     let credentials = native
         .as_ref()
         .map(|login| login.credentials.clone())
@@ -478,33 +570,34 @@ async fn renew(original: &NativeLogin, ctx: &FetchContext) -> Result<CodexCreden
     {
         return Ok(current.credentials);
     }
-    if coordinator
-        .last_attempt
-        .as_ref()
-        .is_some_and(|(key, at)| key == &current.fingerprint && at.elapsed() < REFRESH_TIMEOUT)
-    {
-        return Err(recovery_error(
-            "renewal of this native Codex credential was already attempted; check `codex login status` before retrying",
-        ));
-    }
-    coordinator.last_attempt = Some((current.fingerprint, Instant::now()));
-    let fingerprint = super::rpc::recover_native_auth(
-        &current.target(),
+    refresh_and_confirm(original, &current, &mut coordinator, deadline)
+        .await
+        .map(|(credentials, _)| credentials)
+}
+
+async fn refresh_and_confirm(
+    original: &NativeLogin,
+    current: &NativeLogin,
+    coordinator: &mut RefreshCoordinator,
+    deadline: Instant,
+) -> Result<(CodexCredentials, NativeAuthRefresh)> {
+    coordinator.admit(current.fingerprint, Instant::now())?;
+    let refreshed = super::rpc::recover_native_auth(
+        &original.target(),
         current.path.parent().unwrap_or_else(|| Path::new(".")),
         deadline,
     )
     .await?;
     let persisted = original.reload()?;
-    if token_fingerprint(&persisted.credentials.access_token) != fingerprint
+    if token_fingerprint(&persisted.credentials.access_token) != refreshed.token_fingerprint
         || persisted.credentials.needs_refresh(Utc::now())
     {
         return Err(recovery_error(
             "Codex did not persist the confirmed replacement in the original native credential file",
         ));
     }
-    coordinator.last_attempt = None;
-    drop(coordinator);
-    Ok(persisted.credentials)
+    coordinator.confirmed(current.fingerprint);
+    Ok((persisted.credentials, refreshed.account))
 }
 
 fn recovery_error(reason: &str) -> CautError {

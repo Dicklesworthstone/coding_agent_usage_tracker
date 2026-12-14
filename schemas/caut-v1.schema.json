@@ -349,6 +349,7 @@
         "provider": { "const": "codex" },
         "source": { "const": "codex-cli" },
         "status": { "const": "refreshed" },
+        "selectedAccount": { "type": "string", "minLength": 1 },
         "account": {
           "type": "object",
           "additionalProperties": false,

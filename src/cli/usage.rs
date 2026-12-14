@@ -581,19 +581,33 @@ pub(crate) async fn fetch_monitored_usage(
         return fetch_local_usage_with_trigger(&args, trigger, &[provider]).await;
     }
     let store = load_token_accounts()?;
-    let revision = token_account_revision(&store, provider);
+    let revision = token_account_revision(&store, provider)?;
+    let registry = saved_account_records(&store, provider)?;
     let mut args = args.clone();
     args.all_accounts = !store.get_all(provider).is_empty();
     let mut pending =
         fetch_usage_context(&args, trigger, false, Some(&[provider]), true, || Ok(store)).await?;
+    // A linked native renewal can replace only its credential generation.
+    // Admit the new revision after a fresh measurement, while retaining the
+    // original guard for registry edits or another native change.
+    let revision = refreshed_account_revision(&pending, provider, &registry).unwrap_or(revision);
     pending.monitored_accounts = Some((provider, revision));
     Ok(pending)
 }
 
-fn token_account_revision(store: &TokenAccountStore, provider: Provider) -> [u8; 32] {
+fn saved_account_records(store: &TokenAccountStore, provider: Provider) -> Result<Vec<u8>> {
+    let mut accounts = store.get_all(provider);
+    accounts.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    Ok(serde_json::to_vec(&accounts)?)
+}
+
+fn token_account_revision(store: &TokenAccountStore, provider: Provider) -> Result<[u8; 32]> {
     let mut accounts = store.get_all(provider);
     accounts.sort_unstable_by(|left, right| left.id.cmp(&right.id));
     let mut digest = Sha256::new();
+    // Preserve the configured native destination as well as its current token.
+    // Active-index changes do not alter an all-account monitor's selection.
+    digest.update(saved_account_records(store, provider)?);
     for account in accounts {
         for value in [
             account.id.as_str(),
@@ -604,7 +618,45 @@ fn token_account_revision(store: &TokenAccountStore, provider: Provider) -> [u8;
             digest.update(value.as_bytes());
         }
     }
-    digest.finalize().into()
+    Ok(digest.finalize().into())
+}
+
+fn refreshed_account_revision(
+    pending: &PendingUsageReport,
+    provider: Provider,
+    registry: &[u8],
+) -> Option<[u8; 32]> {
+    if provider != Provider::Codex
+        || !pending
+            .requests
+            .iter()
+            .any(|request| request.provider == provider && request.ctx.codex_profile.is_some())
+    {
+        return None;
+    }
+    let current = load_token_accounts().ok()?;
+    if saved_account_records(&current, provider).ok()?.as_slice() != registry {
+        return None;
+    }
+    let accounts = current.get_all(provider);
+    if accounts.len() != pending.requests.len()
+        || accounts.iter().any(|account| {
+            let matches: Vec<_> = pending
+                .requests
+                .iter()
+                .filter(|request| request.ctx.account_id.as_deref() == Some(account.id.as_str()))
+                .collect();
+            let [request] = matches.as_slice() else {
+                return true;
+            };
+            request.provider != provider
+                || request.ctx.account_label.as_deref() != Some(account.label.as_str())
+                || request.ctx.account_token.as_deref() != Some(account.credential())
+        })
+    {
+        return None;
+    }
+    token_account_revision(&current, provider).ok()
 }
 
 pub(super) fn monitored_account_revisions(
@@ -617,12 +669,12 @@ pub(super) fn monitored_account_revisions(
         return Ok(HashMap::new());
     }
     let store = load_token_accounts()?;
-    Ok(providers
+    providers
         .iter()
         .copied()
         .filter(|provider| provider.supports_token_accounts())
-        .map(|provider| (provider, token_account_revision(&store, provider)))
-        .collect())
+        .map(|provider| Ok((provider, token_account_revision(&store, provider)?)))
+        .collect()
 }
 
 fn load_token_accounts() -> Result<TokenAccountStore> {
@@ -762,15 +814,23 @@ async fn refetch_changed_native_credentials<F, Fut>(
     if pending.rate_limit_error().is_some() {
         return;
     }
-    for (index, request) in pending.requests.iter().enumerate() {
+    for (index, request) in pending.requests.iter_mut().enumerate() {
         let outcome = &pending.fetched[index];
         if !outcome.is_success() {
             continue;
         }
+        let mut verification = request.clone();
+        if request.provider == Provider::Codex
+            && let Some(profile) = &request.ctx.codex_profile
+        {
+            verification.ctx.account_token = profile.credential();
+        }
         let native_source = match request.provider {
             Provider::Codex => {
                 matches!(outcome.source_label.as_str(), "oauth" | "cli")
-                    && crate::providers::codex::native_managed_credentials_available(&request.ctx)
+                    && crate::providers::codex::native_managed_credentials_available(
+                        &verification.ctx,
+                    )
             }
             Provider::Claude => {
                 outcome.source_label == crate::providers::claude::SOURCE_OAUTH
@@ -781,7 +841,7 @@ async fn refetch_changed_native_credentials<F, Fut>(
         if !native_source {
             continue;
         }
-        let current_scope = cache_scope(request, pending.source_mode);
+        let current_scope = cache_scope(&verification, pending.source_mode);
         if current_scope.is_none() || current_scope == pending.cache_scopes[index] {
             continue;
         }
@@ -795,14 +855,14 @@ async fn refetch_changed_native_credentials<F, Fut>(
             continue;
         };
         pending.cache_scopes[index] = current_scope;
-        let mut verification = request.clone();
         verification.ctx.auth_recovery_disabled = true;
+        *request = verification.clone();
         let mut refreshed = fetch(verification, pending.source_mode, remaining).await;
         let mut attempts = std::mem::take(&mut pending.fetched[index].attempts);
         attempts.append(&mut refreshed.attempts);
         refreshed.attempts = attempts;
         pending.fetched[index] = refreshed;
-        if pending.rate_limit_error().is_some() {
+        if received_rate_limit(&pending.fetched).is_some() {
             break;
         }
     }
@@ -861,7 +921,7 @@ impl PendingUsageReport {
     pub(crate) fn changed_account_registry(&self) -> Option<Provider> {
         let (provider, revision) = self.monitored_accounts?;
         match load_token_accounts() {
-            Ok(store) if token_account_revision(&store, provider) == revision => None,
+            Ok(store) if token_account_revision(&store, provider).ok() == Some(revision) => None,
             _ => Some(provider),
         }
     }
@@ -2535,6 +2595,108 @@ mod tests {
         }
     }
 
+    fn prepared_linked_native_observation(
+        home: &std::path::Path,
+    ) -> (PendingUsageReport, Vec<u8>, [u8; 32]) {
+        write_native_login_fixture(&home.join("auth.json"), "before", "workspace");
+        TokenAccountStore::update(&AppPaths::new().token_accounts_file(), |store| {
+            store.add(Provider::Codex, TokenAccount::linked_codex("work", home)?)
+        })
+        .unwrap();
+        let store = load_token_accounts().unwrap();
+        let registry = saved_account_records(&store, Provider::Codex).unwrap();
+        let revision = token_account_revision(&store, Provider::Codex).unwrap();
+        let request = FetchRequest {
+            provider: Provider::Codex,
+            ctx: store.get_active(Provider::Codex).unwrap().fetch_context(),
+            timeout: None,
+        };
+        let before = cache_scope(&request, SourceMode::OAuth).unwrap();
+        let mut pending =
+            pending_codex_observation(HistoryStore::open_in_memory().unwrap(), before);
+        pending.requests[0] = request;
+        pending.monitored_accounts = Some((Provider::Codex, revision));
+        (pending, registry, revision)
+    }
+
+    #[tokio::test]
+    async fn linked_native_renewal_remeasures_without_admitting_registry_or_later_token_changes() {
+        let _lock = crate::test_utils::lock_env();
+        for scenario in ["stable", "second-token", "registry-home"] {
+            let dir = tempfile::tempdir().unwrap();
+            let _config = CursorEnvGuard::set("CAUT_CONFIG_DIR", dir.path().to_str().unwrap());
+            let _cache = CursorEnvGuard::set("CAUT_CACHE_DIR", dir.path().to_str().unwrap());
+            let auth = dir.path().join("auth.json");
+            let registry_path = AppPaths::new().token_accounts_file();
+            let (mut pending, registry, revision) = prepared_linked_native_observation(dir.path());
+            let before = pending.cache_scopes[0].clone();
+            write_native_login_fixture(&auth, "renewed", "workspace");
+            let renewed = load_token_accounts()
+                .unwrap()
+                .get_active(Provider::Codex)
+                .unwrap()
+                .fetch_context();
+            let expected_token = renewed.account_token.clone();
+            let mut calls = 0;
+            refetch_changed_native_credentials(
+                &mut pending,
+                Some(Duration::from_secs(30)),
+                tokio::time::Instant::now(),
+                |request, mode, _| {
+                    calls += 1;
+                    assert_eq!(request.ctx.account_token, expected_token);
+                    assert!(request.ctx.auth_recovery_disabled);
+                    assert_eq!(mode, SourceMode::OAuth);
+                    if scenario == "second-token" {
+                        write_native_login_fixture(&auth, "third", "workspace");
+                    }
+                    std::future::ready(FetchOutcome::success(
+                        Provider::Codex,
+                        UsageSnapshot {
+                            primary: Some(crate::core::models::RateWindow::new(75.0)),
+                            ..UsageSnapshot::empty()
+                        },
+                        "oauth",
+                        Vec::new(),
+                    ))
+                },
+            )
+            .await;
+            assert_eq!(calls, 1);
+            assert_ne!(pending.cache_scopes[0], before);
+            if scenario == "registry-home" {
+                let other = dir.path().join("other");
+                std::fs::create_dir(&other).unwrap();
+                write_native_login_fixture(&other.join("auth.json"), "renewed", "workspace");
+                let mut changed: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&registry_path).unwrap()).unwrap();
+                changed["providers"]["codex"]["accounts"][0]["codexProfile"]["home"] =
+                    serde_json::json!(other.canonicalize().unwrap());
+                std::fs::write(&registry_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            }
+            let updated = refreshed_account_revision(&pending, Provider::Codex, &registry);
+            assert_eq!(updated.is_some(), scenario == "stable");
+            pending.monitored_accounts = Some((Provider::Codex, updated.unwrap_or(revision)));
+            let committed = pending.commit();
+            if scenario == "stable" {
+                assert!(committed.results.errors.is_empty());
+                assert_eq!(committed.results.payloads.len(), 1);
+                assert_eq!(
+                    committed.results.payloads[0]
+                        .usage
+                        .primary
+                        .as_ref()
+                        .unwrap()
+                        .used_percent,
+                    75.0
+                );
+            } else {
+                assert!(committed.results.payloads.is_empty());
+                assert!(committed.results.errors[0].contains("saved credentials changed"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn native_retry_respects_deadline_cooldown_and_explicit_account_boundaries() {
         let _lock = crate::test_utils::lock_env();
@@ -2610,11 +2772,12 @@ mod tests {
             )
         })
         .unwrap();
-        let original = token_account_revision(&load_token_accounts().unwrap(), Provider::Codex);
+        let original =
+            token_account_revision(&load_token_accounts().unwrap(), Provider::Codex).unwrap();
         TokenAccountStore::update(&path, |store| store.set_active(Provider::Codex, "team"))
             .unwrap();
         assert_eq!(
-            token_account_revision(&load_token_accounts().unwrap(), Provider::Codex),
+            token_account_revision(&load_token_accounts().unwrap(), Provider::Codex).unwrap(),
             original
         );
         let history_path = dir.path().join("history.sqlite");

@@ -882,6 +882,13 @@ Unchanged cost logs reuse a persistent scan cache. Appended, replaced, added or
 removed logs, a changed log directory, a new UTC day or a new binary build
 invalidate it. `--refresh` forces a fresh scan.
 
+Claude scans identify billable responses by their message ID. Missing, repeated
+or enriched request metadata does not charge the same response again; distinct
+message IDs remain separate even when they share a request ID. This also
+reconciles receipts retained by older versions when the original logs are gone.
+Cost, session, report and budget queries use the same reconciled totals. Missing
+usage remains incomplete unless a complete observation of that response exists.
+
 Codex scans reconcile modern `token_usage_record` responses with matching legacy
 `token_count` summaries, so a response recorded in both formats is charged once.
 Response IDs also connect replayed records across active and archived files.
@@ -2011,6 +2018,10 @@ Refresh the Codex CLI's existing managed ChatGPT login:
 caut auth refresh codex
 caut auth refresh codex --json
 CODEX_HOME=/path/to/profile caut auth refresh codex
+
+# Renew a saved native home without changing the selected account or ambient login
+caut auth refresh codex --account work --json
+caut auth refresh codex --account-index 2
 ```
 
 The installed Codex CLI owns token renewal and credential persistence. The
@@ -2020,13 +2031,23 @@ and never starts a login flow or conversation. Tokens and raw CLI diagnostics
 are excluded from output. If the CLI returns an unchanged token, caut reports
 an unconfirmed refresh instead of claiming success.
 
-This command currently supports Codex only. API keys, externally managed tokens,
-and caut's saved token accounts require renewal through their credential owner.
-For a revoked or expired login that cannot be refreshed, use `codex login`.
+Use `--account <label>` or `--account-index <1-based index>` for a Codex account
+registered with `--native-home`. The label is matched case-insensitively. The
+selected home must still contain its enrolled user and workspace in Codex's file
+credential store. Renewal is bound to that home, and success requires the new
+access token to be persisted there. The JSON response includes `selectedAccount`
+when a saved account was selected. Other native homes and the saved default are
+unchanged. Without either selector, the command continues to honor `CODEX_HOME`.
 
-Ordinary Codex usage collection, including `--source oauth`, also attempts one
-managed native renewal when its access token is expiring or the usage API returns
-HTTP `401`. Recovery verifies the original user, workspace, credential file, and
+This command supports Codex only. API keys, externally managed tokens, and saved
+static tokens require renewal through their credential owner. A missing,
+ambiguous, or replaced linked account stops the command. For a revoked or expired
+login that cannot be refreshed, use `codex login` with that home's `CODEX_HOME`.
+
+Ordinary Codex usage collection, including `--source oauth` and linked native
+accounts, also attempts one managed native renewal when its access token is
+expiring or the usage API returns HTTP `401`. Recovery verifies the original user,
+workspace, credential file, and
 persisted replacement before retrying. It takes a fresh quota measurement under
 the new credential scope within the existing provider timeout; an account change
 during that measurement still prevents caching or recording the result.
@@ -2168,8 +2189,13 @@ remains independent.
 
 A linked Codex home must use Codex's file credential store. Registration records
 its directory and a fingerprint of the signed-in user and workspace. Each poll
-reads the current login from that home. Run Codex with that home's `CODEX_HOME`
-to renew an expired login. If you sign in as a different user or workspace in
+reads the current login from that home. With native recovery enabled, an expired
+token or an OAuth 401 triggers one renewal through Codex and a fresh quota
+measurement. `caut auth refresh codex --account <label>` explicitly renews a
+selected linked home. Renewal requires a refreshable file-backed login and
+confirmation that Codex persisted the new token for the enrolled user and
+workspace. A revoked login still requires signing in with Codex. If you sign in
+as a different user or workspace in
 that directory, remove the old link and register the new login. Registering a
 home or a verified login a second time reports its existing label. This keeps a
 new link from duplicating that quota in `--all-accounts`. Linked homes work with saved-account

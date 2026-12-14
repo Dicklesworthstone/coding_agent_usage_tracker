@@ -603,7 +603,7 @@ mod tests {
                 .is_err()
         );
         for invalid in [
-            br#"{/* private-secret"#.as_slice(),
+            br"{/* private-secret".as_slice(),
             br#"{"token": private-secret}"#.as_slice(),
         ] {
             assert!(
