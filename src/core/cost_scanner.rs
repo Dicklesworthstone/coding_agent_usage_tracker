@@ -33,7 +33,7 @@ fn reporting_days(now: DateTime<Utc>) -> RangeInclusive<NaiveDate> {
 
 /// Version of the on-disk envelope. The build revision also invalidates cached
 /// prices and parser results when a new binary is installed.
-const COST_CACHE_VERSION: u32 = 9;
+const COST_CACHE_VERSION: u32 = 10;
 const COST_CACHE_BUILD: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     ":",

@@ -289,6 +289,21 @@ impl SessionResponse {
         self.dedup_key.iter().chain(self.dedup_aliases.iter())
     }
 
+    /// Retained Claude receipts used to include optional transport metadata in
+    /// their primary key. Recover the message identity even without a live log,
+    /// keeping the old key as evidence for existing aliases and diagnostics.
+    fn normalize_claude_identity(&mut self) {
+        if let Some(canonical) = self
+            .dedup_key
+            .as_deref()
+            .and_then(canonical_claude_archive_key)
+            && let Some(previous) = self.dedup_key.replace(canonical)
+            && !self.dedup_aliases.contains(&previous)
+        {
+            self.dedup_aliases.push(previous);
+        }
+    }
+
     /// Choose complete usage deterministically, independent of discovery order.
     fn preferred_to(&self, previous: &Self) -> bool {
         let rank = |response: &Self| {
@@ -382,7 +397,8 @@ impl SessionResponses {
         }
     }
 
-    fn insert(&mut self, response: SessionResponse, position: Option<(usize, usize)>) {
+    fn insert(&mut self, mut response: SessionResponse, position: Option<(usize, usize)>) {
+        response.normalize_claude_identity();
         let matches: BTreeSet<_> = response
             .dedup_keys()
             .filter_map(|key| self.indices.get(key).copied())
@@ -839,9 +855,11 @@ impl ParsedSessionLog {
         match claude_response(value) {
             Ok(response) => {
                 if !explicitly_partial_usage(value)
-                    && let Some(key) = response.as_ref().and_then(|r| r.dedup_key.as_deref())
+                    && let Some(response) = &response
                 {
-                    self.usage_diagnostics.valid(key);
+                    for key in response.dedup_keys() {
+                        self.usage_diagnostics.valid(key);
+                    }
                 }
                 response
             }
@@ -1110,12 +1128,23 @@ fn validate_reasoning_tokens(value: &Value, output: i64) -> std::result::Result<
     Ok(())
 }
 
-fn claude_response_key(value: &Value) -> Option<String> {
-    let id = value
+fn claude_message_id(value: &Value) -> Option<&str> {
+    value
         .get("message")?
         .get("id")?
         .as_str()
-        .filter(|id| !id.is_empty())?;
+        .filter(|id| !id.is_empty())
+}
+
+fn claude_response_key(value: &Value) -> Option<String> {
+    // Anthropic defines Message.id as the unique object identifier. A missing
+    // or enriched requestId does not create a second billable response.
+    // Source: https://platform.claude.com/docs/en/api/messages/create
+    claude_message_id(value).map(|id| format!("claude:message:{id:?}"))
+}
+
+fn claude_request_alias(value: &Value) -> Option<String> {
+    let id = claude_message_id(value)?;
     Some(format!(
         "claude:{:?}",
         (
@@ -1123,6 +1152,34 @@ fn claude_response_key(value: &Value) -> Option<String> {
             value.get("requestId").and_then(Value::as_str).unwrap_or("")
         )
     ))
+}
+
+/// Recover the first string from the old Rust-debug tuple without decoding or
+/// assuming ASCII-only provider IDs. Keeping its exact quoted representation
+/// preserves escaped quotes, backslashes and Unicode control characters.
+fn canonical_claude_archive_key(key: &str) -> Option<String> {
+    let tuple = key.strip_prefix("claude:(")?.strip_suffix(')')?;
+    let (message, rest) = quoted_key_prefix(tuple)?;
+    let (_, trailing) = quoted_key_prefix(rest.strip_prefix(", ")?)?;
+    if message == "\"\"" || !trailing.is_empty() {
+        return None;
+    }
+    Some(format!("claude:message:{message}"))
+}
+
+fn quoted_key_prefix(value: &str) -> Option<(&str, &str)> {
+    let body = value.strip_prefix('"')?;
+    let mut escaped = false;
+    for (index, character) in body.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            return Some(value.split_at(index + 2));
+        }
+    }
+    None
 }
 
 fn claude_response(value: &Value) -> std::result::Result<Option<SessionResponse>, &'static str> {
@@ -1151,7 +1208,7 @@ fn claude_response(value: &Value) -> std::result::Result<Option<SessionResponse>
         tokens,
         project: recorded_project(value).unwrap_or_default(),
         dedup_key: claude_response_key(value),
-        dedup_aliases: Vec::new(),
+        dedup_aliases: claude_request_alias(value).into_iter().collect(),
     }))
 }
 
@@ -1963,6 +2020,9 @@ pub(crate) fn scan_sessions_retained(
             observed.history_revision = None;
             observed.history_digest = None;
         }
+        if provider == Provider::Claude {
+            confirm_reconciled_aliases(&observed.sessions, &mut confirmed);
+        }
         resolve_pending_usage(&mut observed.issues, &confirmed);
         return observed;
     }
@@ -2012,6 +2072,10 @@ pub(crate) fn scan_sessions_retained(
     }
     issues.sort();
     issues.dedup();
+    let sessions = merge_session_usages(sessions);
+    if provider == Provider::Claude {
+        confirm_reconciled_aliases(&sessions, &mut confirmed);
+    }
     resolve_pending_usage(&mut issues, &confirmed);
     let history = snapshots
         .into_iter()
@@ -2019,11 +2083,22 @@ pub(crate) fn scan_sessions_retained(
         .filter(|_| selection_complete)
         .map(|snapshots| ArchiveSnapshot::combine(&snapshots));
     RetainedSessionScan {
-        sessions: merge_session_usages(sessions),
+        sessions,
         log_files: source_files.len(),
         issues,
         history_revision: history.as_ref().map(|snapshot| snapshot.revision.clone()),
         history_digest: history.map(|snapshot| snapshot.content_digest),
+    }
+}
+
+/// A current complete observation confirms the old request-key aliases of
+/// that same message after all selected archives have been reconciled. Stored
+/// counters alone cannot prove finality and never create a confirmation.
+fn confirm_reconciled_aliases(sessions: &[SessionUsage], confirmed: &mut HashSet<String>) {
+    for response in sessions.iter().flat_map(|session| &session.responses) {
+        if response.dedup_keys().any(|key| confirmed.contains(key)) {
+            confirmed.extend(response.dedup_keys().cloned());
+        }
     }
 }
 
@@ -2943,6 +3018,192 @@ malformed-line
                 "response": {"id": id, "object": "response", "model": "gpt-4o", "usage": tokens}
             }),
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn claude_request_metadata_does_not_multiply_unique_messages() {
+        let directory = TempDir::new().unwrap();
+        let mut partial = usage_record(
+            Provider::Claude,
+            "msg_replayed",
+            &serde_json::json!({"input_tokens": 1000, "output_tokens": 0}),
+        );
+        partial["requestId"] = serde_json::json!("req_shared");
+        partial["message"]["model"] = serde_json::json!("unknown");
+        let mut complete = partial.clone();
+        complete.as_object_mut().unwrap().remove("requestId");
+        complete["timestamp"] = serde_json::json!("2026-11-20T10:01:00Z");
+        complete["message"]["model"] = serde_json::json!("claude-sonnet-4-6");
+        complete["message"]["usage"]["output_tokens"] = serde_json::json!(200);
+        let mut replay = complete.clone();
+        replay["requestId"] = serde_json::json!("req_enriched");
+        replay["timestamp"] = serde_json::json!("2026-11-21T10:00:00Z");
+        let mut separate = complete.clone();
+        separate["message"]["id"] = serde_json::json!("msg_separate");
+        separate["requestId"] = serde_json::json!("req_shared");
+        separate["message"]["usage"]["input_tokens"] = serde_json::json!(500);
+        separate["message"]["usage"]["output_tokens"] = serde_json::json!(100);
+        let records = [partial, complete, replay, separate];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+            for (file, index) in order.into_iter().enumerate() {
+                fs::write(
+                    directory.path().join(format!("{file}.jsonl")),
+                    records[index].to_string(),
+                )
+                .unwrap();
+            }
+            let observed = scan_directories(Provider::Claude, &[directory.path().to_path_buf()]);
+            assert!(observed.issues.is_empty(), "{:?}", observed.issues);
+            assert_eq!(observed.responses.len(), 2);
+            assert_eq!(
+                observed
+                    .responses
+                    .iter()
+                    .map(|r| r.tokens.input)
+                    .sum::<i64>(),
+                1500
+            );
+            assert_eq!(
+                observed
+                    .responses
+                    .iter()
+                    .map(|r| r.tokens.output)
+                    .sum::<i64>(),
+                300
+            );
+            let replayed = observed
+                .responses
+                .iter()
+                .find(|response| response.tokens.input == 1000)
+                .unwrap();
+            assert_eq!(replayed.model, "claude-sonnet-4-6");
+            assert_eq!(
+                replayed.timestamp,
+                Some("2026-11-20T10:00:00Z".parse().unwrap())
+            );
+            let cost: f64 = observed
+                .responses
+                .iter()
+                .map(|response| {
+                    crate::core::pricing::PricingTable::current()
+                        .response_cost_at(&response.model, &response.tokens, response.timestamp)
+                        .unwrap()
+                })
+                .sum();
+            assert!((cost - 0.009).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn claude_archived_tuple_keys_preserve_escaped_message_identity() {
+        let messages = [
+            "msg_first",
+            "msg_second",
+            "message\", \"looks-like-a-request",
+            "message\\",
+            "message\n\0\u{85}",
+            "message-\u{03bb}",
+        ];
+        let mut canonical = BTreeSet::new();
+        for message in messages {
+            for request in ["", "request\", \"not-an-id", "request\\\n\0"] {
+                let archived = format!("claude:{:?}", (message, request));
+                let key = canonical_claude_archive_key(&archived).unwrap();
+                assert_eq!(key, format!("claude:message:{message:?}"));
+                canonical.insert(key);
+            }
+        }
+        assert_eq!(canonical.len(), messages.len());
+        for invalid in [
+            r#"codex:("msg_first", "request")"#,
+            r#"claude:message:"msg_first""#,
+            r#"claude:("", "request")"#,
+            r#"claude:("msg_first")"#,
+            r#"claude:("msg_first", request)"#,
+            r#"claude:("msg_first", "request", "extra")"#,
+            r#"claude:("msg_first", "request")trailing"#,
+        ] {
+            assert!(canonical_claude_archive_key(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn claude_request_metadata_cannot_split_missing_usage_diagnostics() {
+        let directory = TempDir::new().unwrap();
+        let incomplete = usage_record(
+            Provider::Claude,
+            "msg_pending",
+            &serde_json::json!({"input_tokens": 1000}),
+        );
+        let mut complete = incomplete.clone();
+        complete.as_object_mut().unwrap().remove("requestId");
+        complete["message"]["usage"]["output_tokens"] = serde_json::json!(200);
+        for (first, second) in [(&incomplete, &complete), (&complete, &incomplete)] {
+            fs::write(directory.path().join("a.jsonl"), first.to_string()).unwrap();
+            fs::write(directory.path().join("z.jsonl"), second.to_string()).unwrap();
+            let observed = scan_directories(Provider::Claude, &[directory.path().to_path_buf()]);
+            assert_eq!(observed.responses.len(), 1);
+            assert!(observed.issues.is_empty(), "{:?}", observed.issues);
+        }
+        let mut completed_failure = incomplete;
+        completed_failure["message"]["stop_reason"] = serde_json::json!("end_turn");
+        fs::write(
+            directory.path().join("a.jsonl"),
+            completed_failure.to_string(),
+        )
+        .unwrap();
+        fs::write(directory.path().join("z.jsonl"), complete.to_string()).unwrap();
+        let observed = scan_directories(Provider::Claude, &[directory.path().to_path_buf()]);
+        assert_eq!(observed.responses.len(), 1);
+        assert_eq!(
+            observed.issues.len(),
+            1,
+            "damaged completed receipts stay incomplete"
+        );
+    }
+
+    #[test]
+    fn claude_archive_aliases_clear_only_currently_confirmed_pending_receipts() {
+        let complete = usage_record(
+            Provider::Claude,
+            "msg_confirmed",
+            &serde_json::json!({"input_tokens": 1000, "output_tokens": 200}),
+        );
+        let response = claude_response(&complete).unwrap().unwrap();
+        let current_key = response.dedup_key.clone().unwrap();
+        let mut old = response.clone();
+        old.dedup_key = Some(r#"claude:("msg_confirmed", "old-request")"#.into());
+        old.dedup_aliases.clear();
+        old.tokens.output = 0;
+        let sessions = merge_session_usages(vec![SessionUsage {
+            session_id: "resumed".into(),
+            responses: vec![old.clone(), response],
+            ..SessionUsage::default()
+        }]);
+        let reason = "have no recorded token usage";
+        let pending =
+            |key: &str| format!("{PENDING_USAGE_PREFIX}{} {reason}", usage_fingerprint(key));
+        let original = vec![
+            pending(old.dedup_key.as_deref().unwrap()),
+            pending(r#"claude:("msg_unobserved", "old-request")"#),
+            format!("1 usage record(s) {reason}; totals are incomplete"),
+        ];
+        for observed_current in [false, true] {
+            let mut confirmed = HashSet::new();
+            if observed_current {
+                confirmed.insert(current_key.clone());
+            }
+            confirm_reconciled_aliases(&sessions, &mut confirmed);
+            let mut issues = original.clone();
+            resolve_pending_usage(&mut issues, &confirmed);
+            let count = if observed_current { 2 } else { 3 };
+            assert_eq!(
+                issues,
+                [format!(
+                    "{count} usage record(s) {reason}; totals are incomplete"
+                )]
+            );
         }
     }
 

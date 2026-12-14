@@ -1219,6 +1219,82 @@ mod tests {
     }
 
     #[test]
+    fn legacy_claude_request_keys_reconcile_without_live_logs_and_survive_new_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let roots = [dir.path().join("claude/projects")];
+        let initial = reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![session("resumed", vec![response(Some("seed"), 100, 0)])],
+            &[],
+        )
+        .unwrap();
+        // Model a database written by the prior parser: optional request IDs
+        // split one billable response into independently retained receipts.
+        let old = session(
+            "resumed",
+            vec![
+                response(Some(r#"claude:("msg_shared", "req_shared")"#), 100, 0),
+                response(Some(r#"claude:("msg_shared", "")"#), 200, 1),
+                response(Some(r#"claude:("msg_distinct", "req_shared")"#), 300, 2),
+            ],
+        );
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE session_usage_archive SET usage_json=?1",
+                [serde_json::to_string(&SessionDocument::from_usage(old)).unwrap()],
+            )
+            .unwrap();
+        drop(connection);
+        let recovered = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&recovered), 2);
+        assert_eq!(recovered.sessions[0].input_tokens, 500);
+        assert!(recovered.revision.sequence > initial.revision.sequence);
+        let shared = recovered.sessions[0]
+            .responses
+            .iter()
+            .find(|row| row.tokens.input == 200)
+            .unwrap();
+        assert_eq!(shared.timestamp, response(None, 0, 0).timestamp);
+        assert_eq!(
+            shared.dedup_key.as_deref(),
+            Some(r#"claude:message:"msg_shared""#)
+        );
+        assert!(
+            shared
+                .dedup_aliases
+                .contains(&r#"claude:("msg_shared", "req_shared")"#.into())
+        );
+        assert!(
+            shared
+                .dedup_aliases
+                .contains(&r#"claude:("msg_shared", "")"#.into())
+        );
+        let repeated = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(repeated.revision, recovered.revision);
+        let updated = reconcile(
+            &path,
+            Provider::Claude,
+            &roots,
+            vec![session(
+                "resumed",
+                vec![response(Some(r#"claude:message:"msg_shared""#), 250, 5)],
+            )],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(count(&updated), 2);
+        assert_eq!(updated.sessions[0].input_tokens, 550);
+        let retained = reconcile(&path, Provider::Claude, &roots, Vec::new(), &[]).unwrap();
+        assert_eq!(count(&retained), 2);
+        assert_eq!(retained.sessions[0].input_tokens, 550);
+        assert_eq!(retained.revision, updated.revision);
+    }
+
+    #[test]
     fn keyed_receipts_survive_disappearing_logs_and_repeated_scans() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite");

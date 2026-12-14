@@ -386,6 +386,50 @@ async fn stop(mut child: Child) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_request_metadata_replays_count_once_in_costs_sessions_and_budgets() {
+    let fixture = Fixture::new();
+    let path = fixture.claude_log();
+    let original = claude_response("msg_replayed", 1000, 100);
+    let mut enriched: Value = serde_json::from_str(&original).unwrap();
+    enriched["requestId"] = json!("req_shared");
+    let mut separate: Value =
+        serde_json::from_str(&claude_response("msg_distinct", 500, 50)).unwrap();
+    separate["requestId"] = json!("req_shared");
+    std::fs::write(&path, format!("{original}\n{enriched}\n{separate}\n")).unwrap();
+    std::fs::write(
+        fixture.path("config/budgets.toml"),
+        "[settings]\ntimezone='utc'\n[claude]\ndaily_cost_usd=0.01\nalert_at_percent=[]\n",
+    )
+    .unwrap();
+    for live in [true, false] {
+        if !live {
+            std::fs::rename(&path, fixture.path("rotated-transcript.jsonl")).unwrap();
+        }
+        let cost = fixture.report("cost", "claude").await;
+        assert_eq!(cost["data"][0]["last30DaysTokens"], 1650);
+        assert!((cost["data"][0]["last30DaysCostUsd"].as_f64().unwrap() - 0.00675).abs() < 1e-12);
+        let sessions = fixture.report("session", "claude").await;
+        assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(sessions["sessions"][0]["input_tokens"], 1500);
+        assert_eq!(sessions["sessions"][0]["output_tokens"], 150);
+        assert_eq!(sessions["coverageComplete"], live);
+        let budget = fixture.report("budget", "claude").await;
+        let daily = &budget["providers"][0]["budgets"][0];
+        assert!((daily["knownCostUsd"].as_f64().unwrap() - 0.00675).abs() < 1e-12);
+        if live {
+            assert_eq!(daily["health"], "ok");
+            assert!((daily["spentUsd"].as_f64().unwrap() - 0.00675).abs() < 1e-12);
+        } else {
+            assert!(daily["spentUsd"].is_null());
+        }
+        assert_eq!(
+            archive_responses(&fixture.path("data/usage-history.sqlite"), "claude"),
+            2
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_retains_receipts_without_budgets_or_report_reads_despite_invalid_pricing() {
     let fixture = Fixture::new();
     let path = fixture.claude_log();
