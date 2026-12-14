@@ -1423,7 +1423,7 @@ fn spawn_refresh_task(
                         schedule_refreshes(&usage_args, &state, &mut circuits, &mut refreshes, watcher.as_mut(), Some(&changed), None).await;
                     }
                     if let Some(watcher) = &mut saved_watcher {
-                        update_saved_account_watches(watcher, &state.read().await);
+                        update_saved_account_watches(watcher, &*state.read().await);
                     }
                 }
                 _ = ticker.tick() => {

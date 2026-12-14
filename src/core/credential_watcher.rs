@@ -127,7 +127,7 @@ pub(crate) struct SavedAccountWatcher {
 
 impl SavedAccountWatcher {
     pub(crate) fn new(registry: PathBuf, providers: &[Provider]) -> Self {
-        let event_paths = Arc::new(Mutex::new(HashSet::new()));
+        let event_paths = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
         let dirty = Arc::new(AtomicBool::new(false));
         let callback_paths = Arc::clone(&event_paths);
         let callback_dirty = Arc::clone(&dirty);
