@@ -29,7 +29,7 @@ use crate::storage::token_accounts::{
     AccountSelection, ProviderTokenAccountData, TokenAccount, TokenAccountStore,
 };
 
-use super::rotation::{preferred_account, ranked_accounts};
+use super::rotation::{preferred_account, ranked_accounts, reload_unchanged_accounts};
 use super::usage::{UsageResults, fetch_token_account_usage, saved_account_scopes};
 
 #[path = "run_gemini.rs"]
@@ -347,7 +347,7 @@ fn validate_selection(args: &RunArgs) -> Result<()> {
 async fn select_account(args: &RunArgs, path: &Path) -> Result<SelectedLaunch> {
     let store = TokenAccountStore::load(path)?;
     if let Some(minimum) = args.min_remaining {
-        return select_with_headroom(args.provider, &store, minimum).await;
+        return select_with_headroom(args.provider, path, &store, minimum).await;
     }
     let selection = AccountSelection {
         label: args.account.clone(),
@@ -421,6 +421,7 @@ fn linked_store(
 
 async fn select_with_headroom(
     provider: RunProvider,
+    path: &Path,
     store: &TokenAccountStore,
     minimum: f64,
 ) -> Result<SelectedLaunch> {
@@ -429,13 +430,14 @@ async fn select_with_headroom(
         .get_provider(provider.provider())
         .ok_or_else(|| CautError::Config(format!("No saved {name} accounts are configured")))?
         .clone();
+    let results =
+        fetch_token_account_usage(provider.provider(), linked_store(provider, &before)?).await?;
+    let (before, _) = reload_unchanged_accounts(provider.provider(), path, &before)?;
     let scopes = saved_account_scopes(
         &quota_args(provider),
         &Config::load_for_invocation()?,
         linked_store(provider, &before)?,
     )?;
-    let results =
-        fetch_token_account_usage(provider.provider(), linked_store(provider, &before)?).await?;
     verify_observations(provider, &before, &scopes, &results)?;
     let active = before
         .accounts

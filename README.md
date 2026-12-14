@@ -2099,6 +2099,10 @@ current quota stops the launch. The saved registry, credential scope, quota
 freshness and native profile are rechecked before execution. The selection
 applies to the new process and preserves the saved default.
 
+If a linked Codex login needs native renewal during selection, caut confirms the
+replacement and measures its quota again before launching. A successful renewal
+can therefore complete the launch in the same invocation.
+
 A quota-aware `--dry-run` performs normal live quota reads and history/cache
 recording, then reports the chosen account, measured headroom, threshold,
 observation time and selection reason. It does not start a native process. An ordinary
@@ -2270,6 +2274,11 @@ a nonzero exit status. Applying a switch rechecks the saved credentials under
 the account-file lock to avoid overwriting a concurrent change. A preview or MCP
 recommendation preserves the shell prompt. A completed switch updates that
 provider's prompt with the new account's measured quota.
+
+Linked Codex logins can also renew and remeasure during `rotate --apply`. The
+saved account records must stay unchanged, and every changed credential must
+have its own matching live observation before the switch is applied. A concurrent
+token change in another account still stops activation.
 
 #### Automatic saved-account rotation
 

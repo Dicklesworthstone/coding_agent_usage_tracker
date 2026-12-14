@@ -21,7 +21,7 @@ const SECRET: &str = "native-refresh-material-must-never-be-rendered";
 // browser, real login, or external OAuth endpoint is accessed by these tests.
 const CLI: &str = r#"#!/bin/sh
 if [ "$REQUIRE_LINKED_HOME" = 1 ]; then
-  [ "$CODEX_HOME" = "$HOME/codex" ] || exit 89
+  [ "$CODEX_HOME" = "$EXPECTED_CODEX_HOME" ] || exit 89
   [ -z "$CODEX_ACCESS_TOKEN$CODEX_API_KEY$OPENAI_API_KEY$CODEX_EXEC_SERVER_URL" ] || exit 88
 fi
 printf '%s\n' started >> "$HOME/cli-starts"
@@ -163,6 +163,10 @@ impl Fixture {
             .env("HOME", home)
             .env("PATH", home.join("bin"))
             .env("CODEX_HOME", home.join("codex"))
+            .env(
+                "EXPECTED_CODEX_HOME",
+                home.join("codex").canonicalize().unwrap(),
+            )
             .env("CAUT_CONFIG", home.join("monitor.toml"))
             .env("CAUT_CONFIG_DIR", home.join("config"))
             .env("CAUT_CACHE_DIR", home.join("cache"))

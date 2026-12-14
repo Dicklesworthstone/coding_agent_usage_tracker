@@ -2636,7 +2636,7 @@ mod tests {
                 .get_active(Provider::Codex)
                 .unwrap()
                 .fetch_context();
-            let expected_token = renewed.account_token.clone();
+            let expected_token = renewed.account_token;
             let mut calls = 0;
             refetch_changed_native_credentials(
                 &mut pending,

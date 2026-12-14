@@ -8,12 +8,15 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::cli::OutputFormat;
-use crate::cli::usage::{UsageResults, fetch_token_account_usage, refresh_prompt_cache};
+use crate::cli::args::{OutputFormat, UsageArgs};
+use crate::cli::usage::{
+    UsageResults, fetch_token_account_usage, refresh_prompt_cache, saved_account_scopes,
+};
 use crate::core::models::UsageSnapshot;
 use crate::core::provider::Provider;
 use crate::error::{CautError, Result};
 use crate::render::safe_text;
+use crate::storage::config::Config;
 use crate::storage::switches::{SwitchContext, SwitchQuota};
 use crate::storage::token_accounts::{ProviderTokenAccountData, TokenAccountStore};
 use crate::storage::{AppPaths, SwitchTrigger};
@@ -152,6 +155,84 @@ pub(super) async fn observe(
     let before = data.clone();
     let results = fetch_token_account_usage(provider, store).await?;
     Ok((before, results))
+}
+
+pub(super) fn reload_unchanged_accounts(
+    provider: Provider,
+    path: &Path,
+    before: &ProviderTokenAccountData,
+) -> Result<(ProviderTokenAccountData, TokenAccountStore)> {
+    let store = TokenAccountStore::load(path)?;
+    let changed = || {
+        CautError::Config(format!(
+            "Saved {} accounts changed during measurement; retry the selection",
+            provider.display_name(),
+        ))
+    };
+    let current = store.get_provider(provider).ok_or_else(changed)?;
+    // Resolved native credentials are intentionally skipped by serialization.
+    // Every saved field, including active selection and profile pins, must stay
+    // identical before a replacement credential can authorize an action.
+    if serde_json::to_value(current)? != serde_json::to_value(before)? {
+        return Err(changed());
+    }
+    let mut ids = HashSet::new();
+    if current
+        .accounts
+        .iter()
+        .any(|account| account.id.trim().is_empty() || !ids.insert(account.id.as_str()))
+    {
+        return Err(CautError::Config(
+            "Saved account identifiers must be nonempty and unique to authorize selection".into(),
+        ));
+    }
+    Ok((current.clone(), store))
+}
+
+fn verified_rotation_accounts(
+    provider: Provider,
+    path: &Path,
+    before: &ProviderTokenAccountData,
+    results: &UsageResults,
+) -> Result<ProviderTokenAccountData> {
+    let (current, store) = reload_unchanged_accounts(provider, path, before)?;
+    let args = UsageArgs {
+        provider: Some(provider.cli_name().into()),
+        all_accounts: true,
+        ..UsageArgs::default()
+    };
+    let scopes = saved_account_scopes(&args, &Config::load_for_invocation()?, store)?;
+    let mut seen = HashSet::new();
+    if results
+        .payloads
+        .iter()
+        .filter(|payload| payload.cache.is_none())
+        .any(|payload| {
+            let Some(id) = payload.selected_account_id.as_ref() else {
+                return true;
+            };
+            payload.provider != provider.cli_name()
+                || !seen.insert(id.as_str())
+                || scopes
+                    .get(&(provider, id.clone()))
+                    .is_none_or(|scope| payload.observation_scope.as_ref() != Some(scope))
+                || !current.accounts.iter().any(|account| {
+                    account.id == *id && payload.account.as_deref() == Some(account.label.as_str())
+                })
+        })
+        || current
+            .accounts
+            .iter()
+            .zip(&before.accounts)
+            .any(|(account, original)| {
+                account.credential() != original.credential() && !seen.contains(account.id.as_str())
+            })
+    {
+        return Err(CautError::Config(
+            "Saved credentials or source policy changed after measurement; retry rotation".into(),
+        ));
+    }
+    Ok(current)
 }
 
 #[derive(Serialize)]
@@ -295,6 +376,11 @@ pub(super) async fn execute(
     }
     let provider = Provider::from_cli_name(provider)?;
     let (before, results) = observe(provider, path).await?;
+    let before = if apply {
+        verified_rotation_accounts(provider, path, &before, &results)?
+    } else {
+        before
+    };
     let active = &before.accounts[before.clamped_active_index()].label;
     let mut rotation = Rotation::decide(provider, active, minimum, &results);
     if apply && let Some(target) = rotation.selected_account {

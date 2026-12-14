@@ -1278,6 +1278,255 @@ async fn native_quota(server: &MockServer, home: &str, body: Value, calls: u64) 
         .await;
 }
 
+fn renewing_quota_fixture(api_base: &str) -> RunFixture {
+    let fixture = linked_refresh_fixture();
+    std::fs::write(
+        fixture.root().join("monitor.toml"),
+        format!("[providers.codex]\napi_base = '{api_base}'\n"),
+    )
+    .unwrap();
+    // The same isolated executable handles renewal and the eventual handoff.
+    let executable = format!(
+        "#!/bin/sh\nfor argument in \"$@\"; do\n\
+         if [ \"$argument\" = app-server ]; then\n\
+         {REFRESH_LINKED_CODEX}\nexit 0\nfi\ndone\n{RUN_CODEX}"
+    );
+    std::fs::write(fixture.root().join("bin/codex"), executable).unwrap();
+    fixture
+}
+
+fn change_renewed_quota_evidence(root: &Path, mutation: &str) {
+    if matches!(mutation, "credential" | "other-credential") {
+        let (directory, access) = if mutation == "credential" {
+            ("work", linked_refresh_access_token(3))
+        } else {
+            ("personal", "changed-personal-access".into())
+        };
+        let path = root.join(directory).join("auth.json");
+        let mut auth: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        auth["tokens"]["access_token"] = json!(access);
+        std::fs::write(path, auth.to_string()).unwrap();
+    } else {
+        change_native_launch_evidence(root, mutation);
+    }
+}
+
+async fn native_quota_with_renewal(
+    server: &MockServer,
+    fixture: &RunFixture,
+    mutation: Option<&'static str>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .and(header(
+            "Authorization",
+            format!("Bearer {}", linked_refresh_access_token(1)),
+        ))
+        .and(header("ChatGPT-Account-Id", "work-space"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(server)
+        .await;
+    let calls = AtomicUsize::new(0);
+    let root = fixture.root().to_path_buf();
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .and(header(
+            "Authorization",
+            format!("Bearer {}", linked_refresh_access_token(2)),
+        ))
+        .and(header("ChatGPT-Account-Id", "work-space"))
+        .respond_with(move |_: &wiremock::Request| {
+            let used = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                10.0
+            } else {
+                if let Some(mutation) = mutation {
+                    change_renewed_quota_evidence(&root, mutation);
+                }
+                20.0
+            };
+            ResponseTemplate::new(200).set_body_json(native_quota_body(used, used))
+        })
+        .expect(2)
+        .mount(server)
+        .await;
+    native_quota(server, "personal", native_quota_body(100.0, 100.0), 1).await;
+}
+
+fn renewing_selection_command(fixture: &RunFixture, action: &str) -> Command {
+    if action == "run" {
+        fixture.run_command(&["--min-remaining", "20", "--", "exec", "private task"])
+    } else {
+        let mut command = fixture.command();
+        command.args([
+            "token-accounts",
+            "rotate",
+            "--provider",
+            "codex",
+            "--min-remaining",
+            "20",
+            "--apply",
+            "--json",
+        ]);
+        command
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_run_quota_renews_remeasures_and_launches_in_one_invocation() {
+    let server = MockServer::start().await;
+    let fixture = renewing_quota_fixture(&server.uri());
+    let registry = fixture.registry();
+    let ambient = std::fs::read(fixture.root().join("codex/auth.json")).unwrap();
+    let personal = std::fs::read(fixture.root().join("personal/auth.json")).unwrap();
+    native_quota_with_renewal(&server, &fixture, None).await;
+    let output = renewing_selection_command(&fixture, "run")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"native stdout");
+    assert_eq!(output.stderr, b"native stderr");
+    assert_eq!(fixture.registry(), registry);
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("run-home")).unwrap(),
+        fixture.root().join("work").to_string_lossy()
+    );
+    assert_eq!(
+        std::fs::read(fixture.root().join("work/auth.json")).unwrap(),
+        std::fs::read(fixture.root().join("next-auth.json")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(fixture.root().join("codex/auth.json")).unwrap(),
+        ambient
+    );
+    assert_eq!(
+        std::fs::read(fixture.root().join("personal/auth.json")).unwrap(),
+        personal
+    );
+    let requests = std::fs::read_to_string(fixture.root().join("refresh-requests")).unwrap();
+    assert_eq!(requests.matches("\"refreshToken\":true").count(), 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_rotation_renews_remeasures_and_activates_in_one_invocation() {
+    let server = MockServer::start().await;
+    let fixture = renewing_quota_fixture(&server.uri());
+    let mut expected: Value = serde_json::from_slice(&fixture.registry()).unwrap();
+    expected["providers"]["codex"]["activeIndex"] = json!(1);
+    native_quota_with_renewal(&server, &fixture, None).await;
+    let output = renewing_selection_command(&fixture, "rotate")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = account_output(&output);
+    assert_eq!(result["previousAccount"], "Personal");
+    assert_eq!(result["selectedAccount"], "Work");
+    assert_eq!(result["applied"], true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fixture.registry()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        std::fs::read(fixture.root().join("work/auth.json")).unwrap(),
+        std::fs::read(fixture.root().join("next-auth.json")).unwrap()
+    );
+    assert!(!fixture.root().join("run-starts").exists());
+    let requests = std::fs::read_to_string(fixture.root().join("refresh-requests")).unwrap();
+    assert_eq!(requests.matches("\"refreshToken\":true").count(), 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    let rendered = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for generation in 1..=2 {
+        assert!(!rendered.contains(linked_refresh_access_token(generation).as_str()));
+    }
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_selection_rejects_changes_during_renewed_measurement() {
+    for action in ["run", "rotate"] {
+        for mutation in ["registry", "credential", "identity", "other-credential"] {
+            let server = MockServer::start().await;
+            let fixture = renewing_quota_fixture(&server.uri());
+            let registry = fixture.registry();
+            native_quota_with_renewal(&server, &fixture, Some(mutation)).await;
+            let output = renewing_selection_command(&fixture, action)
+                .output()
+                .unwrap();
+            fixture.assert_not_started(&output);
+            let requests =
+                std::fs::read_to_string(fixture.root().join("refresh-requests")).unwrap();
+            assert_eq!(requests.matches("\"refreshToken\":true").count(), 1);
+            assert_eq!(server.received_requests().await.unwrap().len(), 4);
+            if mutation == "registry" {
+                let saved: Value = serde_json::from_slice(&fixture.registry()).unwrap();
+                assert_eq!(
+                    saved["providers"]["codex"]["accounts"][0]["id"],
+                    "replacement-saved-id"
+                );
+                assert_eq!(saved["providers"]["codex"]["activeIndex"], 0);
+            } else {
+                assert_eq!(fixture.registry(), registry);
+            }
+            let rendered = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for generation in 1..=3 {
+                assert!(!rendered.contains(linked_refresh_access_token(generation).as_str()));
+            }
+            server.verify().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_rotation_rejects_duplicate_ids_when_only_one_changed_account_has_live_quota() {
+    let server = MockServer::start().await;
+    let fixture = renewing_quota_fixture(&server.uri());
+    let mut saved: Value = serde_json::from_slice(&fixture.registry()).unwrap();
+    saved["providers"]["codex"]["accounts"][0]["id"] =
+        saved["providers"]["codex"]["accounts"][1]["id"].clone();
+    std::fs::write(
+        fixture.root().join("config/token-accounts.json"),
+        saved.to_string(),
+    )
+    .unwrap();
+    let registry = fixture.registry();
+    native_quota_with_renewal(&server, &fixture, Some("other-credential")).await;
+    let output = renewing_selection_command(&fixture, "rotate")
+        .output()
+        .unwrap();
+    fixture.assert_not_started(&output);
+    assert_eq!(fixture.registry(), registry);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fixture.registry()).unwrap()["providers"]["codex"]["activeIndex"],
+        0
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("identifiers must be nonempty and unique")
+    );
+    let requests = std::fs::read_to_string(fixture.root().join("refresh-requests")).unwrap();
+    assert_eq!(requests.matches("\"refreshToken\":true").count(), 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    server.verify().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_run_quota_preview_keeps_qualified_active_or_selects_linked_headroom() {
     for (active, used, weekly, minimum, expected, remaining) in [
